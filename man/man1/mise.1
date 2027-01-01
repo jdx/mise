@@ -11086,6 +11086,11 @@ Also check installed tools that the current config does not request
 
 By default, `mise outdated` checks only tools that come from the current config.
 .TP
+\fB\-\-include\-task\-tools\fR
+Also check the tools that tasks declare in their `tools`
+
+Each task gets a row of its own, also when `[tools]` or another task has the same tool in another version. The source is the file that declares the tool, with the task's name. With \-\-json, the key is `<tool> (task <task>)`. Tools can be named only without a version.
+.TP
 \fB\-g, \-\-global\fR
 Only check tools defined in the global config
 
@@ -11152,6 +11157,15 @@ mise outdated \-\-json
     }
   }
 }
+.RE
+.PP
+Also show the tools that tasks declare
+.PP
+.RS 4
+mise outdated \-\-include\-task\-tools
+name  requested  current  latest  source
+node  20         20.0.0   20.1.0  ~/src/app/mise.toml
+jq    1.7        1.7.0    1.7.1   ~/src/app/mise.toml (task report)
 .RE
 .PP
 Skip tools that only the global config requests
@@ -15539,6 +15553,11 @@ Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With
 
 The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
 .TP
+\fB\-\-include\-task\-tools\fR
+Also upgrade the tools that tasks declare in their `tools`
+
+Each task's request is upgraded by itself, also when `[tools]` or another task has the same tool in another version. With \-\-bump, the new version is written where the task has the old one: its table in mise.toml or in an included file, the template it extends, or the `#MISE` lines of its script. A version that comes from a template expression or a remote file can't be written, so that tool is left alone with a warning. Tools can be named only without a version.
+.TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Only upgrade to versions released before this date or older than this duration
 
@@ -15670,6 +15689,12 @@ Upgrade only tools with a known vulnerability (see `mise audit`)
 .PP
 .RS 4
 mise upgrade \-\-vulnerable
+.RE
+.PP
+Also upgrade the tools that tasks declare
+.PP
+.RS 4
+mise upgrade \-\-bump \-\-include\-task\-tools
 .RE
 .PP
 Upgrade claude within the global config's request, leaving project config alone

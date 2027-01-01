@@ -633,7 +633,8 @@ fn source_label(source: &ToolSource, root: &Path) -> String {
         | ToolSource::MiseToml(path)
         | ToolSource::MiseTomlDaemon(path)
         | ToolSource::IdiomaticVersionFile(path)
-        | ToolSource::ToolStub(path) => match path.strip_prefix(root) {
+        | ToolSource::ToolStub(path)
+        | ToolSource::Task { path, .. } => match path.strip_prefix(root) {
             Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
             Err(_) => portable_path(path),
         },

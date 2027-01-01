@@ -281,6 +281,7 @@ export const values: Record<string, string> = {
   "upgrade_prs.groups.<key>.schedule": '"daily"',
   "upgrade_prs.groups.<key>.tools": '["node", "python"]',
   "upgrade_prs.groups.<key>.exclude_tools": '["node"]',
+  "upgrade_prs.groups.<key>.include_task_tools": "true",
   "upgrade_prs.groups.<key>.minimum_release_age": '"0s"',
   "upgrade_prs.groups.<key>.age_exclude": '["serde"]',
   "upgrade_prs.groups.<key>.exclude_paths": '["benchmarks/Dockerfile"]',

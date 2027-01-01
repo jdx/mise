@@ -51,6 +51,8 @@ use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
 use super::lock::{LostPlatform, LostPlatforms};
 
+mod task_tools;
+
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -99,6 +101,7 @@ fn loaded_declaration(config: &Config, path: &Path, ba: &BackendArg) -> Option<T
     example(r###"mise upgrade --exclude go"###, help = r###"Upgrade everything except go"###),
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
+    example(r###"mise upgrade --bump --include-task-tools"###, help = r###"Also upgrade the tools that tasks declare"###),
     example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
     example(r###"mise upgrade --pr"###, help = r###"Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
     example(r###"mise upgrade --bump --pr"###, help = r###"Open a pull request that upgrades every tool and relocks mise.lock"###))]
@@ -222,6 +225,18 @@ pub(crate) struct Upgrade {
     #[usage(long, conflicts = ["global", "inactive", "vulnerable", "dry_run_code"])]
     deps: bool,
 
+    /// Also upgrade the tools that tasks declare in their `tools`
+    ///
+    /// Each task's request is upgraded by itself, also when `[tools]` or another
+    /// task has the same tool in another version. With --bump, the new version is
+    /// written where the task has the old one: its table in mise.toml or in an
+    /// included file, the template it extends, or the `#MISE` lines of its script.
+    /// A version that comes from a template expression or a remote file can't be
+    /// written, so that tool is left alone with a warning.
+    /// Tools can be named only without a version.
+    #[usage(long, conflicts = ["inactive", "interactive", "vulnerable", "monorepo"])]
+    include_task_tools: bool,
+
     /// Only upgrade to versions released before this date or older than this duration
     ///
     /// Supports absolute dates such as "2024-06-01" and relative durations such as
@@ -342,6 +357,20 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     requirement_only: Vec<ToolArg>,
 
+    /// The only tools of tasks an `[upgrade_prs]` group takes, by the names the
+    /// tasks give them, or all without any.
+    #[usage(skip)]
+    task_tool_names: Option<Vec<String>>,
+
+    /// What [`Self::requirement_only`] is for the tools of tasks.
+    #[usage(skip)]
+    task_requirement_only: Vec<String>,
+
+    /// Whether the tools of `[tools]` turned out to be up to date, for a run that
+    /// goes on with those of tasks.
+    #[usage(skip)]
+    up_to_date: std::cell::Cell<bool>,
+
     /// The only `[skills]` an `[upgrade_prs]` group moves, or all without any.
     #[usage(skip)]
     skill_names: Vec<String>,
@@ -419,6 +448,10 @@ pub(super) struct GroupUpgrade {
     /// The tools an earlier group without bump also takes, which this one
     /// upgrades only when it changes their requirement.
     pub requirement_only: Vec<ToolArg>,
+    /// The tools of tasks it takes.
+    pub task_tools: Vec<String>,
+    /// Those of them it upgrades only when it changes their requirement.
+    pub task_requirement_only: Vec<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
     /// The only ones it moves, or all without any.
@@ -718,6 +751,9 @@ impl Upgrade {
             bump: group.bump,
             pin: group.pin,
             requirement_only: group.requirement_only,
+            include_task_tools: !group.task_tools.is_empty(),
+            task_tool_names: Some(group.task_tools),
+            task_requirement_only: group.task_requirement_only,
             skip_skills: !group.skills,
             skill_names: group.skill_names,
             skip_plugins: true,
@@ -740,6 +776,7 @@ impl Upgrade {
             (!self.exclude.is_empty(), "--exclude"),
             (self.vulnerable, "--vulnerable"),
             (self.deps, "--deps"),
+            (self.include_task_tools, "--include-task-tools"),
             (self.minimum_release_age.is_some(), "--minimum-release-age"),
             (self.pr_branch.is_some(), "--pr-branch"),
             (self.pr_title.is_some(), "--pr-title"),
@@ -923,6 +960,7 @@ impl Upgrade {
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
+                task_tools: self.include_task_tools,
                 upgrades: upgrades.unwrap_or_default(),
                 retire: false,
                 resolved: false,
@@ -1001,11 +1039,19 @@ impl Upgrade {
         let _update_lock = (self.global && !self.is_dry_run())
             .then(crate::tool_update::lock_for_update)
             .transpose()?;
-        let mut config = if _update_lock.is_some() {
+        let config = if _update_lock.is_some() {
             Config::reset().await?
         } else {
             Config::get().await?
         };
+        if self.include_task_tools {
+            return Box::pin(self.upgrade_with_task_tools(config)).await;
+        }
+        self.upgrade_config_tools(config).await
+    }
+
+    /// Upgrades the tools of `[tools]` and the other config, and the skills and plugins.
+    async fn upgrade_config_tools(&mut self, mut config: Arc<Config>) -> Result<()> {
         let mut explicit_config_bumps = Vec::new();
         let mut all_named_configured = true;
         // A group leaves tools out by their configured names, and another name of
@@ -1134,26 +1180,7 @@ impl Upgrade {
             // The cutoff alone doesn't tell the flag from the built-in default.
             set_cli_minimum_release_age_cutoff(cutoff);
         }
-        let opts = ResolveOptions {
-            use_locked_version: false,
-            latest_versions: true,
-            latest_versions_for_all_requests: false,
-            latest_versions_for_arguments_only: false,
-            resolve_rolling_channels: false,
-            prefer_exact_version: false,
-            before_date,
-            before_date_from_default: false,
-            filter_installed_versions_by_release_date: false,
-            offline: false,
-            refresh_remote_versions: false,
-            inactive: self.inactive,
-            outdated_release_urls: false,
-            warn_not_in_lockfile: true,
-            defer_missing_lazy_tools: false,
-            defer_missing_lazy_online: false,
-            keep_moved_alias_pins: false,
-            locked: false,
-        };
+        let opts = self.upgrade_resolve_options(before_date);
         // Filter tools to check before doing expensive version lookups
         let filter_tools = if !self.interactive && !self.tool.is_empty() {
             Some(self.tool.as_slice())
@@ -1550,7 +1577,12 @@ impl Upgrade {
             if bump_outdated.is_empty() && !has_explicit_config_bumps {
                 // A tool whose check failed may still be out of date.
                 if checked.unchecked.is_empty() && all_named_configured {
-                    info!("All tools are up to date");
+                    // Said for both, once the tools of tasks are checked too.
+                    if self.include_task_tools {
+                        self.up_to_date.set(true);
+                    } else {
+                        info!("All tools are up to date");
+                    }
                 }
             } else if !bump_outdated.is_empty() && self.summarize_out_of_range() {
                 let count = bump_outdated.len();
@@ -1959,58 +1991,14 @@ impl Upgrade {
             .collect::<Vec<_>>();
 
         // Determine which old versions should be uninstalled after upgrade
-        // Skip uninstall when current == latest (channel-based versions that update in-place)
-        let to_remove: Vec<_> = if prune_mode == PruneMode::None {
+        let to_remove = if prune_mode == PruneMode::None {
             vec![]
         } else {
-            outdated
-                .iter()
-                // A tool excluded from pruning keeps its old versions, whichever
-                // way the upgrade would have removed them.
-                .filter(|o| !crate::toolset::is_excluded_from_pruning(o.tool_version.ba()))
-                .filter_map(|o| {
-                    o.current.as_ref().and_then(|current| {
-                        // Skip if current and latest version strings are identical
-                        // This handles channels like "nightly", "stable", "beta" that update in-place
-                        if &o.latest == current {
-                            return None;
-                        }
-                        Some((o, current.clone()))
-                    })
-                })
-                .collect()
+            replaced_versions(&outdated)
         };
 
         if self.is_dry_run() {
-            for (o, current) in &to_remove {
-                match prune_mode {
-                    PruneMode::Immediate => {
-                        miseprintln!("Would uninstall {}@{}", o.name, current);
-                    }
-                    PruneMode::Deferred(_) => miseprintln!(
-                        "Would schedule {}@{} for pruning after {}",
-                        o.name,
-                        current,
-                        Settings::get().upgrade.prune_after
-                    ),
-                    PruneMode::None => unreachable!(),
-                }
-            }
-            if matches!(prune_mode, PruneMode::Immediate) {
-                let uninstalling = to_remove
-                    .iter()
-                    .map(|(o, current)| {
-                        let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
-                        UninstalledToolInfo::from(&tv)
-                    })
-                    .collect::<Vec<_>>();
-                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
-                for (o, current) in &to_remove {
-                    let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
-                    tool_uninstall_hooks::preview(config, &tv).await;
-                }
-                hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
-            }
+            self.preview_removal(config, &to_remove, prune_mode).await?;
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
             }
@@ -2059,88 +2047,13 @@ impl Upgrade {
             self.named_config_bumps(config)
         };
 
-        let opts = InstallOptions {
-            reason: "upgrade".to_string(),
-            hide_success_summary: true,
-            force: false,
-            jobs: self.jobs,
-            raw: self.raw,
-            resolve_options: ResolveOptions {
-                use_locked_version: false,
-                latest_versions: true,
-                latest_versions_for_all_requests: false,
-                latest_versions_for_arguments_only: false,
-                resolve_rolling_channels: false,
-                prefer_exact_version: false,
-                before_date,
-                before_date_from_default: false,
-                filter_installed_versions_by_release_date: false,
-                offline: false,
-                refresh_remote_versions: false,
-                inactive: self.inactive,
-                outdated_release_urls: false,
-                warn_not_in_lockfile: true,
-                defer_missing_lazy_tools: false,
-                defer_missing_lazy_online: false,
-                keep_moved_alias_pins: false,
-                locked: false,
-            },
-            // What resolves after the install leaves missing lazy tools alone, as the
-            // toolset builder did before it.
-            after_install_resolve: ResolveOptions {
-                defer_missing_lazy_tools: self.defers_missing_lazy(),
-                defer_missing_lazy_online: self.defers_missing_lazy(),
-                ..Default::default()
-            },
-            locked: false,
-            yes: self.yes || Settings::get().yes,
-            explicit_yes: self.yes || Settings::cli_yes(),
-            ..Default::default()
-        };
+        let opts = self.install_options(before_date);
 
-        // Preserve the storage scope of an existing system install while upgrading it.
-        // Equal user/system roots classify as local, so they intentionally take the
-        // ordinary path and are never scanned or installed twice.
-        let (system_outdated, user_outdated): (Vec<_>, Vec<_>) =
-            outdated.iter().partition(|outdated| {
-                env::install_path_category(&outdated.tool_version.install_path())
-                    == env::InstallPathCategory::System
-            });
-        let user_requests = user_outdated
-            .into_iter()
-            .map(recorded_request)
-            .collect::<Vec<_>>();
-        let system_requests = system_outdated
-            .into_iter()
-            .map(recorded_request)
-            .collect::<Vec<_>>();
-
-        let mut successful_versions = vec![];
-        let mut install_errors = vec![];
+        let (mut successful_versions, install_errors) = self
+            .install_outdated(config, &mut ts, &outdated, &opts)
+            .await;
         // The locked builds for this platform that the new releases lack.
         let mut lost_builds = vec![];
-        if !user_requests.is_empty() {
-            let (installed, result) =
-                split_install_result(ts.install_all_versions(config, user_requests, &opts).await);
-            successful_versions.extend(installed);
-            if let Err(err) = result {
-                install_errors.push(err);
-            }
-        }
-        if !system_requests.is_empty() {
-            let system_opts = InstallOptions {
-                install_dir: Some(Settings::get().system_installs_dir().to_path_buf()),
-                ..opts.clone()
-            };
-            let (installed, result) = split_install_result(
-                ts.install_all_versions(config, system_requests, &system_opts)
-                    .await,
-            );
-            successful_versions.extend(installed);
-            if let Err(err) = result {
-                install_errors.push(err);
-            }
-        }
         // Only a group acts on a missing build. Read before the lockfile changes.
         if self.fail_unchecked {
             for err in &install_errors {
@@ -2173,13 +2086,7 @@ impl Upgrade {
             let mut eligible_explicit_config_bumps = Vec::new();
             for bump in explicit_config_bumps {
                 let pending = find_explicit_bump_outdated(&outdated, bump);
-                if explicit_bump_is_eligible(
-                    pending,
-                    bump,
-                    Some(&successful_versions),
-                    &ts,
-                    config,
-                )
+                if explicit_bump_is_eligible(pending, bump, Some(&successful_versions), &ts, config)
                 {
                     eligible_explicit_config_bumps.push(bump.clone());
                 }
@@ -2233,7 +2140,11 @@ impl Upgrade {
                     if let Err(e) =
                         latest.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
                     {
-                        config_file_errors.push(err!("Failed to update config for {}: {}", o.name, e));
+                        config_file_errors.push(err!(
+                            "Failed to update config for {}: {}",
+                            o.name,
+                            e
+                        ));
                         update_failed = true;
                         break;
                     }
@@ -2305,15 +2216,8 @@ impl Upgrade {
                 // Versions this upgrade replaced are on their way out.
                 let replaced = to_remove
                     .iter()
-                    .filter(|(o, _)| {
-                        successful_versions
-                            .iter()
-                            .any(|v| v.ba() == o.tool_version.ba())
-                    })
-                    .map(|(o, old)| {
-                        ToolVersion::new(o.tool_version.request.clone(), old.clone())
-                            .install_path()
-                    })
+                    .filter(|(_, old)| successful_versions.iter().any(|v| v.ba() == old.ba()))
+                    .map(|(_, old)| old.install_path())
                     .collect::<HashSet<_>>();
                 Box::pin(gem::reinstall_after_ruby_upgrade(
                     config,
@@ -2367,289 +2271,70 @@ impl Upgrade {
             // Resolving every tracked config and stub is only worth doing when something is
             // actually up for removal — with --no-prune, or when every upgrade was in-place,
             // the answer would be discarded.
-            let versions_needed_by_tracked = if to_remove.is_empty() {
-                NeededVersions::new()
-            } else {
-                // This resolves every config tracked on the machine, which can take a
-                // while, so show progress rather than appearing to hang.
-                let scan_pr = self
-                    .show_resolution_progress()
-                    .then(|| mpr.add("checking tracked configs"));
-                // Text-mode reports print nothing until the first message.
-                if let Some(pr) = &scan_pr {
-                    pr.set_message("resolving tracked configs".into());
-                }
-                // Only installed versions can be kept, so the scan resolves offline: what
-                // a project's request matches among them is what it uses now. Other
-                // projects' problems are not this upgrade's, so they are counted and
-                // summarized in one line rather than warned about one by one.
-                let (result, skipped) = crate::config::with_quiet_tracked_config_errors(async {
-                    let mut needed = get_versions_needed_by_tracked_configs_excluding_locks(
-                        config,
-                        true,
-                        true,
-                        &upgraded_config_paths,
-                        self.defers_missing_lazy(),
-                    )
-                    .await?;
-                    needed.extend(get_versions_needed_by_tracked_stubs(config).await?);
-                    Result::<_>::Ok(needed)
-                })
-                .await;
-                crate::config::warn_quiet_tracked_problems(
-                    skipped,
-                    "upgrade",
-                );
-                if let Some(pr) = &scan_pr {
-                    match &result {
-                        Ok(_) => pr.finish(),
-                        Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
-                    }
-                }
-                let mut needed = result?;
-                let removing = to_remove
-                    .iter()
-                    .filter(|(o, _)| {
-                        successful_versions
-                            .iter()
-                            .any(|v| v.ba() == o.tool_version.ba())
-                    })
-                    .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
-                    .collect::<Vec<_>>();
-                crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
-                if removing
-                    .iter()
-                    .any(|tv| *tv.ba() == BackendArg::from("ruby"))
-                {
-                    let installed = ts
-                        .list_installed_versions(config)
-                        .await?
-                        .into_iter()
-                        .map(|(_, tv)| tv)
-                        .collect::<Vec<_>>();
-                    crate::toolset::need_rubies_of_gems(&installed, &removing, &mut needed)?;
-                }
-                needed
-            };
-
-            // Only uninstall old versions of tools that were successfully upgraded
-            // and are not needed by any tracked config. Immediate removals are
-            // collected and run as one session below, with a summary of removed versions.
-            let mut immediate: Vec<ToolVersion> = Vec::new();
-            let mut scheduled_pruning = false;
-            for (o, old_version) in to_remove {
-                if successful_versions
-                    .iter()
-                    .any(|v| v.ba() == o.tool_version.ba())
-                {
-                    // Build a ToolVersion that targets the actual installed old version
-                    // (e.g., "1.0.0"), not the resolved latest (e.g., "2.0.0").
-                    // When minimum_release_age forces a remote lookup for "latest",
-                    // the toolset resolves to the remote version, and tv_pathname()
-                    // on the toolset version would give the wrong key.
-                    let old_tv = ToolVersion::new(o.tool_version.request.clone(), old_version.clone());
-                    let version_key = crate::toolset::needed_key(&old_tv);
-                    if versions_needed_by_tracked.contains_key(&version_key) {
-                        debug!(
-                            "Keeping {}@{} because it's still needed by a tracked config or tool stub",
-                            o.name, old_version
-                        );
-                        continue;
-                    }
-
-                    match prune_mode {
-                        PruneMode::Immediate => immediate.push(old_tv),
-                        // Deferred pruning runs during a later command, which must not
-                        // ask for a sudo password, so a system install that needs sudo
-                        // stays until it is removed on purpose.
-                        PruneMode::Deferred(_)
-                            if crate::tool_purgatory::needs_sudo_to_prune(
-                                &old_tv.install_path(),
-                            ) =>
-                        {
-                            info!(
-                                "kept {}@{} in the system installs directory; remove it with `mise prune --system` or upgrade with `--prune`",
-                                o.name, old_version
-                            );
-                        }
-                        PruneMode::Deferred(after) => {
-                            if let Err(err) = crate::tool_purgatory::schedule(&old_tv, after) {
-                                warn!(
-                                    "failed to schedule {}@{} for pruning: {err:#}",
-                                    o.name, old_version
-                                );
-                            } else {
-                                scheduled_pruning = true;
-                                debug!(
-                                    "{}@{} will be pruned after {}",
-                                    o.name,
-                                    old_version,
-                                    Settings::get().upgrade.prune_after
-                                );
-                            }
-                        }
-                        PruneMode::None => unreachable!(),
-                    }
-                }
-            }
-
-            if scheduled_pruning && !self.for_auto_update {
-                let prune_after = &Settings::get().upgrade.prune_after;
-                hint!(
-                    "upgrade_auto_prune",
-                    "old tool versions are kept for {prune_after} before automatic pruning. Disable this for future upgrades with",
-                    "mise settings upgrade.auto_prune=false"
-                );
-            }
-
+            let removes = !to_remove.is_empty();
+            let old_versions = to_remove
+                .into_iter()
+                .filter(|(_, old)| successful_versions.iter().any(|v| v.ba() == old.ba()))
+                .collect::<Vec<_>>();
             let mut removed_paths = vec![];
-            // Environments and gems go before Pythons and Rubies, so that one which
-            // stays after all keeps its interpreter.
-            immediate.sort_by_key(|tv| !crate::toolset::runs_on_another_tool(tv));
-            let mut runs_on = BTreeMap::new();
-            for tv in &immediate {
-                let runtimes = crate::toolset::runtimes_run_by(tv, &immediate)?;
-                runs_on.insert(tv.install_path(), runtimes);
+            if removes {
+                let needed = self
+                    .versions_still_needed(config, ts, &old_versions, &upgraded_config_paths)
+                    .await?;
+                removed_paths = self
+                    .retire_old_versions(config, old_versions, &needed)
+                    .await?;
             }
-            let mut held = HashSet::new();
-            immediate.retain(|tv| {
-                if let Err(err) = tv.backend().and_then(|backend| backend.check_install_resources(tv)) {
-                    warn!("Failed to uninstall old version of {tv}: {err:#}");
-                    held.extend(runs_on.get(&tv.install_path()).into_iter().flatten().cloned());
-                    return false;
-                }
-                true
-            });
-            if !immediate.is_empty() {
-                let mut progress = removal_progress(
-                    &mpr,
-                    immediate
-                        .iter()
-                        .map(|tv| (format!("{}@{}", tv.ba().short, tv.version), tv.style())),
-                );
-                let uninstalling = immediate
-                    .iter()
-                    .map(UninstalledToolInfo::from)
-                    .collect::<Vec<_>>();
-                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
-                let mut uninstalled = Vec::with_capacity(uninstalling.len());
-                for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
-                    if held.contains(&old_tv.install_path()) {
-                        warn!(
-                            "keeping {}: another tool still runs on it",
-                            old_tv.style()
-                        );
-                        continue;
-                    }
-                    let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
-                    let tool = progress
-                        .as_ref()
-                        .and_then(|progress| progress.start_tool(&key));
-                    let pr = match &tool {
-                        Some(tool) => tool.reporter(),
-                        None => mpr.add(&format!("uninstall {}", old_tv.style())),
-                    };
-                    // Once it is gone, a version from a shared dir is looked for elsewhere.
-                    let changed = runtime_symlinks::changed_by_removal(&old_tv.install_path());
-                    let result = self
-                        .uninstall_old_version(config, &old_tv, pr.as_ref())
-                        .await;
-                    if let Some(tool) = &tool {
-                        tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
-                    }
-                    if !info.is_removed() {
-                        held.extend(
-                            runs_on
-                                .get(&old_tv.install_path())
-                                .into_iter()
-                                .flatten()
-                                .cloned(),
-                        );
-                    }
-                    if result.is_ok() || info.is_removed() {
-                        removed_paths.extend(changed);
-                        uninstalled.push(info);
-                    }
-                    match result {
-                        Err(e) => {
-                            warn!(
-                                "Failed to uninstall old version of {}: {}",
-                                crate::toolset::install_state::state_short(&old_tv.ba().short),
-                                e
-                            );
-                            // It may be half deleted, and then no other command lists it.
-                            if crate::install_leftovers::is_prunable(
-                                old_tv.ba(),
-                                &old_tv.install_path(),
-                            ) {
-                                info!(
-                                    "run `mise prune` to delete what is left of it once nothing uses it"
-                                );
-                            }
-                        }
-                    Ok(()) => {
-                        if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
-                        {
-                            warn!("failed to clear tool purgatory entry: {err:#}");
-                        }
+
+            mpr.finish_progress();
+
+            // Fix up sources and requests for lockfile update - CLI args produce
+            // ToolSource::Argument but lockfile update only processes ToolSource::MiseToml.
+            // Also copy the config's request version (e.g., "latest") so the lockfile update
+            // correctly replaces the old entry instead of adding a duplicate.
+            for tv in &mut successful_versions {
+                if matches!(tv.request.source(), ToolSource::Argument)
+                    && let Some(tvl) = ts.versions.get(tv.ba())
+                    && matches!(&tvl.source, ToolSource::MiseToml(_))
+                {
+                    // Use the config's request (preserves version specifier like "latest")
+                    // but keep the resolved version from the upgrade
+                    if let Some(config_tv) = tvl.versions.first() {
+                        tv.request = config_tv.request.clone();
+                    } else {
+                        tv.request.set_source(tvl.source.clone());
                     }
                 }
             }
-            if let Some(progress) = progress.as_mut() {
-                progress.finish(vec![]);
-            }
-            hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
-        }
 
-        mpr.finish_progress();
-
-        // Fix up sources and requests for lockfile update - CLI args produce
-        // ToolSource::Argument but lockfile update only processes ToolSource::MiseToml.
-        // Also copy the config's request version (e.g., "latest") so the lockfile update
-        // correctly replaces the old entry instead of adding a duplicate.
-        for tv in &mut successful_versions {
-            if matches!(tv.request.source(), ToolSource::Argument)
-                && let Some(tvl) = ts.versions.get(tv.ba())
-                && matches!(&tvl.source, ToolSource::MiseToml(_))
-            {
-                // Use the config's request (preserves version specifier like "latest")
-                // but keep the resolved version from the upgrade
-                if let Some(config_tv) = tvl.versions.first() {
-                    tv.request = config_tv.request.clone();
-                } else {
-                    tv.request.set_source(tvl.source.clone());
-                }
-            }
-        }
-
-        config::rebuild_shims_and_runtime_symlinks_targeting(
-            config,
-            ts,
-            &successful_versions,
-            &removed_paths,
-            crate::lockfile::LockfileUpdateMode::AllowLocked,
-            config::LockedProjects::Current,
-        )
-        .await?;
-        // The sync inside install ran before the `latest` links moved, and this
-        // config memoized its toolset from then, so both resolved `latest` to
-        // the version just replaced.
-        if Settings::get().skills.auto_sync {
-            *config = Config::reset().await?;
-            crate::skills::auto_sync_skills(config).await;
-        }
-
-        if successful_versions.iter().any(|v| v.short() == "python") {
-            PIPXBackend::reinstall_all(
+            config::rebuild_shims_and_runtime_symlinks_targeting(
                 config,
-                opts.locked,
-                opts.resolve_options.use_locked_version,
+                ts,
+                &successful_versions,
+                &removed_paths,
+                crate::lockfile::LockfileUpdateMode::AllowLocked,
+                config::LockedProjects::Current,
             )
+            .await?;
+            // The sync inside install ran before the `latest` links moved, and this
+            // config memoized its toolset from then, so both resolved `latest` to
+            // the version just replaced.
+            if Settings::get().skills.auto_sync {
+                *config = Config::reset().await?;
+                crate::skills::auto_sync_skills(config).await;
+            }
+
+            if successful_versions.iter().any(|v| v.short() == "python") {
+                PIPXBackend::reinstall_all(
+                    config,
+                    opts.locked,
+                    opts.resolve_options.use_locked_version,
+                )
                 .await
                 .unwrap_or_else(|err| {
                     warn!("failed to reinstall pipx tools: {err}");
                 });
-        }
+            }
 
             Ok(())
         }
@@ -2684,6 +2369,371 @@ impl Upgrade {
             (Err(install), Ok(())) => Err(install),
             (Ok(()), post) => post,
         }
+    }
+
+    /// How an upgrade resolves: to the newest version a request allows, not the locked one.
+    fn upgrade_resolve_options(&self, before_date: Option<Timestamp>) -> ResolveOptions {
+        ResolveOptions {
+            use_locked_version: false,
+            latest_versions: true,
+            latest_versions_for_all_requests: false,
+            latest_versions_for_arguments_only: false,
+            resolve_rolling_channels: false,
+            prefer_exact_version: false,
+            before_date,
+            before_date_from_default: false,
+            filter_installed_versions_by_release_date: false,
+            offline: false,
+            refresh_remote_versions: false,
+            inactive: self.inactive,
+            outdated_release_urls: false,
+            warn_not_in_lockfile: true,
+            defer_missing_lazy_tools: false,
+            defer_missing_lazy_online: false,
+            keep_moved_alias_pins: false,
+            locked: false,
+        }
+    }
+
+    fn install_options(&self, before_date: Option<Timestamp>) -> InstallOptions {
+        InstallOptions {
+            reason: "upgrade".to_string(),
+            hide_success_summary: true,
+            force: false,
+            jobs: self.jobs,
+            raw: self.raw,
+            resolve_options: self.upgrade_resolve_options(before_date),
+            // What resolves after the install leaves missing lazy tools alone, as the
+            // toolset builder did before it.
+            after_install_resolve: ResolveOptions {
+                defer_missing_lazy_tools: self.defers_missing_lazy(),
+                defer_missing_lazy_online: self.defers_missing_lazy(),
+                ..Default::default()
+            },
+            locked: false,
+            yes: self.yes || Settings::get().yes,
+            explicit_yes: self.yes || Settings::cli_yes(),
+            ..Default::default()
+        }
+    }
+
+    /// Installs the new versions, and returns those that were with the errors of the others.
+    async fn install_outdated(
+        &self,
+        config: &mut Arc<Config>,
+        ts: &mut Toolset,
+        outdated: &[OutdatedInfo],
+        opts: &InstallOptions,
+    ) -> (Vec<ToolVersion>, Vec<jdx_err::Report>) {
+        // Preserve the storage scope of an existing system install while upgrading it.
+        // Equal user/system roots classify as local, so they intentionally take the
+        // ordinary path and are never scanned or installed twice.
+        let (system_outdated, user_outdated): (Vec<_>, Vec<_>) =
+            outdated.iter().partition(|outdated| {
+                env::install_path_category(&outdated.tool_version.install_path())
+                    == env::InstallPathCategory::System
+            });
+        let user_requests = user_outdated
+            .into_iter()
+            .map(recorded_request)
+            .collect::<Vec<_>>();
+        let system_requests = system_outdated
+            .into_iter()
+            .map(recorded_request)
+            .collect::<Vec<_>>();
+
+        let mut successful_versions = vec![];
+        let mut install_errors = vec![];
+        if !user_requests.is_empty() {
+            let (installed, result) =
+                split_install_result(ts.install_all_versions(config, user_requests, opts).await);
+            successful_versions.extend(installed);
+            if let Err(err) = result {
+                install_errors.push(err);
+            }
+        }
+        if !system_requests.is_empty() {
+            let system_opts = InstallOptions {
+                install_dir: Some(Settings::get().system_installs_dir().to_path_buf()),
+                ..opts.clone()
+            };
+            let (installed, result) = split_install_result(
+                ts.install_all_versions(config, system_requests, &system_opts)
+                    .await,
+            );
+            successful_versions.extend(installed);
+            if let Err(err) = result {
+                install_errors.push(err);
+            }
+        }
+        (successful_versions, install_errors)
+    }
+
+    /// Prints what [`Self::retire_old_versions`] would do.
+    async fn preview_removal(
+        &self,
+        config: &Arc<Config>,
+        old: &[(String, ToolVersion)],
+        prune_mode: PruneMode,
+    ) -> Result<()> {
+        for (name, tv) in old {
+            match prune_mode {
+                PruneMode::Immediate => miseprintln!("Would uninstall {name}@{}", tv.version),
+                PruneMode::Deferred(_) => miseprintln!(
+                    "Would schedule {name}@{} for pruning after {}",
+                    tv.version,
+                    Settings::get().upgrade.prune_after
+                ),
+                PruneMode::None => unreachable!(),
+            }
+        }
+        if prune_mode == PruneMode::Immediate {
+            let uninstalling = old
+                .iter()
+                .map(|(_, tv)| UninstalledToolInfo::from(tv))
+                .collect::<Vec<_>>();
+            hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
+            for (_, tv) in old {
+                tool_uninstall_hooks::preview(config, tv).await;
+            }
+            hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
+        }
+        Ok(())
+    }
+
+    /// The installed versions that tracked configs and tool stubs still need, when the
+    /// versions `old` were upgraded away from. The lock entries of `upgraded_configs` don't
+    /// count, as they can still have what was upgraded.
+    async fn versions_still_needed(
+        &self,
+        config: &Arc<Config>,
+        ts: &Toolset,
+        old: &[(String, ToolVersion)],
+        upgraded_configs: &HashSet<PathBuf>,
+    ) -> Result<NeededVersions> {
+        let mpr = MultiProgressReport::get();
+        // This resolves every config tracked on the machine, which can take a
+        // while, so show progress rather than appearing to hang.
+        let scan_pr = self
+            .show_resolution_progress()
+            .then(|| mpr.add("checking tracked configs"));
+        // Text-mode reports print nothing until the first message.
+        if let Some(pr) = &scan_pr {
+            pr.set_message("resolving tracked configs".into());
+        }
+        // Only installed versions can be kept, so the scan resolves offline: what
+        // a project's request matches among them is what it uses now. Other
+        // projects' problems are not this upgrade's, so they are counted and
+        // summarized in one line rather than warned about one by one.
+        let (result, skipped) = crate::config::with_quiet_tracked_config_errors(async {
+            let mut needed = get_versions_needed_by_tracked_configs_excluding_locks(
+                config,
+                true,
+                true,
+                upgraded_configs,
+                self.defers_missing_lazy(),
+            )
+            .await?;
+            needed.extend(get_versions_needed_by_tracked_stubs(config).await?);
+            Result::<_>::Ok(needed)
+        })
+        .await;
+        crate::config::warn_quiet_tracked_problems(skipped, "upgrade");
+        if let Some(pr) = &scan_pr {
+            match &result {
+                Ok(_) => pr.finish(),
+                Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
+            }
+        }
+        let mut needed = result?;
+        let removing = old.iter().map(|(_, tv)| tv.clone()).collect::<Vec<_>>();
+        crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
+        if removing
+            .iter()
+            .any(|tv| *tv.ba() == BackendArg::from("ruby"))
+        {
+            let installed = ts
+                .list_installed_versions(config)
+                .await?
+                .into_iter()
+                .map(|(_, tv)| tv)
+                .collect::<Vec<_>>();
+            crate::toolset::need_rubies_of_gems(&installed, &removing, &mut needed)?;
+        }
+        Ok(needed)
+    }
+
+    /// Removes or schedules the versions that an upgrade replaced, named as their tools are
+    /// shown, unless they are `needed`. Returns the paths that the removals changed.
+    async fn retire_old_versions(
+        &self,
+        config: &Arc<Config>,
+        old: Vec<(String, ToolVersion)>,
+        needed: &NeededVersions,
+    ) -> Result<Vec<PathBuf>> {
+        let mpr = MultiProgressReport::get();
+        let prune_mode = self.prune_mode()?;
+        // Immediate removals are collected and run as one session below, with a summary of
+        // removed versions.
+        let mut immediate: Vec<ToolVersion> = Vec::new();
+        let mut scheduled_pruning = false;
+        for (name, old_tv) in old {
+            let version_key = crate::toolset::needed_key(&old_tv);
+            if needed.contains_key(&version_key) {
+                debug!(
+                    "Keeping {}@{} because it's still needed by a tracked config or tool stub",
+                    name, old_tv.version
+                );
+                continue;
+            }
+
+            match prune_mode {
+                PruneMode::Immediate => immediate.push(old_tv),
+                // Deferred pruning runs during a later command, which must not
+                // ask for a sudo password, so a system install that needs sudo
+                // stays until it is removed on purpose.
+                PruneMode::Deferred(_)
+                    if crate::tool_purgatory::needs_sudo_to_prune(&old_tv.install_path()) =>
+                {
+                    info!(
+                        "kept {}@{} in the system installs directory; remove it with `mise prune --system` or upgrade with `--prune`",
+                        name, old_tv.version
+                    );
+                }
+                PruneMode::Deferred(after) => {
+                    if let Err(err) = crate::tool_purgatory::schedule(&old_tv, after) {
+                        warn!(
+                            "failed to schedule {}@{} for pruning: {err:#}",
+                            name, old_tv.version
+                        );
+                    } else {
+                        scheduled_pruning = true;
+                        debug!(
+                            "{}@{} will be pruned after {}",
+                            name,
+                            old_tv.version,
+                            Settings::get().upgrade.prune_after
+                        );
+                    }
+                }
+                PruneMode::None => unreachable!(),
+            }
+        }
+
+        if scheduled_pruning && !self.for_auto_update {
+            let prune_after = &Settings::get().upgrade.prune_after;
+            hint!(
+                "upgrade_auto_prune",
+                "old tool versions are kept for {prune_after} before automatic pruning. Disable this for future upgrades with",
+                "mise settings upgrade.auto_prune=false"
+            );
+        }
+
+        let mut removed_paths = vec![];
+        // Environments and gems go before Pythons and Rubies, so that one which
+        // stays after all keeps its interpreter.
+        immediate.sort_by_key(|tv| !crate::toolset::runs_on_another_tool(tv));
+        let mut runs_on = BTreeMap::new();
+        for tv in &immediate {
+            let runtimes = crate::toolset::runtimes_run_by(tv, &immediate)?;
+            runs_on.insert(tv.install_path(), runtimes);
+        }
+        let mut held = HashSet::new();
+        immediate.retain(|tv| {
+            if let Err(err) = tv
+                .backend()
+                .and_then(|backend| backend.check_install_resources(tv))
+            {
+                warn!("Failed to uninstall old version of {tv}: {err:#}");
+                held.extend(
+                    runs_on
+                        .get(&tv.install_path())
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                return false;
+            }
+            true
+        });
+        if !immediate.is_empty() {
+            let mut progress = removal_progress(
+                &mpr,
+                immediate
+                    .iter()
+                    .map(|tv| (format!("{}@{}", tv.ba().short, tv.version), tv.style())),
+            );
+            let uninstalling = immediate
+                .iter()
+                .map(UninstalledToolInfo::from)
+                .collect::<Vec<_>>();
+            hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
+            let mut uninstalled = Vec::with_capacity(uninstalling.len());
+            for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
+                if held.contains(&old_tv.install_path()) {
+                    warn!("keeping {}: another tool still runs on it", old_tv.style());
+                    continue;
+                }
+                let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
+                let tool = progress
+                    .as_ref()
+                    .and_then(|progress| progress.start_tool(&key));
+                let pr = match &tool {
+                    Some(tool) => tool.reporter(),
+                    None => mpr.add(&format!("uninstall {}", old_tv.style())),
+                };
+                // Once it is gone, a version from a shared dir is looked for elsewhere.
+                let changed = runtime_symlinks::changed_by_removal(&old_tv.install_path());
+                let result = self
+                    .uninstall_old_version(config, &old_tv, pr.as_ref())
+                    .await;
+                if let Some(tool) = &tool {
+                    tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                }
+                if !info.is_removed() {
+                    held.extend(
+                        runs_on
+                            .get(&old_tv.install_path())
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+                if result.is_ok() || info.is_removed() {
+                    removed_paths.extend(changed);
+                    uninstalled.push(info);
+                }
+                match result {
+                    Err(e) => {
+                        warn!(
+                            "Failed to uninstall old version of {}: {}",
+                            crate::toolset::install_state::state_short(&old_tv.ba().short),
+                            e
+                        );
+                        // It may be half deleted, and then no other command lists it.
+                        if crate::install_leftovers::is_prunable(
+                            old_tv.ba(),
+                            &old_tv.install_path(),
+                        ) {
+                            info!(
+                                "run `mise prune` to delete what is left of it once nothing uses it"
+                            );
+                        }
+                    }
+                    Ok(()) => {
+                        if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
+                        {
+                            warn!("failed to clear tool purgatory entry: {err:#}");
+                        }
+                    }
+                }
+            }
+            if let Some(progress) = progress.as_mut() {
+                progress.finish(vec![]);
+            }
+            hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
+        }
+        Ok(removed_paths)
     }
 
     async fn uninstall_old_version(
@@ -2917,6 +2967,27 @@ impl Upgrade {
         };
         backend.latest_version_unfiltered(config, query).await
     }
+}
+
+/// The installed versions that `outdated` replaces, with the names of their tools.
+fn replaced_versions(outdated: &[OutdatedInfo]) -> Vec<(String, ToolVersion)> {
+    outdated
+        .iter()
+        // A tool excluded from pruning keeps its old versions, whichever
+        // way the upgrade would have removed them.
+        .filter(|o| !crate::toolset::is_excluded_from_pruning(o.tool_version.ba()))
+        .filter_map(|o| {
+            // Channels like "nightly", "stable", "beta" update in-place.
+            let current = o.current.clone().filter(|current| *current != o.latest)?;
+            // Build a ToolVersion that targets the actual installed old version
+            // (e.g., "1.0.0"), not the resolved latest (e.g., "2.0.0").
+            // When minimum_release_age forces a remote lookup for "latest",
+            // the toolset resolves to the remote version, and tv_pathname()
+            // on the toolset version would give the wrong key.
+            let old = ToolVersion::new(o.tool_version.request.clone(), current);
+            Some((o.name.clone(), old))
+        })
+        .collect()
 }
 
 /// The request to install for an outdated tool. The upgrade writes it to the

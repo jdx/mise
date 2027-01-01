@@ -1275,6 +1275,36 @@ static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(
 /// [forget_saved_texts].
 static SAVED_CONFIGS: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
 
+/// Writes `contents` to the mise.toml at `path`, for a caller that holds its lock.
+pub(crate) fn save_mise_toml(path: &Path, contents: &str) -> Result<()> {
+    symlink_check_before_write(path)?;
+    trust_check_before_write(path)?;
+    // The trust prompt can wait on the user while the checkout changes, so where the file
+    // leads is checked again, and the write goes to the destination that passed.
+    let destination = checked_write_destination(path)?;
+    if let Some(parent) = destination.parent() {
+        file::create_dir_all(parent)?;
+    }
+    let trusted_before = trusted_before_write(path, &destination);
+    file::write_atomic(&destination, contents)?;
+    note_saved(path, contents);
+    trust_after_write(trusted_before, contents)
+}
+
+/// Writes `contents` to the task script or included TOML file of tasks at `path`, for a caller
+/// that holds its lock. The file keeps its mode, and gets no trust it did not have: only a
+/// record of its old content, as paranoid mode keeps, is renewed.
+pub(crate) fn save_task_file(path: &Path, contents: &str) -> Result<()> {
+    let destination = checked_write_destination(path)?;
+    let trusted_before = (Settings::get().paranoid.config() && is_path_trusted(path))
+        .then(|| trusted_before_write(path, &destination));
+    file::write_atomic(&destination, contents)?;
+    match trusted_before {
+        Some(before) => trust_after_write(before, contents),
+        None => Ok(()),
+    }
+}
+
 fn note_saved(path: &Path, contents: &str) {
     let saved = (path.to_path_buf(), Some(contents.to_string()));
     SAVED_CONFIGS.lock().unwrap().push(saved);

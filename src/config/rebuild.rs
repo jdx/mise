@@ -86,6 +86,29 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
     generated
 }
 
+/// [`rebuild_shims_and_runtime_symlinks`] for versions to lock that were mostly there
+/// before. Only `changed_paths` were installed.
+pub async fn rebuild_shims_and_runtime_symlinks_locking(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    versions: &[ToolVersion],
+    changed_paths: &[PathBuf],
+    lockfile_update_mode: lockfile::LockfileUpdateMode,
+) -> Result<()> {
+    rebuild_shims_and_runtime_symlinks_for_changes(
+        config,
+        ts,
+        versions,
+        changed_paths,
+        changed_paths,
+        lockfile_update_mode,
+    )
+    .await?;
+    let generated = generate_lockfiles_after_changes(config, versions, lockfile_update_mode).await;
+    crate::toolset::remember_needs_of_loaded_configs(config).await;
+    generated
+}
+
 /// Run complete lockfile generation once the shim farm reflects the change.
 ///
 /// `rebuild_shims_and_runtime_symlinks_for_changes` skips the merge-mode
@@ -507,7 +530,7 @@ pub async fn rebuild_shims_and_runtime_symlinks_for_scope(
 
 /// Rebuild runtime symlinks and shims, and leave lockfiles alone. `ts` may have been
 /// resolved offline, when a tool that is not installed has no version to lock.
-pub(crate) async fn rebuild_links_and_shims(
+pub async fn rebuild_links_and_shims(
     config: &Arc<Config>,
     ts: &Toolset,
     changed_install_paths: &[PathBuf],

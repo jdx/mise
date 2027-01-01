@@ -73,6 +73,7 @@ mod github;
 mod global;
 mod hook_env;
 mod hook_not_found;
+mod task_updates;
 mod tool_alias;
 mod tool_update;
 

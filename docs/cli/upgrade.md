@@ -70,6 +70,9 @@ because later commands never prompt for a password; pass `--prune` or run
   Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump also moves the `version` of each `[skills]` and `[bootstrap.plugins]` entry, but only when no tool is named. It does not apply to project packages. An explicit --minimum-release-age also applies to them within their manifest ranges.
 
   The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+- **`--include-task-tools`** — Also upgrade the tools that tasks declare in their `tools`
+
+  Each task's request is upgraded by itself, also when `[tools]` or another task has the same tool in another version. With --bump, the new version is written where the task has the old one: its table in mise.toml or in an included file, the template it extends, or the `#MISE` lines of its script. A version that comes from a template expression or a remote file can't be written, so that tool is left alone with a warning. Tools can be named only without a version.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Only upgrade to versions released before this date or older than this duration
 
   Supports absolute dates such as "2024-06-01" and relative durations such as "90d" or "1y".
@@ -159,6 +162,12 @@ Upgrade only tools with a known vulnerability (see `mise audit`)
 
 ```
 mise upgrade --vulnerable
+```
+
+Also upgrade the tools that tasks declare
+
+```
+mise upgrade --bump --include-task-tools
 ```
 
 Upgrade claude within the global config's request, leaving project config alone
