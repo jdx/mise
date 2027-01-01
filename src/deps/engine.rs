@@ -1456,7 +1456,11 @@ impl DepsEngine {
         // An inline command's program is the configured shell, not a provider's tool.
         if cfg!(windows) && !cmd.inline && is_bare_name {
             let path = runtimes::command_path(cmd, toolset_env);
-            let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+            let dirs = std::env::split_paths(&path)
+                // A PATH with no directories splits into one empty entry, which would be
+                // looked up in mise's own working directory.
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect::<Vec<_>>();
             // Keep mise's own directories: a `[wrappers]` command leads this PATH and has
             // to win here as it does when the OS looks the name up.
             if let Some(program) = crate::file::which_spawnable_in(&cmd.program, &dirs) {
@@ -1481,7 +1485,11 @@ impl DepsEngine {
         // cmd.args is [shell flags.., run]; route the run body through
         // cmd_body_args so an inner-quoted command survives `cmd /c` on Windows.
         // On Unix / non-cmd shells this is byte-identical to .args(&cmd.args).
-        let mut runner = CmdLineRunner::new(Self::spawn_program(cmd, toolset_env));
+        let program = Self::spawn_program(cmd, toolset_env);
+        let reenters_mise = Path::new(&program)
+            .parent()
+            .is_some_and(crate::file::is_mise_dispatch_dir);
+        let mut runner = CmdLineRunner::new(program);
         runner = match cmd.args.split_last() {
             Some((body, flags)) => runner.cmd_body_args(flags, body),
             None => runner,
@@ -1499,6 +1507,12 @@ impl DepsEngine {
         // Apply toolset environment (includes PATH with installed tools)
         for (k, v) in toolset_env {
             runner = runner.env(k, v);
+        }
+        // A command wrapper or shim on Windows runs `mise x -- <name>`. This provider is still
+        // stale there, so checking auto providers again would start this same command, which
+        // the shim refuses as recursive.
+        if reenters_mise {
+            runner = runner.env("MISE_DEPS_AUTO", "false");
         }
 
         // Apply command-specific environment (can override toolset env).
@@ -1668,6 +1682,24 @@ mod tests {
             Path::new(&DepsEngine::spawn_program(&cmd, &env)),
             &tool
         ));
+    }
+
+    /// A PATH of only empty entries has no directories to search, so mise's own working
+    /// directory is not searched either.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_program_does_not_search_the_working_directory() {
+        let file = tempfile::Builder::new()
+            .prefix("mise-deps-")
+            .suffix(".cmd")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file.path().file_stem().unwrap().to_str().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = install_with_tool(tmp.path());
+        cmd.program = name.to_string();
+        let env = BTreeMap::from([(crate::env::PATH_KEY.to_string(), ";".to_string())]);
+        assert_eq!(DepsEngine::spawn_program(&cmd, &env), name);
     }
 
     fn ruby(path: &str) -> BTreeMap<String, String> {

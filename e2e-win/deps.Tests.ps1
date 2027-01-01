@@ -77,7 +77,11 @@ exit /b 0
         }
     }
 
-    It 'runs a command wrapper ahead of the tool it wraps' {
+    # A wrapper runs `mise x -- yarn`, which must not check the auto provider again.
+    It 'runs a <Mode>-mode command wrapper ahead of the tool it wraps' -ForEach @(
+        @{ Mode = 'exe' }
+        @{ Mode = 'file' }
+    ) {
         $testDir = Join-Path $TestDrive ([System.Guid]::NewGuid().ToString())
         $binDir = Join-Path $testDir 'bin'
         New-Item -ItemType Directory -Path $binDir | Out-Null
@@ -89,9 +93,10 @@ exit /b 0
             Set-Location $testDir
             $env:MISE_TRUSTED_CONFIG_PATHS = $testDir
             $env:MISE_DATA_DIR = Join-Path $testDir 'data'
-            $env:MISE_WINDOWS_SHIM_MODE = 'exe'
+            $env:MISE_WINDOWS_SHIM_MODE = $Mode
             @'
 [deps.yarn]
+auto = true
 
 [wrappers.yarn]
 command = "wrapcmd"
@@ -106,7 +111,8 @@ command = "wrapcmd"
             $env:PATH = "$binDir;$originalEnvPath"
             mise reshim --force
             $LASTEXITCODE | Should -Be 0
-            Join-Path $env:MISE_DATA_DIR 'command-wrappers\bin\yarn.exe' | Should -Exist
+            $extension = if ($Mode -eq 'file') { 'cmd' } else { 'exe' }
+            Join-Path $env:MISE_DATA_DIR "command-wrappers\bin\yarn.$extension" | Should -Exist
 
             $output = mise deps yarn 2>&1 | Out-String
             $LASTEXITCODE | Should -Be 0 -Because $output
