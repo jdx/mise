@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_settings::Settings;
 use mise_ui::sudo;
@@ -279,6 +281,20 @@ fn pacman_version_matches(requested: &str, provided: &str) -> bool {
     }
 }
 
+/// Whether `version` is newer than `than` by pacman's rules. Unlike
+/// [`pacman_version_matches`] this has no fallback: a wrong order would report
+/// an update that is not one.
+pub(super) async fn version_is_newer(version: &str, than: &str) -> Result<bool> {
+    let output = updates::query("vercmp", &[version, than]).await?;
+    let order = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<i32>();
+    match order {
+        Ok(order) if output.status.success() => Ok(order > 0),
+        _ => bail!("vercmp could not compare {version} with {than}"),
+    }
+}
+
 fn parse_pacman_deptest(output: &str) -> HashSet<&str> {
     output
         .lines()
@@ -358,6 +374,7 @@ pub(super) async fn pacman_info() -> Result<String> {
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -388,6 +405,7 @@ async fn pacman_query(names: &[String]) -> Result<String> {
         // pacman localizes diagnostics, so matching requires untranslated output
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -439,6 +457,7 @@ async fn pacman_deptest(names: &[String]) -> Result<String> {
         .args(&args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -488,6 +507,111 @@ pub(super) async fn resolve_installed_provider(
         }
     };
     Ok(Some((provider.name.clone(), state)))
+}
+
+/// Match the `name old -> new` rows of `pacman -Qu` or `checkupdates` to the
+/// installed packages. `local` is `pacman -Q` and `foreign` is `pacman -Qm`,
+/// the packages no database has. `pacman -Qu` says nothing about those, nor
+/// about a name that another package provides. `keeps_ignored` is whether
+/// `upgrade` leaves an ignored package alone: naming it overrides `IgnorePkg`.
+fn parse_pacman_updates(
+    updates: &str,
+    local: &str,
+    foreign: &str,
+    keeps_ignored: bool,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let names = |output| -> HashSet<&str> {
+        str::lines(output)
+            .filter_map(|line| line.split_whitespace().next())
+            .collect()
+    };
+    let (local, foreign) = (names(local), names(foreign));
+    let updates = updates
+        .lines()
+        .filter_map(|line| {
+            let columns = line.split_whitespace().collect::<Vec<_>>();
+            match columns.as_slice() {
+                [name, _, "->", available, marks @ ..] => {
+                    Some((*name, (*available, marks.contains(&"[ignored]"))))
+                }
+                _ => None,
+            }
+        })
+        .collect::<HashMap<_, _>>();
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            if let Some((available, ignored)) = updates.get(name) {
+                if *ignored && keeps_ignored {
+                    PackageUpdate::held("pacman.conf ignores it", *available)
+                } else {
+                    PackageUpdate::outdated(*available)
+                }
+            } else if !local.contains(name) {
+                PackageUpdate::unknown("another installed package provides it")
+            } else if foreign.contains(name) {
+                PackageUpdate::unknown("not in a pacman database on this machine")
+            } else {
+                PackageUpdate::current(status)
+            }
+        })
+        .collect()
+}
+
+/// The options that choose the databases to compare with.
+///
+/// `pacman -Sy` without an upgrade leads to partial upgrades, so mise never
+/// refreshes the databases for this. `checkupdates` from pacman-contrib syncs
+/// a private copy instead, which needs fakeroot. Without it, the answer is as
+/// old as the last sync.
+async fn update_databases() -> Result<Vec<String>> {
+    let has = |program| mise_util::file::which(program).is_some();
+    let Some(db) = checkupdates_db().filter(|_| has("checkupdates") && has("fakeroot")) else {
+        return Ok(vec![]);
+    };
+    let env = [("CHECKUPDATES_DB", db.as_os_str())];
+    let output = updates::query_script("checkupdates", &env).await?;
+    // 2: no updates
+    if !matches!(output.status.code(), Some(0 | 2)) {
+        return Err(updates::query_error("checkupdates", &[], &output));
+    }
+    // Its list leaves out ignored packages and says nothing about packages the
+    // repositories dropped, so the caller asks pacman about the same databases.
+    Ok(vec!["--dbpath".to_string(), db.to_string_lossy().into()])
+}
+
+/// Where `checkupdates` keeps its databases by default. pacman downloads as
+/// another user when mise runs as root, so this has to be a place that every
+/// user can reach, which mise's own cache is not.
+fn checkupdates_db() -> Option<PathBuf> {
+    if let Some(db) = std::env::var_os("CHECKUPDATES_DB").filter(|db| !db.is_empty()) {
+        return Some(db.into());
+    }
+    #[cfg(unix)]
+    {
+        let name = format!("checkup-db-{}", nix::unistd::getuid());
+        Some(std::env::temp_dir().join(name))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Pending updates as `name old -> new` rows, with ignored packages marked.
+async fn pending_updates(databases: &[&str]) -> Result<String> {
+    let args = [&["-Qu"], databases].concat();
+    let output = updates::query("pacman", &args).await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // 1 with nothing on stderr: no updates. A package of a database that is
+    // missing counts as foreign, so the warning about it is not a failure.
+    let failed = stderr
+        .lines()
+        .any(|line| !line.trim().is_empty() && !is_missing_sync_db_warning(line));
+    if !matches!(output.status.code(), Some(0 | 1)) || failed {
+        bail!("pacman -Qu failed: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[async_trait(?Send)]
@@ -566,6 +690,25 @@ impl SystemPackageManager for PacmanManager {
 
     fn supports_version_pins(&self) -> bool {
         false
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let databases = update_databases().await?;
+        let databases = databases.iter().map(String::as_str).collect::<Vec<_>>();
+        let pending = pending_updates(&databases).await?;
+        let local = updates::query_stdout("pacman", &["-Q"]).await?;
+        let (foreign, _) = super::aur::query_foreign_packages_in(&databases).await?;
+        Ok(parse_pacman_updates(
+            &pending,
+            &local,
+            &foreign,
+            full_upgrade_enabled(),
+            installed,
+        ))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -939,5 +1082,35 @@ mod tests {
     fn test_parse_pacman_deptest() {
         let missing = parse_pacman_deptest("missing-one\nmissing-two\n");
         assert_eq!(missing, HashSet::from(["missing-one", "missing-two"]));
+    }
+
+    #[test]
+    fn updates_are_unknown_without_a_database() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("glibc", "2.44-1"),
+            installed("linux", "7.0-1"),
+            installed("bash", "5.3.20-1"),
+            installed("sh", "5.3.20-1"),
+            installed("yay", "13.0.0-1"),
+        ];
+        let updates = "glibc 2.44-1 -> 2.44+r118-1\nlinux 7.0-1 -> 7.1-1 [ignored]\n";
+        let local = "bash 5.3.20-1\nglibc 2.44-1\nlinux 7.0-1\nyay 13.0.0-1\n";
+        let foreign = "yay 13.0.0-1\n";
+        // a full upgrade respects IgnorePkg, and naming a package overrides it
+        assert_eq!(
+            parse_pacman_updates(updates, local, foreign, true, &packages)[1],
+            PackageUpdate::held("pacman.conf ignores it", "7.1-1")
+        );
+        assert_eq!(
+            parse_pacman_updates(updates, local, foreign, false, &packages),
+            [
+                PackageUpdate::outdated("2.44+r118-1"),
+                PackageUpdate::outdated("7.1-1"),
+                PackageUpdate::current(&packages[2]),
+                PackageUpdate::unknown("another installed package provides it"),
+                PackageUpdate::unknown("not in a pacman database on this machine"),
+            ]
+        );
     }
 }

@@ -15,10 +15,10 @@ use crate::system::history::OperationScope;
 use crate::system::resources::ResourceAction;
 use crate::ui::table::MiseTable;
 
-/// Manage Linux and macOS users and groups
+/// Manage local users and groups
 ///
 /// Creates, updates, or removes the local accounts declared in
-/// `[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
+/// `[bootstrap.users]` and `[bootstrap.groups]`. Run `status` or
 /// `apply --dry-run` before changing user IDs, group memberships, or account
 /// state.
 #[derive(Debug, usage_rs::Args)]
@@ -34,7 +34,7 @@ pub(super) enum BootstrapAccountsCommands {
     Status(BootstrapAccountsStatus),
 }
 
-/// Create, update, or remove the configured Linux and macOS users and groups
+/// Create, update, or remove the configured users and groups
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -60,7 +60,7 @@ pub(super) struct BootstrapAccountsApply {
     except_user: Vec<String>,
 }
 
-/// Show the state of the configured Linux and macOS users and groups
+/// Show the state of the configured users and groups
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -303,7 +303,8 @@ pub(super) struct BootstrapSshStatus {
 /// Manage services from `[bootstrap.services]`
 ///
 /// System-scope entries, the default for entries without `builtin`, start,
-/// stop, enable, disable, or mask systemd units that already exist on Linux.
+/// stop, enable, disable, or mask systemd units on Linux and services on
+/// Windows that already exist.
 /// User-scope entries (`scope = "user"`, or any `builtin` service) define a
 /// service for the current user on every platform: a systemd user unit on
 /// Linux, a LaunchAgent on macOS, or a Scheduled Task on Windows. For options
@@ -609,6 +610,16 @@ struct BootstrapSecretsStatus {
 }
 
 impl BootstrapSsh {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSshCommands::Agent(cmd) => cmd.dry_run = true,
+            BootstrapSshCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapSshCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSshCommands::Agent(command) => command.run().await,
@@ -691,6 +702,15 @@ impl BootstrapSshStatus {
 }
 
 impl BootstrapAccounts {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapAccountsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapAccountsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapAccountsCommands::Apply(command) => command.run().await,
@@ -746,11 +766,13 @@ impl BootstrapAccountsStatus {
 }
 
 impl BootstrapFiles {
-    /// `mise bootstrap --dry-run files apply`
-    pub(super) fn set_dry_run(&mut self) {
-        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
-            apply.dry_run = true;
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapFilesCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapFilesCommands::Status(_) => {}
         }
+        Ok(())
     }
 
     pub(super) fn set_pending_on_change(&mut self, snapshot: system::on_change::Snapshot) {
@@ -825,7 +847,7 @@ impl BootstrapFilesApply {
             }
         };
         let accounts = if system::accounts::SUPPORTED {
-            Some(system::accounts::requests_from_config(&config)?)
+            Some(system::accounts::prepare_requests_from_config(&config)?)
         } else {
             None
         };
@@ -926,6 +948,16 @@ impl BootstrapFilesStatus {
 }
 
 impl BootstrapServices {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapServicesCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapServicesCommands::Remove(cmd) => cmd.dry_run = true,
+            BootstrapServicesCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapServicesCommands::Apply(command) => command.run().await,
@@ -1070,7 +1102,12 @@ pub(super) async fn apply_user_services(
         return Ok(());
     }
     info!("bootstrap: user services");
-    if let Some(reason) = system::user_services::apply(requests, dry_run, yes).await? {
+    let activity = mise_ui::activity::Activity::start("User services", None);
+    let result = system::user_services::apply(requests, dry_run, yes).await?;
+    if let Some(activity) = activity {
+        activity.finish(true);
+    }
+    if let Some(reason) = result {
         let message = format!(
             "user services: {} service(s) skipped ({reason})",
             requests.len()
@@ -1126,6 +1163,15 @@ impl BootstrapServicesStatus {
 }
 
 impl BootstrapFirewall {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapFirewallCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapFirewallCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFirewallCommands::Apply(command) => command.run().await,
@@ -1187,6 +1233,15 @@ impl BootstrapFirewallStatus {
 }
 
 impl BootstrapCompose {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapComposeCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapComposeCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapComposeCommands::Apply(command) => command.run().await,
@@ -1246,6 +1301,14 @@ impl BootstrapComposeStatus {
 }
 
 impl BootstrapSecrets {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapSecretsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapSecretsCommands::Status(command) => command.run().await,

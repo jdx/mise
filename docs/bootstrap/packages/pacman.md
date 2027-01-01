@@ -111,6 +111,15 @@ accept that risk.
 Entries satisfied by a package that provides the name are skipped, so the
 provider is not replaced.
 
+## List available updates
+
+[`mise bootstrap packages outdated`](/bootstrap/packages/#list-available-updates)
+never refreshes pacman's databases: doing that without an upgrade is what leads
+to partial upgrades. On its own it compares with the databases of your last
+`pacman -Syu`, so it finds nothing after one. To see what has come out since,
+install `pacman-contrib` and `fakeroot`. mise then asks `checkupdates`, which
+syncs a private copy of the databases without root.
+
 ## Remove packages
 
 An entry with `state = "absent"` is removed with `pacman -R --noconfirm`. This

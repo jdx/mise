@@ -143,6 +143,7 @@ async fn query(args: &[&str]) -> Result<String> {
     let output = tokio::process::Command::new(nix_bin().unwrap_or_else(|| "nix".into()))
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .wrap_err("failed to run Nix; install Nix and make its CLI available on PATH")?;

@@ -2195,10 +2195,7 @@ impl Upgrade {
                     ..Default::default()
                 })
                 .await?;
-            let installed_paths = successful_versions
-                .iter()
-                .map(ToolVersion::install_path)
-                .collect::<Vec<_>>();
+            let installed_paths = runtime_symlinks::changed_by_install(&successful_versions);
             runtime_symlinks::rebuild_for_toolset(config, ts, &installed_paths)
                 .await
                 .wrap_err("failed to rebuild runtime symlinks")?;
@@ -2279,11 +2276,13 @@ impl Upgrade {
                 .into_iter()
                 .filter(|(_, old)| successful_versions.iter().any(|v| v.ba() == old.ba()))
                 .collect::<Vec<_>>();
+            let mut removed_paths = vec![];
             if removes {
                 let needed = self
                     .versions_still_needed(config, ts, &old_versions, &upgraded_config_paths)
                     .await?;
-                self.retire_old_versions(config, old_versions, &needed)
+                removed_paths = self
+                    .retire_old_versions(config, old_versions, &needed)
                     .await?;
             }
 
@@ -2308,11 +2307,13 @@ impl Upgrade {
                 }
             }
 
-            config::rebuild_shims_and_runtime_symlinks(
+            config::rebuild_shims_and_runtime_symlinks_targeting(
                 config,
                 ts,
                 &successful_versions,
+                &removed_paths,
                 crate::lockfile::LockfileUpdateMode::AllowLocked,
+                config::LockedProjects::Current,
             )
             .await?;
             // The sync inside install ran before the `latest` links moved, and this
@@ -2563,13 +2564,13 @@ impl Upgrade {
     }
 
     /// Removes or schedules the versions that an upgrade replaced, named as their tools are
-    /// shown, unless they are `needed`.
+    /// shown, unless they are `needed`. Returns the paths that the removals changed.
     async fn retire_old_versions(
         &self,
         config: &Arc<Config>,
         old: Vec<(String, ToolVersion)>,
         needed: &NeededVersions,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         let mpr = MultiProgressReport::get();
         let prune_mode = self.prune_mode()?;
         // Immediate removals are collected and run as one session below, with a summary of
@@ -2628,6 +2629,7 @@ impl Upgrade {
             );
         }
 
+        let mut removed_paths = vec![];
         // Environments and gems go before Pythons and Rubies, so that one which
         // stays after all keeps its interpreter.
         immediate.sort_by_key(|tv| !crate::toolset::runs_on_another_tool(tv));
@@ -2680,6 +2682,8 @@ impl Upgrade {
                     Some(tool) => tool.reporter(),
                     None => mpr.add(&format!("uninstall {}", old_tv.style())),
                 };
+                // Once it is gone, a version from a shared dir is looked for elsewhere.
+                let changed = runtime_symlinks::changed_by_removal(&old_tv.install_path());
                 let result = self
                     .uninstall_old_version(config, &old_tv, pr.as_ref())
                     .await;
@@ -2696,6 +2700,7 @@ impl Upgrade {
                     );
                 }
                 if result.is_ok() || info.is_removed() {
+                    removed_paths.extend(changed);
                     uninstalled.push(info);
                 }
                 match result {
@@ -2728,7 +2733,7 @@ impl Upgrade {
             }
             hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
         }
-        Ok(())
+        Ok(removed_paths)
     }
 
     async fn uninstall_old_version(

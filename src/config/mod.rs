@@ -113,13 +113,14 @@ use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,
     warn_if_monorepo_lockfile_default_changes,
 };
+pub(crate) use rebuild::environment_by_name;
 pub use rebuild::{
     LockedProjects, generate_lockfiles_after_changes, leave_inactive_env_lockfile,
-    leave_other_backends_lockfile, lock_command, rebuild_shims_and_runtime_symlinks,
-    rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
+    leave_other_backends_lockfile, lock_command, rebuild_links_and_shims,
+    rebuild_shims_and_runtime_symlinks, rebuild_shims_and_runtime_symlinks_after_removal,
+    rebuild_shims_and_runtime_symlinks_for_scope, rebuild_shims_and_runtime_symlinks_locking,
     rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
-pub(crate) use rebuild::{environment_by_name, rebuild_links_and_shims};
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
 pub use tasks::definitions::TASK_INPUT_GROUP_PREFIX;

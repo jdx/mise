@@ -8,7 +8,7 @@ use heck::ToKebabCase;
 use jdx_err::{Result, WrapErr, bail};
 
 use crate::cli::plugins::install::install_plugin;
-use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
+use crate::cli::system::{export, import, install, outdated, prune, status, upgrade, r#use};
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
 use crate::dirs;
@@ -32,8 +32,8 @@ use mise_config::experimental::PLUGIN_VERSIONS;
 /// is missing and removes what is declared absent, `use` adds an entry and
 /// installs it, and `upgrade` updates configured packages that are installed.
 /// `prune` uninstalls Homebrew formulae, casks, or package plugin packages that
-/// no config declares. `import` records installed Homebrew formulae, and
-/// `status` shows what differs from the config. See
+/// no config declares. `import` records installed Homebrew formulae, `status`
+/// shows what differs from the config, and `outdated` lists available updates. See
 /// https://mise.jdx.dev/bootstrap/packages/ for each package manager.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -109,6 +109,7 @@ pub(super) enum BootstrapPackagesCommands {
     Brew(crate::cli::system::brew::SystemBrew),
     Export(export::SystemExport),
     Import(import::SystemImport),
+    Outdated(outdated::SystemOutdated),
     Prune(prune::SystemPrune),
     Status(status::SystemStatus),
     Upgrade(upgrade::SystemUpgrade),
@@ -117,6 +118,24 @@ pub(super) enum BootstrapPackagesCommands {
 }
 
 impl BootstrapPackages {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapPackagesCommands::Apply(cmd) => cmd.dry_run = true,
+            #[cfg(unix)]
+            BootstrapPackagesCommands::Brew(cmd) => cmd.inherit_dry_run()?,
+            BootstrapPackagesCommands::Import(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Prune(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Upgrade(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Use(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Export(_)
+            | BootstrapPackagesCommands::Outdated(_)
+            | BootstrapPackagesCommands::Status(_)
+            | BootstrapPackagesCommands::Where(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapPackagesCommands::Apply(cmd) => cmd.run().await,
@@ -124,6 +143,7 @@ impl BootstrapPackages {
             BootstrapPackagesCommands::Brew(cmd) => cmd.run().await,
             BootstrapPackagesCommands::Export(cmd) => cmd.run().await,
             BootstrapPackagesCommands::Import(cmd) => cmd.run().await,
+            BootstrapPackagesCommands::Outdated(cmd) => cmd.run().await,
             BootstrapPackagesCommands::Prune(cmd) => cmd.run().await,
             BootstrapPackagesCommands::Status(cmd) => cmd.run().await,
             BootstrapPackagesCommands::Upgrade(cmd) => cmd.run().await,
@@ -134,6 +154,15 @@ impl BootstrapPackages {
 }
 
 impl BootstrapPlugins {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapPluginsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapPluginsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapPluginsCommands::Apply(cmd) => cmd.run().await,

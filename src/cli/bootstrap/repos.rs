@@ -193,6 +193,17 @@ struct BootstrapReposStatus {
 }
 
 impl BootstrapRepos {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapReposCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapReposCommands::Exec(cmd) => cmd.dry_run = true,
+            BootstrapReposCommands::Update(cmd) => cmd.dry_run = true,
+            BootstrapReposCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapReposCommands::Apply(cmd) => cmd.run().await,

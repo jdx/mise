@@ -40,6 +40,16 @@ send(event="finish", outcome="success")
 print("test result")
 PY
 
+# Noninteractive CI hosts automatically. An explicit opt-out wins.
+(
+  unset MISE_CLX
+  CI=1 MISE_CLX_EVENTS=automatic mise run --output interleave check </dev/null >out 2>err
+)
+assert "cat out" "test result"
+assert_contains "cat automatic" '"label":"Tests"'
+CI=1 MISE_CLX=off MISE_CLX_EVENTS=off mise run stale </dev/null >out 2>err
+[[ ! -e off ]]
+
 MISE_CLX=ci MISE_CLX_EVENTS=events mise run --output interleave check >out 2>err
 assert "cat out" "test result"
 assert_not_contains "cat err" $'\033['

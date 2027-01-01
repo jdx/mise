@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -158,7 +159,8 @@ impl InstallDependencyContext {
         config: &Arc<Config>,
         request: &ToolRequest,
         dependency_override: Option<&ToolVersion>,
-        publish_links: bool,
+        // Publish the dependencies' links, also those in these tool dirs.
+        publish_links_in: Option<&[PathBuf]>,
     ) -> Result<Self> {
         let declarations = install_dependency_declarations(request);
         declarations.validate()?;
@@ -246,9 +248,9 @@ impl InstallDependencyContext {
         // All scheduled prerequisites have finished. Repair their links before
         // computing PATH, including on a retry where only the dependent is
         // missing. Read-only consumers of this context (e.g. lock) skip this.
-        if publish_links {
+        if let Some(named) = publish_links_in {
             for (_, dependency) in toolset.list_current_versions() {
-                crate::runtime_symlinks::publish_dependency_links(config, &dependency)
+                crate::runtime_symlinks::publish_dependency_links(config, &dependency, named)
                     .wrap_err_with(|| {
                         format!("failed to publish runtime links for {dependency}")
                     })?;
@@ -293,6 +295,9 @@ pub struct InstallContext {
     /// Install with this version of a dependency, also in the tool's hooks, instead of the
     /// one the config selects.
     pub dependency_override: Option<ToolVersion>,
+    /// The dirs of the tools this command installs into an installs root that it names, as
+    /// `mise install --shared` does. Their version links are its to change.
+    pub named_tool_dirs: Arc<[PathBuf]>,
     /// One install context belongs to exactly one tool request, so this cache is
     /// intentionally unkeyed. Every caller must use that same request.
     pub dependency_context: OnceCell<InstallDependencyContext>,
@@ -314,7 +319,7 @@ impl InstallContext {
                     &self.config,
                     request,
                     self.dependency_override.as_ref(),
-                    true,
+                    Some(&self.named_tool_dirs),
                 )
             })
             .await?;
@@ -332,7 +337,7 @@ impl InstallContext {
                     &self.config,
                     request,
                     self.dependency_override.as_ref(),
-                    false,
+                    None,
                 )
             })
             .await

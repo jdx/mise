@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::{PackageUpdate, UpdateState};
 use caveats::Caveats;
 use jdx_err::Result;
 use mise_settings::Settings;
@@ -443,7 +444,11 @@ impl BrewManager {
         // independent progress, then the same row advances through pouring.
         let reports = to_pour
             .iter()
-            .map(|rf| Arc::<dyn SingleReport>::from(mpr.add(&format!("brew:{}", rf.formula.name))))
+            .map(|rf| {
+                Arc::<dyn SingleReport>::from(
+                    mpr.add_ordered_transfer(&format!("brew:{}", rf.formula.name)),
+                )
+            })
             .collect::<Vec<_>>();
         let bottles = to_pour
             .iter()
@@ -503,6 +508,9 @@ impl BrewManager {
             let pkg_version = &pkg_versions[index];
             let pr = &reports[index];
             let bottle = &bottles[index];
+            if prepared.contains_key(&index) {
+                pr.resume();
+            }
             let installed = match bottle {
                 Some(_) => {
                     while !prepared.contains_key(&index) && failure.is_none() {
@@ -511,6 +519,9 @@ impl BrewManager {
                         };
                         match result {
                             Ok(bottle) => {
+                                if completed > index {
+                                    reports[completed].wait_for(&*reports[completed - 1]);
+                                }
                                 prepared.insert(completed, bottle);
                             }
                             Err(err) => {
@@ -545,6 +556,7 @@ impl BrewManager {
                             biased;
                             job = bottle_jobs.next(), if jobs_open => match job {
                                 Some((completed, Ok(bottle))) => {
+                                    reports[completed].wait_for(&*reports[completed - 1]);
                                     prepared.insert(completed, bottle);
                                 }
                                 Some((completed, Err(err))) => {
@@ -707,6 +719,46 @@ impl SystemPackageManager for BrewManager {
         Ok(statuses)
     }
 
+    /// Like `upgrade`, takes a formula as current once the keg of the version
+    /// its tap has now is installed. Dependencies are not looked at.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        use futures_util::StreamExt;
+
+        let none = BTreeMap::new();
+        let tap_urls = manager_options.brew_taps().unwrap_or(&none);
+        let none = BTreeMap::new();
+        let formula_options = manager_options.brew_formula_options().unwrap_or(&none);
+        let jobs = mise_util::jobs::normalize(Settings::get().jobs);
+        // each formula on its own, so one that fails leaves the others their answer
+        Ok(
+            futures_util::stream::iter(installed.iter().map(|status| async move {
+                let request = normalize_core_request(&status.request);
+                let formula =
+                    match resolve::current_formula(&request, tap_urls, formula_options).await {
+                        Err(err)
+                            if api::tap_name(&request.name).is_none()
+                                && request.tap_url.is_none()
+                                && api::is_confirmed_missing(&err) =>
+                        {
+                            return Ok(PackageUpdate::unknown("Homebrew no longer has it"));
+                        }
+                        formula => formula?,
+                    };
+                formula_update(&formula, &status.state, pour::keg_installed)
+            }))
+            .buffered(jobs)
+            .map(|update: Result<_>| {
+                update.unwrap_or_else(|err| PackageUpdate::failed(format!("{err:#}")))
+            })
+            .collect()
+            .await,
+        )
+    }
+
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         self.install_with_options(pkgs, opts, &ManagerPackageOptions::None)
             .await
@@ -764,6 +816,25 @@ impl SystemPackageManager for BrewManager {
         self.pour_all(&remaining, opts, tap_urls, &formula_options)
             .await
     }
+}
+
+/// What the formula's current definition means for the installed keg.
+fn formula_update(
+    formula: &mise_brew_metadata::Formula,
+    installed: &PackageState,
+    keg_installed: impl Fn(&str, &str) -> bool,
+) -> Result<PackageUpdate> {
+    let version = formula.pkg_version()?;
+    // a keg whose links need a repair does not count as installed, but is no
+    // older for that
+    let state = if installed.installed_version() == Some(version.as_str())
+        || keg_installed(&formula.name, &version)
+    {
+        UpdateState::Current
+    } else {
+        UpdateState::Outdated
+    };
+    Ok(PackageUpdate::new(state, version))
 }
 
 /// Whether the installed keg has the options the config declares for it.
@@ -892,6 +963,42 @@ fn split_formula_name(name: &str) -> Option<(&str, &str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_formula_is_outdated_until_its_current_keg_is_installed() {
+        use crate::updates::{PackageUpdate, UpdateState};
+        let formula = serde_json::from_value(serde_json::json!({
+            "name": "jq", "versions": {"stable": "1.8.1"}, "revision": 1
+        }))
+        .unwrap();
+        let update = |keg: &str| {
+            let state = PackageState::Installed {
+                version: keg.to_string(),
+            };
+            super::formula_update(&formula, &state, |name, version| {
+                name == "jq" && version == keg
+            })
+            .unwrap()
+        };
+        // the links of these need a repair, whatever else is wrong with them
+        let repair = |state: fn(String) -> PackageState, keg: &str| {
+            let update = super::formula_update(&formula, &state(keg.to_string()), |_, _| false);
+            update.unwrap().state
+        };
+        for state in [
+            |installed| PackageState::NeedsRepair { installed },
+            |installed| PackageState::OptionsMismatch { installed },
+            |installed| PackageState::VersionMismatch { installed },
+        ] {
+            assert_eq!(repair(state, "1.7"), UpdateState::Outdated);
+            assert_eq!(repair(state, "1.8.1_1"), UpdateState::Current);
+        }
+        assert_eq!(update("1.7"), PackageUpdate::outdated("1.8.1_1"));
+        assert_eq!(
+            update("1.8.1_1"),
+            PackageUpdate::new(UpdateState::Current, "1.8.1_1")
+        );
+    }
+
     #[test]
     fn package_counts_only_appear_in_multi_package_logs() {
         let line = |done, total, tty| super::package_completion("tip".into(), done, total, tty);

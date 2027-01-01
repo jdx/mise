@@ -1,20 +1,20 @@
 ---
-description: "Run your own programs and mise's built-in services in the background, or start and enable existing Linux system and user units."
-socialDescription: "Run background services for your user, or manage existing Linux units."
+description: "Run your own programs and mise's built-in services in the background, or start and enable existing Linux units and Windows services."
+socialDescription: "Run background services for your user, or manage existing Linux units and Windows services."
 ---
 
 # Services
 
 Use `[bootstrap.services]` to keep a program running in the background as your
 user on Linux, macOS, and Windows, or to start, stop, and enable the Linux
-systemd units that a package installed. Several bootstrap sections can run
-something in the background; pick the one that fits:
+systemd units and Windows services that are already installed. Several
+bootstrap sections can run something in the background; pick the one that fits:
 
 | You want to                                                           | Use                                                                          |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)                          |
 | Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                                     |
-| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                                         |
+| Start, stop, or enable a systemd unit or an installed Windows service | A [system service](#system-services)                                         |
 | Start, stop, or enable a systemd user unit that a package provides    | An [existing user unit](#existing-user-units)                                |
 | Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 |
 | Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                |
@@ -285,8 +285,10 @@ but does not save your files, see
 ## System services
 
 System services start, stop, enable, and mask systemd units that a package or a
-[managed file](/bootstrap/files.html) provides. They are Linux-only and need
-root: mise uses `sudo` only when a change is needed, and
+[managed file](/bootstrap/files.html) provides, and
+[Windows services](#windows-services) that are already installed. macOS has
+[LaunchDaemons](/bootstrap/launchd.html#launchdaemons) instead. On Linux they
+need root: mise uses `sudo` only when a change is needed, and
 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo)
 forbids it. `mise bootstrap` applies packages and files first and reloads
 systemd after file changes, so one configuration can install a unit and start
@@ -396,6 +398,52 @@ managed file that `notify`s the unit also starts it again, because the change
 may be what the condition checks. A unit that failed an `Assert*=` check or
 exited with an error is still drift, and apply starts it again.
 
+### Windows services {#windows-services}
+
+On Windows, an entry manages a service that is already installed, by its
+service name. This starts the OpenSSH server, starts it with Windows from now
+on, and restarts it when mise changes its configuration:
+
+```toml
+[bootstrap.services.sshd]
+state = "running"
+enabled = true
+
+[bootstrap.files."C:/ProgramData/ssh/sshd_config"]
+source = "./sshd_config"
+notify = ["sshd"]
+```
+
+The keys have the meaning they have on Linux:
+
+| Key                               | On Windows                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `enabled = true`                  | Startup type "Automatic". One set to "Automatic (Delayed Start)" stays delayed                      |
+| `enabled = false`                 | Startup type "Manual": something else can still start it                                            |
+| `masked = true`                   | Startup type "Disabled": nothing can start it                                                       |
+| `on_change = "reload"`            | The service is told to read its settings again. Fails for a service that does not take that request |
+| `on_change = "reload_or_restart"` | Reloads a service that takes that request, and restarts any other, such as `sshd`                   |
+
+Use the service name, such as `sshd`, and not the name that the Services window
+shows, such as "OpenSSH SSH Server". `Get-Service` lists both, and
+`mise bootstrap services status` says which name to use if you swap them.
+
+Windows cannot stop a service while others that need it are running, so mise
+stops those first. After a restart it starts them again; with
+`state = "stopped"` they stay stopped. The dry run lists each of them. If one
+that you declare has a [`restart_when`](#restart-when) check, mise waits for
+that check too, and refuses the change if two different checks would apply. mise
+also refuses a restart that would stop a disabled service, because Windows
+would not start it again.
+
+Changing a service needs administrator rights, and mise does not ask for them:
+run it in a terminal opened with "Run as administrator". Without them, plans
+mark the change as `update (needs administrator)` and apply fails before it
+changes any service. `status` and `plan` work without administrator rights for
+most services.
+
+mise does not install or remove Windows services, and leaves drivers alone.
+
 ## Restart only when it is safe {#restart-when}
 
 Applying a changed service restarts its running process, which interrupts
@@ -501,9 +549,9 @@ mise bootstrap services remove <name>     # remove an installed user service
 Naming services limits `apply`, and its `--dry-run`, to those entries: every
 other declared service is left as it is, whether or not it differs from the
 config. A name that `[bootstrap.services]` does not declare fails before
-anything changes. On macOS and Windows, where systemd units are not
-supported, naming your user services applies them from a config that also
-declares units for Linux; `apply` with no name refuses that config. When two
+anything changes. On macOS, where system services are not supported, naming
+your user services applies them from a config that also declares units for
+Linux; `apply` with no name refuses that config. When two
 entries name one unit, such as `docker` and `docker.service`, or a user
 service and an entry for the `dev.mise.<name>` unit it runs as, name both.
 
@@ -514,13 +562,20 @@ before applying.
 
 ## On macOS and Windows
 
-User services work on all three platforms. System services are Linux-only: on
-macOS and Windows, `mise bootstrap`, `mise bootstrap status`, and
-`mise bootstrap plan` ignore them, while `mise bootstrap services status` and
-`apply` fail when one is declared. Keep system services in a config that only
-Linux machines load, such as a [machine module](/bootstrap/modules.html). To run
-a program at boot on macOS, declare a
+User services work on all three platforms.
+
+System services work on Linux and [Windows](#windows-services). On Windows,
+`mise bootstrap` leaves out a declared service that the computer does not have,
+with a warning, and `mise bootstrap services apply` fails for it.
+
+On macOS, `mise bootstrap`, `mise bootstrap status`, and `mise bootstrap plan`
+ignore system services, while `mise bootstrap services status` and `apply` fail
+when one is declared. To run a program at boot on macOS, declare a
 [LaunchDaemon](/bootstrap/launchd.html#launchdaemons).
+
+A name that means something else on each platform, such as `docker`, belongs in
+a config that only those machines load, such as a
+[machine module](/bootstrap/modules.html).
 
 ## See also
 

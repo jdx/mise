@@ -390,6 +390,7 @@ export const values: Record<string, string> = {
   "doctor.checks.<key>.skip_if": '"test ! -f compose.yaml"',
   "doctor.checks.<key>.description": '"PostgreSQL accepts connections"',
   "doctor.checks.<key>.hint": '"Start it with `mise daemons start postgres`."',
+  "doctor.checks.<key>.show_output": "true",
   "doctor.checks.<key>.timeout": '"5s"',
   "doctor.checks.<key>.dir": '"services/api"',
   "doctor.checks.<key>.shell": '"bash -c"',

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,7 @@ use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_ui::sudo;
 
@@ -120,6 +121,7 @@ impl AptManager {
             .env("LC_ALL", "C")
             .env("LANGUAGE", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -499,6 +501,85 @@ fn parse_dpkg_query(
         .collect()
 }
 
+/// What `apt-cache policy` says about an installed package. The candidate is
+/// the version `apt-get install` would choose, apt pins included. A package
+/// that only dpkg's own records list has no repository to compare with, which
+/// is every package while there are no lists.
+///
+/// `newer` says whether the candidate is newer than the installed version: an
+/// apt pin over 1000 can choose an older one, which `upgrade` does not move to.
+///
+/// `pinned` is the version that the config pins, if `upgrade` would move to it.
+/// A hold keeps that back too.
+fn policy_update(
+    policy: Option<&PolicyOrigins>,
+    on_hold: bool,
+    newer: bool,
+    pinned: Option<String>,
+) -> PackageUpdate {
+    let offered = policy.is_some_and(|policy| !repository_versions(policy).is_empty());
+    let candidate = match policy.map(|policy| (&policy.installed, &policy.candidate)) {
+        Some((Some(_), Some(candidate))) if offered => candidate,
+        _ => return PackageUpdate::unknown("not in the apt package lists on this machine"),
+    };
+    if on_hold && (newer || pinned.is_some()) {
+        let available = pinned.as_ref().unwrap_or(candidate);
+        return PackageUpdate::held("on hold in apt; see apt-mark", available);
+    }
+    let state = if newer {
+        updates::UpdateState::Outdated
+    } else {
+        updates::UpdateState::Current
+    };
+    PackageUpdate::new(state, candidate).with_pinned(pinned)
+}
+
+/// The versions that a repository has, and not only dpkg's own records.
+fn repository_versions(policy: &PolicyOrigins) -> Vec<&str> {
+    policy
+        .origins
+        .iter()
+        .filter(|(_, origins)| {
+            let mut origins = origins.iter();
+            origins.any(|origin| !origin.ends_with("/dpkg/status"))
+        })
+        .map(|(version, _)| version.as_str())
+        .collect()
+}
+
+/// The pinned version, if a repository has it and it is newer than the
+/// installed one. apt can have it without choosing it as the candidate.
+async fn pinned_update(status: &PackageStatus, policy: &PolicyOrigins) -> Result<Option<String>> {
+    let (Some(pin), Some(installed)) = (&status.request.version, &policy.installed) else {
+        return Ok(None);
+    };
+    let offered = pin != installed && repository_versions(policy).contains(&pin.as_str());
+    let newer = offered && dpkg_version_is_newer(pin, installed).await?;
+    Ok(newer.then(|| pin.clone()))
+}
+
+/// Whether the candidate of `policy` is newer than the installed version, by
+/// dpkg's rules.
+async fn candidate_is_newer(policy: &PolicyOrigins) -> Result<bool> {
+    let (Some(installed), Some(candidate)) = (&policy.installed, &policy.candidate) else {
+        return Ok(false);
+    };
+    if installed == candidate {
+        return Ok(false);
+    }
+    dpkg_version_is_newer(candidate, installed).await
+}
+
+async fn dpkg_version_is_newer(version: &str, than: &str) -> Result<bool> {
+    let args = ["--compare-versions", version, "gt", than];
+    let output = updates::query("dpkg", &args).await?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(updates::query_error("dpkg", &args, &output)),
+    }
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for AptManager {
     fn name(&self) -> &str {
@@ -642,6 +723,7 @@ impl SystemPackageManager for AptManager {
         let output = tokio::process::Command::new("dpkg-query")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -686,6 +768,46 @@ impl SystemPackageManager for AptManager {
             }
         }
         Ok(names.iter().map(|n| installable.contains(n)).collect())
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        // stanzas are headed by the bare name, so an architecture is asked for alone
+        let (qualified, plain): (Vec<_>, Vec<_>) = installed
+            .iter()
+            .map(|status| status.request.name.as_str())
+            .partition(|name| name.contains(':'));
+        let mut policies = if plain.is_empty() {
+            HashMap::new()
+        } else {
+            self.policy_origins(&plain).await?
+        };
+        for name in qualified {
+            let policy = self.policy_origins(&[name]).await?.into_values().next();
+            policies.extend(policy.map(|policy| (name.to_string(), policy)));
+        }
+        let on_hold = updates::query_stdout("apt-mark", &["showhold"]).await?;
+        let on_hold = on_hold.lines().map(str::trim).collect::<HashSet<_>>();
+        let mut answers = vec![];
+        for status in installed {
+            let name = &status.request.name;
+            let policy = policies.get(name);
+            let (newer, pinned) = match policy {
+                Some(policy) => (
+                    candidate_is_newer(policy).await?,
+                    pinned_update(status, policy).await?,
+                ),
+                None => (false, None),
+            };
+            // apt-mark leaves out the native architecture
+            let native = name.contains(':').then(|| NATIVE_ARCH.as_deref()).flatten();
+            let on_hold = on_hold.contains(apt_identity(name, native).as_str());
+            answers.push(policy_update(policy, on_hold, newer, pinned));
+        }
+        Ok(answers)
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -1134,5 +1256,55 @@ curl:
         assert_eq!(statuses[2].state, PackageState::Missing);
         // a present declaration still wants a complete install
         assert_eq!(statuses[3].state, PackageState::Missing);
+    }
+
+    #[test]
+    fn updates_come_from_a_repository_and_not_from_dpkg() {
+        use crate::updates::testing::installed;
+        let policies = parse_policy_origins(
+            "libc6:\n  Installed: 2.39-0ubuntu8.2\n  Candidate: 2.39-0ubuntu8.14\n  Version table:\n     \
+             2.39-0ubuntu8.14 500\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n \
+             *** 2.39-0ubuntu8.2 100\n        100 /var/lib/dpkg/status\n\
+             bash:\n  Installed: 5.2.21-2ubuntu4\n  Candidate: 5.2.21-2ubuntu4\n  Version table:\n \
+             *** 5.2.21-2ubuntu4 500\n        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages\n        \
+             100 /var/lib/dpkg/status\n\
+             local:\n  Installed: 1.0\n  Candidate: 1.0\n  Version table:\n \
+             *** 1.0 100\n        100 /var/lib/dpkg/status\n",
+        );
+        let update = |name: &str| policy_update(policies.get(name), false, name == "libc6", None);
+        assert_eq!(update("libc6"), PackageUpdate::outdated("2.39-0ubuntu8.14"));
+        assert_eq!(
+            update("bash"),
+            PackageUpdate::current(&installed("bash", "5.2.21-2ubuntu4"))
+        );
+        let unknown = PackageUpdate::unknown("not in the apt package lists on this machine");
+        assert_eq!(update("local"), unknown);
+        assert_eq!(update("absent"), unknown);
+
+        let held = policy_update(policies.get("libc6"), true, true, None);
+        assert!(matches!(held.state, updates::UpdateState::Held(_)));
+        assert_eq!(held.available.as_deref(), Some("2.39-0ubuntu8.14"));
+        // the candidate is older, which `upgrade` does not move to
+        assert_eq!(
+            policy_update(policies.get("libc6"), true, false, None),
+            PackageUpdate::new(updates::UpdateState::Current, "2.39-0ubuntu8.14")
+        );
+
+        // a hold also keeps back a pin that apt would not choose by itself
+        let pin = Some("2.40-1".to_string());
+        assert_eq!(
+            policy_update(policies.get("libc6"), true, false, pin.clone()),
+            PackageUpdate::held("on hold in apt; see apt-mark", "2.40-1")
+        );
+        assert_eq!(
+            policy_update(policies.get("libc6"), false, false, pin.clone()).pinned,
+            pin
+        );
+
+        // a pin chooses from what the repositories have
+        assert_eq!(
+            repository_versions(&policies["libc6"]),
+            ["2.39-0ubuntu8.14"]
+        );
     }
 }

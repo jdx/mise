@@ -259,6 +259,17 @@ fn fits_in_lua(value: &Json) -> bool {
     }
 }
 
+/// The section a plugin's hooks get as `ctx.declared`. A value Lua would round is left out, so a
+/// hook never sees a wrong one.
+fn declared_for_lua(section: &SettingsSection) -> IndexMap<String, Json> {
+    section
+        .values
+        .iter()
+        .filter(|(_, value)| fits_in_lua(value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn display(value: Option<&Json>) -> String {
     value.map_or_else(|| "(unset)".to_string(), Json::to_string)
 }
@@ -439,26 +450,27 @@ impl BootstrapSettingsPlugin {
         vfox
     }
 
-    /// The current value of each of the `declared` keys that has one.
-    async fn read(&self, declared: &IndexMap<String, Json>) -> Result<IndexMap<String, Json>> {
+    /// The current value of each of the `asked` keys of `section` that has one. A plugin also
+    /// gets the rest of the section, since the keys can depend on each other, and may return
+    /// values nobody asked for.
+    async fn read(
+        &self,
+        asked: &IndexMap<String, Json>,
+        section: &SettingsSection,
+    ) -> Result<IndexMap<String, Json>> {
         match &self.backend {
             Backend::Plugin { plugin, env } => {
                 let ctx = SettingsReadContext {
-                    keys: declared.keys().cloned().collect(),
-                    // A value Lua would round is left out, so a hook never sees a wrong one.
-                    declared: declared
-                        .iter()
-                        .filter(|(_, value)| fits_in_lua(value))
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
+                    keys: asked.keys().cloned().collect(),
+                    declared: declared_for_lua(section),
                 };
                 let response = Self::vfox(plugin, env)
                     .settings_read(&plugin.name, ctx)
                     .await?;
                 Ok(response.values)
             }
-            Backend::Git(git) => git.read(declared),
-            Backend::Host => Ok(host_settings::status(&host_settings_of(declared))
+            Backend::Git(git) => git.read(asked),
+            Backend::Host => Ok(host_settings::status(&host_settings_of(asked))
                 .into_iter()
                 .filter(|status| !matches!(status.state, host_settings::KeyState::Unknown(_)))
                 .map(|status| {
@@ -473,8 +485,9 @@ impl BootstrapSettingsPlugin {
         }
     }
 
-    /// Writes `changes` and returns the steps the user must take for them to apply.
-    async fn write(&self, changes: &[KeyStatus]) -> Result<Vec<String>> {
+    /// Writes `changes`, the keys of `section` that differ, and returns the steps the user must
+    /// take for them to apply.
+    async fn write(&self, changes: &[KeyStatus], section: &SettingsSection) -> Result<Vec<String>> {
         match &self.backend {
             Backend::Plugin { plugin, env } => {
                 let response = Self::vfox(plugin, env)
@@ -489,6 +502,7 @@ impl BootstrapSettingsPlugin {
                                     to: status.declared.clone(),
                                 })
                                 .collect(),
+                            declared: declared_for_lua(section),
                         },
                     )
                     .await?;
@@ -537,7 +551,7 @@ impl BootstrapSettingsPlugin {
                 })
                 .collect());
         }
-        let current = self.read(&section.values).await?;
+        let current = self.read(&section.values, section).await?;
         Ok(section
             .values
             .iter()
@@ -599,7 +613,7 @@ impl BootstrapSettingsPlugin {
                 follow_up: vec![],
             });
         }
-        let follow_up_items = self.write(&changed).await?;
+        let follow_up_items = self.write(&changed, section).await?;
         // The write may already have taken effect, so a retry would find nothing to change and
         // return no follow-up steps: keep them in any error from here on.
         let follow_up = follow_up_items
@@ -610,7 +624,7 @@ impl BootstrapSettingsPlugin {
             .iter()
             .map(|status| (status.key.clone(), status.declared.clone()))
             .collect();
-        let after = match self.read(&written).await {
+        let after = match self.read(&written, section).await {
             Ok(after) => after,
             Err(err) if follow_up.is_empty() => return Err(err),
             Err(err) => {

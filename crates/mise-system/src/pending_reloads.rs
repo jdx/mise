@@ -70,7 +70,7 @@ thread_local! {
 }
 
 /// Where the record is kept.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn default_path() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = TEST_PATH.with_borrow(Clone::clone) {

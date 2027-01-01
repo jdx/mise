@@ -3,6 +3,13 @@
 #[cfg(unix)]
 use clx::execution::protocol::{self, Outcome, Record};
 
+tokio::task_local! { static CURRENT: String; }
+
+pub fn current_id() -> Option<String> {
+    CURRENT.try_with(Clone::clone).ok()
+}
+
+#[derive(Debug)]
 pub struct Activity {
     id: String,
     success: bool,
@@ -10,7 +17,7 @@ pub struct Activity {
 
 impl Activity {
     pub fn start(label: &str, total: Option<usize>) -> Option<Self> {
-        Self::begin(label, total, None)
+        Self::begin(label, total, current_id().as_deref())
     }
 
     /// Include health checks in a host's lifetime. The caller decides
@@ -22,7 +29,10 @@ impl Activity {
         succeeded: impl FnOnce(&T) -> bool,
     ) -> T {
         let child = parent.and_then(|p| Self::begin(label, None, Some(&p.id)));
-        let result = work.await;
+        let result = match &child {
+            Some(activity) => CURRENT.scope(activity.id.clone(), work).await,
+            None => work.await,
+        };
         if let Some(child) = child {
             child.finish(succeeded(&result));
         }

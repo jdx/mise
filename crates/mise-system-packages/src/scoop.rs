@@ -349,6 +349,7 @@ async fn export() -> Result<ScoopExport> {
     let output = tokio::process::Command::new(&bin)
         .arg("export")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

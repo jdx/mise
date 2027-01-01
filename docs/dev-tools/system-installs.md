@@ -159,3 +159,9 @@ mise look for installed versions there, list the directory in
 reads those directories but never installs into them on its own. The system
 installs directory is always searched when it exists, so it does not need to be
 listed.
+
+Version links in a listed directory, such as `latest` and `global`, stay as they
+are, even when you can write to it. mise only updates a tool's links there for a
+`mise install --shared` that names the directory and the tool, or for a command
+that removes a version of the tool from it. The directory can therefore be the
+installs directory of another mise setup.

@@ -5,6 +5,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // `cmd` imports this only for the unix reader, so name it here too.
 use tokio::io::AsyncRead;
 
+/// What [`CmdLineRunner::capture_isolated`] read from a command.
+#[derive(Debug)]
+pub struct IsolatedCapture {
+    /// How the command ended, or why mise stopped it: its deadline or the output limit.
+    pub status: Result<std::process::ExitStatus>,
+    /// All of stdout, or what was read of it before mise stopped the command.
+    pub stdout: Vec<u8>,
+    /// As `stdout`, for stderr.
+    pub stderr: Vec<u8>,
+}
+
 impl CmdLineRunner<'_> {
     /// Capture a finite response, with one deadline for the process and pipes.
     /// This command owns its child tree even when mise itself is nested.
@@ -17,7 +28,22 @@ impl CmdLineRunner<'_> {
     }
 
     /// Return the exit status and bounded output without replaying command output.
-    pub async fn output_isolated(mut self, limit: usize) -> Result<std::process::Output> {
+    pub async fn output_isolated(self, limit: usize) -> Result<std::process::Output> {
+        let IsolatedCapture {
+            status,
+            stdout,
+            stderr,
+        } = self.capture_isolated(limit).await?;
+        Ok(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// [`Self::output_isolated`] that also returns what the command wrote before mise had to
+    /// stop it. Fails only when the command did not start.
+    pub async fn capture_isolated(mut self, limit: usize) -> Result<IsolatedCapture> {
         let _read_lock = super::raw_read_lock().await;
         // Set on the runner so it also bounds the wait for a busy executable.
         let timeout = *self.timeout.get_or_insert(Duration::from_secs(5));
@@ -53,8 +79,9 @@ impl CmdLineRunner<'_> {
             }
         })?;
         let _running = self.register_guard(pid);
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
+        let stdout_pipe = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         // One budget for both pipes: judging them only once both reach EOF
         // would let each hold the whole limit first, so a command could
         // allocate twice what was asked before anyone objected.
@@ -62,23 +89,23 @@ impl CmdLineRunner<'_> {
         let result = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
             tokio::try_join!(
                 child.wait(),
-                capture(stdout, &budget, limit),
-                capture(stderr, &budget, limit)
+                capture(stdout_pipe, &mut stdout, &budget, limit),
+                capture(stderr_pipe, &mut stderr, &budget, limit)
             )
         })
         .await;
-        let (status, stdout, stderr) = match result {
-            Ok(Ok(output)) => output,
+        let status = match result {
+            Ok(Ok((status, (), ()))) => Ok(status),
             Ok(Err(err)) => {
                 end(&mut child, tree).await;
-                return Err(err.into());
+                Err(err.into())
             }
             Err(_) => {
                 end(&mut child, tree).await;
-                bail!("timed out after {timeout:?}");
+                Err(err!("timed out after {timeout:?}"))
             }
         };
-        Ok(std::process::Output {
+        Ok(IsolatedCapture {
             status,
             stdout,
             stderr,
@@ -105,21 +132,21 @@ async fn end(child: &mut tokio::process::Child, tree: ChildTree) {
     }
 }
 
-/// Read one pipe to EOF, drawing on a budget shared with the other. The
+/// Read one pipe to EOF into `output`, drawing on a budget shared with the other. The
 /// overrun is an error as soon as it happens rather than once the command
 /// finishes, so the caller drops the process tree while the writer is
-/// still writing.
+/// still writing. `output` keeps what was read until then.
 async fn capture(
     mut stream: impl AsyncRead + Unpin,
+    output: &mut Vec<u8>,
     budget: &AtomicUsize,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut output = Vec::new();
+) -> std::io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {
-            return Ok(output);
+            return Ok(());
         }
         if !spend(budget, n) {
             return Err(std::io::Error::other(format!(
@@ -250,6 +277,29 @@ mod tests {
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout, b"result");
         assert_eq!(output.stderr, b"detail");
+    }
+
+    #[tokio::test]
+    async fn keeps_what_a_stopped_command_wrote() {
+        for (script, timeout, reason) in [
+            ("printf out; printf err >&2; sleep 30", 400, "timed out"),
+            (
+                "printf out; printf err >&2; sleep 0.1; yes x",
+                9000,
+                "exceeded",
+            ),
+        ] {
+            let capture = CmdLineRunner::new("/bin/sh")
+                .args(["-c", script])
+                .with_timeout(Duration::from_millis(timeout))
+                .capture_isolated(1024)
+                .await
+                .unwrap();
+            let err = capture.status.unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
+            assert!(capture.stdout.starts_with(b"out"), "{:?}", capture.stdout);
+            assert_eq!(capture.stderr, b"err");
+        }
     }
 
     #[tokio::test]

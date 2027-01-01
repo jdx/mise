@@ -1,4 +1,5 @@
 mod bounded;
+pub use bounded::IsolatedCapture;
 #[cfg(windows)]
 pub mod ctrl_c_group;
 #[cfg(unix)]

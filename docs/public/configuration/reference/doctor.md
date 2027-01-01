@@ -13,6 +13,7 @@ Project diagnostic checks, run explicitly with mise doctor project.
 - `doctor.checks.<key>.skip_if` (`string`): Shell command that decides whether the check applies: if it exits 0, the check is reported as skipped and run does not run; any other exit status runs it.
 - `doctor.checks.<key>.description` (`string`): Human-readable requirement checked by the command.
 - `doctor.checks.<key>.hint` (`string`): Remediation guidance displayed on failure; never executed.
+- `doctor.checks.<key>.show_output` (`boolean`): Show what run wrote to stdout and stderr when the check fails or errors. Off by default, because the output can contain credentials: mise hides only the values and URL credentials that it redacts elsewhere. Default: `false`.
 - `doctor.checks.<key>.timeout` (`string`): Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s.
 - `doctor.checks.<key>.dir` (`string`): Working directory. Relative paths resolve from the declaring config's root (the invocation directory for global and system config); a leading ~/ and absolute paths are used as given.
 - `doctor.checks.<key>.shell` (`string`): Shell command, including the command flag, as in tasks.
@@ -44,4 +45,5 @@ os = ["linux", "macos"]
 description = "Database migrations are applied"
 depends = ["database"]
 run = "bin/migrate --check"
+show_output = true    # list the missing migrations in the report
 ```

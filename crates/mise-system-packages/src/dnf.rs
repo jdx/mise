@@ -7,6 +7,7 @@ use jdx_err::{WrapErr, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate, UpdateState};
 use jdx_err::Result;
 use mise_settings::Settings;
 use mise_settings::SystemPackagesOstree;
@@ -118,6 +119,7 @@ async fn ostree_requests() -> Result<OstreeRequests> {
     let output = tokio::process::Command::new("rpm-ostree")
         .args(["status", "--json"])
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -312,6 +314,7 @@ impl DnfManager {
         let output = tokio::process::Command::new("rpm")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -344,6 +347,7 @@ impl DnfManager {
         let version = tokio::process::Command::new("dnf")
             .arg("--version")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await?;
         if !version.status.success() {
@@ -361,6 +365,7 @@ impl DnfManager {
         let output = tokio::process::Command::new("dnf")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -377,6 +382,108 @@ impl DnfManager {
             dnf5,
         ))
     }
+}
+
+/// A line of `dnf versionlock list`.
+#[derive(Debug, PartialEq, Eq)]
+enum Lock<'a> {
+    /// dnf 4: only what this pattern matches may be installed
+    Only(&'a str),
+    /// dnf 4: everything but what this pattern matches may be installed
+    Not(&'a str),
+    /// dnf 5, which applies its locks to queries by itself
+    Applied,
+}
+
+/// The locked packages. dnf 4 prints `name-epoch:version-release.arch`, with
+/// `!` before a version it leaves out; dnf 5 prints `Package name: name`.
+fn parse_locks(locks: &str) -> Vec<(&str, Lock<'_>)> {
+    locks
+        .lines()
+        .filter_map(|line| {
+            if let Some(name) = line.strip_prefix("Package name:") {
+                return Some((name.trim(), Lock::Applied));
+            }
+            let line = line.trim();
+            let pattern = line.strip_prefix('!').unwrap_or(line);
+            let (name, epoch) = pattern.split_once(':')?.0.rsplit_once('-')?;
+            let lock = if pattern == line {
+                Lock::Only(pattern)
+            } else {
+                Lock::Not(pattern)
+            };
+            let is_epoch = epoch.chars().all(|c| c.is_ascii_digit());
+            is_epoch.then_some((name, lock))
+        })
+        .collect()
+}
+
+/// The `name version-release` rows of `newer` that are not in `allowed`, as the
+/// operands that name them.
+fn ruled_out(newer: &str, allowed: &str) -> Vec<String> {
+    let allowed = query_rows(allowed);
+    query_rows(newer)
+        .into_iter()
+        .flat_map(|(name, versions)| versions.into_iter().map(move |version| (name, version)))
+        .filter(|(name, version)| !allowed.get(name).is_some_and(|all| all.contains(version)))
+        .map(|(name, version)| format!("{name}-{version}"))
+        .collect()
+}
+
+/// The `name version-release` rows of `dnf repoquery`. A name can have several,
+/// such as one per architecture.
+fn query_rows(output: &str) -> HashMap<&str, Vec<&str>> {
+    let mut rows: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, version) in output.lines().filter_map(|l| l.trim().split_once(' ')) {
+        rows.entry(name).or_default().push(version);
+    }
+    rows
+}
+
+/// Match the rows of `dnf repoquery` runs to the installed packages: `offered`
+/// has everything in the repositories, and the others only what dnf would
+/// upgrade to. That is `unlocked` for the locked packages if they weren't, and
+/// `pinned` for the versions that pins allow.
+fn parse_dnf_updates(
+    upgrades: &str,
+    offered: &str,
+    unlocked: &str,
+    pinned: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let [upgrades, offered, unlocked, pinned] =
+        [upgrades, offered, unlocked, pinned].map(query_rows);
+    let newest = |rows: &HashMap<&str, Vec<&str>>, name| {
+        let version = rows.get(name)?.last()?;
+        Some(version.to_string())
+    };
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            if group_id(&status.request).is_some() {
+                return PackageUpdate::unknown("dnf groups have no version");
+            }
+            // a lock can allow some of the newer versions
+            let update = if let Some(available) = newest(&upgrades, name) {
+                PackageUpdate::outdated(available)
+            } else if let Some(available) = newest(&unlocked, name) {
+                PackageUpdate::held("dnf versionlock locks it", available)
+            } else if let Some(versions) = offered.get(name) {
+                // another architecture can be at another version
+                let installed = status.state.installed_version().unwrap_or_default();
+                if versions.contains(&installed) {
+                    PackageUpdate::current(status)
+                } else {
+                    PackageUpdate::new(UpdateState::Current, versions[0])
+                }
+            } else {
+                PackageUpdate::unknown("not in an enabled dnf repository")
+            };
+            let pin = status.request.version.as_ref();
+            update.with_pinned(pin.and_then(|_| newest(&pinned, name)))
+        })
+        .collect()
 }
 
 #[async_trait(?Send)]
@@ -509,6 +616,96 @@ impl SystemPackageManager for DnfManager {
             );
         }
         Ok(())
+    }
+
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        if ostree_booted() {
+            let reason = "rpm-ostree updates packages together with the system image";
+            return Ok(vec![PackageUpdate::unknown(reason); installed.len()]);
+        }
+        let names = installed
+            .iter()
+            .filter(|status| group_id(&status.request).is_none())
+            .map(|status| status.request.name.as_str())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(parse_dnf_updates("", "", "", "", installed));
+        }
+        // As a normal user, dnf keeps metadata in a cache of that user's own.
+        // dnf 5 prints `\t` as it is, so the columns are separated by a space.
+        let format = ["--qf", "%{name} %{version}-%{release}\\n"];
+        let query = [&["-q", "repoquery"][..], &format].concat();
+        let offered = [&query[..], &["--latest-limit=1"], &names].concat();
+        let offered = updates::query_stdout("dnf", &offered).await?;
+        // dnf 4 fails here when its versionlock plugin is not installed
+        let locks = updates::query("dnf", &["-q", "versionlock", "list"]).await?;
+        let locks = if locks.status.success() {
+            String::from_utf8_lossy(&locks.stdout).into_owned()
+        } else {
+            debug!(
+                "dnf versionlock list failed ({}), so no locks",
+                locks.status
+            );
+            String::new()
+        };
+        let mut locks = parse_locks(&locks);
+        locks.retain(|(name, _)| names.contains(name));
+
+        // dnf knows what it would upgrade to, by epoch and architecture too
+        let query = [&query[..], &["--upgrades"]].concat();
+        let latest = [&query[..], &["--latest-limit=1"]].concat();
+        // what there is without the locks
+        let unlocked = if locks.is_empty() {
+            String::new()
+        } else {
+            let locked = locks.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let unlocked = [&latest[..], &["--setopt=disable_excludes=*"], &locked].concat();
+            updates::query_stdout("dnf", &unlocked).await?
+        };
+        // dnf 4 ignores its locks in queries, so what they rule out is excluded
+        let mut excludes = vec![];
+        let (mut only, mut patterns) = (vec![], vec![]);
+        for (name, lock) in &locks {
+            match lock {
+                Lock::Only(pattern) => {
+                    only.push(*name);
+                    patterns.push(*pattern);
+                }
+                Lock::Not(pattern) => excludes.push(pattern.to_string()),
+                Lock::Applied => {}
+            }
+        }
+        if !only.is_empty() {
+            let newer = updates::query_stdout("dnf", &[&query[..], &only].concat()).await?;
+            let allowed = updates::query_stdout("dnf", &[&query[..], &patterns].concat()).await?;
+            excludes.extend(ruled_out(&newer, &allowed));
+        }
+        let excludes = excludes.iter().map(|spec| format!("--exclude={spec}"));
+        let excludes = excludes.collect::<Vec<_>>();
+        let excludes = excludes.iter().map(String::as_str).collect::<Vec<_>>();
+        let latest = [&latest[..], &excludes].concat();
+
+        let upgrades = updates::query_stdout("dnf", &[&latest[..], &names].concat()).await?;
+        // the same operands as for `upgrade`
+        let pinned = installed
+            .iter()
+            .filter(|status| status.request.version.is_some())
+            .filter(|status| group_id(&status.request).is_none())
+            .map(|status| pkg_operand(&status.request))
+            .collect::<Vec<_>>();
+        let pinned = if pinned.is_empty() {
+            String::new()
+        } else {
+            let pinned = pinned.iter().map(String::as_str).collect::<Vec<_>>();
+            updates::query_stdout("dnf", &[&latest[..], &pinned].concat()).await?
+        };
+        Ok(parse_dnf_updates(
+            &upgrades, &offered, &unlocked, &pinned, installed,
+        ))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -836,6 +1033,99 @@ mod tests {
             PackageState::Installed {
                 version: "3.4-3.fc40".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn updates_need_a_repository_that_offers_the_package() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("glibc", "2.34-83.el9"),
+            installed("setup", "2.13.7-10.el9"),
+            installed("local", "1.0-1"),
+            installed("@development", "installed"),
+        ];
+        // dnf 4 ends each row with an empty line
+        assert_eq!(
+            parse_dnf_updates(
+                "glibc 2.34-290.el9_9.3\n\n",
+                "glibc 2.34-290.el9_9.3\n\nsetup 2.13.7-10.el9\n\n",
+                "",
+                "",
+                &packages
+            ),
+            [
+                PackageUpdate::outdated("2.34-290.el9_9.3"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::unknown("not in an enabled dnf repository"),
+                PackageUpdate::unknown("dnf groups have no version"),
+            ]
+        );
+    }
+
+    #[test]
+    fn locked_packages_are_held() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("bash", "5.1.8-6.el9_1"),
+            installed("curl", "8.9.1-2.fc41"),
+        ];
+        // dnf 4
+        assert_eq!(
+            parse_locks("bash-0:5.1.8-6.el9_1.*\n!curl-0:8.9.1-3.fc41.*\n"),
+            [
+                ("bash", Lock::Only("bash-0:5.1.8-6.el9_1.*")),
+                ("curl", Lock::Not("curl-0:8.9.1-3.fc41.*")),
+            ]
+        );
+        // dnf 5
+        let locked = parse_locks(
+            "# Added by 'versionlock add' command on 2026-12-31 21:53:14\n\
+             Package name: curl\nevr = 8.9.1-2.fc41\n",
+        );
+        assert_eq!(locked, [("curl", Lock::Applied)]);
+        // which leaves the update out
+        let offered = "bash 5.1.8-9.el9\ncurl 8.9.1-4.fc41\n";
+        let unlocked = "curl 8.9.1-4.fc41\n";
+        assert_eq!(
+            parse_dnf_updates("bash 5.1.8-9.el9\n", offered, unlocked, "", &packages),
+            [
+                PackageUpdate::outdated("5.1.8-9.el9"),
+                PackageUpdate::held("dnf versionlock locks it", "8.9.1-4.fc41"),
+            ]
+        );
+        // a lock can allow some of the newer versions
+        let newer = "bash 5.3-1\nbash 5.2-1\n";
+        assert_eq!(ruled_out(newer, "bash 5.2-1\n"), ["bash-5.3-1"]);
+        assert_eq!(ruled_out(newer, ""), ["bash-5.3-1", "bash-5.2-1"]);
+        let allowed = &parse_dnf_updates("bash 5.2-1\n", offered, "bash 5.3-1\n", "", &packages)[0];
+        assert_eq!(*allowed, PackageUpdate::outdated("5.2-1"));
+        // a lock on the newest version, or a newer one, keeps nothing back
+        let current = &parse_dnf_updates("", "curl 8.9.1-1.fc41\n", "", "", &packages[1..])[0];
+        assert_eq!(current.state, UpdateState::Current);
+    }
+
+    #[test]
+    fn dnf_answers_for_pins_and_architectures() {
+        use crate::updates::testing::installed;
+        let mut pinned = installed("openssl", "3.0.7-24.el9");
+        pinned.request.version = Some("3.5.9".to_string());
+        // the i686 package is not installed, so dnf has no upgrade to it
+        let packages = [pinned, installed("glibc", "2.34-1.el9")];
+        let offered = "openssl 3.5.10-1.el9_9\nglibc 2.34-2.el9\nglibc 2.34-1.el9\n";
+        assert_eq!(
+            parse_dnf_updates(
+                "openssl 3.5.10-1.el9_9\n",
+                offered,
+                "",
+                "openssl 3.5.9-1.el9_9\n",
+                &packages
+            ),
+            [
+                PackageUpdate::outdated("3.5.10-1.el9_9")
+                    .with_pinned(Some("3.5.9-1.el9_9".to_string())),
+                PackageUpdate::current(&packages[1]),
+            ]
         );
     }
 }

@@ -114,7 +114,7 @@ pub(super) struct BootstrapUnapply {
 
     /// Show what would be removed without removing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Skip the confirmation prompt
     #[usage(long, short)]

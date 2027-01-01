@@ -3,6 +3,7 @@ use jdx_err::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cli::bootstrap::no_dry_run;
 use crate::config::{Config, Settings, SettingsExt, safe_mode_ignores_bootstrap};
 
 mod add;
@@ -135,6 +136,37 @@ enum Commands {
 }
 
 impl Dotfiles {
+    /// `mise bootstrap --dry-run` before this command
+    pub(crate) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            Commands::Add(cmd) => cmd.dry_run = true,
+            Commands::Apply(cmd) => cmd.dry_run = true,
+            Commands::Pull(cmd) => cmd.dry_run = true,
+            Commands::Rollback(cmd) => cmd.dry_run = true,
+            Commands::Track(cmd) => cmd.dry_run = true,
+            Commands::Unapply(cmd) => cmd.dry_run = true,
+            Commands::Undo(cmd) => cmd.dry_run = true,
+            Commands::History(cmd) => cmd.inherit_dry_run()?,
+            Commands::Origin(cmd) => cmd.inherit_dry_run()?,
+            Commands::Capture(_) => no_dry_run("dotfiles capture")?,
+            Commands::Edit(_) => no_dry_run("dotfiles edit")?,
+            Commands::Exclude(_) => no_dry_run("dotfiles exclude")?,
+            Commands::Include(_) => no_dry_run("dotfiles include")?,
+            Commands::Notify(_) => no_dry_run("dotfiles notify")?,
+            Commands::Recover(_) => no_dry_run("dotfiles recover")?,
+            Commands::Save(_) => no_dry_run("dotfiles save")?,
+            Commands::Sync(_) => no_dry_run("dotfiles sync")?,
+            Commands::Untrack(_) => no_dry_run("dotfiles untrack")?,
+            Commands::Watch(_) => no_dry_run("dotfiles watch")?,
+            Commands::Conflicts(_)
+            | Commands::Diff(_)
+            | Commands::Files(_)
+            | Commands::Paths(_)
+            | Commands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     /// The watcher, which runs as a service and has no terminal reading it.
     pub(crate) fn is_watch(&self) -> bool {
         matches!(self.command, Commands::Watch(_))

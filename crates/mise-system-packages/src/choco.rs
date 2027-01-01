@@ -130,6 +130,7 @@ async fn run_list(request: &PackageRequest, local_only: bool) -> Result<std::pro
     Ok(tokio::process::Command::new("choco")
         .args(&args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

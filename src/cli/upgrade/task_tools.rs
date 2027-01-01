@@ -449,10 +449,7 @@ impl Upgrade {
             ..Default::default()
         };
         let ts = config.get_toolset_with_opts(&defer_lazy).await?;
-        let paths = installed
-            .iter()
-            .map(ToolVersion::install_path)
-            .collect_vec();
+        let paths = runtime_symlinks::changed_by_install(installed);
         runtime_symlinks::rebuild_for_toolset(config, ts, &paths)
             .await
             .wrap_err("failed to rebuild runtime symlinks")?;
@@ -486,10 +483,11 @@ impl Upgrade {
                 (!tv.is_unrun_lazy()).then_some(tv)
             })
             .collect_vec();
-        config::rebuild_shims_and_runtime_symlinks(
+        config::rebuild_shims_and_runtime_symlinks_locking(
             config,
             ts,
             &versions,
+            &paths,
             lockfile::LockfileUpdateMode::AllowLocked,
         )
         .await?;
@@ -515,16 +513,10 @@ impl Upgrade {
         for tv in in_use.chain(versions.iter().cloned()) {
             needed.entry(needed_key(&tv)).or_default();
         }
-        self.retire_old_versions(config, replaced, &needed).await?;
-        if prunes_now(self)? {
-            // The shims of what was removed go as well.
-            config::rebuild_shims_and_runtime_symlinks(
-                config,
-                ts,
-                &versions,
-                lockfile::LockfileUpdateMode::AllowLocked,
-            )
-            .await?;
+        let removed = self.retire_old_versions(config, replaced, &needed).await?;
+        if !removed.is_empty() {
+            // The links and shims of what was removed go as well.
+            config::rebuild_links_and_shims(config, ts, &removed, &removed).await?;
         }
         Ok(())
     }
@@ -563,10 +555,6 @@ impl Rewrite {
 /// Tasks can share a declaration, such as one in a template.
 fn unique_rewrites(rewrites: &[Rewrite]) -> impl Iterator<Item = &Rewrite> {
     rewrites.iter().unique_by(|rewrite| &rewrite.declaration)
-}
-
-fn prunes_now(upgrade: &Upgrade) -> Result<bool> {
-    Ok(upgrade.prune_mode()? == PruneMode::Immediate)
 }
 
 /// The first error, with what the others say. A request to exit with a code counts only if

@@ -33,7 +33,7 @@ impl ServiceState {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceScope {
-    // An existing Linux systemd system unit (the original behaviour).
+    // An existing Linux systemd system unit or Windows service.
     #[default]
     System,
     // A service mise defines for the current user: a systemd user unit on Linux, a LaunchAgent
@@ -74,23 +74,34 @@ pub enum ServiceChangeAction {
     None,
 }
 
-/// Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin
+impl ServiceChangeAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reload => "reload",
+            Self::Restart => "restart",
+            Self::ReloadOrRestart => "reload-or-restart",
+            Self::None => "none",
+        }
+    }
+}
+
+/// existing Linux systemd unit or Windows service that mise starts, stops, enables, or masks (with scope user, an existing systemd user unit), or a user service mise defines from command or builtin
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
 #[schemars(extend("not" = {"required": ["builtin", "command"]}))]
 pub struct ServiceTomlConfig {
     /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
     #[serde(default)]
     pub skip: bool,
-    /// running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)
+    /// running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the service (system services and existing user units only)
     #[serde(default)]
     pub state: ServiceState,
     /// start the service at boot (system scope) or at login (user scope)
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// System scope only
+    /// keep the service from starting at all: a masked unit on Linux, the startup type Disabled on Windows; system scope only
     #[serde(default)]
     pub masked: bool,
-    /// System scope only
+    /// what a running service does when a managed file that notifies it changes; system scope only
     #[serde(default)]
     pub on_change: ServiceChangeAction,
     /// Defaults to system; builtin implies user

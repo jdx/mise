@@ -27,6 +27,15 @@ enum Commands {
 }
 
 impl SystemBrew {
+    /// `mise bootstrap --dry-run` before this command
+    pub(crate) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            Commands::Tap(cmd) => cmd.dry_run = true,
+            Commands::Untap(cmd) => cmd.dry_run = true,
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run(self) -> Result<()> {
         match self.command {
             Commands::Tap(cmd) => {

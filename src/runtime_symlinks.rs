@@ -4,13 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::{Backend, release_dates};
-#[cfg(unix)]
-use crate::config::SettingsExt;
-use crate::config::{Alias, Config};
+use crate::config::{Alias, Config, Settings, SettingsExt};
 use crate::plugins::VERSION_REGEX;
 use crate::semver::{split_version_prefix, version_sort_key};
 use crate::toolset::{
-    ConfigScope, ResolveOptions, ToolRequest, Toolset, ToolsetBuilder, install_state,
+    ConfigScope, ResolveOptions, ToolRequest, ToolVersion, Toolset, ToolsetBuilder, install_state,
 };
 use crate::{dirs, env, file};
 use indexmap::IndexMap;
@@ -129,23 +127,81 @@ fn run_all_rebuilds<T>(
     ))
 }
 
-/// Whether to skip a shared tool dir altogether: one this user cannot write,
-/// where this command changed nothing. What this user sees there may differ from
-/// what its owner sees (an install linking into a home only the owner can read),
-/// and that is no reason to elevate and rewrite it, or to fail the command.
+/// Whether to skip a shared tool dir altogether, because this command changed nothing
+/// there. The system installs dir is the exception: whoever can write it is its
+/// administrator, and any command of theirs keeps its links up to date.
+///
+/// A dir in `shared_install_dirs` is only read, also when this user can write it. It can
+/// be the installs dir of another setup, whose config selects what its links name. And
+/// what this user sees in a dir they cannot write may differ from what its owner sees (an
+/// install linking into a home only the owner can read), which is no reason to elevate
+/// and rewrite it, or to fail the command.
+///
+/// One that is this user's own installs dir through a symlink was rebuilt as that.
 fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
-    !writable_by_us(installs_dir) && !any_within(changed, installs_dir)
+    if installs_dir
+        .parent()
+        .is_some_and(|root| file::same_file(root, &dirs::INSTALLS))
+    {
+        return true;
+    }
+    !(is_system_installs_dir(installs_dir) && writable_by_us(installs_dir))
+        && !any_within(changed, installs_dir)
 }
 
-/// Whether one of `paths` is in `dir`. The two may spell a configured root
-/// differently (`..` is cleaned from `--system` and `--shared` destinations).
+/// What removing the installation at `install_path` changes, for the `changed` of a rebuild.
+/// Call it before the removal: an identity-layout installation is beside the tool dirs, so
+/// only its version links say which of them lose a version.
+pub fn changed_by_removal(install_path: &Path) -> Vec<PathBuf> {
+    use crate::install_layout::resolver;
+
+    let mut changed = vec![install_path.to_path_buf()];
+    if resolver::dir_name_of(install_path).is_some() {
+        changed.extend(
+            resolver::version_links(install_path)
+                .into_iter()
+                .map(|(link, _)| link),
+        );
+    }
+    changed
+}
+
+/// The install paths of `versions` that an install wrote to, for the `changed` of a
+/// rebuild. A version that was there already can come back from an install too. One in a
+/// `shared_install_dirs` dir was, unless the command named that dir: nothing else installs
+/// into it.
+pub fn changed_by_install<'a>(versions: impl IntoIterator<Item = &'a ToolVersion>) -> Vec<PathBuf> {
+    versions
+        .into_iter()
+        .filter_map(|tv| {
+            let path = tv.install_path();
+            (tv.install_path_is_explicit
+                || env::install_path_category(&path) != env::InstallPathCategory::Shared)
+                .then_some(path)
+        })
+        .collect()
+}
+
+/// Whether one of `paths` is in the tool dir `dir`. The two may spell a configured root
+/// differently: `..` is cleaned from `--system` and `--shared` destinations, and one can
+/// lead through a symlink. Only the root is resolved, since a path may be gone by now, and
+/// a version can be a link to somewhere else.
 fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
     let clean = |p: &Path| {
         p.absolutize()
             .map_or_else(|_| p.to_path_buf(), |p| p.into_owned())
     };
     let dir = clean(dir);
-    paths.iter().any(|path| clean(path).starts_with(&dir))
+    paths.iter().map(|path| clean(path)).any(|path| {
+        path.starts_with(&dir)
+            || path.ancestors().any(|tool_dir| {
+                tool_dir.file_name() == dir.file_name()
+                    && tool_dir
+                        .parent()
+                        .zip(dir.parent())
+                        .is_some_and(|(a, b)| file::same_file(a, b))
+            })
+    })
 }
 
 /// All install directories to consider for a backend: the backend's primary
@@ -170,6 +226,22 @@ fn is_own_installs_dir(ba: &crate::args::BackendArg, installs_dir: &Path) -> boo
     installs_dir == dirs::INSTALLS.join(ba.tool_dir_name())
 }
 
+/// The tool dirs in the installs root `root`, which the command named, that a failed install
+/// of `backends` may have taken a version from. Without those this user cannot write: a
+/// failure is no reason to elevate.
+pub(crate) fn changed_by_failure(root: &Path, backends: &[Arc<dyn Backend>]) -> Vec<PathBuf> {
+    backends
+        .iter()
+        .map(|backend| root.join(backend.ba().tool_dir_name()))
+        .filter(|dir| writable_by_us(dir))
+        .collect()
+}
+
+/// Whether `installs_dir` is a tool's dir in the system installs dir.
+fn is_system_installs_dir(installs_dir: &Path) -> bool {
+    installs_dir.parent() == Some(Settings::get().system_installs_dir())
+}
+
 /// An identity install locks its hashed directory, not the version link it
 /// writes here. Serialize that write with the check and publication of runtime
 /// links, since a concrete version can also be another version's prefix.
@@ -180,13 +252,19 @@ pub(crate) fn lock_version_links(dir: &Path) -> Result<fslock::LockFile> {
 /// Publish version links before dependent installers run. Other installs can
 /// still be writing into this directory, so leave pruning and replacement of
 /// real directories to the end-of-batch rebuild.
+///
+/// A dir in `shared_install_dirs` only gets links when it is one of the `named` tool dirs,
+/// which the command installs into.
 pub(crate) fn publish_dependency_links(
     config: &Config,
-    tv: &crate::toolset::ToolVersion,
+    tv: &ToolVersion,
+    named: &[PathBuf],
 ) -> Result<()> {
     let backend = tv.backend()?;
     for dir in install_dirs_for(&backend) {
-        if !is_own_installs_dir(backend.ba(), &dir) && !writable_by_us(&dir) {
+        let may_link = is_own_installs_dir(backend.ba(), &dir)
+            || writable_by_us(&dir) && (is_system_installs_dir(&dir) || any_within(named, &dir));
+        if !may_link {
             continue;
         }
         let Some(target) = pin_target(&backend, tv, &dir) else {
@@ -256,8 +334,7 @@ fn rebuild_symlinks_in_dir(
         .versions;
     let alias_names = configured_alias_names(aliases, installs_dir);
     #[cfg(unix)]
-    if installs_dir.parent() == Some(crate::config::Settings::get().system_installs_dir())
-        && crate::system_install::needs_elevation(installs_dir)
+    if is_system_installs_dir(installs_dir) && crate::system_install::needs_elevation(installs_dir)
     {
         // The root helper only creates, retargets and removes symlinks, so the
         // pruning below is computed here and sent along with the desired links.
@@ -481,10 +558,7 @@ const GLOBAL_LINK: &str = "global";
 fn can_modify(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        let settings = crate::config::Settings::get();
-        writable_by_us(dir)
-            || (settings.system_packages.sudo
-                && dir.parent() == Some(settings.system_installs_dir()))
+        writable_by_us(dir) || (Settings::get().system_packages.sudo && is_system_installs_dir(dir))
     }
     #[cfg(not(unix))]
     {
@@ -509,7 +583,7 @@ fn writable_by_us(dir: &Path) -> bool {
 /// even when `tv.install_path()` prefers a copy in the user's own dir.
 fn pin_in_dir(
     backend: &Arc<dyn Backend>,
-    tv: &crate::toolset::ToolVersion,
+    tv: &ToolVersion,
     installs_dir: &Path,
 ) -> Option<PathBuf> {
     let install_path = tv.install_path();
@@ -541,7 +615,7 @@ fn pin_in_dir(
 /// `None` when that install is not there or never finished.
 fn pin_target(
     backend: &Arc<dyn Backend>,
-    tv: &crate::toolset::ToolVersion,
+    tv: &ToolVersion,
     installs_dir: &Path,
 ) -> Option<PathBuf> {
     let install_path = tv.install_path();
@@ -1118,6 +1192,22 @@ mod tests {
             Path::new("/opt/other/../mise/installs/rust")
         ));
         assert!(!any_within(&paths, Path::new("/opt/mise/installs/ruby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_within_follows_a_root_that_is_a_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (real, link) = (temp.path().join("real"), temp.path().join("link"));
+        std::fs::create_dir_all(real.join("rust"))?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        for (root, other) in [(&real, &link), (&link, &real)] {
+            // The version is gone, as after an uninstall.
+            let paths = [root.join("rust").join("1.0.0")];
+            assert!(any_within(&paths, &other.join("rust")));
+            assert!(!any_within(&paths, &other.join("ruby")));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

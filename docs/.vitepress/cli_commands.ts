@@ -346,6 +346,9 @@ export const commands: { [key: string]: Command } = {
           import: {
             hide: false,
           },
+          outdated: {
+            hide: false,
+          },
           prune: {
             hide: false,
           },

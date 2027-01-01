@@ -154,6 +154,7 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Box
         before_date: ctx.before_date,
         keep_unless_replaced: ctx.keep_unless_replaced,
         dependency_override: ctx.dependency_override.clone(),
+        named_tool_dirs: Default::default(),
         dependency_context: Default::default(),
     }))
 }

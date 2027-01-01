@@ -43,7 +43,8 @@ async fn formula_from(base: &str, aliases: &AliasIndex, name: &str) -> Result<Fo
         Ok(None) => Err(with_cask_hint(base, name, err).await),
         Err(index_err) => {
             debug!("brew: could not load the formula index to resolve {name}: {index_err:#}");
-            Err(with_cask_hint(base, name, err).await)
+            let err = with_cask_hint(base, name, err).await;
+            Err(err.wrap_err(NO_ALIAS_INDEX))
         }
     }
 }
@@ -70,6 +71,15 @@ async fn with_cask_hint(base: &str, name: &str, err: Report) -> Report {
 pub(super) fn is_not_found(err: &Report) -> bool {
     err.chain()
         .any(|cause| cause.to_string().contains("(404 Not Found)"))
+}
+
+/// Says that a name was not looked up as an alias or an old name.
+const NO_ALIAS_INDEX: &str = "the Homebrew formula index could not be loaded to look for aliases";
+
+/// Whether homebrew/core has no formula of the name, under an alias or an old
+/// name either.
+pub(super) fn is_confirmed_missing(err: &Report) -> bool {
+    is_not_found(err) && !err.chain().any(|cause| cause.to_string() == NO_ALIAS_INDEX)
 }
 
 /// A homebrew/core formula whose metadata could not be fetched. Typed so that

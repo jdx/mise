@@ -155,7 +155,7 @@ impl Uninstall {
         }
         let removed_install_paths = tool_versions
             .iter()
-            .map(|(_, tv)| tv.install_path())
+            .flat_map(|(_, tv)| crate::runtime_symlinks::changed_by_removal(&tv.install_path()))
             .collect::<Vec<_>>();
 
         let mpr = MultiProgressReport::get();

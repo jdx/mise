@@ -177,13 +177,13 @@ Set up this machine from your mise config
 .RE
 .TP
 \fBbootstrap accounts\fR
-Manage Linux and macOS users and groups
+Manage local users and groups
 .TP
 \fBbootstrap accounts apply\fR
-Create, update, or remove the configured Linux and macOS users and groups
+Create, update, or remove the configured users and groups
 .TP
 \fBbootstrap accounts status\fR
-Show the state of the configured Linux and macOS users and groups
+Show the state of the configured users and groups
 .TP
 \fBbootstrap compose\fR
 Manage Docker Compose projects from `[bootstrap.compose]`
@@ -307,6 +307,9 @@ Print the configured `nix:` packages as a NixOS module
 .TP
 \fBbootstrap packages import\fR
 Record installed Homebrew formulae in `[bootstrap.packages]`
+.TP
+\fBbootstrap packages outdated\fR
+List packages from `[bootstrap.packages]` that have an update
 .TP
 \fBbootstrap packages prune\fR
 Uninstall packages that no config declares
@@ -1828,7 +1831,7 @@ mise clones the repository, then shows it, its commit, who signed the commit acc
 \fB\-n, \-\-dry\-run\fR
 Show what would change without changing anything
 
-Hooks and the `bootstrap` task are printed instead of run.
+Hooks and the `bootstrap` task are printed instead of run. Before a subcommand, it is the same as that subcommand's own `\-\-dry\-run`; a subcommand that makes changes and cannot preview them fails.
 .TP
 \fB\-y, \-\-yes\fR
 Skip confirmation prompts
@@ -1974,10 +1977,10 @@ Refresh package metadata and fast\-forward repositories first
 mise bootstrap \-\-update
 .RE
 .SH "MISE BOOTSTRAP ACCOUNTS"
-Manage Linux and macOS users and groups
+Manage local users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]`. Run `status` or
 `apply \-\-dry\-run` before changing user IDs, group memberships, or account
 state.
 .PP
@@ -1989,7 +1992,7 @@ state.
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS APPLY"
-Create, update, or remove the configured Linux and macOS users and groups
+Create, update, or remove the configured users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts apply [OPTIONS]
 .PP
@@ -2021,7 +2024,7 @@ Apply user and group changes without prompting
 mise bootstrap accounts apply \-\-yes
 .RE
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
-Show the state of the configured Linux and macOS users and groups
+Show the state of the configured users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts status [OPTIONS]
 .PP
@@ -2820,8 +2823,8 @@ Declare packages as `"manager:package" = "version"`. `apply` installs what
 is missing and removes what is declared absent, `use` adds an entry and
 installs it, and `upgrade` updates configured packages that are installed.
 `prune` uninstalls Homebrew formulae, casks, or package plugin packages that
-no config declares. `import` records installed Homebrew formulae, and
-`status` shows what differs from the config. See
+no config declares. `import` records installed Homebrew formulae, `status`
+shows what differs from the config, and `outdated` lists available updates. See
 https://mise.jdx.dev/bootstrap/packages/ for each package manager.
 .PP
 \fBUsage:\fR mise bootstrap packages [OPTIONS] <COMMAND>
@@ -3087,6 +3090,45 @@ Write to the global config
 .PP
 .RS 4
 mise bootstrap packages import \-g
+.RE
+.SH "MISE BOOTSTRAP PACKAGES OUTDATED"
+List packages from `[bootstrap.packages]` that have an update
+
+Compares each installed package with the version its manager offers, by the
+manager's own rules. It installs and upgrades nothing, and never uses sudo.
+
+Some managers answer from a package index on this machine, which can be old:
+this command does not refresh it. Packages of plugins, and of managers mise
+can't ask yet, are listed as `unknown`. A manager that fails does not hide
+the others: its packages are listed as `error`.
+
+Packages that are up to date are only in the JSON output. Packages that are
+not installed are in neither; see `mise bootstrap packages status` for those.
+See https://mise.jdx.dev/bootstrap/packages/#list\-available\-updates for what
+each manager is asked.
+.PP
+\fBUsage:\fR mise bootstrap packages outdated [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+List configured packages with an update
+.PP
+.RS 4
+mise bootstrap packages outdated
+.RE
+.PP
+Print every installed configured package as JSON, up to date or not
+.PP
+.RS 4
+mise bootstrap packages outdated \-\-json
 .RE
 .SH "MISE BOOTSTRAP PACKAGES PRUNE"
 Uninstall packages that no config declares
@@ -4465,7 +4507,8 @@ mise bootstrap secrets status \-\-missing
 Manage services from `[bootstrap.services]`
 
 System\-scope entries, the default for entries without `builtin`, start,
-stop, enable, disable, or mask systemd units that already exist on Linux.
+stop, enable, disable, or mask systemd units on Linux and services on
+Windows that already exist.
 User\-scope entries (`scope = "user"`, or any `builtin` service) define a
 service for the current user on every platform: a systemd user unit on
 Linux, a LaunchAgent on macOS, or a Scheduled Task on Windows. For options
@@ -7690,8 +7733,9 @@ Run the project's diagnostic checks
 
 Checks are declared in `[doctor.checks.<name>]` tables in mise.toml. Each command
 runs with the project's installed tools and environment. Checks should inspect
-state; mise does not sandbox them or run their suggested remedies. Exits with
-status 1 when a check fails. See
+state; mise does not sandbox them or run their suggested remedies. The report
+shows the output of a failed check only if the check sets `show_output = true`.
+Exits with status 1 when a check fails. See
 https://mise.jdx.dev/configuration/project\-diagnostics.html.
 .PP
 \fBUsage:\fR mise doctor project [OPTIONS]

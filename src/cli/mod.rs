@@ -1226,6 +1226,7 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
                     quiet = Some(false);
                 } else if names.contains("raw")
                     || names.contains("help")
+                    || names.contains("json")
                     || names.contains("version")
                 {
                     return None;

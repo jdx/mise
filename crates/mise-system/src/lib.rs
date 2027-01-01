@@ -60,10 +60,11 @@ use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
 pub mod account_tools;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod accounts;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[path = "accounts_unsupported.rs"]
+#[cfg_attr(windows, path = "accounts_windows.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    path = "accounts_unsupported.rs"
+)]
 pub mod accounts;
 mod apply_backup;
 pub mod bootstrap_user;
@@ -100,6 +101,7 @@ pub mod macos_firewall;
 pub mod managed_files;
 mod merge_records;
 pub mod on_change;
+pub mod outdated;
 mod package_config;
 pub use mise_system_packages as packages;
 #[cfg(unix)]
@@ -111,7 +113,7 @@ pub use packages::options::{
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod first_run_grant;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) mod pending_reloads;
 pub mod pull;
 pub mod remote;
@@ -130,11 +132,14 @@ pub mod resources;
 pub mod restart_gate;
 pub(crate) mod scheduled_tasks;
 pub mod secrets;
+#[cfg(any(target_os = "linux", windows))]
+mod service_apply;
 pub mod service_exec;
-#[cfg(target_os = "linux")]
-pub mod services;
-#[cfg(not(target_os = "linux"))]
-#[path = "services_non_linux.rs"]
+#[cfg_attr(windows, path = "services_windows.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", windows)),
+    path = "services_unsupported.rs"
+)]
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
@@ -150,7 +155,11 @@ pub mod tool_path;
 pub mod unapply;
 pub mod user_services;
 #[cfg(windows)]
+mod windows_accounts;
+#[cfg(windows)]
 mod windows_security;
+#[cfg(windows)]
+mod windows_service_manager;
 
 /// A `[bootstrap.plugins]` entry and the config file that declares it.
 #[derive(Debug, Clone)]

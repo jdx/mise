@@ -3,12 +3,19 @@ pub(super) mod brew;
 pub(super) mod export;
 pub(super) mod import;
 pub(super) mod install;
+pub(super) mod outdated;
 pub(super) mod prune;
 pub(super) mod status;
 pub(super) mod upgrade;
 #[path = "use.rs"]
 pub(super) mod r#use;
 pub(super) mod r#where;
+
+/// `text` on one line. A package manager's error can span several, which would
+/// break up a table.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Complete the `manager:package` arguments of `upgrade` and `apply` from `[bootstrap.packages]`.
 ///

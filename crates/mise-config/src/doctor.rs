@@ -35,6 +35,9 @@ pub struct DoctorCheck {
     pub description: Option<String>,
     /// Remediation guidance displayed on failure; never executed.
     pub hint: Option<String>,
+    /// Show what run wrote to stdout and stderr when the check fails or errors. Off by default, because the output can contain credentials: mise hides only the values and URL credentials that it redacts elsewhere.
+    #[serde(default)]
+    pub show_output: bool,
     /// Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s.
     pub timeout: Option<String>,
     /// Working directory. Relative paths resolve from the declaring config's root (the invocation directory for global and system config); a leading ~/ and absolute paths are used as given.
@@ -71,6 +74,7 @@ mod tests {
             "[checks.db]\nrun = 'true'\ntimeuot = '1s'",
             "[checks.db]\nrun = 'true'\nos = []",
             "[checks.db]\nhint = 'missing command'",
+            "[checks.db]\nrun = 'true'\nshow_output = 'yes'",
         ] {
             assert!(toml::from_str::<DoctorConfig>(body).is_err(), "{body}");
         }

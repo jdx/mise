@@ -52,12 +52,7 @@ use internal::{
     BootstrapServiceExec, BootstrapSshHardwareKey,
 };
 use linux::{BootstrapLinux, BootstrapSystemdCompat};
-use macos::{
-    BootstrapCommandLineTools, BootstrapCommandLineToolsCommands, BootstrapLaunchdCompat,
-    BootstrapLaunchdDaemons, BootstrapLaunchdDaemonsCommands, BootstrapMacos,
-    BootstrapMacosCommands, BootstrapMacosDefaults, BootstrapMacosDefaultsCommands,
-    BootstrapMacosDefaultsCompat, BootstrapMacosDefaultsCompatCommands,
-};
+use macos::{BootstrapLaunchdCompat, BootstrapMacos, BootstrapMacosDefaultsCompat};
 use packages::{
     BootstrapPackages, BootstrapPackagesCommands, BootstrapPlugins, apply_bootstrap_plugins,
 };
@@ -70,11 +65,10 @@ use plan::{BootstrapPlan, BootstrapUnapply};
 use remote::BootstrapRemote;
 use repos::BootstrapRepos;
 use resources::{
-    BootstrapAccounts, BootstrapAccountsCommands, BootstrapCompose, BootstrapFiles,
-    BootstrapFirewall, BootstrapSecrets, BootstrapServices, BootstrapSsh, BootstrapSshCommands,
-    apply_user_services,
+    BootstrapAccounts, BootstrapCompose, BootstrapFiles, BootstrapFirewall, BootstrapSecrets,
+    BootstrapServices, BootstrapSsh, apply_user_services,
 };
-use settings::{BootstrapSettings, BootstrapSettingsCommands, apply_bootstrap_settings};
+use settings::{BootstrapSettings, apply_bootstrap_settings};
 use shell::{BootstrapShell, BootstrapUser};
 use source::global_config_checkout;
 use status::BootstrapStatus;
@@ -257,7 +251,9 @@ pub(crate) struct Bootstrap {
 
     /// Show what would change without changing anything
     ///
-    /// Hooks and the `bootstrap` task are printed instead of run.
+    /// Hooks and the `bootstrap` task are printed instead of run. Before a
+    /// subcommand, it is the same as that subcommand's own `--dry-run`; a
+    /// subcommand that makes changes and cannot preview them fails.
     #[usage(long, short = 'n')]
     dry_run: bool,
 
@@ -746,51 +742,8 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
-            // `mise bootstrap --dry-run settings apply` must not write settings,
-            // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
-            // files, nor `mise bootstrap --dry-run macos defaults apply`
-            // preferences or Spotlight indexing, nor
-            // `mise bootstrap --dry-run accounts apply` users and groups, nor
-            // `--dry-run ssh apply` authorized keys, and `--dry-run ssh agent`
-            // must not listen.
             if self.dry_run {
-                match &mut command {
-                    Commands::Accounts(BootstrapAccounts {
-                        command: BootstrapAccountsCommands::Apply(apply),
-                    }) => apply.dry_run = true,
-                    Commands::Settings(BootstrapSettings {
-                        command: BootstrapSettingsCommands::Apply(apply),
-                    }) => apply.dry_run = true,
-                    Commands::MacosDefaults(BootstrapMacosDefaultsCompat {
-                        command: BootstrapMacosDefaultsCompatCommands::Apply(apply),
-                    })
-                    | Commands::Macos(BootstrapMacos {
-                        command:
-                            BootstrapMacosCommands::Defaults(BootstrapMacosDefaults {
-                                command: BootstrapMacosDefaultsCommands::Apply(apply),
-                            }),
-                    }) => apply.dry_run = true,
-                    Commands::Macos(BootstrapMacos {
-                        command:
-                            BootstrapMacosCommands::LaunchdDaemons(BootstrapLaunchdDaemons {
-                                command: BootstrapLaunchdDaemonsCommands::Apply(apply),
-                            }),
-                    }) => apply.dry_run = true,
-                    Commands::Macos(BootstrapMacos {
-                        command:
-                            BootstrapMacosCommands::CommandLineTools(BootstrapCommandLineTools {
-                                command: BootstrapCommandLineToolsCommands::Apply(apply),
-                            }),
-                    }) => apply.dry_run = true,
-                    Commands::Ssh(BootstrapSsh {
-                        command: BootstrapSshCommands::Apply(apply),
-                    }) => apply.dry_run = true,
-                    Commands::Ssh(BootstrapSsh {
-                        command: BootstrapSshCommands::Agent(agent),
-                    }) => agent.dry_run = true,
-                    Commands::Files(files) => files.set_dry_run(),
-                    _ => {}
-                }
+                command.inherit_dry_run()?;
             }
             if let Commands::Files(files) = &mut command {
                 files.set_pending_on_change(pending_on_change);
@@ -1304,12 +1257,18 @@ impl Bootstrap {
                 } else {
                     info!("bootstrap: system services");
                 }
+                let activity = mise_ui::activity::Activity::start("System services", None);
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?;
+                )?
+                .on_complete(move |success| {
+                    if let Some(activity) = activity {
+                        activity.finish(success);
+                    }
+                });
             }
             let early = user_services
                 .iter()
@@ -2423,6 +2382,59 @@ impl Drop for BootstrapFollowUp {
 }
 
 impl Commands {
+    /// Hands `mise bootstrap --dry-run` to the subcommand it was given before.
+    ///
+    /// Neither this match nor the ones it calls have a `_` arm, so a new
+    /// subcommand has to choose: take the flag, ignore it because it changes
+    /// nothing, or refuse it with [`no_dry_run`] rather than make changes
+    /// someone asked only to see. `every_subcommand_handles_the_root_dry_run`
+    /// checks the choice against the usage spec.
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match self {
+            Self::Accounts(cmd) => cmd.inherit_dry_run()?,
+            Self::Compose(cmd) => cmd.inherit_dry_run()?,
+            Self::Dotfiles(cmd) => cmd.inherit_dry_run()?,
+            Self::Files(cmd) => cmd.inherit_dry_run()?,
+            Self::Firewall(cmd) => cmd.inherit_dry_run()?,
+            Self::Launchd(cmd) => cmd.inherit_dry_run()?,
+            Self::Linux(cmd) => cmd.inherit_dry_run()?,
+            Self::Macos(cmd) => cmd.inherit_dry_run()?,
+            Self::MacosDefaults(cmd) => cmd.inherit_dry_run()?,
+            Self::MiseShellActivate(cmd) => cmd.inherit_dry_run()?,
+            Self::Packages(cmd) => cmd.inherit_dry_run()?,
+            Self::Plugins(cmd) => cmd.inherit_dry_run()?,
+            Self::Pull(cmd) => cmd.inherit_dry_run()?,
+            Self::Remote(cmd) => cmd.inherit_dry_run()?,
+            Self::Repos(cmd) => cmd.inherit_dry_run()?,
+            Self::Secrets(cmd) => cmd.inherit_dry_run()?,
+            Self::Services(cmd) => cmd.inherit_dry_run()?,
+            Self::Settings(cmd) => cmd.inherit_dry_run()?,
+            Self::Ssh(cmd) => cmd.inherit_dry_run()?,
+            Self::Systemd(cmd) => cmd.inherit_dry_run()?,
+            Self::User(cmd) => cmd.inherit_dry_run()?,
+            Self::AsUser(cmd) => cmd.dry_run = true,
+            Self::RunHook(cmd) => cmd.dry_run = true,
+            Self::Unapply(cmd) => cmd.dry_run = true,
+            Self::ConfigRoots(_)
+            | Self::InspectFirewallPlan(_)
+            | Self::InspectSystemFiles(_)
+            | Self::Plan(_)
+            | Self::ReadAuthorizedKeys(_)
+            | Self::Status(_) => {}
+            Self::AccountToolsPlan(_) => no_dry_run("bootstrap __account-tools-plan")?,
+            Self::ApplyAccountPlan(_) => no_dry_run("bootstrap __apply-account-plan")?,
+            Self::ApplyFirewallPlan(_) => no_dry_run("bootstrap __apply-firewall-plan")?,
+            Self::ApplyServicePlan(_) => no_dry_run("bootstrap __apply-service-plan")?,
+            Self::ApplySystemPlan(_) => no_dry_run("bootstrap __apply-system-plan")?,
+            Self::InstallCommandLineTools(_) => {
+                no_dry_run("bootstrap __install-command-line-tools")?
+            }
+            Self::ServiceExec(_) => no_dry_run("bootstrap __service-exec")?,
+            Self::SshHardwareKey(_) => no_dry_run("bootstrap __ssh-hardware-key")?,
+        }
+        Ok(())
+    }
+
     /// Boxed rather than `async` to keep debug builds' main stack small;
     /// see `cli::Commands::run`.
     fn run(self) -> LocalBoxFuture<'static, Result<()>> {
@@ -2490,6 +2502,12 @@ impl Commands {
     }
 }
 
+/// Refuses `mise bootstrap --dry-run` for a subcommand that makes changes and
+/// cannot preview them.
+pub(super) fn no_dry_run(command: &str) -> Result<()> {
+    bail!("`mise {command}` has no dry run, so nothing was done; run it without --dry-run")
+}
+
 fn bootstrap_hooks_enabled() -> bool {
     // a part run as the bootstrap user: the root bootstrap runs the hooks
     !(system::bootstrap_user::running_as_user()
@@ -2522,8 +2540,15 @@ async fn run_bootstrap_hooks(
         debug!("bootstrap: {phase} hooks disabled");
         return Ok(());
     }
+    let active = !dry_run && hooks.iter().any(|hook| hook.phase == phase);
+    let activity = active
+        .then(|| mise_ui::activity::Activity::start(&format!("{phase} hooks"), None))
+        .flatten();
     let result = hooks::run_phase(config, hooks, phase, dry_run, as_user::run_hook).await;
-    if !dry_run && hooks.iter().any(|hook| hook.phase == phase) {
+    if let Some(activity) = activity {
+        activity.finish(result.is_ok());
+    }
+    if active {
         // a hook may have installed a tool, which this mise did not see
         crate::toolset::install_state::reset_tools();
     }
@@ -2533,6 +2558,9 @@ async fn run_bootstrap_hooks(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+
+    use usage::SpecCommandEffect;
+    use usage::spec::arg::SpecDoubleDashChoices;
 
     use crate::cli::{Cli, Commands};
 
@@ -2548,5 +2576,96 @@ mod tests {
         };
         assert!(parsed.dry_run);
         assert!(parsed.yes);
+    }
+
+    /// Every subcommand in the usage spec, hidden ones included, either takes
+    /// `mise bootstrap --dry-run`, only reads, or refuses it.
+    #[test]
+    fn every_subcommand_handles_the_root_dry_run() {
+        fn visit(cmd: &usage::SpecCommand, path: &mut Vec<String>, checked: &mut Vec<String>) {
+            if !path.is_empty() && !cmd.subcommand_required {
+                check(cmd, path);
+                checked.push(path.join(" "));
+            }
+            for (name, sub) in &cmd.subcommands {
+                path.push(name.clone());
+                visit(sub, path, checked);
+                path.pop();
+            }
+        }
+
+        fn check(cmd: &usage::SpecCommand, path: &[String]) {
+            let name = path.join(" ");
+            let mut argv: Vec<String> = ["mise", "bootstrap", "--dry-run"].map(String::from).into();
+            argv.extend(path.iter().cloned());
+            // without `--remove` it only shows the origin
+            if name == "dotfiles origin" {
+                argv.push("--remove".into());
+            }
+            for flag in cmd
+                .flags
+                .iter()
+                .filter(|flag| flag.required || !flag.required_unless.is_empty())
+            {
+                let long = flag.long.first().expect("a required flag has a long name");
+                argv.push(format!("--{long}"));
+                argv.extend(flag.arg.as_ref().map(value));
+            }
+            for arg in cmd.args.iter().filter(|arg| arg.required) {
+                if matches!(arg.double_dash, SpecDoubleDashChoices::Required) {
+                    argv.push("--".into());
+                }
+                argv.push(value(arg));
+            }
+            let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+            let cli = Cli::parse_from_argv(&argv).unwrap_or_else(|err| panic!("{argv:?}: {err:?}"));
+            let Some(Commands::Bootstrap(bootstrap)) = cli.command else {
+                panic!("{argv:?} should be a bootstrap command");
+            };
+            let mut command = bootstrap.command.expect("a subcommand");
+            let result = command.inherit_dry_run();
+            let parsed = format!("{command:?}");
+            if cmd
+                .flags
+                .iter()
+                .any(|flag| flag.long.iter().any(|long| long == "dry-run"))
+            {
+                result.unwrap_or_else(|err| panic!("`{name}` has --dry-run: {err}"));
+                assert!(
+                    parsed.contains("dry_run: true"),
+                    "`mise bootstrap --dry-run {name}` would make changes: {parsed}"
+                );
+            } else if cmd.effect == Some(SpecCommandEffect::Read) {
+                result.unwrap_or_else(|err| panic!("`{name}` only reads: {err}"));
+            } else {
+                // `ssh agent` has a dry run that only the root flag asks for
+                assert!(
+                    result.is_err() || parsed.contains("dry_run: true"),
+                    "`mise bootstrap --dry-run {name}` neither previews nor fails: {parsed}"
+                );
+            }
+        }
+
+        fn value(arg: &usage::SpecArg) -> String {
+            arg.choices
+                .as_ref()
+                .and_then(|choices| choices.choices.first().cloned())
+                .unwrap_or_else(|| "x".into())
+        }
+
+        let spec = crate::cli::usage::spec();
+        let mut checked = vec![];
+        visit(
+            &spec.cmd.subcommands["bootstrap"],
+            &mut vec![],
+            &mut checked,
+        );
+        // guards against the walk silently finding nothing
+        for name in ["repos apply", "systemd apply", "dotfiles sync", "remote"] {
+            assert!(
+                checked.iter().any(|path| path == name),
+                "{name} not checked"
+            );
+        }
     }
 }

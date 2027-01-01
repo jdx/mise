@@ -300,7 +300,8 @@ mise bootstrap packages status --missing # exit 1 if anything is out of sync
 Status does not install anything or use sudo. A package can be
 `installed`, `missing`, `version mismatch`, `needs repair`, `absent`,
 `unexpectedly installed`, `skipped` when its manager is unavailable, or `error`
-when its definition cannot be resolved.
+when its definition cannot be resolved or its manager's query fails. After a
+failed query, the other managers are still listed and the command exits non-zero.
 
 ### Apply {#apply-or-record-packages}
 
@@ -359,6 +360,55 @@ anything.
 Entries for a manager that is unavailable on this machine are written without
 installing, so you can add an `apt:` declaration from a Mac. `--no-install`
 writes declarations without checking or installing anything.
+
+### List available updates
+
+[`mise bootstrap packages outdated`](/cli/bootstrap/packages/outdated.html)
+lists the configured packages that have an update:
+
+```sh
+mise bootstrap packages outdated
+mise bootstrap packages outdated --json
+```
+
+```text
+Manager  Package     Installed  Available  State
+pacman   ripgrep     14.1.0-1   14.1.1-1   outdated
+apt      postgresql  16+257     17+261     held (the config pins 16+257)
+vscode   golang.go   0.40.0     -          unknown (package plugins can't report updates yet)
+```
+
+It installs and upgrades nothing and never uses sudo. Each manager decides by
+its own rules which version is newer. For a pinned package, `Available` is the
+newest version that the pin allows, if that is newer than the installed one.
+
+| State      | Meaning                                                                                         |
+| ---------- | ----------------------------------------------------------------------------------------------- |
+| `outdated` | The manager offers a newer version, or a newer build of the same version                        |
+| `held`     | There is a newer version, but `upgrade` leaves the package alone, such as for a pin or a lock   |
+| `unknown`  | mise can't tell, such as for a package that no configured repository has                        |
+| `error`    | Asking failed. Other managers are still listed, and the command still exits 0                   |
+| `current`  | Up to date. Only in the JSON output, which has every installed package and the `reason`, if any |
+
+Packages that are not installed are left out; `status` lists those. A manager
+that does not answer within a minute counts as failed.
+
+Some managers answer from a package index on this machine, so an update that
+came out after the last refresh is missing from the list. `outdated` does not
+refresh it, but `upgrade` does and can find more:
+
+| Manager                   | Compared with                                                                                                                                                             |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apk`, `apt`, `zypper`    | The index of the last refresh, such as `sudo apt-get update`                                                                                                              |
+| `pacman`                  | The databases of the last `pacman -Syu`, or a fresh private copy if [`checkupdates` and `fakeroot`](/bootstrap/packages/pacman.html#list-available-updates) are installed |
+| `dnf`                     | The enabled repositories. dnf renews its own metadata cache once that expires                                                                                             |
+| `aur`                     | The AUR                                                                                                                                                                   |
+| `brew`, `brew-cask`       | Homebrew's published metadata, or the tap                                                                                                                                 |
+| `flatpak`, `flatpak-user` | The configured remotes                                                                                                                                                    |
+| `snap`                    | The Snap Store, for the channel each snap tracks                                                                                                                          |
+
+Packages of `choco`, `macos-app`, `macports`, `mas`, `nix`, `scoop`, `winget`
+and [package plugins](/bootstrap/packages/plugins.html) are always `unknown`.
 
 ### Upgrade installed packages
 

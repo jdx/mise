@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 use mise_ui::sudo;
 use mise_util::errors::ProcessError;
@@ -112,6 +114,115 @@ fn parse_rpm_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageStat
         .collect()
 }
 
+/// The rows of a zypper table as `(name, value of column)`. zypper separates
+/// columns with `|` and draws a line of dashes under the header.
+fn table_rows<'a>(output: &'a str, column: &str) -> Vec<(&'a str, &'a str)> {
+    let mut rows = output
+        .lines()
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .skip_while(|columns| !columns.contains(&column));
+    let header = rows.next().unwrap_or_default();
+    let index = |wanted: &str| header.iter().position(|title| *title == wanted);
+    let (Some(name), Some(value)) = (index("Name"), index(column)) else {
+        return vec![];
+    };
+    rows.filter_map(|columns| Some((*columns.get(name)?, *columns.get(value)?)))
+        .collect()
+}
+
+/// The installed edition of a pinned package and the repositories' editions
+/// that its pin allows, from `zypper search --details`. Unlike rpm's answer,
+/// these have the epoch, which comes first when versions are compared.
+fn pinned_editions<'a>(
+    search: &'a str,
+    status: &'a PackageStatus,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let pin = status.request.version.as_deref()?;
+    let installed = status.state.installed_version()?;
+    let without_epoch = |edition: &'a str| {
+        let split = edition.split_once(':');
+        split.map_or(edition, |(_epoch, edition)| edition)
+    };
+    let column = |title| table_rows(search, title).into_iter();
+    let rows = column("S")
+        .zip(column("Version"))
+        .zip(column("Arch"))
+        .zip(column("Repository"))
+        .map(|((((name, state), (_, edition)), (_, arch)), (_, repo))| {
+            (name, state, edition, arch, repo)
+        })
+        .filter(|(name, ..)| *name == status.request.name)
+        .collect::<Vec<_>>();
+    let current = rows
+        .iter()
+        .find(|row| row.1.starts_with('i') && without_epoch(row.2) == installed);
+    let (edition, arch) = current.map_or((installed, None), |row| (row.2, Some(row.3)));
+    let allowed = rows
+        .iter()
+        .filter(|row| row.4 != "(System Packages)")
+        .filter(|row| arch.is_none_or(|arch| [arch, "noarch"].contains(&row.3) || arch == "noarch"))
+        .map(|row| row.2)
+        .filter(|edition| {
+            // a pin can leave out the epoch, the release or both
+            [*edition, without_epoch(edition)].iter().any(|edition| {
+                let version = edition.rsplit_once('-').map(|(version, _)| version);
+                *edition == pin || version == Some(pin)
+            })
+        })
+        .collect();
+    Some((edition, allowed))
+}
+
+/// Whether `edition` is newer than `than`, by libzypp's rules.
+async fn edition_is_newer(edition: &str, than: &str) -> Result<bool> {
+    // it says the answer with its exit status too, so that is no failure
+    let args = ["--terse", "versioncmp", edition, than];
+    let output = updates::query("zypper", &args).await?;
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "1" => Ok(true),
+        "0" | "-1" => Ok(false),
+        _ => Err(updates::query_error("zypper", &args, &output)),
+    }
+}
+
+/// Match `zypper list-updates`, the same with `--all` and `zypper search
+/// --details` to the installed packages. Only `--all` has updates that zypper
+/// would not install. A package that no repository has is listed under
+/// `(System Packages)`.
+fn parse_updates(
+    list_updates: &str,
+    all_updates: &str,
+    search: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    let updates = |output| {
+        table_rows(output, "Available Version")
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let (available, kept_back) = (updates(list_updates), updates(all_updates));
+    let offered = table_rows(search, "Repository");
+    installed
+        .iter()
+        .map(|status| {
+            let name = status.request.name.as_str();
+            if let Some(available) = available.get(name) {
+                PackageUpdate::outdated(*available)
+            } else if let Some(available) = kept_back.get(name) {
+                let reason = "zypper keeps it back, such as for a lock or another vendor";
+                PackageUpdate::held(reason, *available)
+            } else if offered
+                .iter()
+                .any(|(package, repo)| *package == name && *repo != "(System Packages)")
+            {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("not in an enabled zypper repository")
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for ZypperManager {
     /// Registry key used in bootstrap package declarations.
@@ -150,6 +261,7 @@ impl SystemPackageManager for ZypperManager {
             .env("LC_ALL", "C")
             .env("LANGUAGE", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -167,6 +279,43 @@ impl SystemPackageManager for ZypperManager {
             &String::from_utf8_lossy(&output.stdout),
             pkgs,
         ))
+    }
+
+    /// Compare with the repository metadata on this machine: only root may
+    /// refresh it. `list-updates` leaves out what `install` would not change,
+    /// such as locked packages and those of another vendor.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let query = ["--quiet", "--non-interactive", "--no-refresh"];
+        let list = [&query[..], &["list-updates"]].concat();
+        let list = updates::query_stdout("zypper", &list).await?;
+        let all = [&query[..], &["list-updates", "--all"]].concat();
+        let all = updates::query_stdout("zypper", &all).await?;
+        let names = installed.iter().map(|status| status.request.name.as_str());
+        let search = ["search", "--details", "--match-exact", "--type", "package"];
+        let search = [&query[..], &search, &["--"], &names.collect::<Vec<_>>()].concat();
+        let output = updates::query("zypper", &search).await?;
+        // 104: nothing found
+        if !output.status.success() && output.status.code() != Some(104) {
+            return Err(updates::query_error("zypper", &search, &output));
+        }
+        let search = String::from_utf8_lossy(&output.stdout);
+        let mut answers = parse_updates(&list, &all, &search, installed);
+        for (status, answer) in installed.iter().zip(&mut answers) {
+            let Some((mut newest, allowed)) = pinned_editions(&search, status) else {
+                continue;
+            };
+            for edition in allowed {
+                if edition != newest && edition_is_newer(edition, newest).await? {
+                    newest = edition;
+                    answer.pinned = Some(edition.to_string());
+                }
+            }
+        }
+        Ok(answers)
     }
 
     /// Install missing or mismatched requests, optionally refreshing first.
@@ -245,6 +394,71 @@ mod tests {
                 PackageState::VersionMismatch {
                     installed: "5.2.37-2.1".to_string(),
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn updates_need_a_repository_that_offers_the_package() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("bash", "4.4-150400.25.22"),
+            installed("glibc", "2.38-150600.14.46.1"),
+            installed("local", "1.0-1"),
+        ];
+        let list = "Warning: Repository 'Main' metadata expired.\n\n\
+             S  | Repository | Name | Current Version  | Available Version | Arch\n\
+             ---+------------+------+------------------+-------------------+-------\n\
+             v  | Updates    | bash | 4.4-150400.25.22 | 4.4-150400.27.6.1 | x86_64\n";
+        let search = "S  | Name  | Type    | Version             | Arch   | Repository\n\
+             ---+-------+---------+---------------------+--------+-----------\n\
+             v  | bash  | package | 4.4-150400.27.6.1   | x86_64 | Updates\n\
+             i+ | glibc | package | 2.38-150600.14.46.1 | x86_64 | Updates\n\
+             i+ | local | package | 1.0-1               | x86_64 | (System Packages)\n";
+        assert_eq!(
+            parse_updates(list, list, search, &packages),
+            [
+                PackageUpdate::outdated("4.4-150400.27.6.1"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::unknown("not in an enabled zypper repository"),
+            ]
+        );
+        let none = "No updates found.\n";
+        assert_eq!(
+            parse_updates(none, none, search, &packages)[..2],
+            [
+                PackageUpdate::current(&packages[0]),
+                PackageUpdate::current(&packages[1]),
+            ]
+        );
+        // a locked package is only in the list with everything
+        let held = &parse_updates(none, list, search, &packages)[0];
+        assert!(matches!(held.state, updates::UpdateState::Held(_)));
+        assert_eq!(held.available.as_deref(), Some("4.4-150400.27.6.1"));
+    }
+
+    #[test]
+    fn a_pin_chooses_from_the_repositories_of_its_architecture() {
+        use crate::updates::testing::installed;
+        let search = "S  | Name | Type    | Version | Arch   | Repository\n\
+             ---+------+---------+---------+--------+-----------\n\
+             v  | tool | package | 1:3.0-1 | x86_64 | Updates\n\
+             v  | tool | package | 1:2.0-3 | i586   | Updates\n\
+             v  | tool | package | 1:2.0-2 | x86_64 | Updates\n\
+             v  | tool | package | 2.0-9   | x86_64 | Main\n\
+             i+ | tool | package | 1:2.0-1 | x86_64 | (System Packages)\n";
+        let mut status = installed("tool", "2.0-1");
+        assert_eq!(pinned_editions(search, &status), None);
+        status.request.version = Some("2.0".to_string());
+        assert_eq!(
+            pinned_editions(search, &status),
+            Some(("1:2.0-1", vec!["1:2.0-2", "2.0-9"]))
+        );
+        for pin in ["2.0-2", "1:2.0-2", "1:2.0"] {
+            status.request.version = Some(pin.to_string());
+            assert_eq!(
+                pinned_editions(search, &status),
+                Some(("1:2.0-1", vec!["1:2.0-2"]))
             );
         }
     }

@@ -609,6 +609,7 @@ pub async fn reinstall_after_ruby_upgrade(
                 before_date: None,
                 keep_unless_replaced: binding != RubyBinding::Missing,
                 dependency_override: Some(ruby.clone()),
+                named_tool_dirs: Default::default(),
                 dependency_context: Default::default(),
             };
             let backend = GemBackend {

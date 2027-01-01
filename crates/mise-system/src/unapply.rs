@@ -684,7 +684,7 @@ pub async fn execute(
     edits::validate_unapply(&edit_plan)?;
     let removes_files = !unapply.files.is_empty() || !unapply.directories.is_empty();
     let accounts = if removes_files && crate::accounts::SUPPORTED {
-        Some(crate::accounts::requests_from_config(config)?)
+        Some(crate::accounts::prepare_requests_from_config(config)?)
     } else {
         None
     };

@@ -2043,7 +2043,7 @@ pub(crate) fn apply_labeled(
     // the record too, since part of the plan may already be applied. The
     // record stays locked until the files are written, so a services apply
     // running meanwhile reloads with the new files, not the old ones.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let _recorded = crate::pending_reloads::record(
         &crate::pending_reloads::default_path(),
         &report.notified_services,
@@ -2107,7 +2107,7 @@ impl PrivilegedPlan {
             bail!(
                 "cannot {}: {}",
                 action.description(),
-                windows::ELEVATION_HINT
+                crate::windows_security::ELEVATION_HINT
             );
         }
         for action in &self.actions {
@@ -2506,14 +2506,15 @@ fn group_must_exist(
     }
 }
 
-/// The owners and `acl` accounts that managed entries name but that Windows does not know, one
-/// message each. mise creates no accounts on Windows, so none is pending.
+/// The owners and `acl` accounts that managed entries name but that neither Windows knows nor a
+/// pending bootstrap account provides, one message each. A bootstrap account that is absent or
+/// cannot be converged is an error.
 #[cfg(windows)]
 fn missing_principals(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
-    _accounts: Option<&super::accounts::AccountRequests>,
-    _allow_pending_accounts: bool,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
 ) -> Result<Vec<String>> {
     let files = files
         .iter()
@@ -2530,7 +2531,9 @@ fn missing_principals(
             .map(|owner| (owner, "as its owner"))
             .chain(acl.iter().flat_map(Acl::keys).map(|name| (name, "in acl")));
         for (name, role) in named {
-            if crate::windows_security::Sid::lookup(name)?.is_none() {
+            if account_must_exist(path, name, accounts, allow_pending_accounts)?
+                && crate::windows_security::Sid::lookup(name)?.is_none()
+            {
                 missing.push(format!(
                     "account '{name}' does not exist; managed {kind} {} names it {role}",
                     path.display()
@@ -2539,6 +2542,31 @@ fn missing_principals(
         }
     }
     Ok(missing)
+}
+
+/// Whether the account `name`, which the entry for `path` names, has to exist already: false when
+/// this run can create it.
+#[cfg(windows)]
+fn account_must_exist(
+    path: &Path,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
+    let Some((state, plan)) = accounts.and_then(|accounts| accounts.named(name)) else {
+        return Ok(true);
+    };
+    let problem = if state == super::accounts::AccountState::Absent {
+        "is absent"
+    } else if allow_pending_accounts && plan.action == ResourceAction::Unknown {
+        "cannot be safely converged"
+    } else {
+        return Ok(!allow_pending_accounts);
+    };
+    bail!(
+        "{} names the account '{name}', but that bootstrap account {problem}",
+        path.display()
+    )
 }
 
 impl PrivilegedAction {
@@ -3427,7 +3455,7 @@ fn refuse_uninspected(inspection: Option<&PathInspection>, path: &Path) -> Resul
         return Ok(());
     }
     #[cfg(windows)]
-    let reason = windows::ELEVATION_HINT;
+    let reason = crate::windows_security::ELEVATION_HINT;
     #[cfg(not(windows))]
     let reason = "it needs root";
     bail!("cannot read {}: {reason}", path.display())

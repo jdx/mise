@@ -112,9 +112,9 @@ write, when it holds only the keys that were written. Return the current value
 of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
-`ctx.declared` holds the value the config declares for each of those keys, so
-the value can say what to read. It leaves out a value holding an integer beyond
-2^53, which Lua would round. Older mise versions don't set `ctx.declared`.
+`ctx.declared` holds the value of every key the config declares in the plugin's
+section, so a value can say what to read, and keys can depend on each other. See
+[the declared section](#declared).
 
 For example, this section lets users pick the names of the keys:
 
@@ -174,8 +174,10 @@ Keep it free of side effects and prompts.
 `ctx.changes` holds only the keys whose value differs, each a table with
 `key`, `from` (`nil` when unset), and `to`. Write each one without resetting
 unrelated keys. Return nothing, or `follow_up`, a list of steps the user must
-take for the change to show. This example uses `hyprctl keyword`, which applies
-to Hyprland's legacy `hyprland.conf` configuration:
+take for the change to show. `ctx.declared` holds the
+[whole section](#declared), including the keys that don't change. This example
+uses `hyprctl keyword`, which applies to Hyprland's legacy `hyprland.conf`
+configuration:
 
 ```lua [hooks/settings_write.lua]
 local cmd = require("cmd")
@@ -240,11 +242,63 @@ key-level commands over decoding and rewriting whole configuration files, which
 can lose file permissions, race under concurrent runs, or round unrelated
 integers beyond 2^53.
 
+## The declared section {#declared}
+
+Both hooks get `ctx.declared`, a table from each dotted key that the config
+declares in the plugin's section to its value. Use it when the keys depend on
+each other. In this section, the folder of a profile depends on `root` and on
+the profile's name:
+
+```toml [mise.toml]
+[bootstrap.settings.profiles]
+root = "~/Profiles"
+
+[bootstrap.settings.profiles.profile.music]
+name = "Music"
+color = "maroon"
+```
+
+When only the color changes, `ctx.changes` holds just `profile.music.color`, and
+the other values come from `ctx.declared`:
+
+```lua [hooks/settings_write.lua]
+local file = require("file")
+
+function PLUGIN:SettingsWrite(ctx)
+  for _, change in ipairs(ctx.changes) do
+    local id = change.key:match("^profile%.(.+)%.color$")
+    if not id then
+      error("cannot change " .. change.key)
+    end
+    local name = ctx.declared["profile." .. id .. ".name"]
+    local dir = file.join_path(ctx.declared["root"], name)
+    -- write change.to as the color of the profile in dir
+  end
+end
+```
+
+- It always holds the whole section, merged from all config files. That includes
+  the `SettingsRead` after a write, where `ctx.keys` holds only the written keys.
+  `mise bootstrap settings apply <plugin>` selects whole sections, so it doesn't
+  narrow `ctx.declared` either.
+- A key whose value holds an integer beyond 2^53 is left out, since Lua would
+  round it. It doesn't stop mise from writing other keys as long as
+  `SettingsRead` returns its declared value. If it differs, mise refuses to write
+  any key of the section. If a hook needs a key that is missing, raise an error
+  that names it.
+- `SettingsRead` may return values for keys that are not in `ctx.keys`. mise
+  ignores them, so looping over `ctx.declared` works too, but reads more than
+  needed after a write.
+- Older mise versions don't set `ctx.declared` in `SettingsWrite`. In the
+  `SettingsRead` after a write, they limit it to the keys in `ctx.keys`, or don't
+  set it at all.
+
 ## Rules {#rules}
 
 - Never run `sudo`. A settings plugin changes the current user's settings.
-- Change only the keys in `ctx.changes`. A key that is not declared is not a
-  request to reset it.
+- Change only the keys in `ctx.changes`. The rest of `ctx.declared` is only there
+  to help write them, and a key that is not declared is not a request to reset
+  it.
 - List every program the hooks run in `requires`.
 
 The hooks can use the `cmd`, `json`, `file`, and other modules in the
