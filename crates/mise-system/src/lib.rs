@@ -2998,8 +2998,12 @@ fn packages_from_specs_with_config_files(
             snap_options.insert(name.clone(), options);
         }
         if mgr == "winget"
-            && let Some(options) =
-                named_winget_options(&package_configs, &name, &available_manager_names())?
+            && let Some(options) = named_winget_options(
+                &package_configs,
+                &name,
+                &available_manager_names(),
+                &from_skip,
+            )?
         {
             winget_options.insert(name.clone(), options);
         }
@@ -3372,7 +3376,8 @@ struct WingetEntry<'a> {
 impl WingetEntry<'_> {
     /// Whether a full apply would act on the entry instead of skipping it.
     fn applies(&self) -> bool {
-        self.package.is_os_supported()
+        !self.package.is_skip()
+            && self.package.is_os_supported()
             && self
                 .package
                 .is_env_supported(crate::host::mise_env_with_auto())
@@ -3446,19 +3451,22 @@ fn check_winget_entries_agree<'a>(
 }
 
 /// The options that a full apply would use for `winget:<name>`, for a package
-/// named on the command line. Like a full apply, it skips entries that do not
-/// apply here, lets an earlier entry with the same spelling win, and rejects
+/// named on the command line. `skipped` are the keys that `skip = true` takes
+/// out of a full apply. Like a full apply, it skips entries that do not apply
+/// here, lets an earlier entry with the same spelling win, and rejects
 /// other spellings that disagree. Naming a package also installs one whose
 /// entries all do not apply here, so then those count.
 fn named_winget_options(
     package_configs: &IndexMap<String, PackageTomlConfig>,
     name: &str,
     available: &[String],
+    skipped: &std::collections::HashSet<String>,
 ) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
     let mut entries = prefixed_winget_entries(package_configs, name);
     entries.extend(unprefixed_winget_entries(package_configs, name, available));
     let mut applied: Vec<&WingetEntry> = vec![];
-    for entry in entries.iter().filter(|entry| entry.applies()) {
+    let applies = |entry: &&WingetEntry| entry.applies() && !skipped.contains(entry.key);
+    for entry in entries.iter().filter(applies) {
         if !applied.iter().any(|earlier| earlier.id == entry.id) {
             applied.push(entry);
         }
@@ -3489,6 +3497,16 @@ fn written_winget_options(
         .or_else(|| entries.first())
     else {
         return Ok(None);
+    };
+    // `use` replaces a skipped entry with a plain one, without its options
+    let plain = PackageTomlConfig::Version("latest".to_string());
+    let written = &WingetEntry {
+        package: if written.package.is_skip() {
+            &plain
+        } else {
+            written.package
+        },
+        ..*written
     };
     let others = entries.iter().filter(|entry| entry.applies());
     check_winget_entries_agree(std::iter::once(written).chain(others))?;
@@ -4339,6 +4357,7 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
             &package_configs_from_config_files(&files),
             "Example.Bare",
             &available,
+            &Default::default(),
         )?;
         assert_eq!(bare.unwrap().scope.as_deref(), Some("user"));
         let specs = ["winget:Example.Typo".to_string()];
@@ -4359,18 +4378,19 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
     #[test]
     fn a_named_winget_package_uses_the_entry_a_full_apply_would() -> Result<()> {
         let other_os = if cfg!(windows) { "linux" } else { "windows" };
-        let scope =
-            |entries: &str, name: &str| -> Result<Option<String>> {
-                let toml = format!(
-                    "[bootstrap.packages]\n{}",
-                    entries.replace("OTHER", other_os)
-                );
-                let (_dir, files) = config_map_from_toml(&[("mise.toml", &toml)])?;
-                let declared = package_configs_from_config_files(&files);
-                let available = ["winget".to_string()];
-                Ok(named_winget_options(&declared, name, &available)?
-                    .and_then(|options| options.scope))
-            };
+        let scope = |entries: &str, name: &str| -> Result<Option<String>> {
+            let toml = format!(
+                "[bootstrap.packages]\n{}",
+                entries.replace("OTHER", other_os)
+            );
+            let (_dir, files) = config_map_from_toml(&[("mise.toml", &toml)])?;
+            let declared = package_configs_from_config_files(&files);
+            let available = ["winget".to_string()];
+            Ok(
+                named_winget_options(&declared, name, &available, &Default::default())?
+                    .and_then(|options| options.scope),
+            )
+        };
         let names = "names = { winget = \"Git.Git\" }";
 
         // an entry without options is still the one that counts
@@ -4416,6 +4436,32 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         // naming a package installs it even if its only entry is for another OS
         let elsewhere = "\"winget:Git.Git\" = { scope = \"user\", os = \"OTHER\" }\n";
         assert_eq!(scope(elsewhere, "Git.Git")?.as_deref(), Some("user"));
+
+        // a skipped spelling neither conflicts nor lends its options
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            "[bootstrap.packages]\n\"winget:GIT.Git\" = { skip = true, scope = \"machine\" }\n\"winget:Git.Git\" = { scope = \"user\" }\n",
+        )])?;
+        let declared = package_configs_from_config_files(&files);
+        for name in ["git.git", "Git.Git", "GIT.Git"] {
+            let specs = [format!("winget:{name}")];
+            let managers = packages_from_specs_with_config_files(&specs, &files)?;
+            assert!(matches!(
+                &managers[0].options,
+                ManagerPackageOptions::Winget { packages }
+                    if packages[name].scope.as_deref() == Some("user")
+            ));
+        }
+        let written = written_winget_options(&declared, "Git.Git")?;
+        assert_eq!(written.unwrap().scope.as_deref(), Some("user"));
+        // `use` would write a plain entry next to the one with a scope
+        assert!(written_winget_options(&declared, "GIT.Git").is_err());
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            "[bootstrap.packages]\n\"winget:Git.Git\" = { skip = true, scope = \"machine\" }\n",
+        )])?;
+        let skipped = package_configs_from_config_files(&files);
+        assert_eq!(written_winget_options(&skipped, "Git.Git")?, None);
 
         // `use` attaches the options after the requests are resolved
         let (_dir, files) =
