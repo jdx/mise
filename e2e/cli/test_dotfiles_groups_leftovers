@@ -72,3 +72,19 @@ EOF2
   assert_succeed "mise dot apply --prune --yes"
   assert "cat ~/real/$name/file" "same"
 done
+
+# An unapply forgets only what it was for. A copy that is missing for now, as
+# while its disk is not mounted, is still known when it is back.
+echo other >other
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/disk/tree" = { source = "moved", mode = "copy" }
+"~/other" = { source = "other", mode = "copy" }
+EOF2
+assert_succeed "mise dot apply --yes"
+echo edited >"$HOME/disk/tree/file"
+mv "$HOME/disk" "$HOME/unmounted"
+assert_succeed "mise dot unapply ~/other --yes"
+assert_fail "test -e ~/other"
+mv "$HOME/unmounted" "$HOME/disk"
+assert_contains "mise dot apply --yes 2>&1" "disk/tree/file was edited since mise last wrote it"

@@ -214,18 +214,31 @@ fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Resu
     save(&record)
 }
 
-/// Forget every copied file that is gone, after an unapply or the removal of a group's files: one
-/// made there later is the user's, even with the same content. Which entry or group removed a file,
-/// and how its path was spelled, does not matter for that.
-pub(crate) fn forget_gone() {
+/// `path` without links on the way, as far as it exists.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|dir| Some(dir.canonicalize().ok()?.join(path.strip_prefix(dir).ok()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Forget the copied files at or beneath the `unapplied` targets that are gone, whichever entry
+/// copied them and through which links: one made there later is the user's, even with the same
+/// content. A file that is missing elsewhere stays recorded, since its disk may only be unmounted.
+pub(crate) fn forget_gone<'a>(unapplied: impl IntoIterator<Item = &'a Path>) {
     if !records_dir().exists() {
         return;
     }
     let forget = || -> Result<()> {
+        let unapplied = unapplied.into_iter().map(resolved).collect::<HashSet<_>>();
         let _lock = lock()?;
         for mut record in load_all() {
             let known = record.paths.len();
-            record.paths.retain(|path| !is_gone(&path.target));
+            record.paths.retain(|path| {
+                !is_gone(&path.target)
+                    || !resolved(&path.target)
+                        .ancestors()
+                        .any(|path| unapplied.contains(path))
+            });
             if record.paths.len() != known {
                 save(&record)?;
             }

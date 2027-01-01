@@ -1556,7 +1556,7 @@ pub fn remove_recorded(
         failed,
     } = remove_paths(&record.paths, Some(&record.group), opts);
     if !opts.dry_run {
-        crate::copied_dirs::forget_gone();
+        crate::copied_dirs::forget_gone(record.paths.iter().map(|path| path.target.as_path()));
     }
     written.extend(removed);
     // `record` may be only part of what the group deployed (see
