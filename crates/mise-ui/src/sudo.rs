@@ -784,40 +784,67 @@ pub fn run_on_terminal(
     }
     // Ctrl-C reaches the program too: wait for how it ends
     crate::ctrlc::exit_on_ctrl_c(false);
-    if redact_stdout {
-        command.stdout(Stdio::piped());
-    }
-    if redact_stderr {
-        command.stderr(Stdio::piped());
-    }
+    // one pipe for `>log 2>&1`, so what the program writes stays in order
+    let shared = if redact_stdout && redact_stderr && mise_util::output::same_destination() {
+        let (reader, writer) = std::io::pipe()?;
+        command.stdout(writer.try_clone()?).stderr(writer);
+        Some(reader)
+    } else {
+        if redact_stdout {
+            command.stdout(Stdio::piped());
+        }
+        if redact_stderr {
+            command.stderr(Stdio::piped());
+        }
+        None
+    };
     let mut child = command.spawn()?;
+    // it holds the writing end of the shared pipe
+    drop(command);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    std::thread::scope(|scope| {
-        if let Some(stdout) = stdout {
-            scope.spawn(|| copy_redacted_bytes(stdout, std::io::stdout()));
-        }
-        if let Some(stderr) = stderr {
-            scope.spawn(|| copy_redacted_bytes(stderr, std::io::stderr()));
-        }
+    let copied = std::thread::scope(|scope| {
+        let copies = [
+            shared.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
+            stdout.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
+            stderr.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stderr()))),
+        ];
+        copies
+            .into_iter()
+            .flatten()
+            .try_for_each(|copy| copy.join().expect("copying output does not panic"))
     });
-    Ok(child.wait()?)
+    let status = child.wait()?;
+    if status.success()
+        && let Err(error) = copied
+    {
+        bail!("failed to write the output of {program}: {error}");
+    }
+    Ok(status)
 }
 
-/// Copy `from` to `to` line by line with registered secrets redacted and every other
+/// Copy `from` to `to` as it arrives with registered secrets redacted and every other
 /// byte as it is, such as a database dump. Stops when nothing takes the output, so
 /// the program sees a closed pipe as it would without mise.
-fn copy_redacted_bytes(from: impl std::io::Read, mut to: impl Write) {
-    let mut from = std::io::BufReader::new(from);
-    let mut line = vec![];
-    while from.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
-        let redacted = mise_util::redactions::GLOBAL_REDACTOR
-            .lock()
-            .unwrap()
-            .redact_bytes(&line);
-        if to.write_all(&redacted).and_then(|()| to.flush()).is_err() {
-            return;
+fn copy_redacted_bytes(mut from: impl std::io::Read, mut to: impl Write) -> std::io::Result<()> {
+    let mut redactor = mise_util::redactions::StreamRedactor::default();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match from.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        let output = if read == 0 {
+            redactor.finish()
+        } else {
+            redactor.push(&chunk[..read])
+        };
+        match to.write_all(&output).and_then(|()| to.flush()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            written => written?,
         }
-        line.clear();
+        if read == 0 {
+            return Ok(());
+        }
     }
 }
 

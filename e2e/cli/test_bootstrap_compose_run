@@ -16,6 +16,12 @@ for arg in "\$@"; do
     ;;
   dump) printf 'a\\377\\000b %s https://user:pass@example.com\\r\\nend' "\$API_KEY" ;;
   input) cat ;;
+  prompt)
+    printf 'Password: '
+    read -r answer
+    echo "got \$answer"
+    ;;
+  order) for i in 1 2 3 4 5 6 7 8 9; do echo "out \$i"; echo "err \$i" >&2; done ;;
   fail) exit 42 ;;
   killed) kill -TERM \$\$ ;;
   endless) while echo "\$API_KEY"; do :; done ;;
@@ -95,7 +101,36 @@ assert "run_status killed" "143"
 assert "echo typed | mise bootstrap compose run household -- input" "typed"
 assert_not_contains "cat args.log" "sensitive-value"
 # the command ends when nothing reads its output
-assert "timeout 60 mise bootstrap compose run household -- endless | head -n 1" "[redacted]"
+{
+  status=0
+  timeout 60 mise bootstrap compose run household -- endless || status=$?
+  echo "$status" >endless.status
+} | head -n 1 >endless.log
+assert "cat endless.log" "[redacted]"
+assert_not_contains "cat endless.status" "124"
+
+# output joined in one file stays in order
+mise bootstrap compose run household -- order >joined.log 2>&1
+assert "cat joined.log" "$(for i in 1 2 3 4 5 6 7 8 9; do printf 'out %s\nerr %s\n' "$i" "$i"; done)"
+
+# a prompt without a newline is shown before it is answered
+mkfifo answers
+timeout 60 mise bootstrap compose run household -- prompt <answers >prompt.log &
+exec 3>answers
+for _ in $(seq 100); do
+  if grep -q 'Password: ' prompt.log; then break; fi
+  sleep 0.1
+done
+assert "cat prompt.log" "Password: "
+echo hunter >&3
+exec 3>&-
+wait $!
+assert "cat prompt.log" "Password: got hunter"
+
+# output that can't be written is an error
+if [[ -e /dev/full ]]; then
+  assert_fail "(mise bootstrap compose run household -- logs >/dev/full)" "failed to write the output"
+fi
 
 # on a terminal the command has it to itself
 python3 - >tty.log <<'PY'

@@ -816,23 +816,6 @@ impl Redactor {
         replace_spans(input, self.match_spans(input.as_bytes()))
     }
 
-    /// [`Self::redact`] for output that need not be UTF-8. Every other byte is kept.
-    pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
-        let mut spans = self.match_spans(input);
-        spans.sort_unstable();
-        let mut out = Vec::with_capacity(input.len());
-        let mut pos = 0;
-        for (start, end) in spans {
-            if start >= pos {
-                out.extend_from_slice(&input[pos..start]);
-                out.extend_from_slice(b"[redacted]");
-            }
-            pos = pos.max(end);
-        }
-        out.extend_from_slice(&input[pos..]);
-        out
-    }
-
     /// Every occurrence of every pattern in `haystack`, overlapping ones included, as
     /// `(start, end)` byte offsets: exactly the matches [`Self::redact`] replaces. In valid
     /// UTF-8 every offset is a character boundary, since every pattern is a string.
@@ -859,9 +842,74 @@ impl Redactor {
             .map(|len| text.len() - len)
     }
 
+    /// Where the longest end of `output` starts that is the start of a pattern, but not all of it.
+    /// Its length when there is none.
+    fn unfinished_match_bytes(&self, output: &[u8]) -> usize {
+        let longest = (self.patterns.iter().map(String::as_bytes))
+            .filter_map(|pattern| {
+                (1..pattern.len())
+                    .rev()
+                    .find(|&len| output.ends_with(&pattern[..len]))
+            })
+            .max();
+        output.len() - longest.unwrap_or(0)
+    }
+
     /// The length in bytes of the longest pattern, 0 when there is none.
     pub fn longest_pattern(&self) -> usize {
         self.patterns.iter().map(String::len).max().unwrap_or(0)
+    }
+}
+
+/// Redacts the registered secrets in output as it arrives. It need not be UTF-8 or have lines:
+/// only an end that can be the start of a secret is kept back, and every other byte passes as it is.
+#[derive(Default)]
+pub struct StreamRedactor {
+    pending: Vec<u8>,
+    /// How much of the start of `pending` is part of a secret that is already replaced.
+    replaced: usize,
+}
+
+impl StreamRedactor {
+    /// What can be written now that `chunk` arrived.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.push_with(&GLOBAL_REDACTOR.lock().unwrap(), chunk)
+    }
+
+    /// What is left at the end of the output.
+    pub fn finish(&mut self) -> Vec<u8> {
+        self.finish_with(&GLOBAL_REDACTOR.lock().unwrap())
+    }
+
+    fn push_with(&mut self, redactor: &Redactor, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let keep_from = redactor.unfinished_match_bytes(&self.pending);
+        self.take(redactor, keep_from)
+    }
+
+    fn finish_with(&mut self, redactor: &Redactor) -> Vec<u8> {
+        self.take(redactor, self.pending.len())
+    }
+
+    /// Replace the secrets that start before `end`, and take everything before it.
+    fn take(&mut self, redactor: &Redactor, end: usize) -> Vec<u8> {
+        let mut spans = redactor.match_spans(&self.pending);
+        spans.sort_unstable();
+        let mut out = Vec::with_capacity(end);
+        let mut pos = self.replaced;
+        for (start, stop) in spans.into_iter().filter(|(start, _)| *start < end) {
+            if start >= pos {
+                out.extend_from_slice(&self.pending[pos..start]);
+                out.extend_from_slice(b"[redacted]");
+            }
+            pos = pos.max(stop);
+        }
+        if pos < end {
+            out.extend_from_slice(&self.pending[pos..end]);
+        }
+        self.pending.drain(..end);
+        self.replaced = pos.saturating_sub(end);
+        out
     }
 }
 
@@ -911,13 +959,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redact_bytes_keeps_everything_but_the_secrets() {
-        let redactor = Redactor::new(["secret".to_string(), "secret-long".to_string()]);
-        assert_eq!(
-            redactor.redact_bytes(b"\xff\0secret-long\xfe secret\r\n"),
-            b"\xff\0[redacted]\xfe [redacted]\r\n"
-        );
-        assert_eq!(redactor.redact_bytes(b"\xff plain"), b"\xff plain");
+    fn stream_redactor_finds_secrets_wherever_the_output_is_cut() {
+        let secrets = ["secret", "secret-long", "ab\ncd", "aba"].map(String::from);
+        let redactor = Redactor::new(secrets);
+        let input = b"\xff\0secret-long\xfe secret\r\nab\ncd ababa secret-lo abab\nc";
+        let expected: &[u8] = b"\xff\0[redacted]\xfe [redacted]\r\n[redacted] [redacted] [redacted]-lo [redacted]b\nc";
+        for size in 1..=input.len() {
+            let mut stream = StreamRedactor::default();
+            let mut out = vec![];
+            for chunk in input.chunks(size) {
+                out.extend(stream.push_with(&redactor, chunk));
+            }
+            out.extend(stream.finish_with(&redactor));
+            assert_eq!(out, expected, "in chunks of {size}");
+        }
+    }
+
+    #[test]
+    fn stream_redactor_keeps_back_only_what_can_start_a_secret() {
+        let redactor = Redactor::new(["secret".to_string()]);
+        let mut stream = StreamRedactor::default();
+        assert_eq!(stream.push_with(&redactor, b"Password: "), b"Password: ");
+        assert_eq!(stream.push_with(&redactor, b"\xff sec"), b"\xff ");
+        assert_eq!(stream.push_with(&redactor, b"ond"), b"second");
+        assert_eq!(stream.finish_with(&redactor), b"");
     }
 
     /// A stripped URL is used as a name (install directory, cache key), so it
