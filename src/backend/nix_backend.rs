@@ -513,8 +513,32 @@ impl Backend for NixBackend {
             None if tv.lock_platforms.contains_key(&platform) || catalog::only_hosted() => None,
             None => self.locked_elsewhere(tv),
         };
+        // Only `mise install` uses the notes about what nixpkgs lacks.
+        #[cfg(nix_store)]
+        let absence = (tv.use_absence_notes)
+            .then(|| {
+                let (dir, name) = (self.ba.cache_path(), self.tool_name());
+                catalog::Absence::new(dir, &name, &platform, &tv.version, pinned, build).ok()
+            })
+            .flatten();
+        #[cfg(nix_store)]
+        let noted = (absence.as_ref())
+            .filter(|_| tv.lock_unsupported_platforms.contains(&platform))
+            .and_then(|absence| absence.read());
+        #[cfg(not(nix_store))]
+        let noted = None;
         // This runs for every platform, so don't also look for another package on each.
-        let output = self.fetch(&platform, &tv.version, pinned, false).await;
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let name = self.tool_name();
+        let output =
+            Output::fetch_unless(&name, &platform, &tv.version, pinned, false, noted).await;
+        #[cfg(nix_store)]
+        if let Err(error) = &output
+            && let Some(catalog::Noted(message)) = error.downcast_ref()
+        {
+            debug!("{message} (noted by an earlier install)");
+            return Err(crate::errors::Error::UnsupportedTarget(message.clone()).into());
+        }
         #[cfg(nix_store)]
         let output = output.and_then(|output| {
             catalog::unfree(&output, build)?;
@@ -537,6 +561,10 @@ impl Backend for NixBackend {
                 debug!("{message}");
             } else {
                 warn_once!("{message}");
+            }
+            // In safe mode, only the hosted index was asked. There is no absence then.
+            if let Some(absence) = &absence {
+                absence.write(&message);
             }
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }

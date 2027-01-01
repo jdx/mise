@@ -6,10 +6,11 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use jdx_err::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail, err};
+use mise_util::remote_source::RemoteSource;
 use serde_json::json;
 
-use super::{Bootstrap, CONFIG_UPDATED_ENV};
+use super::{Bootstrap, CONFIG_UPDATED_ENV, review};
 
 use crate::dirs;
 use crate::path::PathExt;
@@ -35,7 +36,7 @@ pub(super) fn global_config_checkout() -> Result<Option<PathBuf>> {
     if top != resolved && !crate::file::is_symlink_or_junction(&dir) {
         return Ok(None);
     }
-    if !has_upstream(&top) {
+    if upstream_ref(&top).is_none() {
         debug!(
             "bootstrap: {} has no upstream to fast-forward from",
             top.display_user()
@@ -45,38 +46,33 @@ pub(super) fn global_config_checkout() -> Result<Option<PathBuf>> {
     Ok(Some(top))
 }
 
-/// Whether the branch checked out in `top` has an upstream whose ref exists,
-/// as `git rev-parse @{upstream}` would resolve it. The braces of that
+/// The full name of the upstream of the branch checked out in `top`, if its ref
+/// exists, as `git rev-parse @{upstream}` would resolve it. The braces of that
 /// spelling would reach MSYS2's git expanded away, so this reads
 /// `%(upstream)` instead.
-fn has_upstream(top: &Path) -> bool {
+fn upstream_ref(top: &Path) -> Option<String> {
     // a detached HEAD has no branch
-    let Some(branch) = git_stdout(top, ["symbolic-ref", "-q", "HEAD"]) else {
-        return false;
-    };
+    let branch = git_stdout(top, ["symbolic-ref", "-q", "HEAD"])?;
     // the pattern also matches branches below this one (`main/x`), so the
     // branch's own line is picked out
-    let Some(refs) = git_stdout(
+    let refs = git_stdout(
         top,
         ["for-each-ref", "--format=%(refname) %(upstream)", &branch],
-    ) else {
-        return false;
-    };
+    )?;
     let upstream = refs.lines().find_map(|line| {
         line.split_once(' ')
             .filter(|(name, _)| *name == branch)
             .map(|(_, upstream)| upstream.to_string())
-    });
+    })?;
     // empty for a branch with no upstream; a configured upstream whose ref
     // was pruned has nothing to fast-forward from either
-    upstream.is_some_and(|upstream| {
-        !upstream.is_empty()
-            && git_stdout(top, ["rev-parse", "--verify", "--quiet", &upstream]).is_some()
-    })
+    let exists = !upstream.is_empty()
+        && git_stdout(top, ["rev-parse", "--verify", "--quiet", &upstream]).is_some();
+    exists.then_some(upstream)
 }
 
 /// A git command's trimmed output, or `None` when it fails.
-fn git_stdout<const N: usize>(dir: &Path, args: [&str; N]) -> Option<String> {
+pub(super) fn git_stdout<const N: usize>(dir: &Path, args: [&str; N]) -> Option<String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -126,11 +122,49 @@ fn validate_bootstrap_checkout(checkout: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The repository `--adopt` names, expanded from `OWNER/REPO`, and the branch
-/// its `?ref=` selects.
-pub(super) fn parse_adopt_source(value: &str) -> Result<(String, Option<String>)> {
-    let (repository, branch) = mise_util::remote_source::RemoteSource::parse_git_repo(value)?;
-    Ok((crate::github_relay::expand_repository(&repository)?, branch))
+/// The repository `--from` or `--adopt` names, expanded from `OWNER/REPO`, and
+/// the ref that its `?ref=` or the short form's `@REF` selects.
+pub(super) fn parse_repository_source(value: &str) -> Result<(String, Option<String>)> {
+    let (repository, git_ref) = RemoteSource::parse_git_repo(value)?;
+    let Some((short, short_ref)) = split_short_ref(&repository) else {
+        return Ok((
+            crate::github_relay::expand_repository(&repository)?,
+            git_ref,
+        ));
+    };
+    if git_ref.is_some() {
+        bail!("{value} names a ref twice; use either @{short_ref} or ?ref=");
+    }
+    // no ref holds a `?`, so this is a query other than `?ref=`
+    if short_ref.contains('?') {
+        bail!("{value} has a query that is not ?ref=");
+    }
+    RemoteSource::validate_git_ref(short_ref, value)?;
+    let url = format!(
+        "https://github.com/{}.git",
+        short.strip_suffix(".git").unwrap_or(short)
+    );
+    // as for a bare OWNER/REPO: the working directory must not choose between
+    // GitHub and a local clone. A local OWNER/REPO is no such choice, since a
+    // path takes its ref as `?ref=`.
+    if Path::new(&repository).exists() {
+        bail!(
+            "{repository} is both a GitHub repository with a ref and a local path; use {url}?ref={short_ref} or ./{repository}"
+        );
+    }
+    Ok((url, Some(short_ref.to_string())))
+}
+
+/// Splits `OWNER/REPO@REF`. An `@` anywhere else, such as in an SSH URL or a
+/// path, is not a ref.
+fn split_short_ref(value: &str) -> Option<(&str, &str)> {
+    // a path, as for `expand_repository`
+    if value.starts_with(['/', '.', '~']) {
+        return None;
+    }
+    let (short, git_ref) = value.split_once('@')?;
+    crate::github_relay::repository(short).ok()?;
+    Some((short, git_ref))
 }
 
 /// `--adopt` keeps following what it adopts, by pulling into the global
@@ -196,11 +230,153 @@ fn require_checkout_on_branch(checkout: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// How `--review` runs the bootstrap in the checkout.
+#[derive(Default)]
+struct ChildRun<'a> {
+    /// The role picked from the menu; one given with `-E` is in the arguments.
+    role: Option<&'a str>,
+    /// Only show what would change.
+    preview: bool,
+}
+
+impl<'a> ChildRun<'a> {
+    fn with_role(role: &'a review::Role) -> Self {
+        Self {
+            role: match role {
+                review::Role::Picked(name) => Some(name),
+                _ => None,
+            },
+            preview: false,
+        }
+    }
+}
+
+/// Clones a repository that nobody has approved yet, so that none of its code
+/// can run. With a relative `core.hooksPath`, Git takes hooks from the
+/// repository itself, and `.gitattributes` can select a filter whose command,
+/// from the user's Git config, runs a file of the repository.
+/// [`allow_git_code`] ends that.
+fn clone_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
+    safe_eprintln!("Cloning {}", review::printable(url));
+    let mut command = Command::new("git");
+    // the setting stays in the config of the clone, so it holds for the
+    // checkout below too
+    command
+        .args([
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--config",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg(url)
+        .arg(copy);
+    run_unapproved_git(command).wrap_err("git clone failed")?;
+    // this file wins over every .gitattributes
+    let info = copy.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    std::fs::write(info.join("attributes"), "* -filter\n")?;
+    let mut command = Command::new("git");
+    command.arg("-C").arg(copy).args(["checkout", "--quiet"]);
+    if let Some(git_ref) = git_ref {
+        // a branch wins over a tag of the same name
+        let branch = format!("refs/remotes/origin/{git_ref}");
+        if bootstrap_git_succeeds(copy, ["show-ref", "--verify", "--quiet", &branch])? {
+            command.args(["-B", git_ref, "--track", &branch]);
+        } else {
+            command.args([git_ref, "--"]);
+        }
+    }
+    run_unapproved_git(command).wrap_err_with(|| {
+        format!(
+            "could not check out {:?} from {url}",
+            git_ref.unwrap_or("HEAD")
+        )
+    })
+}
+
+/// Runs Git without letting it write to the terminal. The server's messages and
+/// the title of a commit can hold control characters, which could change what
+/// the question after them seems to say. Git asks for a password on the terminal
+/// itself, so that still works.
+fn run_unapproved_git(mut command: Command) -> Result<()> {
+    crate::git::sanitize_git_command(&mut command);
+    let output = command.stdin(std::process::Stdio::inherit()).output()?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<_> = message.lines().map(review::printable).collect();
+        bail!("git failed with {}\n{}", output.status, lines.join("\n"));
+    }
+    Ok(())
+}
+
+/// Makes an approved [`clone_unapproved`] an ordinary clone, and writes its
+/// files again with the filters they need, such as Git LFS.
+fn allow_git_code(checkout: &Path) -> Result<()> {
+    let git_dir = checkout.join(".git");
+    std::fs::remove_file(git_dir.join("info/attributes"))?;
+    run_bootstrap_git(checkout, ["config", "--local", "--unset", "core.hooksPath"])?;
+    // without the index, Git writes every file, not only those that changed
+    std::fs::remove_file(git_dir.join("index"))?;
+    run_bootstrap_git(checkout, ["reset", "--quiet", "--hard"])
+}
+
+/// The branch on origin that a pull of the checkout would follow.
+fn followed_branch(checkout: &Path) -> Result<String> {
+    upstream_ref(checkout)
+    .and_then(|name| Some(name.strip_prefix("refs/remotes/origin/")?.to_string()))
+    .ok_or_else(|| {
+        err!(
+            "{} is not on a branch that follows one on origin, so mise cannot tell what to update it to; name a branch, tag or commit in --from",
+            checkout.display_user()
+        )
+    })
+}
+
+/// Stops before the checkout moves to anything but the reviewed commit.
+/// `target` is where it would move, and `local` the branch that would move there.
+fn require_reviewed(
+    checkout: &Path,
+    target: &str,
+    local: Option<&str>,
+    reviewed: &str,
+) -> Result<()> {
+    let commit = crate::git::peel_to_commit(target);
+    if git_stdout(checkout, ["rev-parse", "--verify", "--quiet", &commit]).as_deref()
+        != Some(reviewed)
+    {
+        bail!(
+            "the repository changed after you reviewed it, so mise did not use it; run this again"
+        );
+    }
+    if let Some(local) = local
+        && !bootstrap_git_succeeds(checkout, ["merge-base", "--is-ancestor", local, reviewed])?
+    {
+        bail!(
+            "{} has commits of its own, so it cannot move to the commit you reviewed",
+            checkout.display_user()
+        );
+    }
+    Ok(())
+}
+
+/// As `git pull --ff-only`, but only to the reviewed commit.
+fn pull_reviewed(checkout: &Path, reviewed: &str) -> Result<()> {
+    let remote_branch = format!("refs/remotes/origin/{}", followed_branch(checkout)?);
+    run_bootstrap_git(checkout, ["fetch", "origin"])?;
+    require_reviewed(checkout, &remote_branch, Some("HEAD"), reviewed)?;
+    run_bootstrap_git(checkout, ["merge", "--ff-only", reviewed])
+}
+
+fn has_local_edits(checkout: &Path) -> bool {
+    git_stdout(checkout, ["status", "--porcelain"]).is_none_or(|out| !out.is_empty())
+}
+
 impl Bootstrap {
     pub(super) async fn run_from(&self) -> Result<()> {
         let (expanded, adopt_branch) = match self.adopt.as_deref() {
             Some(adopt) => {
-                let (url, branch) = parse_adopt_source(adopt)?;
+                let (url, branch) = parse_repository_source(adopt)?;
                 (Some(url), branch)
             }
             None => (None, None),
@@ -249,8 +425,7 @@ impl Bootstrap {
             }
             if self.dry_run {
                 if let Some(preview) = outcome.preview_config.as_ref() {
-                    self.run_child_bootstrap(preview.path().to_path_buf())
-                        .await?;
+                    self.run_child_bootstrap(preview.path(), ChildRun::default())?;
                 }
                 return Ok(());
             }
@@ -263,7 +438,7 @@ impl Bootstrap {
                 );
             }
             let config_dir = system::history::tracked::global_config_dir();
-            self.run_child_bootstrap(config_dir).await?;
+            self.run_child_bootstrap(&config_dir, ChildRun::default())?;
             if !outcome.durable_access {
                 warn!("ongoing synchronization still needs credentials on this host (see above)");
             }
@@ -291,9 +466,8 @@ impl Bootstrap {
                 .to_path_buf();
             (url.to_string(), adopt_branch.clone(), checkout)
         } else {
-            let (url, git_ref) = mise_util::remote_source::RemoteSource::parse_git_repo(
-                self.from.as_deref().expect("--from was provided"),
-            )?;
+            let (url, git_ref) =
+                parse_repository_source(self.from.as_deref().expect("--from was provided"))?;
             (
                 url,
                 git_ref,
@@ -312,10 +486,52 @@ impl Bootstrap {
                 require_checkout_on_branch(&checkout, branch)?;
             }
         }
+        // The review is of a copy. An existing checkout can be in use, as the
+        // global config that `--config-dir` links to, and a new one would be
+        // reused by a later run without --review. So the checkout changes only
+        // after a yes. A dry run needs no more than the copy.
+        let mut reviewed = None;
+        if self.review {
+            // without a ref, an existing checkout follows its own branch, which
+            // need not be the default one
+            let review_ref = match &git_ref {
+                None if reuse_checkout => Some(followed_branch(&checkout)?),
+                git_ref => git_ref.clone(),
+            };
+            let temp_dir = tempfile::Builder::new()
+                .prefix("mise-bootstrap-review-")
+                .tempdir()?;
+            let copy = temp_dir.path().join("repo");
+            clone_unapproved(&url, review_ref.as_deref(), &copy)?;
+            let run_dir = if self.dry_run { &copy } else { &checkout };
+            let role = self
+                .approve_source(&url, review_ref.as_deref(), &copy, run_dir)
+                .await?;
+            // Not before the yes: `git status` can run a filter or a file
+            // monitor, and with it a script of the checkout.
+            if reuse_checkout && has_local_edits(&checkout) {
+                let checkout = checkout.display_user();
+                if self.dry_run {
+                    warn!("this preview leaves out the local edits in {checkout}");
+                } else {
+                    warn!("{checkout} has local edits, which this setup uses too");
+                }
+            }
+            if self.dry_run {
+                allow_git_code(&copy)?;
+                return self.run_child_bootstrap(&copy, ChildRun::with_role(&role));
+            }
+            let commit = git_stdout(&copy, ["rev-parse", "HEAD"])
+                .ok_or_else(|| err!("could not read the reviewed commit"))?;
+            reviewed = Some((role, commit));
+        }
         // The clone or pull changes the config checkout before the child
         // process records the bootstrap itself, so it is a generation of its
         // own. A checkout reused as-is changes nothing and records nothing.
-        let mutates_checkout = !reuse_checkout || self.update;
+        // A review shows what the repository holds now, not what an earlier run
+        // left in the checkout.
+        let update = self.update || self.review;
+        let mutates_checkout = !reuse_checkout || update;
         // Opening the scope reads the config the existing checkout holds,
         // which a broken commit stops from loading; the pull is how the fix
         // arrives. So when only that config fails to load, pull without the
@@ -340,8 +556,9 @@ impl Bootstrap {
             git_ref.as_deref(),
             &checkout,
             reuse_checkout,
-            self.update,
+            update,
             self.dry_run,
+            reviewed.as_ref().map(|(_, commit)| commit.as_str()),
         );
         // the record says why a pull or clone failed, not just that it did
         if let Some(generation) = generation {
@@ -362,7 +579,39 @@ impl Bootstrap {
             return Ok(());
         }
 
-        self.run_child_bootstrap(checkout).await
+        if let Some((role, commit)) = reviewed {
+            require_reviewed(&checkout, "HEAD", None, &commit)?;
+            self.run_child_bootstrap(
+                &checkout,
+                ChildRun {
+                    preview: true,
+                    ..ChildRun::with_role(&role)
+                },
+            )?;
+            if !review::approve_changes()? {
+                bail!("not approved, so none of these changes were made");
+            }
+            // something else can have moved the checkout during the question
+            require_reviewed(&checkout, "HEAD", None, &commit)?;
+            return self.run_child_bootstrap(&checkout, ChildRun::with_role(&role));
+        }
+        self.run_child_bootstrap(&checkout, ChildRun::default())
+    }
+
+    /// `--review`'s first question, about what `checkout` holds. An error when
+    /// the answer is no.
+    async fn approve_source(
+        &self,
+        url: &str,
+        git_ref: Option<&str>,
+        checkout: &Path,
+        run_dir: &Path,
+    ) -> Result<review::Role> {
+        let config_dir = self.config_dir.as_deref();
+        match review::approve_source(url, git_ref, checkout, config_dir, run_dir).await? {
+            Some(role) => Ok(role),
+            None => bail!("not approved, so nothing from {url} was run"),
+        }
     }
 
     /// Fast-forwards the Git checkout of the global config. Returns whether
@@ -423,8 +672,9 @@ impl Bootstrap {
 
     /// Runs the bootstrap itself as a child process from `checkout` (the
     /// global configuration directory for `--adopt`), trusted for it.
-    async fn run_child_bootstrap(&self, checkout: PathBuf) -> Result<()> {
-        let checkout = dunce::canonicalize(&checkout)?;
+    fn run_child_bootstrap(&self, checkout: &Path, run: ChildRun) -> Result<()> {
+        let dry_run = self.dry_run || run.preview;
+        let checkout = dunce::canonicalize(checkout)?;
         let mut command = Command::new(std::env::current_exe()?);
         // the checkout, and with it any config directory inside it, is
         // already where `--update` wanted it
@@ -433,10 +683,16 @@ impl Bootstrap {
             &checkout,
             &crate::env::ARGS.read().unwrap(),
         ));
+        if let Some(role) = run.role {
+            command.args(["--env", role]);
+        }
+        if run.preview {
+            command.arg("--dry-run");
+        }
         if let Some(dir) = self.config_dir.as_deref() {
             let selected = checkout_config_dir(&checkout, dir)?;
             // a dry run changes nothing, so it previews from the directory itself
-            let config_dir = if self.dry_run {
+            let config_dir = if dry_run {
                 selected
             } else {
                 link_config_dir(&selected)?
@@ -451,7 +707,7 @@ impl Bootstrap {
         if self.adopt.is_some() {
             // a dry run previews from `checkout` itself, which may be a staged
             // copy of a setup repository's configuration
-            let config_dir = if self.dry_run {
+            let config_dir = if dry_run {
                 checkout.clone()
             } else {
                 let config_dir = crate::env::MISE_CONFIG_DIR.as_path();
@@ -495,7 +751,7 @@ fn bootstrap_from_child_args(checkout: &Path, args: &[String]) -> Vec<OsString> 
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--replace-history" | "--take-remote-all" | "--json" => {}
+            "--replace-history" | "--take-remote-all" | "--json" | "--review" => {}
             "--from" | "--adopt" | "--from-dir" | "--config-dir" | "--keep-local" | "--cd"
             | "-C" => {
                 args.next();
@@ -686,7 +942,9 @@ fn checkout_bootstrap_ref(checkout: &Path, git_ref: &str) -> Result<()> {
 /// locally, since fetching does not prune tags, is rejected. Anything else,
 /// such as a commit, is checked out as given. Other local tags are left
 /// alone, and a failing `ls-remote` is an error, not a deletion.
-fn update_bootstrap_ref(checkout: &Path, git_ref: &str) -> Result<()> {
+///
+/// With `reviewed`, it moves only if that is the commit `git_ref` now names.
+fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) -> Result<()> {
     // force tags so a moved one is not resolved from the stale local copy;
     // pruning removes only the remote-tracking branches deleted on origin
     run_bootstrap_git(
@@ -711,12 +969,53 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str) -> Result<()> {
     let listed = String::from_utf8_lossy(&output.stdout);
     let on_origin = |name: &str| listed.lines().any(|l| l.split('\t').nth(1) == Some(name));
     if on_origin(&branch) {
+        if let Some(reviewed) = reviewed {
+            let has_local =
+                bootstrap_git_succeeds(checkout, ["show-ref", "--verify", "--quiet", &branch])?;
+            let remote_branch = format!("refs/remotes/origin/{git_ref}");
+            let local = has_local.then_some(branch.as_str());
+            require_reviewed(checkout, &remote_branch, local, reviewed)?;
+            // Each of these names the reviewed commit, as a fetch can move
+            // origin's branch in the meantime. And each fails if something else
+            // commits to the local branch, so no commit gets lost.
+            let head = git_stdout(checkout, ["symbolic-ref", "--quiet", "HEAD"]);
+            if head.as_deref() == Some(branch.as_str()) {
+                return run_bootstrap_git(checkout, ["merge", "--ff-only", reviewed]);
+            }
+            if has_local {
+                // moves the branch before the switch, so that the files of its
+                // older commit are never checked out
+                let forward = format!("{reviewed}:{branch}");
+                run_bootstrap_git(
+                    checkout,
+                    [
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        ".",
+                        &forward,
+                    ],
+                )?;
+                return run_bootstrap_git(checkout, ["switch", git_ref]);
+            }
+            run_bootstrap_git(
+                checkout,
+                ["switch", "--no-track", "--create", git_ref, reviewed],
+            )?;
+            let upstream = format!("--set-upstream-to={remote_branch}");
+            return run_bootstrap_git(checkout, ["branch", "--quiet", &upstream, git_ref]);
+        }
         switch_to_bootstrap_branch(checkout, git_ref)?;
         // from origin itself, whatever upstream the local branch tracks
         // fully qualified so a local ref named `origin/<ref>` cannot shadow it
         let remote_branch = format!("refs/remotes/origin/{git_ref}");
         run_bootstrap_git(checkout, ["merge", "--ff-only", &remote_branch])
     } else if on_origin(&tag) {
+        if let Some(reviewed) = reviewed {
+            require_reviewed(checkout, &tag, None, reviewed)?;
+            return run_bootstrap_git(checkout, ["checkout", reviewed, "--"]);
+        }
         run_bootstrap_git(checkout, ["checkout", &tag, "--"])
     } else if bootstrap_git_succeeds(checkout, ["show-ref", "--verify", "--quiet", &branch])?
         || bootstrap_git_succeeds(checkout, ["show-ref", "--verify", "--quiet", &tag])?
@@ -725,6 +1024,10 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str) -> Result<()> {
         // configuration, so it must not be picked up as a commit
         bail!("{git_ref:?} no longer exists on origin")
     } else {
+        if let Some(reviewed) = reviewed {
+            require_reviewed(checkout, git_ref, None, reviewed)?;
+            return run_bootstrap_git(checkout, ["checkout", reviewed, "--"]);
+        }
         run_bootstrap_git(checkout, ["checkout", git_ref, "--"])
     }
 }
@@ -736,6 +1039,7 @@ fn checkout_bootstrap_repository(
     reuse: bool,
     update: bool,
     dry_run: bool,
+    reviewed: Option<&str>,
 ) -> Result<bool> {
     if reuse {
         if update {
@@ -761,7 +1065,9 @@ fn checkout_bootstrap_repository(
                 }
             } else {
                 if let Some(git_ref) = git_ref {
-                    update_bootstrap_ref(checkout, git_ref)?;
+                    update_bootstrap_ref(checkout, git_ref, reviewed)?;
+                } else if let Some(reviewed) = reviewed {
+                    pull_reviewed(checkout, reviewed)?;
                 } else {
                     run_bootstrap_git(checkout, ["pull", "--ff-only"])?;
                 }
@@ -789,20 +1095,32 @@ fn checkout_bootstrap_repository(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut command = Command::new("git");
-    command.arg("clone").arg(url).arg(checkout);
-    crate::git::sanitize_git_command(&mut command);
-    let status = command.status()?;
-    if !status.success() {
-        bail!("git clone failed with {status}");
-    }
-    if let Some(git_ref) = git_ref
-        && let Err(err) = checkout_bootstrap_ref(checkout, git_ref)
-    {
-        // a clone left on the default branch would be reused as if it were
-        // the requested ref by the next run
-        let _ = std::fs::remove_dir_all(checkout);
-        return Err(err.wrap_err(format!("could not check out {git_ref:?} from {url}")));
+    if let Some(reviewed) = reviewed {
+        // the repository can have changed since the review
+        let cloned = clone_unapproved(url, git_ref, checkout)
+            .and_then(|()| require_reviewed(checkout, "HEAD", None, reviewed))
+            .and_then(|()| allow_git_code(checkout));
+        if let Err(err) = cloned {
+            // the next run would reuse it as if it had been approved
+            let _ = std::fs::remove_dir_all(checkout);
+            return Err(err);
+        }
+    } else {
+        let mut command = Command::new("git");
+        command.arg("clone").arg(url).arg(checkout);
+        crate::git::sanitize_git_command(&mut command);
+        let status = command.status()?;
+        if !status.success() {
+            bail!("git clone failed with {status}");
+        }
+        if let Some(git_ref) = git_ref
+            && let Err(err) = checkout_bootstrap_ref(checkout, git_ref)
+        {
+            // a clone left on the default branch would be reused as if it were
+            // the requested ref by the next run
+            let _ = std::fs::remove_dir_all(checkout);
+            return Err(err.wrap_err(format!("could not check out {git_ref:?} from {url}")));
+        }
     }
     journal::note(match git_ref {
         Some(git_ref) => format!("cloned {url} at {git_ref} into {}", checkout.display_user()),
@@ -816,30 +1134,68 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
-    use super::{bootstrap_from_child_args, parse_adopt_source, validate_config_dir_arg};
+    use super::*;
     use crate::cli::Cli;
 
     #[test]
     fn adopt_source_separates_the_branch() {
         assert_eq!(
-            parse_adopt_source("you/mise-config?ref=laptop").unwrap(),
+            parse_repository_source("you/mise-config?ref=laptop").unwrap(),
             (
                 "https://github.com/you/mise-config.git".to_string(),
                 Some("laptop".to_string())
             )
         );
         assert_eq!(
-            parse_adopt_source("git@github.com:you/setup.git?ref=history").unwrap(),
+            parse_repository_source("git@github.com:you/setup.git?ref=history").unwrap(),
             (
                 "git@github.com:you/setup.git".to_string(),
                 Some("history".to_string())
             )
         );
         assert_eq!(
-            parse_adopt_source("you/mise-config").unwrap(),
+            parse_repository_source("you/mise-config").unwrap(),
             ("https://github.com/you/mise-config.git".to_string(), None)
         );
-        assert!(parse_adopt_source("you/mise-config?ref=HEAD").is_err());
+        assert!(parse_repository_source("you/mise-config?ref=HEAD").is_err());
+    }
+
+    #[test]
+    fn short_source_takes_a_ref_after_an_at_sign() {
+        for (source, git_ref) in [
+            ("you/setup@v1", "v1"),
+            ("you/setup.git@feature/x", "feature/x"),
+            ("you/setup@release@2", "release@2"),
+        ] {
+            assert_eq!(
+                parse_repository_source(source).unwrap(),
+                (
+                    "https://github.com/you/setup.git".to_string(),
+                    Some(git_ref.to_string())
+                ),
+                "{source}"
+            );
+        }
+        for source in [
+            "you/setup@",
+            "you/setup@-f",
+            "you/setup@HEAD",
+            "you/setup@v1?ref=v2",
+            "you/setup@v1?depth=1",
+        ] {
+            assert!(parse_repository_source(source).is_err(), "{source}");
+        }
+        for source in [
+            "git@github.com:you/setup.git",
+            "/srv/a@b",
+            "./you/setup@v1",
+            ".config/setup@v1",
+        ] {
+            assert_eq!(
+                parse_repository_source(source).unwrap(),
+                (source.to_string(), None)
+            );
+        }
     }
 
     #[test]
@@ -879,6 +1235,7 @@ mod tests {
             "--config-dir",
             "mise",
             "--config-dir=other",
+            "--review",
             "--yes",
             "--only",
             "dotfiles",
@@ -956,5 +1313,111 @@ mod tests {
             let argv = args.iter().map(OsStr::new).collect::<Vec<_>>();
             assert!(Cli::parse_from_argv(&argv).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_checkout_moves_only_to_the_reviewed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, checkout) = (dir.path().join("origin"), dir.path().join("checkout"));
+        let git = |repo: &Path, args: &[&str]| {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args);
+            crate::git::sanitize_git_command(&mut command);
+            assert!(command.output().unwrap().status.success(), "{args:?}");
+        };
+        let head = |repo: &Path| git_stdout(repo, ["rev-parse", "HEAD"]).unwrap();
+        let commit = |repo: &Path, message: &str| {
+            git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
+            head(repo)
+        };
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        let first = commit(&origin, "first");
+        git(&origin, &["branch", "dev"]);
+        git(dir.path(), &["clone", "-q", "origin", "checkout"]);
+        git(&checkout, &["switch", "-q", "dev"]);
+        assert_eq!(followed_branch(&checkout).unwrap(), "dev");
+
+        // origin moved on after the review
+        git(&origin, &["switch", "-q", "dev"]);
+        let reviewed = commit(&origin, "reviewed");
+        let later = commit(&origin, "later");
+        assert!(pull_reviewed(&checkout, &reviewed).is_err());
+        assert!(update_bootstrap_ref(&checkout, "dev", Some(&reviewed)).is_err());
+        assert_eq!(head(&checkout), first);
+
+        pull_reviewed(&checkout, &later).unwrap();
+        assert_eq!(head(&checkout), later);
+
+        // a branch with commits of its own stays too
+        let own = commit(&checkout, "own");
+        let newest = commit(&origin, "newest");
+        assert!(pull_reviewed(&checkout, &newest).is_err());
+        assert!(update_bootstrap_ref(&checkout, "dev", Some(&newest)).is_err());
+        assert_eq!(head(&checkout), own);
+
+        // from another branch, to one that is behind, new, or a tag
+        git(&checkout, &["reset", "-q", "--hard", &later]);
+        git(&checkout, &["switch", "-q", "main"]);
+        update_bootstrap_ref(&checkout, "dev", Some(&newest)).unwrap();
+        assert_eq!(head(&checkout), newest);
+        assert_eq!(followed_branch(&checkout).unwrap(), "dev");
+        git(&origin, &["switch", "-q", "-c", "new"]);
+        let new = commit(&origin, "new");
+        update_bootstrap_ref(&checkout, "new", Some(&new)).unwrap();
+        assert_eq!(head(&checkout), new);
+        assert_eq!(followed_branch(&checkout).unwrap(), "new");
+        git(&origin, &["tag", "v1", &first]);
+        assert!(update_bootstrap_ref(&checkout, "v1", Some(&new)).is_err());
+        update_bootstrap_ref(&checkout, "v1", Some(&first)).unwrap();
+        assert_eq!(head(&checkout), first);
+    }
+
+    #[test]
+    fn an_unapproved_clone_applies_no_filter_until_it_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, copy) = (dir.path().join("origin"), dir.path().join("copy"));
+        std::fs::create_dir(&origin).unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args);
+            crate::git::sanitize_git_command(&mut command);
+            assert!(command.output().unwrap().status.success(), "{args:?}");
+        };
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".gitattributes"), "file filter=demo\n").unwrap();
+        std::fs::write(origin.join("file"), "stored\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "first"]);
+
+        clone_unapproved(origin.to_str().unwrap(), None, &copy).unwrap();
+        // in the user's config, the filter would have been there before
+        git(&copy, &["config", "filter.demo.smudge", "echo filtered"]);
+        let file = || std::fs::read_to_string(copy.join("file")).unwrap();
+        std::fs::remove_file(copy.join("file")).unwrap();
+        git(&copy, &["checkout", "-q", "HEAD", "--", "file"]);
+        assert_eq!(file().trim(), "stored");
+
+        allow_git_code(&copy).unwrap();
+        assert_eq!(file().trim(), "filtered");
+        assert_eq!(
+            git_stdout(&copy, ["config", "--local", "core.hooksPath"]),
+            None
+        );
     }
 }

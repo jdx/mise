@@ -22,6 +22,9 @@ tokio::task_local! {
 
 #[derive(Default)]
 pub(crate) struct PreparationBatch {
+    /// See [`Retained::use_absence_notes`]. The run after the install reuses what this resolved,
+    /// so this has to write the notes.
+    use_absence_notes: bool,
     tasks: Mutex<JoinSet<(crate::toolset::ToolRequest, Result<()>)>>,
     pending: Mutex<Vec<(Arc<Config>, ToolVersion)>>,
     requests:
@@ -49,6 +52,13 @@ fn snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 impl PreparationBatch {
+    pub(crate) fn new(use_absence_notes: bool) -> Self {
+        Self {
+            use_absence_notes,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn start(
         &self,
         config: Arc<Config>,
@@ -74,8 +84,9 @@ impl PreparationBatch {
             return Ok(());
         }
         let request = tv.request.clone();
+        let use_absence_notes = self.use_absence_notes;
         let handle = self.tasks.lock().unwrap().spawn(async move {
-            let result = prepare_install(&config, &tv).await;
+            let result = prepare_install(&config, &tv, use_absence_notes).await;
             (tv.request, result)
         });
         let task = (request, handle.clone());
@@ -103,7 +114,7 @@ impl PreparationBatch {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         let cancelled = std::mem::take(&mut *self.cancelled.lock().unwrap());
         for (config, tv) in pending {
-            if let Err(error) = prepare_install(&config, &tv).await {
+            if let Err(error) = prepare_install(&config, &tv, self.use_absence_notes).await {
                 errors.push((tv.request, error));
             }
         }
@@ -228,7 +239,11 @@ pub fn read_previous(
     Ok(previous)
 }
 
-pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> Result<()> {
+pub(crate) async fn prepare_install(
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+    use_absence_notes: bool,
+) -> Result<()> {
     let Some((path, _)) = lockfile_path_for_tool_source(config, tv.request.source()) else {
         return Ok(());
     };
@@ -260,6 +275,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 Retained {
                     config: Some(config),
                     after_install: true,
+                    use_absence_notes,
                     ..Retained::unselected()
                 },
                 PlatformSelection::Default,
@@ -328,12 +344,23 @@ async fn resolve(
     tv: ToolVersion,
     platform: Platform,
 ) -> Result<LockResolutionResult> {
-    let key = resolution_key(&ba, &tv, &platform);
+    // Two configs can agree on the options here and not on `platform`.
+    let target = PlatformTarget::new(platform.clone());
+    let on_target = match tv.for_target(&target) {
+        Ok(on_target) => on_target.into_owned(),
+        Err(_) => {
+            // This reports it, and no other request can share it.
+            let backend = tv.backend().ok();
+            return Ok(resolve_tool_lock_info(ba, tv, platform, backend).await);
+        }
+    };
+    let key = resolution_key(&ba, &on_target, &platform);
     let cell = RESOLUTIONS.lock().unwrap().entry(key).or_default().clone();
     Ok(cell
         .get_or_init(|| async {
             let backend = tv.backend().ok();
-            let tr = tv.request.clone();
+            // The artifact is that platform's, and so are the headers its download sends.
+            let tr = on_target.request;
             let tool = ba.clone();
             let mut resolution = resolve_tool_lock_info(ba, tv, platform, backend).await;
             // Fetched in the tool's safe mode scope, as its install fetches them: a
@@ -443,8 +470,8 @@ pub fn is_current(
                 continue;
             }
             for platform in backend.platform_variants_for(tv, platform) {
-                let options = backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
+                let options =
+                    backend.locked_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
                 let Some((index, entry)) = entries.iter().enumerate().find(|(_, entry)| {
                     entry.version == tv.version
                         && entry.backend.as_deref() == Some(stored_backend.as_str())
@@ -481,7 +508,7 @@ pub fn is_current(
                 };
                 if !bindings_current
                     || !can_reuse(info, &tv.version)
-                    || !names_configured_url(backend.as_ref(), tv, &platform, info)
+                    || !names_configured_download(backend.as_ref(), tv, &platform, info)
                     || needs_install_tree(backend.as_ref(), tv, &platform, info)
                 {
                     return Ok(false);
@@ -515,23 +542,47 @@ pub fn is_current(
     Ok(true)
 }
 
-/// Whether `info`, the entry of `tv` on `platform`, names the URL the config
-/// sets now, and one the backend accepts for `platform`. An entry for another
+/// Whether `info`, the entry of `tv` on `platform`, names the URL and the checksum
+/// the config sets now, and a URL the backend accepts for `platform`. An entry for another
 /// URL (the `url` of an `http:` tool was edited and the version kept) holds the
 /// checksum of another artifact.
-fn names_configured_url(
+fn names_configured_download(
     backend: &dyn crate::backend::Backend,
     tv: &ToolVersion,
     platform: &Platform,
     info: &PlatformInfo,
 ) -> bool {
     let target = PlatformTarget::new(platform.clone());
+    // Options that do not render for the platform name no URL there.
+    let Ok(tv) = tv.for_target(&target) else {
+        return false;
+    };
     info.url
         .as_deref()
         .is_none_or(|url| backend.locked_url_suits_platform(&target, url))
-        && backend.configured_lock_url(tv, &target).is_none_or(|url| {
+        && backend.configured_lock_url(&tv, &target).is_none_or(|url| {
             crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url)
         })
+        && backend
+            .configured_lock_checksum(&tv, &target)
+            .zip(info.checksum.as_deref())
+            .is_none_or(|(configured, recorded)| confirms(&configured, recorded))
+}
+
+/// Whether the entry's checksum `recorded` can stay for one the config pins. One of another
+/// algorithm may be of another artifact, so the entry is resolved again, which records the pinned
+/// one. A weak pin is never recorded (see [`is_strong_pin`]), so that would not settle.
+///
+/// [`is_strong_pin`]: crate::backend::static_helpers::is_strong_pin
+fn confirms(configured: &str, recorded: &str) -> bool {
+    use crate::backend::static_helpers::{checksums_contradict, is_strong_pin};
+    let algorithm = |checksum: &str| {
+        checksum
+            .split_once(':')
+            .map(|(algorithm, _)| algorithm.trim().to_ascii_lowercase())
+    };
+    !checksums_contradict(configured, recorded)
+        && (!is_strong_pin(configured) || algorithm(configured) == algorithm(recorded))
 }
 
 /// With install verification on, whether `info`, the entry of `tv` on
@@ -542,7 +593,11 @@ fn needs_install_tree(
     platform: &Platform,
     info: &PlatformInfo,
 ) -> bool {
-    let options = crate::install_tree::options_fingerprint(tv);
+    let target = PlatformTarget::new(platform.clone());
+    let Ok(tv) = tv.for_target(&target) else {
+        return false;
+    };
+    let options = crate::install_tree::options_fingerprint(&tv);
     !info
         .tree
         .as_deref()
@@ -550,7 +605,7 @@ fn needs_install_tree(
         && info.url.is_some()
         && !crate::install_tree::built(info)
         && crate::install_tree::enabled(false)
-        && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
+        && crate::install_tree::recordable(backend, &tv, &target)
 }
 
 /// With install verification on, record in `info`, the entry resolved for
@@ -580,7 +635,11 @@ async fn record_install_tree(
     if !needs_install_tree(backend.as_ref(), tv, platform, info) {
         return;
     }
-    let options = crate::install_tree::options_fingerprint(tv);
+    let target = PlatformTarget::new(platform.clone());
+    let Ok(tv) = tv.for_target(&target) else {
+        return;
+    };
+    let options = crate::install_tree::options_fingerprint(&tv);
     if let Some(old) = previous
         && old
             .tree
@@ -597,10 +656,9 @@ async fn record_install_tree(
         info.tree_source = old.tree_source;
         return;
     }
-    let target = PlatformTarget::new(platform.clone());
     // The backend unpacks the entry `mise lock` just resolved. Some backends
     // read the recorded URL back from the tool version, as an install does.
-    let mut tv = tv.clone();
+    let mut tv = tv.into_owned();
     tv.lock_platforms.insert(target.to_key(), info.clone());
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
@@ -1262,6 +1320,9 @@ pub struct Retained<'a> {
     /// install keeps the entries that would only come out the same
     /// ([`kept_lock_info`](crate::backend::Backend::kept_lock_info)).
     pub recheck: bool,
+    /// `mise install` changes no tool, so for a platform that the lockfile lists as unsupported, a
+    /// `nix:` tool can use the note in the cache that nixpkgs lacks it there.
+    pub use_absence_notes: bool,
     /// Where to say which platforms the lockfile lacks, since their lookup after an install
     /// did not tell whether they have the version
     pub not_known: Option<&'a NotKnown>,
@@ -1287,6 +1348,7 @@ impl Retained<'static> {
             config: None,
             after_install: false,
             recheck: false,
+            use_absence_notes: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1302,6 +1364,7 @@ impl Retained<'static> {
             config: None,
             after_install: false,
             recheck: false,
+            use_absence_notes: false,
             not_known: None,
             refresh_rolling: false,
         }
@@ -1438,7 +1501,7 @@ pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::E
             }
             for platform in backend.platform_variants_for(tv, platform) {
                 let options = match backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                    .locked_options(&tv.request, &PlatformTarget::new(platform.clone()))
                 {
                     Ok(options) => options,
                     Err(err) => {
@@ -1512,7 +1575,7 @@ async fn without_moved_rolling_versions<'a>(
             }
             for platform in backend.platform_variants_for(tv, platform) {
                 options
-                    .insert(backend.lockfile_options(&tv.request, &PlatformTarget::new(platform))?);
+                    .insert(backend.locked_options(&tv.request, &PlatformTarget::new(platform))?);
             }
         }
         let is_entry = |entry: &LockfileTool| {
@@ -1631,8 +1694,8 @@ pub async fn generate(
                 continue;
             }
             for platform in backend.platform_variants_for(tv, platform) {
-                let options = backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
+                let options =
+                    backend.locked_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
                 keys.insert((
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
                     platform.to_key(),
@@ -1666,6 +1729,28 @@ pub async fn generate(
         conda_packages: previous.conda_packages.clone(),
         ..Default::default()
     };
+    // An entry with a dependency graph has no platforms to tell that it is for another one than
+    // those the user named, so look for the options the tools have there.
+    let mut graphs_elsewhere = BTreeSet::new();
+    if matches!(platform_selection, PlatformSelection::Explicit(_)) {
+        for (ba, tv) in tools_on_platforms(tools, &previous.known_platforms(platforms)) {
+            let backend = tv.backend()?;
+            if !matches!(backend.get_type(), BackendType::Npm | BackendType::Pipx) {
+                continue;
+            }
+            let options = backend.lockfile_options(&tv.request, &PlatformTarget::from_current())?;
+            let locked_now = targets.iter().any(|(other, target, _, locked)| {
+                *other == ba && target.version == tv.version && *locked == options
+            });
+            if !locked_now {
+                graphs_elsewhere.insert((
+                    crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                    tv.version.clone(),
+                    options,
+                ));
+            }
+        }
+    }
     for (short, entries) in &previous.tools {
         for entry in entries {
             let mut untouched = entry.clone();
@@ -1686,7 +1771,14 @@ pub async fn generate(
                 untouched
                     .unsupported_platforms
                     .retain(|platform| !selected_key(platform));
-                if untouched.platforms.is_empty() && untouched.unsupported_platforms.is_empty() {
+                if untouched.platforms.is_empty()
+                    && untouched.unsupported_platforms.is_empty()
+                    && !graphs_elsewhere.contains(&(
+                        short.clone(),
+                        entry.version.clone(),
+                        entry.options.clone(),
+                    ))
+                {
                     continue;
                 }
             } else if !retained.unselected {
@@ -1819,7 +1911,7 @@ pub async fn generate(
                 // Online hosted requests must refresh even a warm shard.
                 tv.backend().is_ok_and(|backend| {
                     backend.get_type() != BackendType::Nix
-                        && names_configured_url(backend.as_ref(), &tv, &platform, info)
+                        && names_configured_download(backend.as_ref(), &tv, &platform, info)
                         && !needs_install_tree(backend.as_ref(), &tv, &platform, info)
                 })
             });
@@ -1889,6 +1981,7 @@ pub async fn generate(
             })
             .map(|entry| entry.unsupported_platforms.clone())
             .unwrap_or_default();
+        tv.use_absence_notes = retained.use_absence_notes;
         let after_install = retained.after_install;
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
@@ -1922,6 +2015,10 @@ pub async fn generate(
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
                 // release chooses those hosts, and no netrc login goes to them.
+                // The downloads are for the platform, and so are the headers they send.
+                let target = PlatformTarget::new(resolution.3.clone());
+                let on_target = tv.for_target(&target)?;
+                let request = &on_target.request;
                 let checksums = async {
                     // First: an artifact the install downloaded through a login
                     // the release gave is written only if a locked install can
@@ -1930,11 +2027,11 @@ pub async fn generate(
                     let mut verified = Vec::new();
                     if let Some(old) = &previous_info {
                         verified =
-                            upgrade_weak_pins_recorded_with_a_login(&tv.request, old, info).await?;
+                            upgrade_weak_pins_recorded_with_a_login(request, old, info).await?;
                     }
-                    complete_artifact_checksums(&tv.request, info).await?;
+                    complete_artifact_checksums(request, info).await?;
                     if let Some(old) = &previous_info {
-                        check_replaced_weak_pins(&tv.request, old, info, &verified).await?;
+                        check_replaced_weak_pins(request, old, info, &verified).await?;
                     }
                     jdx_err::Ok(())
                 };
@@ -2427,11 +2524,10 @@ pub async fn generate(
     // A tool the `os` option excludes from every target has no graph to
     // resolve. Without embedded aube the full list stays, so stale graphs are
     // still cleared.
-    let aube_tools = if crate::backend::npm::NPMBackend::uses_embedded_aube() {
-        tools_on_platforms(tools, platforms)
-    } else {
-        tools.to_vec()
-    };
+    let mut aube_tools = tools_on_platforms(tools, platforms);
+    if !crate::backend::npm::NPMBackend::uses_embedded_aube() {
+        aube_tools.extend(tools.iter().cloned());
+    }
     // A package whose pins disagree keeps its previous entries, graphs included.
     let aube_tools = aube_tools
         .into_iter()
@@ -2460,12 +2556,55 @@ pub async fn generate(
 
 /// The tools whose `os` option allows at least one of `platforms`. The others
 /// get no lockfile entry, so graph passes that bind to an entry must skip them.
+/// A tool with such a graph is there once for each entry it has: the options of an
+/// entry are those of its platforms, and so is what its graph is resolved from.
 pub fn tools_on_platforms(tools: &[Tool], platforms: &[Platform]) -> Vec<Tool> {
-    tools
-        .iter()
-        .filter(|(_, tv)| platforms.iter().any(|p| tv.request.is_os_supported_on(p)))
-        .cloned()
-        .collect()
+    let mut on_platforms = vec![];
+    for (ba, tv) in tools {
+        let supported = platforms
+            .iter()
+            .filter(|platform| tv.request.is_os_supported_on(platform))
+            .collect_vec();
+        let backend = tv
+            .backend()
+            .ok()
+            .filter(|b| matches!(b.get_type(), BackendType::Npm | BackendType::Pipx));
+        let Some(backend) = backend else {
+            if !supported.is_empty() {
+                on_platforms.push((ba.clone(), tv.clone()));
+            }
+            continue;
+        };
+        let host = backend
+            .lockfile_options(&tv.request, &PlatformTarget::from_current())
+            .ok();
+        let mut seen = BTreeSet::new();
+        for platform in supported {
+            let target = PlatformTarget::new(platform.clone());
+            // Locking the tool reports options that do not render.
+            let Ok(on_target) = tv.for_target(&target) else {
+                continue;
+            };
+            let Ok(options) = backend.lockfile_options(&on_target.request, &target) else {
+                // The pass over the tool reports it.
+                on_platforms.push((ba.clone(), tv.clone()));
+                break;
+            };
+            if Some(&options) == host.as_ref() {
+                if seen.insert(options) {
+                    on_platforms.push((ba.clone(), tv.clone()));
+                }
+            } else if seen.insert(options) {
+                let mut tv = on_target.into_owned();
+                // Those of the entry for this machine.
+                tv.uv_python = None;
+                tv.uv_lock = None;
+                tv.aube_lock = None;
+                on_platforms.push((ba.clone(), tv));
+            }
+        }
+    }
+    on_platforms
 }
 
 pub async fn populate_aube_locks(
@@ -2946,7 +3085,10 @@ fn validate_provenance_settings(
     {
         return Ok(());
     }
-    let mut tv = tv.clone();
+    let mut tv = match Platform::parse(platform) {
+        Ok(platform) => tv.for_target(&PlatformTarget::new(platform))?.into_owned(),
+        Err(_) => tv.clone(),
+    };
     tv.lock_platforms.insert(platform.to_owned(), info.clone());
     let validate = |tv: &ToolVersion| -> Result<()> {
         match tv.backend()?.get_type() {
@@ -4099,6 +4241,7 @@ mod tests {
                 config: None,
                 after_install: false,
                 recheck: false,
+                use_absence_notes: false,
                 not_known: None,
                 refresh_rolling: false,
             },
@@ -5810,6 +5953,7 @@ mod tests {
                     config: None,
                     after_install: false,
                     recheck: false,
+                    use_absence_notes: false,
                     not_known: None,
                     refresh_rolling: false,
                 },
@@ -6723,7 +6867,7 @@ mod tests {
         let mut old = Lockfile::default();
         for platform in &platforms {
             let options = backend
-                .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                .locked_options(&tv.request, &PlatformTarget::new(platform.clone()))
                 .unwrap();
             old.set_platform_info(
                 "erlang",

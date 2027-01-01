@@ -20,6 +20,7 @@ use crate::http::HTTP_FETCH;
 use crate::install_before::release_age_list_window_for_cutoff;
 use crate::install_context::InstallContext;
 use crate::install_layout::resolver::redact_credentials;
+use crate::platform::Platform;
 use crate::plugins::is_python_prerelease;
 use crate::semver::semver_is_older_than;
 use crate::timeout;
@@ -735,6 +736,64 @@ pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRe
     let mut dependency = selector.request(request.source().clone())?;
     dependency.set_lockfile_scope(request.lockfile_scope().clone());
     Ok(Some(dependency))
+}
+
+/// The Pythons `request` selects on `platforms`, each once. Its `python` option can name another
+/// one per platform. A platform its options do not render for is left out: locking the tool
+/// itself reports that.
+pub fn selected_python_dependencies(
+    request: &ToolRequest,
+    platforms: &[Platform],
+) -> Result<Vec<ToolRequest>> {
+    let mut pythons: Vec<ToolRequest> = vec![];
+    if request.ba().backend_type() != BackendType::Pipx {
+        return Ok(pythons);
+    }
+    for platform in platforms {
+        if !request.is_os_supported_on(platform) {
+            continue;
+        }
+        let Ok(request) = request.for_locked(&PlatformTarget::new(platform.clone())) else {
+            continue;
+        };
+        if let Some(python) = selected_python_dependency(&request)?
+            && !pythons
+                .iter()
+                .any(|seen| seen.version() == python.version())
+        {
+            pythons.push(python);
+        }
+    }
+    Ok(pythons)
+}
+
+/// [`selected_python_dependencies`] for a rewrite that only keeps them: a `python` option that is
+/// wrong on one platform must not lose the Pythons of the others.
+pub fn valid_selected_python_dependencies(
+    request: &ToolRequest,
+    platforms: &[Platform],
+) -> Vec<ToolRequest> {
+    let mut pythons: Vec<ToolRequest> = vec![];
+    for platform in platforms {
+        match selected_python_dependencies(request, std::slice::from_ref(platform)) {
+            Ok(selected) => {
+                for python in selected {
+                    if !pythons
+                        .iter()
+                        .any(|seen| seen.version() == python.version())
+                    {
+                        pythons.push(python);
+                    }
+                }
+            }
+            Err(err) => debug!(
+                "skipping selected python of {} on {}: {err:#}",
+                request.ba(),
+                platform.to_key()
+            ),
+        }
+    }
+    pythons
 }
 
 pub(crate) fn has_selected_python(tv: &ToolVersion) -> Result<bool> {

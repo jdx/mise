@@ -1677,11 +1677,20 @@ fn should_use_pgroup() -> bool {
 
 /// Put a non-interactive child in the process tree managed by mise.
 ///
+/// On macOS, the process group is an attribute of the command and not a `pre_exec` hook: with a
+/// hook, Rust has to start the child with `fork`, which can crash in the child there while another
+/// thread is inside a system library, before the command runs. Elsewhere the hook stays, since
+/// `posix_spawnp` in glibc doesn't run a script without a `#!` line with `sh`, as `execvp` does.
+///
 /// Callers must retain a [`RunningPidGuard`] after spawning the command.
 pub fn prepare_noninteractive_child(_cmd: &mut std::process::Command) {
     #[cfg(unix)]
     if should_use_pgroup() {
+        use std::os::unix::process::CommandExt;
         _cmd.env(TASK_PGID_MANAGED_ENV, "1");
+        #[cfg(target_os = "macos")]
+        _cmd.process_group(0);
+        #[cfg(not(target_os = "macos"))]
         unsafe {
             _cmd.pre_exec(|| {
                 let _ = nix::unistd::setpgid(
@@ -1692,6 +1701,63 @@ pub fn prepare_noninteractive_child(_cmd: &mut std::process::Command) {
             });
         }
     }
+}
+
+/// A command for `program` that is going to run in `cwd` with `path` as its `PATH`.
+///
+/// Rust starts a child with `fork` when its `PATH` is changed and `program` has to be searched
+/// for there. [`prepare_noninteractive_child`] says why macOS should not do that, so on macOS this
+/// does the search first. The program still sees the name it was called by.
+pub(crate) fn command_on_path(program: &str, path: &OsStr, cwd: &Path) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    if let Some(found) = find_on_path(program, path, cwd) {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(found);
+        command.arg0(program);
+        return command;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (path, cwd);
+    std::process::Command::new(program)
+}
+
+/// The file `execvp` runs for `program` in a child with this `path` and `cwd`, where a relative
+/// or empty entry counts from `cwd`. `None` for a program that is a path already.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn find_on_path(program: &str, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    if program.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path)
+        .map(|dir| cwd.join(dir).join(program))
+        .find(|file| {
+            file.is_file()
+                && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
+                && !lacks_interpreter(file, cwd)
+        })
+}
+
+/// Whether `file` is a script whose `#!` line names a program that doesn't exist. `execvp` goes on
+/// to the next directory then. A file that can't be read may still be a program that runs.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn lacks_interpreter(file: &Path, cwd: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(file).and_then(|file| file.take(512).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
+    }
+    let Some(line) = head.strip_prefix(b"#!") else {
+        return false;
+    };
+    line.split(|byte| *byte == b'\n')
+        .next()
+        .and_then(|line| {
+            line.split(|byte| byte.is_ascii_whitespace())
+                .find(|word| !word.is_empty())
+        })
+        .is_some_and(|interpreter| !cwd.join(OsStr::from_bytes(interpreter)).exists())
 }
 
 /// Put a child that runs mise tasks in the process tree managed by mise, isolated the way mise
@@ -3023,19 +3089,7 @@ impl<'a> CmdLineRunner<'a> {
         // an output-limit breach, or a stuck pipe relies on `killpg` reaching
         // descendants, not just the direct child.
         self.stdio.stdin = Some(Stdio::null());
-        #[cfg(unix)]
-        if should_use_pgroup() {
-            self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
-            unsafe {
-                self.cmd.as_std_mut().pre_exec(|| {
-                    let _ = nix::unistd::setpgid(
-                        nix::unistd::Pid::from_raw(0),
-                        nix::unistd::Pid::from_raw(0),
-                    );
-                    Ok(())
-                });
-            }
-        }
+        prepare_noninteractive_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
         let mut cp = self
             .spawn_async_with_etxtbsy_retry()
@@ -3289,19 +3343,7 @@ impl<'a> CmdLineRunner<'a> {
         let _read_lock = raw_read_lock().await;
         debug!("$ {self}");
         self.kill_on_drop = true;
-        #[cfg(unix)]
-        if should_use_pgroup() {
-            self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
-            unsafe {
-                self.cmd.as_std_mut().pre_exec(|| {
-                    let _ = nix::unistd::setpgid(
-                        nix::unistd::Pid::from_raw(0),
-                        nix::unistd::Pid::from_raw(0),
-                    );
-                    Ok(())
-                });
-            }
-        }
+        prepare_noninteractive_child(self.cmd.as_std_mut());
         let mut cp = self
             .spawn_async_with_etxtbsy_retry()
             .await

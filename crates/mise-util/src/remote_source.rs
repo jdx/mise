@@ -69,16 +69,23 @@ impl RemoteSource {
         let Some(git_ref) = git_ref else {
             return Ok((file.to_string(), None));
         };
-        // HEAD is not a branch or tag: omit `ref` to use the default branch
-        if git_ref.is_empty() || git_ref.starts_with('-') || git_ref == "HEAD" {
-            bail!("invalid git ref {git_ref:?} in {file:?}");
-        }
+        Self::validate_git_ref(git_ref, file)?;
         let url = if rest.is_empty() {
             url.to_string()
         } else {
             format!("{url}?{}", rest.join("&"))
         };
         Ok((url, Some(git_ref.to_string())))
+    }
+
+    /// Rejects a `git_ref`, named in `source`, that git would read as an option
+    /// or that is not a branch, tag or commit.
+    pub fn validate_git_ref(git_ref: &str, source: &str) -> Result<()> {
+        // HEAD is not a branch or tag: omit the ref to use the default branch
+        if git_ref.is_empty() || git_ref.starts_with('-') || git_ref == "HEAD" {
+            bail!("invalid git ref {git_ref:?} in {source:?}");
+        }
+        Ok(())
     }
 
     pub fn parse_http(file: &str) -> Option<RemoteHttpSource> {

@@ -114,6 +114,7 @@ pub use self::enablement::{
     is_disabled_backend_type, removed_backend_error,
 };
 pub(crate) use self::idiomatic::normalize_idiomatic_contents;
+pub use self::install::check_request_options;
 pub(crate) use self::install::{
     default_operation_weights, ensure_provenance_setting_enabled, http_install_operation_count,
     install_lock_wait_message, removes_with_sudo,
@@ -547,7 +548,12 @@ pub trait Backend: Debug + Send + Sync {
     /// [`Self::get_platform_key`] for one tool request, for a backend whose
     /// artifact depends on options the request sets, such as a `url` template in
     /// `mise.toml`. Callers that hold the tool version use this one.
-    fn get_platform_key_for(&self, _tv: &ToolVersion) -> String {
+    fn get_platform_key_for(&self, tv: &ToolVersion) -> String {
+        self.get_platform_key_for_request(&tv.request)
+    }
+
+    /// [`Self::get_platform_key_for`], which depends on nothing but the request.
+    fn get_platform_key_for_request(&self, _request: &ToolRequest) -> String {
         self.get_platform_key()
     }
 
@@ -580,8 +586,18 @@ pub trait Backend: Debug + Send + Sync {
         target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
         Ok(crate::lockfile::strip_lock_options_credentials(
-            self.resolve_lockfile_options(request, target)?,
+            self.resolve_lockfile_options(request.for_target(target)?.as_ref(), target)?,
         ))
+    }
+
+    /// [`Self::lockfile_options`] of the entry `mise lock` writes for `target`; see
+    /// [`ToolRequest::for_locked`].
+    fn locked_options(
+        &self,
+        request: &ToolRequest,
+        target: &PlatformTarget,
+    ) -> Result<BTreeMap<String, String>> {
+        self.lockfile_options(request.for_locked(target)?.as_ref(), target)
     }
 
     /// Options that are not install-affecting: they only change how versions are
@@ -644,6 +660,16 @@ pub trait Backend: Debug + Send + Sync {
         None
     }
 
+    /// The checksum this request's options pin for `target`. A recorded entry with another
+    /// one is stale, like one for another [`Self::configured_lock_url`].
+    fn configured_lock_checksum(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether `url`, of the lockfile's entry for `target`, can be a build for
     /// that platform. An entry that cannot is resolved again, not reused.
     fn locked_url_suits_platform(&self, _target: &PlatformTarget, _url: &str) -> bool {
@@ -670,9 +696,9 @@ pub trait Backend: Debug + Send + Sync {
         ))
     }
 
-    /// Why the lockfile's entry on `key` names a URL that cannot be installed
-    /// there: a build for another platform, or another URL than the config
-    /// sets now, whose checksum is of that other artifact.
+    /// Why the lockfile's entry on `key` names an artifact that cannot be installed
+    /// there: a build for another platform, another URL than the config sets now,
+    /// whose checksum is of that other artifact, or another checksum than it pins.
     fn locked_url_error(
         &self,
         tv: &ToolVersion,
@@ -683,15 +709,24 @@ pub trait Backend: Debug + Send + Sync {
         if let Some(err) = self.locked_platform_error(tv, target, key, locked) {
             return Some(err);
         }
-        let locked = locked?.url.as_deref()?;
-        let configured = self.configured_lock_url(tv, target)?;
-        if static_helpers::is_lock_url(Some(locked), &configured) {
+        let locked = locked?;
+        let differs = if let Some(url) = locked.url.as_deref()
+            && let Some(configured) = self.configured_lock_url(tv, target)
+            && !static_helpers::is_lock_url(Some(url), &configured)
+        {
+            "url"
+        } else if let Some(checksum) = locked.checksum.as_deref()
+            && let Some(configured) = self.configured_lock_checksum(tv, target)
+            && static_helpers::checksums_contradict(&configured, checksum)
+        {
+            "checksum"
+        } else {
             return None;
-        }
-        // Neither URL is printed: the configured one can hold a value from the
+        };
+        // Neither value is printed: the configured URL can hold a value from the
         // runner that no redaction knows to hide.
         Some(jdx_err::err!(
-            "{}@{}: the locked url on {key} is not the url the config sets; run `mise lock` to update it",
+            "{}@{}: the locked {differs} on {key} is not the {differs} the config sets; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
         ))

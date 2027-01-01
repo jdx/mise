@@ -737,6 +737,39 @@ skill kept inside one of the skill directories, such as
 `path:.agents/skills/release-notes`, stays as it is there and is linked into the
 others.
 
+### Sharing a set of skills between projects {#shared-skill-sets}
+
+To use the same skills in several projects without making them global, declare
+them in a file of their own:
+
+```toml
+# ~/.config/mise/skill-sets/web.toml
+[skills]
+html = { source = "path:~/.config/mise/skills/html" }
+css = { source = "path:~/.config/mise/skills/css" }
+```
+
+Then [`include`](/configuration.html#include) that file in each project that
+wants them, such as in its `mise.local.toml`:
+
+```toml
+include = ["~/.config/mise/skill-sets/web.toml"]
+```
+
+mise treats the skills as if the project's file declared them: `mise skills sync`
+links them into the project, wherever the included file is, and `mise.lock`
+records the fetched ones in the project.
+
+- Write local sources in a shared file with `~` or as absolute paths. A relative
+  `path:` or `patches` entry starts at the including project's config root, not at
+  the included file.
+- An entry in the including file replaces an included one of the same name, and a
+  later `include` replaces an earlier one.
+- After you remove a skill from the shared file, run `mise skills sync --prune` in
+  each project to remove its link.
+- mise does not edit included files. `mise skills remove` names the file to edit,
+  and `mise skills upgrade --bump` leaves an included skill's `version` as it is.
+
 ### Skills from npm dependencies {#node-modules-skills}
 
 Some npm packages ship skills beside their code. A `node_modules:` source links

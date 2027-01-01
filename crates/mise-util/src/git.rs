@@ -999,7 +999,7 @@ pub fn detach_git_command(cmd: &mut std::process::Command) {
 }
 
 /// The user's home directory, or the filesystem root when there is none.
-fn detached_git_dir() -> &'static Path {
+pub(crate) fn detached_git_dir() -> &'static Path {
     let home: &'static Path = crate::env::HOME.as_path();
     if home.is_absolute() && home.is_dir() {
         home

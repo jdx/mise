@@ -49,7 +49,7 @@ pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
 pub(crate) mod remote_include;
-pub use remote_include::apply as apply_includes;
+pub use remote_include::{apply as apply_includes, describe as describe_include};
 pub(crate) use remote_include::{
     is_readable_now as include_is_readable_now, skipped_files as skipped_include_files,
 };
@@ -87,7 +87,7 @@ pub(crate) use filenames::all_config_files;
 pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
-    has_own_config_filename, trust_config_filenames,
+    environment_file_above, has_own_config_filename, trust_config_filenames,
 };
 use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
@@ -101,7 +101,8 @@ pub(crate) use global_config::{
 pub use global_config::{
     is_global_config, is_global_config_by_name, is_global_config_for_any_env,
     is_global_config_write, is_override_config, is_project_link_to_global_config, is_system_config,
-    safe_mode_ignores_bootstrap, write_reaches_global_config_through_link,
+    machine_has_environment_file, safe_mode_ignores_bootstrap,
+    write_reaches_global_config_through_link,
 };
 pub(crate) use monorepo::{ActingConfig, monorepo_lockfile_root_from_dir};
 pub use monorepo::{
@@ -1029,6 +1030,7 @@ impl Config {
                     .and_then(|request| {
                         crate::toolset::configured_options_for_runtime_request(requests, request)
                     })
+                    .map(ToolRequest::options)
                     .or_else(|| requests.first().map(|req| req.options()))
             });
         let alias_opts = self.get_backend_alias_opts(backend_arg);

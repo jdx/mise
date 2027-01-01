@@ -495,7 +495,7 @@ fn apply_config_options_to_runtime_request(
 pub(crate) fn configured_options_for_runtime_request<'a>(
     configured: impl IntoIterator<Item = &'a ToolRequest>,
     runtime: &ToolRequest,
-) -> Option<crate::toolset::ToolVersionOptions> {
+) -> Option<&'a ToolRequest> {
     let runtime_version = runtime.version();
     let configured = configured.into_iter().collect_vec();
     let supported = || {
@@ -514,7 +514,6 @@ pub(crate) fn configured_options_for_runtime_request<'a>(
                 .ok()
                 .filter(|request| !matches!(request.source(), ToolSource::Environment(..)))
         })
-        .map(ToolRequest::options)
 }
 
 /// Keep the exact tool currently running its postinstall hook active for
@@ -889,7 +888,9 @@ mod tests {
         .unwrap();
         let runtime = "dummy@4.0.0".parse::<ToolArg>().unwrap().tvr.unwrap();
         let selected =
-            configured_options_for_runtime_request(&[inactive, active.clone()], &runtime).unwrap();
+            configured_options_for_runtime_request(&[inactive, active.clone()], &runtime)
+                .unwrap()
+                .options();
         assert_eq!(selected.get("postinstall"), Some("echo active"));
         assert_eq!(selected.get("selected"), Some("active"));
 

@@ -87,6 +87,12 @@ pub fn confirm_with_default<S: Into<String>>(
     confirm_with_labels(message, default_yes, None, None)
 }
 
+/// Whether [`confirm_on_terminal`] can reach a person, for a command that has to
+/// know before it starts work that ends in such a question.
+pub fn can_confirm_on_terminal() -> bool {
+    !prompts_disabled() && can_prompt_dialog() && !*env::IS_CI && !*env::AI_AGENT
+}
+
 /// Like [`confirm_with_default`], but only a person at a terminal can answer:
 /// with stdin or stderr not a terminal, in CI or under an AI agent it returns
 /// [`Confirmation::Unavailable`] without reading stdin. For approvals of code
@@ -98,7 +104,7 @@ pub fn confirm_on_terminal<S: Into<String>>(
     message: S,
     default_yes: bool,
 ) -> jdx_err::Result<Confirmation> {
-    if prompts_disabled() || !can_prompt_dialog() || *env::IS_CI || *env::AI_AGENT {
+    if !can_confirm_on_terminal() {
         DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(Confirmation::Unavailable);
     }

@@ -1782,15 +1782,15 @@ resource\-level changes.
 \fBOptions:\fR
 .PP
 .TP
-\fB\-\-from\fR \fI<GIT_URL>\fR
+\fB\-\-from\fR \fI<GIT_URL|OWNER/REPO>\fR
 Clone a bootstrap project (a Git repository with a mise.toml) and apply it
 
-The checkout is reused on later runs; add `\-\-update` to fast\-forward it first. Append `?ref=<branch|tag|commit>` to check out a ref instead of the default branch, for example `https://github.com/example/workstation.git?ref=v1`. See https://mise.jdx.dev/bootstrap/from\-repository.html.
+The checkout is reused on later runs; add `\-\-update` to fast\-forward it first. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. To check out a branch, tag or commit instead of the default branch, append `@<ref>` to `OWNER/REPO` or `?ref=<ref>` to a URL, for example `example/workstation@v1`. See https://mise.jdx.dev/bootstrap/from\-repository.html.
 .TP
 \fB\-\-adopt\fR \fI<GIT_URL|OWNER/REPO>\fR
 Clone a repository of global mise config or dotfile history, then apply it
 
-A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a branch other than the default branch.
+A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `@<branch>` to it, or `?ref=<branch>` to a URL, to adopt a branch other than the default branch.
 .TP
 \fB\-\-replace\-history\fR
 Discard this machine's dotfile history and adopt the repository's
@@ -1819,6 +1819,11 @@ Directory for the `\-\-from` checkout (default: `$MISE_DATA_DIR/bootstrap\-repo`
 Link the global config directory to this directory of the `\-\-from` checkout
 
 mise links its config directory, normally ~/.config/mise, to the directory, then bootstraps from it, so its `config.toml`, `config.<env>.toml`, `conf.d/`, and `miserc.toml` are the global config from this run on. The directory must exist in the checkout, and the path to it is relative to the checkout and must stay inside it; `.` is the checkout itself. mise's config directory, where the link goes, must be missing, empty, or already this link. See https://mise.jdx.dev/bootstrap/from\-repository.html#global\-config\-elsewhere.
+.TP
+\fB\-\-review\fR
+Show the `\-\-from` repository and what it would change, and ask before each step
+
+mise clones the repository, then shows it, its commit, who signed the commit according to GitHub, and the role, and asks before it loads any configuration from it or updates an existing checkout. It then shows what would change and asks again, or stops there with `\-\-dry\-run`. A role is an environment or a set from `[env_sets]`. Without `\-E`, `MISE_ENV` or a default in the repository or your global config, mise offers those the repository has. One given with `\-E` that neither it nor your own config has is an error. `\-\-yes` does not answer these questions, and without a terminal nothing runs. See https://mise.jdx.dev/bootstrap/from\-repository.html#review.
 .TP
 \fB\-n, \-\-dry\-run\fR
 Show what would change without changing anything
@@ -7184,7 +7189,7 @@ Lists the `[dotfiles]` entries that need attention, and counts the rest; `\-\-ve
 
 Files a dotfile group deployed that no active entry deploys now are listed as `orphaned`: the group was deselected or removed, or a new `exclude` or a deleted source dropped them. `mise dot apply \-\-prune` removes them.
 
-Template entries are rendered to compare their output, so trusted template functions may run. `\-\-json` prints `files`, `edits`, and `history`, with each entry's origin and a state of `applied`, `missing`, `differs`, `source_missing`, or `tracked`. Orphaned files appear in a separate `orphaned` array with the state `orphaned`, or `orphaned_changed` when the file was modified after it was deployed. See https://mise.jdx.dev/dotfiles/reference.html#status\-states for every state.
+Template entries are rendered to compare their output, so trusted template functions may run. `\-\-json` prints `files`, `edits`, and `history`, with each entry's origin and a state of `applied`, `missing`, `differs`, `source_missing`, or `tracked`. For `copy` and `template` entries, `since_last_write` is `edited` when the target was edited since mise last wrote it, `unchanged` when it was not or already matches the entry, and `unknown` when mise has no record of it or cannot compare it. Orphaned files appear in a separate `orphaned` array with the state `orphaned`, or `orphaned_changed` when the file was modified after it was deployed. See https://mise.jdx.dev/dotfiles/reference.html#status\-states for every state.
 .PP
 \fBUsage:\fR mise dotfiles status [OPTIONS] [<TARGET>] ...
 .PP
@@ -9205,6 +9210,11 @@ Platforms to lock, comma\-separated, such as `linux\-x64,macos\-arm64`
 Defaults to the `lockfile_platforms` setting plus the current platform when
 that setting is configured, else the platforms already in the lockfile, else
 a common set for a new lockfile.
+
+`common` stands for that common set plus the current platform, whatever
+`lockfile_platforms` says. It can be combined with others, such as
+`common,windows\-arm64`. Use it for the first lock of a shared project.
+Entries for platforms you don't name stay in the lockfile.
 .TP
 \fB\-\-bump\fR
 Re\-resolve version requests against the latest available versions
@@ -9328,6 +9338,12 @@ Lock only the linux\-x64 platform
 .PP
 .RS 4
 mise lock \-\-platform linux\-x64
+.RE
+.PP
+Lock the common platforms, whatever your lockfile_platforms setting lists
+.PP
+.RS 4
+mise lock \-\-platform common
 .RE
 .PP
 Show what would change
@@ -13554,7 +13570,7 @@ Remove skills from mise.toml
 
 Deletes each named entry from `[skills]`. With `skills.auto_sync` and
 `skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync \-\-prune \-\-global` first if a global skill was removed, then `mise skills sync \-\-prune`, the latter from the project of the config `\-\-path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `\-\-global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `\-\-path`, `\-\-global` or `\-\-env`, mise edits
-the first loaded config that declares the skill. Skills that tools ship are
+the first loaded config that declares the skill. A skill that an `include` declares is an error, as mise does not edit included files. Skills that tools ship are
 not declared in `[skills]`; they go away with the tool.
 
 The skill's entry in `mise.lock` is dropped the next time `mise lock`

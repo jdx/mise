@@ -924,14 +924,27 @@ impl OutputHandler {
 
     /// Return whether mise-generated output should be suppressed for this task.
     pub fn quiet(&self, task: Option<&Task>) -> bool {
-        self.quiet
-            || Settings::get().quiet
+        self.quiet || self.task_quiet(task) || self.silent(task)
+    }
+
+    fn task_quiet(&self, task: Option<&Task>) -> bool {
+        Settings::get().quiet
             || Settings::get().task.quiet
             || self.output.is_some_and(|o| o.is_quiet())
             || Settings::get().task.output.is_some_and(|o| o.is_quiet())
             || task.is_some_and(|t| t.quiet)
             || task.is_some_and(|t| t.output.is_some_and(|o| o.is_quiet()))
-            || self.silent(task)
+    }
+
+    /// Progress follows the effective stderr style. A CLI style can override
+    /// a silent default, and verbose can override the MISE_QUIET default
+    /// that the run subcommand also reads independently.
+    #[cfg(unix)]
+    pub(crate) fn show_progress(&self, task: &Task, output: TaskOutput) -> bool {
+        output != TaskOutput::Silent
+            && !task.silent.suppresses_stderr()
+            && !self.task_quiet(Some(task))
+            && (!self.quiet || Settings::get().verbose)
     }
 
     pub(crate) fn raw(&self, task: Option<&Task>) -> bool {

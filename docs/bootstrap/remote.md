@@ -590,6 +590,13 @@ sudo, confirmation, and `--prompt-secrets` prompts work; see
 [Several hosts](/bootstrap/remote-fleet.html#several-hosts) for the other cases. mise never relaxes
 OpenSSH's host-key checks.
 
+A Mac can idle to sleep and drop off the network during a long step, above all
+a MacBook on battery. While mise runs on a macOS host, dry runs included, it
+keeps the host awake with `caffeinate -i -s` in a second session, which ends
+with the run. If the connection breaks instead, it ends within two minutes. This
+only holds off idle sleep: mise cannot wake a Mac that is already asleep, and a
+MacBook still sleeps when you close its lid.
+
 ### Run commands as another account
 
 The staging directory is private to the SSH user (mode `0700`). Without

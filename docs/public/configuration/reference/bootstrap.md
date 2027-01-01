@@ -16,8 +16,10 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.files.<key>.block` (`string`): block content kept between marker comments named by id, in a file mise does not own; the rest of the file is left alone, a missing file is created with just the block, and the block is appended when its markers are absent. Cannot be combined with source or content, and needs id.
 - `bootstrap.files.<key>.id` (`string`): names the block's marker comments, as in "# >>> `mise:<id>` >>>"; required with block.
 - `bootstrap.files.<key>.owner` (`string`): user that should own the file; left as it is when unset.
-- `bootstrap.files.<key>.group` (`string`): group that should own the file; left as it is when unset.
-- `bootstrap.files.<key>.mode` (`string`): octal permissions such as "0640"; defaults to "0644" for a file with source or content, or one a block creates, otherwise left as it is.
+- `bootstrap.files.<key>.group` (`string`): group that should own the file; left as it is when unset. Not for Windows: use acl.
+- `bootstrap.files.<key>.mode` (`string`): octal permissions such as "0640"; defaults to "0644" for a file with source or content, or one a block creates, otherwise left as it is. Not for Windows: use acl.
+- `bootstrap.files.<key>.acl` (`table`): Windows only: every account that may access the file, by name or SID, with "read", "modify", or "full"; no other account gets access and nothing is inherited from the parent directory. Left as it is when unset, and a new file inherits its access.
+- `bootstrap.files.<key>.acl.<key>` (`string`): what an account may do: read (and execute), modify (also write and delete), or full (also change the owner and the access list). Choices: `"read"`, `"modify"`, `"full"`.
 - `bootstrap.files.<key>.template` (`boolean`): render source or content with mise's template engine; without it, template syntax is written unchanged. Default: `false`.
 - `bootstrap.files.<key>.remove_empty` (`boolean`): remove the target when the template renders to empty or whitespace-only content; requires template = true. Default: `false`.
 - `bootstrap.files.<key>.state` (`string`): present creates or updates the file; absent removes it whatever its content. Choices: `"present"`, `"absent"`.
@@ -33,8 +35,10 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.directories.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.directories.<key>.phase` (`string`): When to apply the managed path during bootstrap; pre-packages runs before the pre-packages hook. Choices: `"pre-packages"`, `"post-packages"`. Default: `"post-packages"`.
 - `bootstrap.directories.<key>.owner` (`string`): user that should own the directory; left as it is when unset, and parents mise creates get the system defaults.
-- `bootstrap.directories.<key>.group` (`string`): group that should own the directory; left as it is when unset, and parents mise creates get the system defaults.
-- `bootstrap.directories.<key>.mode` (`string`): octal permissions such as "0755"; defaults to "0755".
+- `bootstrap.directories.<key>.group` (`string`): group that should own the directory; left as it is when unset, and parents mise creates get the system defaults. Not for Windows: use acl.
+- `bootstrap.directories.<key>.mode` (`string`): octal permissions such as "0755"; defaults to "0755". Not for Windows: use acl.
+- `bootstrap.directories.<key>.acl` (`table`): Windows only: every account that may access the directory and what is inside it, by name or SID, with "read", "modify", or "full"; no other account gets access and nothing is inherited from the parent directory. Left as it is when unset, and a new directory inherits its access.
+- `bootstrap.directories.<key>.acl.<key>` (`string`): what an account may do: read (and execute), modify (also write and delete), or full (also change the owner and the access list). Choices: `"read"`, `"modify"`, `"full"`.
 - `bootstrap.directories.<key>.state` (`string`): present creates the directory with any missing parents; absent removes it, which must then be empty unless recursive is set. Choices: `"present"`, `"absent"`.
 - `bootstrap.directories.<key>.recursive` (`boolean`): with state = "absent", delete the directory and everything in it. Default: `false`.
 - `bootstrap.directories.<key>.replace` (`boolean`): replace a path of another type at the target, such as a file. Default: `false`.
@@ -390,7 +394,7 @@ Compose commands, each in the variable its `env` names.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.user` (`table`): current-user bootstrap settings.
-- `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`; an absolute path or a bare shell name resolved after packages are installed; may be a template.
+- `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template.
 - `bootstrap.apt` (`table`): apt-specific bootstrap package config.
 - `bootstrap.apt.sources` (`table`): apt repositories added before apt packages are installed, keyed by a name used in the files mise writes.
 - `bootstrap.apt.sources.<key>` (`table`): apt source: a Launchpad PPA, or repository URIs with the key that signs them.

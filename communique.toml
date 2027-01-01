@@ -18,3 +18,25 @@ context = "mise prepares project dev environments by managing tools, environment
 
 [defaults]
 emoji = false
+
+# release-plz.yml writes the notes with this. The crates have tags of their own,
+# such as vfox-v2026.12.3, which aren't releases of mise.
+[packages.mise]
+tag_pattern = "v[0-9]*"
+
+[release]
+# This runs in the commit that the release is made from. The script of an older
+# commit doesn't know `prepare` and would do a whole release of its own.
+version_command = '''
+if ! grep -q COMMUNIQUE_VERSION_FILE xtasks/release-plz; then
+  echo "this commit is from before release branches. Wait until a newer one has passed test-ci" >&2
+  exit 1
+fi
+mise run release-plz prepare
+'''
+title = "chore: release {version}"
+labels = ["release"]
+# The other required checks don't run on main.
+checks = ["test-ci"]
+# The nightly run of start-release.yml starts a release only with one of these.
+types = ["feat", "fix"]

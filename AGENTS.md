@@ -314,7 +314,7 @@ The `docs_show_commands_that_exist` test (`src/cli/docs_commands.rs`, run with `
 
 ## GitHub Interactions
 
-Never open pull requests against the `release` branch. Default PRs to `main` unless the user explicitly names a different non-`release` base branch. If a change appears to belong on `release`, stop and ask for the intended branch strategy instead of opening a PR against `release`.
+Never open pull requests against a `release/<version>` branch, and never push to one: it holds one commit made by `communique release start`. Default PRs to `main` unless the user explicitly names a different base branch that is not a release branch. If a change appears to belong in a release that has started, stop and ask for the intended branch strategy.
 
 When AI contributes GitHub content—including a pull request description, review, pull request
 comment, discussion post, or issue—append this disclosure:

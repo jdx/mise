@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jdx_err::{Result, bail};
@@ -6,8 +7,8 @@ use jdx_err::{Result, bail};
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
 use crate::config::{
-    Config, ConfigPathOptions, Settings, is_global_config_by_name, is_system_config,
-    resolve_target_config_path,
+    Config, ConfigPathOptions, Settings, apply_includes, describe_include,
+    is_global_config_by_name, is_system_config, resolve_target_config_path,
 };
 use crate::file::{display_path, same_file};
 
@@ -17,7 +18,7 @@ use super::add::enter_project_of;
 ///
 /// Deletes each named entry from `[skills]`. With `skills.auto_sync` and
 /// `skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `--global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `--path`, `--global` or `--env`, mise edits
-/// the first loaded config that declares the skill. Skills that tools ship are
+/// the first loaded config that declares the skill. A skill that an `include` declares is an error, as mise does not edit included files. Skills that tools ship are
 /// not declared in `[skills]`; they go away with the tool.
 ///
 /// The skill's entry in `mise.lock` is dropped the next time `mise lock`
@@ -71,27 +72,53 @@ impl SkillsRemove {
         // the file to edit, for each file the names that go from it
         let mut plan: IndexMap<PathBuf, Vec<&str>> = IndexMap::new();
         let mut missing = vec![];
+        // those an `include` declares, whose file mise does not write
+        let mut included = vec![];
         for name in &self.names {
+            let include_in = |path: &PathBuf, cf: &Arc<dyn ConfigFile>| {
+                cf.skill_include(name)
+                    .map(|include| format!("{name} in {}", describe_include(include, path)))
+            };
             let path = match &target {
                 Some(path) => {
-                    if path.exists()
-                        && MiseToml::from_file(path)?
-                            .skills_to_lock()
-                            .contains_key(name)
-                    {
-                        Some(path.clone())
-                    } else {
+                    if !path.exists() {
                         None
+                    } else {
+                        let cf: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(path)?);
+                        if cf.skills_to_lock().contains_key(name) {
+                            Some(path.clone())
+                        } else {
+                            let loaded = config
+                                .config_files
+                                .iter()
+                                .find(|(loaded, _)| same_file(loaded, path));
+                            let cf = match loaded {
+                                Some((_, loaded)) => loaded.clone(),
+                                // one of another project or environment
+                                None => {
+                                    let root = cf.config_root();
+                                    Box::pin(apply_includes(cf, Some(&root))).await?
+                                }
+                            };
+                            if let Some(include) = include_in(path, &cf) {
+                                included.push(include);
+                                continue;
+                            }
+                            None
+                        }
                     }
                 }
                 // files are listed from the one that wins down
-                None => config
-                    .config_files
-                    .iter()
-                    .find(|(path, cf)| {
+                None => {
+                    let declaring = config.config_files.iter().find(|(path, cf)| {
                         !is_system_config(path) && cf.skills_to_lock().contains_key(name)
-                    })
-                    .map(|(path, _)| path.clone()),
+                    });
+                    if let Some(include) = declaring.and_then(|(path, cf)| include_in(path, cf)) {
+                        included.push(include);
+                        continue;
+                    }
+                    declaring.map(|(path, _)| path.clone())
+                }
             };
             match path {
                 Some(path) => plan.entry(path).or_default().push(name),
@@ -106,6 +133,12 @@ impl SkillsRemove {
                     .map(|path| format!(" of {}", display_path(path)))
                     .unwrap_or_default(),
                 missing.join(", ")
+            );
+        }
+        if !included.is_empty() {
+            bail!(
+                "mise does not edit included files, so remove these skills there: {}",
+                included.join("; ")
             );
         }
         // `--path` may name another project, whose settings then apply

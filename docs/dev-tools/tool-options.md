@@ -85,8 +85,9 @@ mise WARN  node: option `lazy_bin` is not used by the core backend, so it has no
 
 The check applies however the option was written: in `mise.toml`, in brackets
 on the command line, or inside a `platforms` table. `mise install --dry-run`
-runs it without installing anything. Commands that install nothing, such as
-`mise ls`, do not.
+runs it without installing anything, and so does `mise lock`, which fails before
+it writes a lockfile. Other commands that install nothing, such as `mise ls`,
+do not.
 
 The [options every tool accepts](#shared-options) are different, because mise
 reads them itself. For most of them a value of the wrong type, such as
@@ -175,6 +176,15 @@ a github `asset_pattern`, gets those characters as they are once it renders.
 The escaping is internal: an option mise uses as written, such as
 `version_list_url`, `rename_exe` or `bin`, gets the substituted text itself,
 without rendering it again.
+
+::: v-pre
+Platform functions such as `{{ os() }}` and `{{ arch() }}` give the platform mise
+downloads the tool for. [`mise lock`](/dev-tools/mise-lock.html) renders the
+options again for each platform it locks, including conditions such as
+`{% if os() == "windows" %}`. A value from `vars` or `env` that was itself made
+with `os()` or `arch()` keeps the platform of the machine that runs `mise lock`,
+so call the function in the option.
+:::
 
 ## OS-specific tools {#os-specific-tools}
 

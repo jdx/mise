@@ -91,6 +91,11 @@ impl MiseToml {
         let mut merged = self.clone();
         for (cache, body) in fragments.into_iter().rev() {
             let fragment = Self::parse_remote_fragment(&body, &self.path, Some(&cache))?;
+            for name in fragment.skills.keys() {
+                if !merged.skills.contains_key(name) {
+                    merged.included_skills.insert(name.clone(), cache.clone());
+                }
+            }
             merged.merge_fragment_below(fragment);
             merged.included.push((cache, Arc::new(body)));
         }
@@ -129,6 +134,7 @@ impl MiseToml {
                 "env_path",
                 "vars",
                 "bootstrap",
+                "skills",
             ];
             for key in table.keys() {
                 if !ALLOWED.contains(&key.as_str()) {
@@ -181,6 +187,7 @@ impl MiseToml {
         fill_aliases(&mut self.tool_alias, fragment.tool_alias);
         fill(&mut self.shell_alias, fragment.shell_alias);
         fill(&mut self.wrappers, fragment.wrappers);
+        fill(&mut self.skills, fragment.skills);
         // both run: the shared hooks first, then this file's
         for (hook, shared) in fragment.hooks {
             match self.hooks.entry(hook) {

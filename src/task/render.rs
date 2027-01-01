@@ -400,8 +400,14 @@ impl Task {
         render_sandbox_paths(&mut self.allow_read)?;
         render_sandbox_paths(&mut self.allow_write)?;
         render_sandbox_paths(&mut self.allow_unix)?;
-        for tool in self.tools.values_mut() {
+        let operators = self.is_operators();
+        for (name, tool) in &mut self.tools {
+            let written = tool.written_for_platform();
             tool.render_templates(&mut tera, &tera_ctx)?;
+            let options = tool.platform_options(written, config_root, &tera_ctx, operators);
+            if let Some(options) = options {
+                self.platform_tool_options.insert(name.clone(), options);
+            }
         }
         Ok(())
     }

@@ -49,3 +49,19 @@ rm -f mise.lock
 mise lock --platform "$PLATFORM"
 assert_contains "cat mise.lock" "platforms.$PLATFORM"
 assert_contains "MISE_LOCKED=1 mise install --dry-run 2>&1" "would install"
+
+# --- Test 4: an entry for another url than the config sets is stale ---
+rm -f mise.lock
+cat <<'EOF' >mise.toml
+[tools."s3:tmpl"]
+version = "2.0.0"
+url = "s3://test-bucket/old/tmpl-{{ version }}-{{ os() }}.tar.gz"
+checksum = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+EOF
+mise lock --platform linux-x64,macos-arm64
+assert_succeed "mise lock --check --platform linux-x64,macos-arm64"
+sed -i.bak 's|/old/|/new/|' mise.toml
+assert_fail_contains "mise lock --check --platform linux-x64,macos-arm64 2>&1" "the locked url on linux-x64 is not the url the config sets"
+MISE_LOCKFILE_MODE=generate mise lock --platform linux-x64,macos-arm64
+assert_contains "cat mise.lock" "s3://test-bucket/new/tmpl-2.0.0-macos.tar.gz"
+assert_not_contains "cat mise.lock" "/old/"

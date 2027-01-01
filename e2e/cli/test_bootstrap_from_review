@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+
+# `--from --review` shows a repository and asks before loading any of its
+# configuration, then previews and asks again before changing anything.
+
+source_repo="$PWD/source"
+checkout="$PWD/checkout"
+mkdir -p "$source_repo"
+git -C "$source_repo" init -q -b main
+git -C "$source_repo" config user.email test@example.com
+git -C "$source_repo" config user.name "mise test"
+cat <<'EOT' >"$source_repo/mise.toml"
+[env]
+LOADED = "{{ exec(command='touch ~/loaded') }}"
+EOT
+cat <<'EOT' >"$source_repo/mise.mac.toml"
+[tasks.bootstrap]
+run = "touch ~/applied"
+EOT
+cat <<'EOT' >"$source_repo/.miserc.toml"
+[env_sets]
+mac-ci = ["mac"]
+EOT
+mkdir "$source_repo/.githooks"
+printf '#!/bin/sh\ntouch ~/hooked\n' >"$source_repo/.githooks/post-checkout"
+chmod +x "$source_repo/.githooks/post-checkout"
+git -C "$source_repo" add .
+git -C "$source_repo" commit -qm "first setup"
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+review="mise bootstrap --from $source_repo --from-dir $checkout --review --yes"
+
+# Nobody can answer without a terminal, and --yes is no answer.
+assert_fail "$review </dev/null" "needs a person at a terminal"
+assert_directory_not_exists "$checkout"
+assert_fail "mise bootstrap --review" "--from"
+
+require_cmd script
+
+# script(1) gives mise a pty. macOS's script(1) also wants a terminal on its own
+# stdin, which the harness does not have.
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+# Runs $2 on a pty and types the characters of $1, each once another question
+# is on the screen.
+answer() {
+  local keys="$1" out="$PWD/pty.log" i shown
+  : >"$out"
+  {
+    for ((i = 0; i < ${#keys}; i++)); do
+      for _ in $(seq 300); do
+        shown="$(grep -aoE 'show what it would change\?|Apply these changes\?' "$out" | sort -u | wc -l)"
+        ((shown > i)) && break
+        sleep 0.1
+      done
+      sleep 0.5
+      printf '%s' "${keys:i:1}"
+    done
+  } | timeout 90 script -qefc "$2" "$out" 2>&1
+}
+
+# An unknown role is an error, not a setup with a part missing.
+output="$(answer "" "$review -E mca")" && fail "an unknown role was accepted"
+assert_contains_text "$output" 'no role "mca"; it has: mac, mac-ci'
+assert_directory_not_exists "$checkout"
+
+# Declining the first question: nothing was loaded and no clone stays behind.
+# Not even a hook of the repository ran, though Git is told to look for them there.
+git config --global core.hooksPath .githooks
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+git config --global --unset core.hooksPath
+assert_fail "test -e ~/hooked"
+assert_contains_text "$output" "first setup, by test on"
+assert_contains_text "$output" "not on github.com"
+assert_contains_text "$output" "nothing from"
+assert_fail "test -e ~/loaded"
+assert_directory_not_exists "$checkout"
+
+# Git prints the title of a commit when it checks out a tag. Control characters in
+# it could hide or change the question, so none may reach the terminal.
+git -C "$source_repo" switch -q -c spoof
+git -C "$source_repo" commit -q --allow-empty -m $'spoof \e[8mhidden'
+git -C "$source_repo" tag spoofed
+git -C "$source_repo" switch -q main
+output="$(answer n "mise bootstrap --from '$source_repo?ref=spoofed' --from-dir $checkout --review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "hidden, by test on"
+[[ $output != *$'\e[8m'* ]] || fail "a control character of the repository reached the terminal"
+
+# An environment of the user's own global config is no typo.
+mkdir -p ~/.config/mise
+touch ~/.config/mise/config.mine.toml
+output="$(answer n "$review -E mac,mine")" && fail "declining did not fail"
+assert_contains_text "$output" "mac, mine"
+rm ~/.config/mise/config.mine.toml
+
+# A default in a directory above the checkout counts, so there is no menu.
+mkdir above
+echo 'env = ["mac"]' >above/.miserc.toml
+output="$(answer n "mise bootstrap --from $source_repo --from-dir $PWD/above/checkout --review")" && fail "declining did not fail"
+grep -qE "role +mac" <<<"$output" || fail "the default above the checkout did not count"
+
+# Declining the second: it was previewed, and nothing was applied.
+output="$(answer yn "$review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "none of these changes were made"
+assert_fail "test -e ~/applied"
+
+# A review shows the newest commit, also with a checkout from an earlier run,
+# which stays where it is until the first yes.
+git -C "$source_repo" commit -q --allow-empty -m "second setup"
+rm -f ~/loaded
+before="$(git -C "$checkout" rev-parse HEAD)"
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+assert_contains_text "$output" "second setup"
+assert "git -C '$checkout' rev-parse HEAD" "$before"
+assert_fail "test -e ~/loaded"
+
+# A dry run previews that commit without moving the checkout either.
+output="$(answer y "$review -E mac --dry-run")"
+assert_contains_text "$output" "touch ~/applied"
+assert "git -C '$checkout' rev-parse HEAD" "$before"
+assert_fail "test -e ~/applied"
+
+# A set is a role.
+output="$(answer yy "$review -E mac-ci")"
+assert_contains_text "$output" "second setup"
+assert_succeed "test -e ~/applied"
+
+# A checkout on another branch gets the review of that branch, and moves
+# to nothing else.
+git -C "$source_repo" branch dev
+git -C "$checkout" fetch -q origin
+git -C "$checkout" switch -q dev
+git -C "$source_repo" commit -q --allow-empty -m "third setup"
+git -C "$source_repo" switch -q dev
+git -C "$source_repo" commit -q --allow-empty -m "dev setup"
+output="$(answer yy "$review -E mac")"
+assert_contains_text "$output" "dev setup"
+assert "git -C '$checkout' log -1 --format=%s" "dev setup"
+
+# A branch that is not checked out moves there without its older files, and
+# keeps commits of its own. Local edits stay, and are mentioned.
+echo mine >"$checkout/untracked"
+output="$(answer yy "mise bootstrap --from '$source_repo?ref=main' --from-dir $checkout --review -E mac")"
+assert_contains_text "$output" "third setup"
+assert_contains_text "$output" "has local edits"
+assert "git -C '$checkout' log -1 --format=%s" "third setup"
+assert "git -C '$checkout' symbolic-ref --short HEAD" "main"
+
+# A branch that the checkout does not have yet follows the one on origin.
+git -C "$source_repo" branch -q fresh main
+output="$(answer yy "mise bootstrap --from '$source_repo?ref=fresh' --from-dir $checkout --review -E mac")"
+assert "git -C '$checkout' rev-parse --abbrev-ref fresh@{upstream}" "origin/fresh"
+git -C "$checkout" switch -q main
+
+git -C "$checkout" -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m "own commit"
+git -C "$checkout" switch -q dev
+output="$(answer y "mise bootstrap --from '$source_repo?ref=main' --from-dir $checkout --review -E mac")" && fail "a commit of the checkout was dropped"
+assert_contains_text "$output" "has commits of its own"
+assert "git -C '$checkout' log -1 --format=%s main" "own commit"
+
+# Git runs a filter to compare a changed file, so that waits for the yes too.
+printf '* filter=own\n' >"$checkout/.gitattributes"
+git -C "$checkout" config filter.own.clean "touch ~/filtered; cat"
+touch "$checkout/mise.toml"
+output="$(answer n "$review -E mac")" && fail "declining did not fail"
+assert_fail "test -e ~/filtered"

@@ -10,7 +10,6 @@ name: notify-release-failure
 on:
   workflow_run:
     workflows:
-      - cloudflare-deploy
       - copr-publish
       - docker
       - docs
@@ -20,6 +19,9 @@ on:
       - release-alpine
       - snapcraft-publish
       - winget
+      # These make the release.
+      - start-release
+      - release-plz
     types: [completed]
   workflow_dispatch: # started by hand, it sends a test mail
 
@@ -41,3 +43,18 @@ jobs:
     with:
       url: https://facteur.jdx.dev
       text: The release is published, but whatever this workflow ships did not go out. Re-run it once the cause is fixed.
+
+  # GitHub mails nobody when a run fails that another workflow started. release.yml
+  # isn't in the list, because release-plz.yml waits for it and then fails too.
+  release:
+    if: >-
+      github.repository == 'jdx/mise' &&
+      github.event_name == 'workflow_run' &&
+      contains(fromJSON('["start-release", "release-plz"]'), github.event.workflow_run.name)
+    permissions:
+      actions: read # the called workflow asks for it
+      id-token: write # facteur checks this token
+    uses: jdx/facteur/.github/workflows/workflow-failed.yml@b3fba6c0438d6b73908147e62312d0504a9e4249 # v0.1.0
+    with:
+      url: https://facteur.jdx.dev
+      text: The release of mise stopped. The run says what to do next.

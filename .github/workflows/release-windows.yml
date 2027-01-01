@@ -64,6 +64,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # A release pull request must test the commit that gets published, not
+          # its merge with main. Empty for a tag, which is that commit already.
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - run: rustup target add ${{matrix.target}}
       - run: scripts/build-tarball.ps1 ${{matrix.target}}

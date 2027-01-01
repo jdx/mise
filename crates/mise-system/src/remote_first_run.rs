@@ -37,8 +37,8 @@ use jdx_err::{Result, bail, err};
 use crate::first_run_grant::{self, PATH as GRANT_PATH, is_account_name};
 use crate::remote::{
     RemoteArtifactResolver, RemoteHost, RemoteRunOptions, SshSession, bootstrap_env,
-    finish_session, interruptible, provision_mise, staging_creation_script, upload_source,
-    validate_ssh_atom, validate_staging_path,
+    create_staging, finish_session, interruptible, provision_mise, upload_source,
+    validate_ssh_atom,
 };
 
 /// What the first-run step decided for the main run.
@@ -246,19 +246,18 @@ pub(crate) async fn hand_over(
         host.destination()
     );
     let mut staging = None;
+    // outlives the first run, so a Mac stays awake until its staging is removed
+    let mut awake = None;
     let grant = first_run_grant::content(user);
     let mut granted = false;
     // the grant step wrote its file, rather than refusing to replace one
     let mut installed = false;
     let mut is_root = true;
     let result = interruptible(async {
-        let path = session
-            .output_async(&["sh", "-c", staging_creation_script()])
-            .await?
-            .trim()
-            .to_string();
-        validate_staging_path(&path)?;
+        let created = create_staging(&session).await?;
+        let path = created.path;
         staging = Some(path.clone());
+        awake = created.awake;
         is_root = session.output_async(&["id", "-u"]).await?.trim() == "0";
         if !is_root
             && session
@@ -380,6 +379,7 @@ pub(crate) async fn hand_over(
     // the staging directory is the initial user's, so it goes now: after the
     // run, that account may no longer log in
     let result = finish_session(&session, staging.as_deref(), options.keep_staging, result).await;
+    drop(awake);
     if granted && result.is_err() {
         // nothing has changed sshd yet, so the initial user still logs in.
         // Before the grant was written, a file that is not the grant is one

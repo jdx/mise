@@ -397,6 +397,33 @@ set [`task.quiet`](/configuration/settings.html#task.quiet) under `[settings]`.
 A task can also set its own `quiet` or `silent` property. The `quiet` output
 style is deprecated; use `--output interleave --quiet` instead.
 
+### Shared progress on Unix
+
+To see a task and the work it starts in one display, try:
+
+```sh
+MISE_CLX=auto mise run lint
+```
+
+For example, if `lint` runs a compatible `hk check`, you can follow individual
+checks under `lint`. The same option works with `mise bootstrap`, including
+rolling remote applies. No separate clx executable is required.
+
+`auto` chooses a live terminal display, plain CI updates or a compact agent
+summary. You can also select `terminal`, `ci` or `agent` explicitly. This is
+opt-in because the live display pipes the child's output so it can redraw
+around it. Leave it off for commands that need direct terminal access.
+
+Set `MISE_CLX_EVENTS` to a **new** file to record progress separately from
+command output. For example, `MISE_CLX=jsonl MISE_CLX_EVENTS=run.jsonl mise run lint`
+writes live snapshots and the final exit code. The other modes record worker
+events. Treat these files as logs, since they can include task and host names.
+
+Tasks written in any language can use the [clx protocol](https://clx.jdx.dev/)
+to report progress. When `CLX_PROTOCOL_VERSION=1`, write events to
+`CLX_PROGRESS_FD` and use `CLX_PARENT_ID` as the parent of your activity.
+Without a host, keep using your usual output.
+
 ### Parallel `run` groups {#output-in-run-groups}
 
 mise picks the default style once per run, from the tasks you name and their

@@ -6,7 +6,7 @@ use jdx_err::{Result, WrapErr, bail};
 
 use super::bootstrap_hooks_enabled;
 use super::parts::{BootstrapPartArg, bootstrap_part_name, warn_legacy_part_aliases};
-use super::source::parse_adopt_source;
+use super::source::parse_repository_source;
 
 use crate::config::Config;
 use crate::system;
@@ -781,7 +781,11 @@ impl BootstrapRemote {
             }
             None => vec![None; selected.len()],
         };
-        let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
+        let repository = self
+            .adopt
+            .as_deref()
+            .map(parse_repository_source)
+            .transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
         }
@@ -981,7 +985,23 @@ impl BootstrapRemote {
                 rolled.outcomes
             }),
             None => {
-                system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, apply).await
+                use mise_ui::activity::Activity;
+                let fleet = Activity::start("Fleet", Some(run_names.len()));
+                let result =
+                    system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+                        Activity::track(fleet.as_ref(), &run_names[index], apply(index), |result| {
+                            result.is_ok()
+                        })
+                    })
+                    .await;
+                if let Some(fleet) = fleet {
+                    fleet.finish(result.as_ref().is_ok_and(|hosts| {
+                        hosts
+                            .iter()
+                            .all(|host| host.result == system::remote_fleet::HostResult::Ok)
+                    }));
+                }
+                result
             }
         };
         let mut ran = match ran {

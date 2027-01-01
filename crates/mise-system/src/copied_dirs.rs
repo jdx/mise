@@ -73,6 +73,13 @@ fn read(path: &Path) -> Result<Option<CopiedDir>> {
     Ok(Some(record))
 }
 
+fn warn_unusable(path: &Path, err: &jdx_err::Report) {
+    warn!(
+        "files: ignoring the record of copied files {}: {err}",
+        path.display_user()
+    );
+}
+
 fn load_all() -> Vec<CopiedDir> {
     let Ok(entries) = std::fs::read_dir(records_dir()) else {
         return vec![];
@@ -83,10 +90,7 @@ fn load_all() -> Vec<CopiedDir> {
         .filter_map(|path| match read(&path) {
             Ok(record) => record,
             Err(err) => {
-                warn!(
-                    "files: ignoring the record of copied files {}: {err}",
-                    path.display_user()
-                );
+                warn_unusable(&path, &err);
                 None
             }
         })
@@ -108,6 +112,21 @@ fn save(record: &CopiedDir) -> Result<()> {
 
 fn is_copied_dir(req: &FileRequest) -> bool {
     req.group.is_none() && req.mode == FileMode::Copy && req.source.is_dir()
+}
+
+/// What mise last wrote for `req`, if it copies a directory and has a record.
+pub(crate) fn recorded(req: &FileRequest) -> Option<Vec<RecordedPath>> {
+    if !is_copied_dir(req) {
+        return None;
+    }
+    let path = record_path(&req.target, &config_identity(&req.origin.config));
+    match read(&path) {
+        Ok(record) => record.map(|record| record.paths),
+        Err(err) => {
+            warn_unusable(&path, &err);
+            None
+        }
+    }
 }
 
 /// Record what `req` has at its target after an apply, if it copies a directory.

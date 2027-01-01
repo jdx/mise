@@ -549,7 +549,8 @@ fn load(path: &Path) -> Result<Pending> {
         .map(|stored| {
             let entry = Entry {
                 config: stored.config,
-                path: stored.path,
+                // The run that stored it may have spelled it in another way.
+                path: crate::managed_files::one_spelling(stored.path),
             };
             (entry, stored.id)
         })
@@ -626,6 +627,26 @@ mod tests {
             config: "/c/mise.toml".into(),
             path: path.into(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stored_path_matches_in_another_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let record_path = dir.path().join("pending.toml");
+        // Stored by a run in which no other entry had spelled the directory first
+        drop(record(&record_path, &[entry(r"C:\mise-Stored\z")]).unwrap());
+        let path = |path| crate::managed_files::absolute_target(path).unwrap();
+        path(r"C:\MISE-STORED\a");
+        let declared = path(r"C:\mise-Stored\z");
+        assert_eq!(declared, Path::new(r"C:\MISE-STORED\z"));
+        assert_eq!(
+            read(&record_path)
+                .into_keys()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            [declared]
+        );
     }
 
     #[test]

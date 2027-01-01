@@ -159,7 +159,7 @@ pub struct ResourcePlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_phase: Option<String>,
     /// The change goes through sudo (or the configured elevator); the current
-    /// user cannot make it.
+    /// user cannot make it. On Windows, it needs a run as administrator.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_sudo: bool,
 }
@@ -196,7 +196,12 @@ impl ResourcePlan {
     /// marked.
     pub fn action_label(&self) -> String {
         if self.needs_sudo {
-            format!("{} (sudo)", self.action)
+            let needs = if cfg!(windows) {
+                "needs administrator"
+            } else {
+                "sudo"
+            };
+            format!("{} ({needs})", self.action)
         } else {
             self.action.to_string()
         }

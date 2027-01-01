@@ -63,8 +63,9 @@ copy=$(readlink "$tfenv/.mise-nix")
 rm "$copy/.mise-gc.json"
 rm -r "$installs/nix-tfenv"
 unknown
-! rm -rf "$copy" 2>/dev/null || fail "nothing in $copy is read-only"
-[[ ! -e $copy/.owner ]] || fail "$copy still has an owner"
+# What an `rm -rf` leaves that fails at the read-only folders of the package. It doesn't fail for root.
+find "$copy" -mindepth 1 -maxdepth 1 ! -name r -exec rm -rf {} +
+[[ ! -e $copy/.owner && -d $copy/r ]] || fail "$copy is not what a failed rm leaves"
 unknown
 assert_succeed "mise install"
 assert_succeed "test -x '$tfenv/bin/tfenv'"

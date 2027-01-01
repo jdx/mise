@@ -780,14 +780,14 @@ content, so a zip is refreshed like a branch, and [paranoid mode](/paranoid)
 rejects it.
 
 An included file ranks directly below the file that includes it, and a later entry
-in `include` overrides an earlier one. Its relative paths, such as `_.file`,
-and <code v-pre>{{ config_root }}</code> resolve against the including file. Its
+in `include` overrides an earlier one. Its relative paths, such as `_.file` or a
+skill's `path:` source, and <code v-pre>{{ config_root }}</code> resolve against the including file. Its
 tools are locked in the including file's lockfile, and its `min_version` is
 enforced.
 
 An included file can contain `[tools]`, `[tool_alias]`, `[env]`, `[vars]`,
 `[hooks]`, `[shell_alias]`, `[plugins]`, `[wrappers]`, `[bootstrap]`,
-`min_version`, and `[_]`. The deprecated `[alias]` and `env_path` keys are also
+[`[skills]`](/dev-tools/skills.html#shared-skill-sets), `min_version`, and `[_]`. The deprecated `[alias]` and `env_path` keys are also
 accepted. Its hooks
 run before the including file's hooks for the same event. `[bootstrap]` entries
 merge key by key, and the including file's own entry wins. Any other key is an

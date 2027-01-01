@@ -20,13 +20,13 @@ ignores:
   # that this checkout (with MISE_GH_TOKEN) leaves in the git config.
   - rule: artipacked
     file: .github/workflows/release-plz.yml
-    job: release-plz
+    job: publish
     reason: the release-plz task pushes tags with the persisted checkout credential
 
   # The jdx/mise repo installs mise with its own installer from mise.run. The
-  # packaging and deploy jobs below have no mise yet and run only on releases.
+  # packaging jobs below have no mise yet and run only on releases.
   - rule: unverified-download
-    file: .github/workflows/{cloudflare-deploy,npm-publish,ppa-publish}.yml
+    file: .github/workflows/{npm-publish,ppa-publish}.yml
     reason: installs the latest mise release with the project's own installer (mise.run)
 
   # The copr builder image is rebuilt from packaging/copr/Dockerfile by docker.yml.

@@ -41,12 +41,12 @@ Preview with `--dry-run`. To inspect without applying, use
 resource-level changes.
 
 ## Flags
-- **`--from <GIT_URL>`** — Clone a bootstrap project (a Git repository with a mise.toml) and apply it
+- **`--from <GIT_URL|OWNER/REPO>`** — Clone a bootstrap project (a Git repository with a mise.toml) and apply it
 
-  The checkout is reused on later runs; add `--update` to fast-forward it first. Append `?ref=<branch|tag|commit>` to check out a ref instead of the default branch, for example `https://github.com/example/workstation.git?ref=v1`. See <https://mise.jdx.dev/bootstrap/from-repository.html>.
+  The checkout is reused on later runs; add `--update` to fast-forward it first. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. To check out a branch, tag or commit instead of the default branch, append `@<ref>` to `OWNER/REPO` or `?ref=<ref>` to a URL, for example `example/workstation@v1`. See <https://mise.jdx.dev/bootstrap/from-repository.html>.
 - **`--adopt <GIT_URL|OWNER/REPO>`** — Clone a repository of global mise config or dotfile history, then apply it
 
-  A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a branch other than the default branch.
+  A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `@<branch>` to it, or `?ref=<branch>` to a URL, to adopt a branch other than the default branch.
 - **`--replace-history`** — Discard this machine's dotfile history and adopt the repository's
 
   Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.
@@ -63,6 +63,9 @@ resource-level changes.
 - **`--config-dir <DIR>`** — Link the global config directory to this directory of the `--from` checkout
 
   mise links its config directory, normally ~/.config/mise, to the directory, then bootstraps from it, so its `config.toml`, `config.<env>.toml`, `conf.d/`, and `miserc.toml` are the global config from this run on. The directory must exist in the checkout, and the path to it is relative to the checkout and must stay inside it; `.` is the checkout itself. mise's config directory, where the link goes, must be missing, empty, or already this link. See <https://mise.jdx.dev/bootstrap/from-repository.html#global-config-elsewhere>.
+- **`--review`** — Show the `--from` repository and what it would change, and ask before each step
+
+  mise clones the repository, then shows it, its commit, who signed the commit according to GitHub, and the role, and asks before it loads any configuration from it or updates an existing checkout. It then shows what would change and asks again, or stops there with `--dry-run`. A role is an environment or a set from `[env_sets]`. Without `-E`, `MISE_ENV` or a default in the repository or your global config, mise offers those the repository has. One given with `-E` that neither it nor your own config has is an error. `--yes` does not answer these questions, and without a terminal nothing runs. See <https://mise.jdx.dev/bootstrap/from-repository.html#review>.
 - **`-n --dry-run`** — Show what would change without changing anything
 
   Hooks and the `bootstrap` task are printed instead of run.

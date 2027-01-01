@@ -707,7 +707,7 @@ impl Install {
                     ts,
                     &versions,
                     &targeted_dirs,
-                    crate::lockfile::LockfileUpdateMode::Normal,
+                    crate::lockfile::LockfileUpdateMode::Install,
                     self.locked_projects(LockedProjects::Using(named_tools)),
                 )
                 .await
@@ -841,6 +841,7 @@ impl Install {
             monorepo: self.monorepo,
             yes: self.yes || Settings::get().yes,
             explicit_yes: self.yes,
+            mise_install: true,
             ..Default::default()
         })
     }
@@ -1146,7 +1147,7 @@ impl Install {
                         ts,
                         &versions,
                         &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
-                        crate::lockfile::LockfileUpdateMode::Normal,
+                        crate::lockfile::LockfileUpdateMode::Install,
                         self.locked_projects(LockedProjects::All),
                     )
                     .await

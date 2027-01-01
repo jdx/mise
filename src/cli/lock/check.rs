@@ -2,6 +2,7 @@
 //! locked install needs, read from the lockfile alone. Nothing is resolved
 //! remotely and nothing is written.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use console::style;
@@ -243,8 +244,27 @@ impl Lock {
                 message.push_str(&format!("  - {}\n", redact_output(problem)));
             }
         }
-        message.push_str("hint: run `mise lock` to update the lockfile");
+        message.push_str(&format!(
+            "hint: run `{}` to update the lockfile",
+            self.fix_command()
+        ));
         bail!(message)
+    }
+
+    /// The `mise lock` that fixes what this check reports: with the scope and the
+    /// platforms it was given, which a plain run would not touch.
+    pub(super) fn fix_command(&self) -> String {
+        let mut command = "mise lock".to_string();
+        if self.global {
+            command.push_str(" --global");
+        }
+        if self.local {
+            command.push_str(" --local");
+        }
+        if !self.platform.is_empty() {
+            command.push_str(&format!(" --platform {}", self.platform.join(",")));
+        }
+        command
     }
 
     /// The requests `mise lock` would lock into `lockfile_path`: the
@@ -270,15 +290,13 @@ impl Lock {
         let mut pythons: Vec<ToolRequest> = Vec::new();
         let mut select_python = |ba: &crate::args::BackendArg, request: &ToolRequest| {
             configured.push(ba.clone());
-            let locked_somewhere = platforms
-                .iter()
-                .any(|platform| request.is_os_supported_on(platform));
-            if (named(ba) || python_named)
-                && locked_somewhere
-                && let Some(python) = crate::backend::pipx::selected_python_dependency(request)?
-            {
-                configured.push(python.ba().as_ref().clone());
-                pythons.push(python);
+            if named(ba) || python_named {
+                for python in
+                    crate::backend::pipx::selected_python_dependencies(request, platforms)?
+                {
+                    configured.push(python.ba().as_ref().clone());
+                    pythons.push(python);
+                }
             }
             jdx_err::Ok(())
         };
@@ -287,7 +305,7 @@ impl Lock {
             let duplicate = requests.iter().any(|seen| {
                 seen.ba().full() == request.ba().full()
                     && seen.version() == request.version()
-                    && seen.options() == request.options()
+                    && seen.same_options_everywhere(&request)
                     && seen.source() == request.source()
             });
             if !duplicate {
@@ -343,12 +361,10 @@ impl Lock {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
-                let request = as_locked(ToolRequest::new_with_options(
-                    tool.ba.clone(),
-                    &request.version(),
-                    request.options(),
-                    ToolSource::MiseToml(config_path.clone()),
-                )?)?;
+                let request = as_locked(
+                    request
+                        .declared_in(tool.ba.clone(), ToolSource::MiseToml(config_path.clone()))?,
+                )?;
                 select_python(&tool.ba, &request)?;
                 if named(&tool.ba) {
                     push(request);
@@ -491,6 +507,7 @@ impl Lock {
                     .and_then(|backend| backend.lockfile_options(basis, target).ok())
             };
             let host_options = lock_options(&host_target);
+            let on = |target: &PlatformTarget| request.for_locked(target).ok();
             let variants: Vec<Platform> = platforms
                 .iter()
                 .filter(|platform| request.is_os_supported_on(platform))
@@ -503,12 +520,16 @@ impl Lock {
             let mut own_entries = false;
             for platform in variants {
                 let target = PlatformTarget::new(platform.clone());
-                let options = lock_options(&target);
+                let options = backend
+                    .as_ref()
+                    .and_then(|backend| backend.locked_options(basis, &target).ok());
                 let entry = if options.is_none() || options == host_options {
                     host.clone()
                 } else {
                     own_entries = true;
-                    match ToolVersion::resolve_locked_for_target(config, &request, &target).await {
+                    let asked = on(&target);
+                    let asked = asked.as_deref().unwrap_or(&request);
+                    match ToolVersion::resolve_locked_for_target(config, asked, &target).await {
                         Ok(Some(tv)) => Ok(tv),
                         Ok(None) => Err(not_in_lockfile(&request, &request.version())),
                         Err(err) => Err(first_line(&err)),
@@ -539,18 +560,23 @@ impl Lock {
                 continue;
             };
             check.tools += 1;
-            if let Some(err) = first
-                .backend()
-                .ok()
-                .and_then(|backend| backend.validate_locked_graph(config, first).err())
+            // Each entry has a graph of its own.
+            let mut graphs = BTreeSet::new();
+            for tv in [first]
+                .into_iter()
+                .chain(rows.iter().filter_map(|(_, entry)| entry.as_ref().ok()))
             {
-                let problem = format!(
-                    "{}@{}: {}",
-                    first.ba().short,
-                    first.version,
-                    first_line(&err)
-                );
-                check.push(Some(first), None, vec![problem]);
+                let Ok(backend) = tv.backend() else {
+                    continue;
+                };
+                let entry = backend.lockfile_options(&tv.request, &host_target).ok();
+                if !graphs.insert((tv.version.clone(), entry)) {
+                    continue;
+                }
+                if let Err(err) = backend.validate_locked_graph(config, tv) {
+                    let problem = format!("{}@{}: {}", tv.ba().short, tv.version, first_line(&err));
+                    check.push(Some(tv), None, vec![problem]);
+                }
             }
             for (platform, entry) in rows {
                 let key = platform.to_key();
@@ -576,6 +602,13 @@ impl Lock {
                     continue;
                 }
                 let target = PlatformTarget::new(platform);
+                let tv = match tv.for_target(&target) {
+                    Ok(on_target) => on_target.into_owned(),
+                    Err(err) => {
+                        check.push_unresolved(&request, Some(key.clone()), first_line(&err));
+                        continue;
+                    }
+                };
                 let problem = tv
                     .backend()
                     .ok()

@@ -351,9 +351,9 @@ When `apply` is about to overwrite a `template` or `copy` target that you
 edited since mise last wrote it, it warns first, so you can move the edit into
 the source. For a `copy` target, `--dry-run` and the confirmation list mark it
 too. A file mise has no record of, such as one that predates the entry, is not
-warned about. A directory `copy` outside a
-[dotfile group](/dotfiles/groups.html) has no per-file record, so its files
-are not checked. Check `mise dot diff` before you change which source a target
+warned about. Scripts can read the same check from
+[`mise dot status --json`](/dotfiles/reference.html#since-last-write) before
+they apply. Check `mise dot diff` before you change which source a target
 uses.
 
 Without a terminal (a script, `ssh` without `-t`, an agent shell), `apply` cannot

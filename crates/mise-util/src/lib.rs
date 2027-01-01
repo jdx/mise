@@ -71,6 +71,8 @@ pub mod ini_merge;
 pub mod inline_command;
 pub mod jobs;
 pub mod lock_file;
+#[cfg(target_os = "macos")]
+pub mod macos_fork;
 pub mod netrc;
 pub mod network;
 pub mod output;
