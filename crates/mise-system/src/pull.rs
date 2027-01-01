@@ -1658,9 +1658,12 @@ pub fn windows_task_name(paths: &Paths) -> String {
     let dir = paths
         .dir
         .to_string_lossy()
-        .replace('/', "\\")
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("\\")
         .to_lowercase();
-    let hash = hex::encode(sha2::Sha256::digest(dir.trim_end_matches('\\')));
+    let hash = hex::encode(sha2::Sha256::digest(dir));
     format!(r"\mise-bootstrap-pull-{}", &hash[..16])
 }
 
@@ -2435,6 +2438,10 @@ mod tests {
         assert_eq!(
             windows_task_name(&paths),
             windows_task_name(&Paths::new("c:/programdata/a & b".into()))
+        );
+        assert_eq!(
+            windows_task_name(&paths),
+            windows_task_name(&Paths::new(r"C:\\ProgramData\.\A & B\\".into()))
         );
         assert_ne!(
             windows_task_name(&paths),
