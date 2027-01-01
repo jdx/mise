@@ -1737,6 +1737,7 @@ where
         Some(release_notes) => release_notes,
         None => super::upgrade_groups::release_notes(&config)?,
     };
+    let mut verified_inputs = BTreeMap::new();
     if let Some((tool, package)) = &opts.same_version {
         if after.incomplete_pair {
             bail!("same_version could not resolve every request for {tool}");
@@ -1773,6 +1774,15 @@ where
         }
         // Preserve the resolver's original check when it also verified age.
         verified_cargo.get_or_insert((lock, contents));
+        // A clean filter can also rewrite a tool declaration or mise.lock.
+        // Capture the group's changed inputs before staging, including tools
+        // declared in separate task files.
+        for file in &files {
+            let path = root.join(file);
+            if path.is_file() {
+                verified_inputs.insert(file.clone(), std::fs::read_to_string(path)?);
+            }
+        }
     }
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
@@ -1915,7 +1925,9 @@ where
         // Check the immutable blob, including any changes a later resolver
         // or Git clean filter might have introduced before staging.
         let path = canonical(&path);
-        let relative = path.strip_prefix(&root)?;
+        verified_inputs.insert(path.strip_prefix(&root)?.to_owned(), contents);
+    }
+    for (relative, contents) in verified_inputs {
         let mut object = std::ffi::OsString::from(format!("{commit}:"));
         for (index, component) in relative.iter().enumerate() {
             if index > 0 {
@@ -1925,7 +1937,10 @@ where
         }
         let blob = git.cmd().args(["cat-file", "blob"]).arg(object).output()?;
         if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
-            bail!("committed Cargo.lock differs from the verified lockfile");
+            bail!(
+                "committed {} differs from the verified input",
+                relative.display()
+            );
         }
     }
 
