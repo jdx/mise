@@ -299,6 +299,8 @@ pub(super) struct FixedAdvisory {
 
 /// The tool versions a toolset resolves, in the order it lists them.
 struct Snapshot {
+    /// Only a candidate for publication must resolve every paired request.
+    incomplete_pair: bool,
     /// The config the versions were resolved from.
     config: Arc<Config>,
     items: Vec<(ABackend, ToolVersion)>,
@@ -335,6 +337,7 @@ impl Snapshot {
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
         if !opts.tools && opts.same_version.is_none() {
             return Ok(Self {
+                incomplete_pair: false,
                 config: config.clone(),
                 items: vec![],
                 task_files: Default::default(),
@@ -347,30 +350,24 @@ impl Snapshot {
         } else {
             builder
         };
-        let check_pair = |ts: &crate::toolset::Toolset| -> Result<()> {
-            if let Some((tool, _)) = &opts.same_version {
-                for list in ts
-                    .versions
-                    .values()
-                    .filter(|list| list.backend.short == *tool)
-                {
-                    let expected = list
-                        .requests
-                        .iter()
-                        .filter(|request| request.is_os_supported())
-                        .count();
-                    if list.os_supported_versions().count() != expected {
-                        bail!("same_version could not resolve every request for {tool}");
-                    }
-                }
-            }
-            Ok(())
+        let incomplete_pair = |ts: &crate::toolset::Toolset| {
+            opts.same_version.as_ref().is_some_and(|(tool, _)| {
+                ts.versions.values().any(|list| {
+                    list.backend.short == *tool
+                        && list.os_supported_versions().count()
+                            != list
+                                .requests
+                                .iter()
+                                .filter(|request| request.is_os_supported())
+                                .count()
+                })
+            })
         };
         let ts = builder.build(config).await?;
-        check_pair(&ts)?;
         let root = canonical(root);
         let in_root = |path: &Path| canonical(path).starts_with(&root);
         let mut snapshot = Self {
+            incomplete_pair: incomplete_pair(&ts),
             config: config.clone(),
             items: ts
                 .list_current_versions()
@@ -393,7 +390,7 @@ impl Snapshot {
                 .collect();
             let check = TaskCheck::new(config, tools, &defer_lazy).await?;
             for layer in &check.layers {
-                check_pair(layer)?;
+                snapshot.incomplete_pair |= incomplete_pair(layer);
                 let versions = layer.list_current_versions();
                 let names = versions.iter().map(|(_, tv)| tool_name(tv));
                 snapshot.task_tools.extend(names);
@@ -1741,6 +1738,9 @@ where
         None => super::upgrade_groups::release_notes(&config)?,
     };
     if let Some((tool, package)) = &opts.same_version {
+        if after.incomplete_pair {
+            bail!("same_version could not resolve every request for {tool}");
+        }
         // A tools-only change may have no planned Cargo update. In
         // that case use the same root as provider discovery.
         let lock = opts
