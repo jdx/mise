@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+export MISE_OFFLINE=1
+export MISE_EXPERIMENTAL=1
+mkdir -p "$MISE_CONFIG_DIR" scripts project
+echo 'complete -W installed hostprobe' >scripts/hostprobe.bash
+echo '_otherprobe() { compadd installed; }; compdef _otherprobe otherprobe' >scripts/_hostprobe
+ln -s scripts/_hostprobe _hostprobe
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[completions]
+hostprobe = { file = "$PWD/scripts/hostprobe.{shell}", shells = ["bash"] }
+[completions.otherprobe.files]
+zsh = "$PWD/_hostprobe"
+EOF
+
+# No active tool or command on PATH. Load the file only on demand.
+assert_contains 'mise completion zsh --tool otherprobe' 'compadd installed'
+zsh -f <<'ZSH' >zsh.out
+autoload -Uz compinit
+compinit -i -D
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_otherprobe
+ZSH
+assert_contains 'cat zsh.out' installed
+assert_fail 'mise completion fish --tool hostprobe' 'not an active'
+assert_fail 'MISE_EXPERIMENTAL=0 mise completion bash --tool hostprobe' 'not an active'
+bash --noprofile --norc <<'BASH' >session.out
+set -eu
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+echo 'complete -W updated hostprobe' >scripts/hostprobe.bash
+__mise_complete_hostprobe || test "$?" = 124
+complete -p hostprobe
+BASH
+assert_contains 'cat session.out' updated
+
+# A nearer declaration cannot inherit permission to read an absolute path.
+cat >project/mise.toml <<EOF
+[completions]
+hostprobe = { file = "$PWD/scripts/hostprobe.bash" }
+otherprobe = false
+EOF
+assert_fail 'mise -C project completion bash --tool hostprobe' 'not an active'
+assert_fail 'mise -C project completion zsh --tool otherprobe' 'not an active'
+mv scripts/hostprobe.bash scripts/removed
+assert 'mise completion bash --tool hostprobe 2>/dev/null; echo $?' 3
+assert_not_contains 'mise hook-env -s bash --force' __mise_complete_hostprobe

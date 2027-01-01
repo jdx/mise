@@ -33,6 +33,36 @@ pub(crate) struct Declared {
     pub(crate) source: PathBuf,
 }
 
+impl Declared {
+    // Only the file that won the per-command merge can authorize a script
+    // outside a tool installation. Never resolve it against the project.
+    fn global_file(&self, shell: &str) -> Option<PathBuf> {
+        let file = self.decl.file(shell)?;
+        (Path::new(file).is_absolute() && crate::config::is_global_config(&self.source))
+            .then(|| PathBuf::from(file.replace("{shell}", shell)))
+    }
+}
+
+pub(crate) fn global_script(config: &Config, command: &str, shell: &str) -> Option<Result<String>> {
+    let path = declared(config).get(command)?.global_file(shell)?;
+    Some(read_global_script(&path, command, shell))
+}
+
+fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<String> {
+    let missing = || {
+        NoScript(format!(
+            "no usable {shell} completion for {command} at {}",
+            path.display()
+        ))
+    };
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => read_script_file(path, command, missing),
+        Ok(_) => Err(missing().into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(missing().into()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// What `[completions]` says about each command. The nearest config file wins per command,
 /// so a project can replace or turn off what global config declares.
 pub(crate) fn declared(config: &Config) -> IndexMap<String, Declared> {
@@ -156,6 +186,14 @@ pub(crate) async fn select_commands(
             commands.remove(command);
             continue;
         }
+        if let Some(path) = declared.global_file(shell) {
+            if path.is_file() {
+                commands.insert(command.clone());
+            } else {
+                commands.remove(command);
+            }
+            continue;
+        }
         if commands.contains(command) {
             continue;
         }
@@ -231,6 +269,9 @@ pub(crate) async fn script(
         return Ok(None);
     }
     ensure_not_off(config, command, shell)?;
+    if let Some(path) = declared.global_file(shell) {
+        return read_global_script(&path, command, shell).map(Some);
+    }
     if let Some(file) = declared.decl.file(shell) {
         return read_script(config, backend, tv, command, shell, file)
             .await
@@ -357,11 +398,19 @@ async fn read_script(
     if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
+    read_script_file(&path, command, missing)
+}
+
+fn read_script_file(
+    path: &Path,
+    command: &str,
+    missing: impl FnOnce() -> NoScript,
+) -> Result<String> {
     // The file may grow after the metadata check. Never hand a truncated
     // script to the shell, even if its prefix looks like a valid completion.
     let limit = crate::packslip::MAX_RESOURCE_BYTES;
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)?
+    std::fs::File::open(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {

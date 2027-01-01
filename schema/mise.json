@@ -7746,7 +7746,7 @@
     },
     "completions": {
       "type": "object",
-      "description": "[experimental] shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in",
+      "description": "[experimental] shell completions keyed by command, registered for active tools or absolute script paths in global config",
       "additionalProperties": {
         "oneOf": [
           {
@@ -7811,7 +7811,7 @@
             "properties": {
               "file": {
                 "type": "string",
-                "description": "script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell",
+                "description": "script relative to the resolved executable's directory inside the tool installation, or an absolute path in global config for a trusted script independent of tools. {shell} stands for bash, zsh, fish or powershell",
                 "pattern": ".*\\S.*"
               },
               "shells": {
@@ -7834,7 +7834,7 @@
             "properties": {
               "files": {
                 "type": "object",
-                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation",
+                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation or, in global config, an absolute path to a trusted script independent of tools",
                 "additionalProperties": {
                   "type": "string",
                   "pattern": ".*\\S.*"
