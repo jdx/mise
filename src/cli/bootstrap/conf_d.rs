@@ -66,7 +66,7 @@ impl Conf {
     }
 }
 
-fn manifests(global: bool) -> &'static [&'static str] {
+pub(super) fn manifests(global: bool) -> &'static [&'static str] {
     if global {
         &["miserc.toml", "miserc.local.toml"]
     } else {

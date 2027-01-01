@@ -15,6 +15,7 @@ use jdx_err::{Result, bail, err};
 use serde::Deserialize;
 
 use super::source::git_stdout;
+use crate::config::SettingsExt;
 use crate::config::miserc::{self, MachineEnvironments};
 use crate::ui::{ctrlc, prompt, theme};
 
@@ -59,12 +60,27 @@ pub(super) async fn approve_source(
     let roles = find_roles(checkout, config_dir, &miserc);
     let args = crate::env::ARGS.read().unwrap().clone();
     let role = if let Some(names) = crate::env::arg_environment(&args) {
+        // A machine role is valid for -E without becoming a choice offered
+        // by the repository. --config-dir replaces the machine's global files.
+        let mut global_folders = Roles::new();
+        if config_dir.is_none()
+            && crate::env::MISE_GLOBAL_CONFIG_FILE.is_none()
+            && !crate::config::Settings::no_config()
+        {
+            let dir = *crate::dirs::CONFIG;
+            for name in super::conf_d::manifests(true) {
+                if let Some(file) = parse_miserc(dir, &dir.join(name)) {
+                    global_folders.extend(file.conf.roles());
+                }
+            }
+        }
         // `-E mca` would otherwise apply only the parts that need no role
         for name in &names {
             // a miserc that is not read yet may declare the name as a set
             if !miserc.unread
                 && !roles.contains_key(name)
                 && !machine.env_sets.contains_key(name)
+                && !global_folders.contains_key(name)
                 && !machine.above.env_sets.contains_key(name)
                 && !crate::config::environment_file_above(&run_dir, name)
                 // the run loads the config of this machine too

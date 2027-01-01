@@ -216,3 +216,21 @@ assert_contains_text "$output" "$sha"
 assert "git -C '$repo' show main:editor/version" "second"
 assert "mise --cd '$checkout' -E team run --skip-tools version-test" "first"
 assert "cat ~/from-hook" "first"
+
+# An explicit role can also come solely from the machine's global folders.
+# Both declarations share an export. Review still asks before fetching it.
+unset MISE_GLOBAL_CONFIG_FILE move_branch
+mkdir -p "$MISE_CONFIG_DIR"
+for role in machine personal; do
+  file=miserc.toml
+  if [[ $role == personal ]]; then file=miserc.local.toml; fi
+  cat >"$MISE_CONFIG_DIR/$file" <<EOT
+[conf.d]
+$role = { source = "git::file://$repo//editor?ref=main", env = ["$role"] }
+EOT
+done
+output="$(answer yn "$review -E machine,personal --dry-run")" && fail "declining the machine source did not fail"
+assert_contains_text "$output" 'Fetch conf.d source'
+output="$(answer yyy "$review -E machine,personal --dry-run")"
+assert_contains_text "$output" 'Load conf.d source'
+assert_not_contains "cat '$MISE_DATA_DIR/conf-d/installed.json'" '"personal"'
