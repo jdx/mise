@@ -40,7 +40,8 @@ Get-WindowsCapability -Online | Format-Table Name, State
 
 Use the full name, such as `Language.Basic~~~nl-NL~0.0.1.0`. When nothing but a
 version follows the four `~`, as in `OpenSSH.Server~~~~0.0.1.0`, you can write
-only the part before them: `OpenSSH.Server`. Windows ignores case in names.
+only the part before them: `OpenSSH.Server`. A few names, such as
+`AzureArcSetup~~~~`, have no version and need the full form. Windows ignores case in names.
 
 The entry's own version must be `"latest"`, since the full name holds the
 version. Windows Update keeps installed capabilities up to date, so

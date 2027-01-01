@@ -59,7 +59,21 @@ fn package_state(request: &PackageRequest, installed: &[String]) -> PackageState
         .iter()
         .filter_map(|id| version_if_named(id, &request.name))
         .collect();
+    let name = &request.name;
+    let without_version = format!("{name}~~~~");
     match (&request.version, versions.as_slice()) {
+        // Not missing, or `state = "absent"` would leave it there without a word.
+        (_, [])
+            if installed
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&without_version)) =>
+        {
+            PackageState::Unresolved {
+                reason: format!(
+                    "Windows lists {name} without a version; write the full name that Get-WindowsCapability shows, such as {without_version}"
+                ),
+            }
+        }
         (_, []) => PackageState::Missing,
         (Some(pin), [first, ..]) if !versions.contains(&pin.as_str()) => {
             PackageState::VersionMismatch {
@@ -306,10 +320,13 @@ mod tests {
             "Language.Basic~~~nl-NL~0.0.1.0",
             // Only the part for one language is there.
             "App.StepsRecorder",
-            "Windows.TFTP.Client",
         ] {
             assert_eq!(state(missing, None), PackageState::Missing, "{missing}");
         }
+        assert!(matches!(
+            state("windows.tftp.client", None),
+            PackageState::Unresolved { .. }
+        ));
     }
 
     #[test]
