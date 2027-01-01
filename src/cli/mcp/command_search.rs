@@ -266,10 +266,15 @@ fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec
     (complete && !path.is_empty()).then_some((path, is_command_line))
 }
 
-/// The words of a command line that may as well be a description, so this never fails: a quote
-/// counts only at the start of a word or a flag's value, and only if it is closed. A backslash
-/// escapes a space, a quote or itself if `escapes`, which is not so in the paths of Windows.
-fn split_line(line: &str, escapes: bool) -> Vec<String> {
+/// The words of a command line, as a shell splits them if `is_posix`.
+///
+/// It may as well be a description, so this never fails. What a POSIX shell would refuse, and
+/// every line on Windows, where a backslash is part of a path, is split at spaces. Then a quote
+/// counts only at the start of a word or in a flag, and only if it is closed.
+fn split_line(line: &str, is_posix: bool) -> Vec<String> {
+    if is_posix && let Ok(words) = shell_words::split(line) {
+        return words;
+    }
     let mut words = vec![];
     let mut word: Option<String> = None;
     let mut rest = line;
@@ -280,15 +285,15 @@ fn split_line(line: &str, escapes: bool) -> Vec<String> {
             continue;
         }
         let word = word.get_or_insert_default();
-        let opens = word.is_empty() || (word.starts_with('-') && word.ends_with('='));
+        let opens = word.is_empty() || word.starts_with('-');
         if matches!(c, '"' | '\'')
             && opens
-            && let Some((quoted, after)) = split_quoted(rest, c, escapes)
+            && let Some((quoted, after)) = split_quoted(rest, c, is_posix)
         {
             word.push_str(&quoted);
             rest = after;
         } else if c == '\\'
-            && escapes
+            && is_posix
             && let Some(next) = rest.chars().next()
             && (next.is_whitespace() || matches!(next, '"' | '\'' | '\\'))
         {
@@ -468,20 +473,21 @@ mod tests {
 
     #[test]
     fn a_line_is_split_at_what_separates_its_words() {
-        let split = |line, escapes| split_line(line, escapes).join("|");
+        let split = |line, is_posix| split_line(line, is_posix).join("|");
         assert_eq!(split(r"-C my\ ls  rm", true), "-C|my ls|rm");
         assert_eq!(split(r"-C C:\ls\ rm", false), r"-C|C:\ls\|rm");
-        assert_eq!(split(r"-C C:\ls rm", true), r"-C|C:\ls|rm");
+        assert_eq!(split(r#"-C"my ls" rm"#, true), "-Cmy ls|rm");
+        assert_eq!(split(r#"-C"my ls" rm"#, false), "-Cmy ls|rm");
         assert_eq!(split(r#"-C "C:\my ls\" rm"#, false), r"-C|C:\my ls\|rm");
         assert_eq!(split("--cd='my ls' rm", true), "--cd=my ls|rm");
-        assert_eq!(
-            split("the project's 'own tasks", true),
-            "the|project's|'own|tasks"
-        );
         assert_eq!(split(r#"-C "a\" ls \"b" rm"#, true), r#"-C|a" ls "b|rm"#);
         assert_eq!(split(r#"-C "a\\" rm"#, true), r"-C|a\|rm");
         assert_eq!(split(r"-C 'a\' rm", true), r"-C|a\|rm");
         assert_eq!(split("  ", true), "");
+        // None of these is valid for a shell.
+        assert_eq!(split("the project's tasks", true), "the|project's|tasks");
+        assert_eq!(split(r"-C my\ ls it's", true), "-C|my ls|it's");
+        assert_eq!(split(r#"-C "a\" ls" it's"#, true), r#"-C|a" ls|it's"#);
     }
 
     #[test]
