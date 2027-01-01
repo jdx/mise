@@ -23,6 +23,8 @@ use crate::system::history::store::Summary;
 use crate::system::hooks::{self, BootstrapHookPhase};
 
 mod as_user;
+mod conf_d;
+pub(super) use conf_d::folder_state;
 mod config_roots;
 mod dotfiles;
 mod internal;
@@ -280,14 +282,16 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     force_restart: bool,
 
-    /// Remove files that dotfile groups deployed but no active entry deploys
-    /// now
+    /// Remove files that dotfile groups and directory copies deployed but no
+    /// active entry deploys now
     ///
     /// The same pruning as `mise dot apply --prune`, run at the end of the
     /// dotfiles phase before its post hook, or after the tools when entries
     /// with `requires_tools` wait for them: files of a group that is no longer
-    /// selected or declared, and files a group stopped deploying because of a
-    /// new `exclude` or a deleted source. Changed copies stay in place, and
+    /// selected or declared, of a directory `copy` entry removed from its config
+    /// file, and files that either stopped deploying because of a new `exclude`
+    /// or a deleted source. Changed copies stay in place, as do all copies of a
+    /// `copy` entry outside of a group whose source directory has no files, and
     /// mise asks before removing anything unless `--yes` is given or there is
     /// no terminal. With `--dry-run`, nothing is removed.
     #[usage(long)]
@@ -742,6 +746,16 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
+            // The initial SSH account applies just accounts and authorized
+            // keys. Let both see the staged folders without publishing them
+            // into that account's own configuration.
+            let _handover = if matches!(&command, Commands::Accounts(_) | Commands::Ssh(_))
+                && std::env::var_os(system::remote::CONF_D_PACKAGE).is_some()
+            {
+                conf_d::prepare(true, false, self.yes).await?
+            } else {
+                None
+            };
             if self.dry_run {
                 command.inherit_dry_run()?;
             }
@@ -759,6 +773,9 @@ impl Bootstrap {
         }
         if self.prompt_vars {
             crate::config::env_directive::prompt::enable();
+        }
+        let folders = conf_d::prepare(self.dry_run, self.update, self.yes).await?;
+        if self.prompt_vars && folders.is_none() {
             // Anything that ran before this point (such as tool purgatory cleanup)
             // may have cached config whose vars never had the chance to prompt.
             Config::reset().await?;
@@ -799,6 +816,12 @@ impl Bootstrap {
                     .collect(),
             )
             .await;
+        }
+        if result.is_err() && !self.dry_run && folders.is_some() {
+            warn!(
+                "the prepared conf.d selection remains active in {}",
+                crate::config::conf_d::index_path().display()
+            );
         }
         let error = result.as_ref().err().map(|err| format!("{err:#}"));
         generation.finish(error, result.as_ref().ok().cloned());
@@ -1304,7 +1327,7 @@ impl Bootstrap {
             info!("bootstrap: firewall");
             system::firewall::apply(firewall, self.dry_run, self.yes)?;
         } else {
-            debug!("bootstrap: no [bootstrap.linux.firewall] configured");
+            debug!("bootstrap: no firewall configured");
         }
 
         if let Some(projects) = &mut managed_compose {

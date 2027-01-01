@@ -190,7 +190,156 @@ backend = "nftables"
 
         $out = mise bootstrap firewall apply --yes 2>&1 | Out-String
         $LASTEXITCODE | Should -Not -Be 0
-        $out | Should -BeLike '*bootstrap firewall management is only supported on Linux*'
+        $out | Should -BeLike '*use `[bootstrap.windows.firewall`]*'
+    }
+
+    Context 'host settings' {
+        It 'compares the computer name and the time zone' {
+            $name = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').'NV Hostname'
+            @"
+[bootstrap.settings.host]
+hostname = "$($name.ToLower())"
+timezone = "Mise/Nowhere"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $status = mise bootstrap settings status host --json | ConvertFrom-Json
+            ($status | Where-Object key -EQ hostname).state | Should -Be 'set'
+            ($status | Where-Object key -EQ timezone).state | Should -BeLike 'unknown*Windows has no time zone*'
+            $out = mise bootstrap settings apply host --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*Windows has no time zone for Mise/Nowhere*'
+        }
+
+        It 'sets the computer name and the time zone' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+                Set-ItResult -Skipped -Because 'it changes the computer'; return
+            }
+            $zone = (Get-TimeZone).Id
+            $parameters = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+            $name = (Get-ItemProperty $parameters).'NV Hostname'
+            try {
+                @"
+[bootstrap.settings.host]
+hostname = "mise-e2e"
+timezone = "Asia/Tokyo"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $out = mise bootstrap --yes --only settings 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out | Should -BeLike '*restart the computer*mise-e2e*'
+                (Get-ItemProperty $parameters).'NV Hostname' | Should -Be 'mise-e2e'
+                tzutil /g | Should -Be 'Tokyo Standard Time'
+
+                # Before the restart too, there is nothing left to do.
+                $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+                ($plan.resources | Where-Object { $_.id.kind -eq 'host' }).action | Should -Be @('noop', 'noop')
+            } finally {
+                # Rename-Computer refuses the name that is still in use until a restart.
+                @"
+[bootstrap.settings.host]
+hostname = "$name"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                mise bootstrap --yes --only settings 2>&1 | Out-Null
+                Set-TimeZone -Id $zone
+                (Get-ItemProperty $parameters).'NV Hostname' | Should -Be $name
+            }
+        }
+    }
+
+    Context 'firewall' {
+        BeforeAll {
+            $script:Hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+        }
+
+        AfterAll {
+            if ($script:Hosted) {
+                Remove-NetFirewallRule -Group 'mise bootstrap' -ErrorAction Ignore
+                Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultInboundAction NotConfigured
+            }
+        }
+
+        It 'reads the firewall and plans a rule' {
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test-plan"
+port = 45871
+protocol = "tcp"
+source = "192.0.2.0/24"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --dry-run --only firewall 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*would add firewall rule test-plan: incoming allow tcp port 45871 from 192.0.2.0/24*'
+            $out = mise bootstrap --dry-run firewall apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*would add firewall rule test-plan*'
+            Get-NetFirewallRule -DisplayName 'mise: test-plan' -ErrorAction Ignore | Should -BeNullOrEmpty
+        }
+
+        It 'says that Linux keys do not apply' {
+            @"
+# schema: invalid
+[bootstrap.windows.firewall]
+default_incoming = "deny"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap firewall status 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*does not support default_incoming*'
+        }
+
+        It 'adds, changes and removes its own rules' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes the firewall'; return }
+            $apply = {
+                $out = mise bootstrap firewall @args 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out
+            }
+            $count = @(Get-NetFirewallRule).Count
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test"
+port = "45871-45880"
+protocol = "tcp"
+source = "192.0.2.0/24"
+profiles = ["private", "public"]
+
+[[bootstrap.windows.firewall.rules]]
+name = "test-deny"
+action = "deny"
+program = "C:/Windows/System32/where.exe"
+source = "2001:db8::/32"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply apply --yes | Out-Null
+            $rule = Get-NetFirewallRule -DisplayName 'mise: test'
+            $rule.Enabled | Should -Be 'True'
+            $rule.Action | Should -Be 'Allow'
+            $rule.Profile | Should -Be 'Private, Public'
+            ($rule | Get-NetFirewallPortFilter).LocalPort | Should -Be '45871-45880'
+            (Get-NetFirewallRule -DisplayName 'mise: test-deny').Action | Should -Be 'Block'
+            & $apply apply --yes | Should -BeLike '*already converged*'
+
+            # A change by hand is put right, and the rule is not added twice.
+            Disable-NetFirewallRule -DisplayName 'mise: test'
+            & $apply status | Should -BeLike '*update*'
+            & $apply apply --yes | Out-Null
+            @(Get-NetFirewallRule -DisplayName 'mise: test*').Count | Should -Be 2
+            (Get-NetFirewallRule -DisplayName 'mise: test').Enabled | Should -Be 'True'
+
+            Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultInboundAction Allow
+            & $apply status | Should -BeLike '*allows incoming traffic by default*'
+
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test"
+state = "absent"
+
+[[bootstrap.windows.firewall.rules]]
+name = "test-deny"
+state = "absent"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply apply --yes | Out-Null
+            @(Get-NetFirewallRule).Count | Should -Be $count
+            & $apply apply --yes | Should -BeLike '*already converged*'
+        }
     }
 
     Context 'accounts' {

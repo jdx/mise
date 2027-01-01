@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+
+# What `mise dot apply --prune` does with files a group no longer deploys.
+
+# A leftover copy that was edited stays known after more applies: each prune
+# reports it, and --force removes it.
+mkdir tree
+echo keep >tree/keep
+echo old >tree/old
+echo same >tree/name
+cat <<EOF2 >mise.toml
+[dotfile_groups.leftovers]
+root = "$PWD/tree"
+target = "~/leftovers"
+mode = "copy"
+EOF2
+assert_succeed "mise dot apply --yes"
+echo edited >"$HOME/leftovers/old"
+rm tree/old
+assert_succeed "mise dot apply --yes"
+assert_contains "mise dot status" "orphaned (changed since applied)"
+assert_contains "mise dot apply --prune --yes 2>&1" "~/leftovers/old changed since mise deployed it"
+assert_contains "mise dot apply --prune --yes 2>&1" "~/leftovers/old changed since mise deployed it"
+assert "cat ~/leftovers/old" "edited"
+assert_succeed "mise dot apply --prune --force --yes"
+assert_fail "test -e ~/leftovers/old"
+
+# A rename that changes only case is one file where the file system ignores it.
+mv tree/name tree/moving
+mv tree/moving tree/NAME
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/leftovers/NAME" "same"
+
+# A file that an active edit manages a part of stays, also when the edit found
+# nothing to change in what the group had deployed.
+rm tree/keep
+echo >>mise.toml
+echo '[dotfiles]' >>mise.toml
+echo '"~/leftovers/keep/line" = { line = "keep" }' >>mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/leftovers/keep" "keep"
+
+# A directory copy that became a group is the group's. What an unapply of the
+# group removes is forgotten for both, so a file made there later stays. That
+# also holds if the user had deleted the file before, or if the group reached it
+# through another path.
+mkdir moved "$HOME/real"
+ln -s real "$HOME/alias"
+echo same >moved/file
+for case in removed:real:real deleted:real:real alias:alias:real; do
+  IFS=: read -r name copied grouped <<<"$case"
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/$copied/$name" = { source = "moved", mode = "copy" }
+EOF2
+  assert_succeed "mise dot apply --yes"
+  cat <<EOF2 >mise.toml
+[dotfile_groups.$name]
+root = "$PWD/moved"
+target = "~/$grouped/$name"
+mode = "copy"
+EOF2
+  assert_succeed "mise dot apply --yes"
+  if [[ $name == deleted ]]; then
+    rm "$HOME/real/$name/file"
+  fi
+  assert_succeed "mise dot unapply --group $name --yes"
+  assert_fail "test -e ~/real/$name/file"
+  echo >mise.toml
+  mkdir -p "$HOME/real/$name"
+  echo same >"$HOME/real/$name/file"
+  assert_succeed "mise dot apply --prune --yes"
+  assert "cat ~/real/$name/file" "same"
+done
+
+# The same where the file system ignores case and the group spells the file in
+# another one.
+if [[ -e "$HOME/REAL" ]]; then
+  mkdir upper lower
+  echo same >upper/Name
+  echo same >lower/name
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/real/cased" = { source = "upper", mode = "copy" }
+EOF2
+  assert_succeed "mise dot apply --yes"
+  cat <<EOF2 >mise.toml
+[dotfile_groups.cased]
+root = "$PWD/lower"
+target = "~/real/cased"
+mode = "copy"
+EOF2
+  assert_succeed "mise dot apply --yes"
+  assert_succeed "mise dot unapply --group cased --yes"
+  assert_fail "test -e ~/real/cased/name"
+  echo >mise.toml
+  mkdir -p "$HOME/real/cased"
+  echo mine >"$HOME/real/cased/Name"
+  assert_succeed "mise dot apply --prune --force --yes"
+  assert "cat ~/real/cased/Name" "mine"
+fi
+
+# An unapply forgets only what it was for. A copy that is missing for now, as
+# while its disk is not mounted, is still known when it is back.
+echo other >other
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/disk/tree" = { source = "moved", mode = "copy" }
+"~/other" = { source = "other", mode = "copy" }
+EOF2
+assert_succeed "mise dot apply --yes"
+echo edited >"$HOME/disk/tree/file"
+mv "$HOME/disk" "$HOME/unmounted"
+assert_succeed "mise dot unapply ~/other --yes"
+assert_fail "test -e ~/other"
+mv "$HOME/unmounted" "$HOME/disk"
+assert_contains "mise dot apply --yes 2>&1" "disk/tree/file was edited since mise last wrote it"

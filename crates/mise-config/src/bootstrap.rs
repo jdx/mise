@@ -72,6 +72,9 @@ pub struct BootstrapTomlConfig {
     /// Linux-specific bootstrap config
     #[serde(default)]
     pub linux: BootstrapLinuxTomlConfig,
+    /// Windows-specific machine bootstrap config
+    #[serde(default)]
+    pub windows: BootstrapWindowsTomlConfig,
     /// current-user bootstrap settings
     #[serde(default)]
     pub user: BootstrapUserTomlConfig,
@@ -180,16 +183,16 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
     })
 }
 
-/// the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin
+/// the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin
 // Stays a raw table in `BootstrapTomlConfig::settings` so its strings can be rendered as Tera
 // templates against the declaring file's context; mise-system parses it into this type.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HostSettingsTomlConfig {
-    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone
+    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName, and as the computer name on Windows, from the next restart on; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone
     #[schemars(length(min = 1))]
     pub hostname: Option<String>,
-    /// the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template
+    /// the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux, systemsetup on macOS, and as the matching Windows time zone on Windows; a Tera template
     #[schemars(length(min = 1))]
     pub timezone: Option<String>,
 }
@@ -703,6 +706,13 @@ pub struct BootstrapLinuxTomlConfig {
     /// systemd user service and timer bootstrap config
     #[serde(default)]
     pub systemd: BootstrapLinuxSystemdTomlConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct BootstrapWindowsTomlConfig {
+    /// Windows firewall rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::WindowsFirewallTomlConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]

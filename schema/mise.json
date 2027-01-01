@@ -12663,6 +12663,127 @@
           },
           "additionalProperties": false
         },
+        "windows": {
+          "type": "object",
+          "description": "Windows-specific machine bootstrap config",
+          "properties": {
+            "firewall": {
+              "type": "object",
+              "description": "Windows firewall rules managed with `mise bootstrap firewall`",
+              "properties": {
+                "allow_lockout": {
+                  "type": "boolean",
+                  "description": "apply rule changes that can cut off the SSH session that mise runs in",
+                  "default": false
+                },
+                "rules": {
+                  "type": "array",
+                  "description": "named firewall rules reconciled without deleting undeclared managed rules",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "stable managed rule identifier",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "pattern": "^[A-Za-z0-9_-]+$"
+                      },
+                      "state": {
+                        "type": "string",
+                        "description": "present adds the rule; absent removes a rule mise added earlier",
+                        "enum": ["present", "absent"],
+                        "default": "present"
+                      },
+                      "direction": {
+                        "type": "string",
+                        "description": "traffic direction the rule matches",
+                        "enum": ["incoming", "outgoing"],
+                        "default": "incoming"
+                      },
+                      "action": {
+                        "description": "what to do with matching traffic; deny wins over every allow rule",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "let matching traffic through",
+                            "const": "allow"
+                          },
+                          {
+                            "type": "string",
+                            "description": "block matching traffic, also when another rule allows it",
+                            "const": "deny"
+                          }
+                        ],
+                        "default": "allow"
+                      },
+                      "port": {
+                        "description": "single port number or inclusive range at the destination of the traffic; needs protocol",
+                        "oneOf": [
+                          {
+                            "type": "integer",
+                            "maximum": 65535,
+                            "minimum": 1
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^[0-9]+[-:][0-9]+$"
+                          }
+                        ]
+                      },
+                      "protocol": {
+                        "type": "string",
+                        "description": "protocol to match; any when unset",
+                        "enum": ["tcp", "udp"]
+                      },
+                      "source": {
+                        "type": "string",
+                        "description": "source IPv4 or IPv6 CIDR network"
+                      },
+                      "destination": {
+                        "type": "string",
+                        "description": "destination IPv4 or IPv6 CIDR network"
+                      },
+                      "program": {
+                        "type": "string",
+                        "description": "absolute path of the program that receives or sends the traffic; any when unset",
+                        "pattern": "^[A-Za-z]:[\\\\/]"
+                      },
+                      "profiles": {
+                        "type": "array",
+                        "description": "network profiles that the rule is for; all when unset",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "networks where the computer reaches its domain",
+                              "const": "domain"
+                            },
+                            {
+                              "type": "string",
+                              "description": "networks marked as private",
+                              "const": "private"
+                            },
+                            {
+                              "type": "string",
+                              "description": "all other networks",
+                              "const": "public"
+                            }
+                          ]
+                        },
+                        "minItems": 1
+                      }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "user": {
           "type": "object",
           "description": "current-user bootstrap settings",
@@ -13404,16 +13525,16 @@
             },
             "host": {
               "type": "object",
-              "description": "the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin",
+              "description": "the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin",
               "properties": {
                 "hostname": {
                   "type": "string",
-                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
+                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName, and as the computer name on Windows, from the next restart on; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
                   "minLength": 1
                 },
                 "timezone": {
                   "type": "string",
-                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux and systemsetup on macOS; a Tera template",
+                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux, systemsetup on macOS, and as the matching Windows time zone on Windows; a Tera template",
                   "minLength": 1
                 }
               },
@@ -14182,6 +14303,10 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "include_task_tools": {
+                "type": "boolean",
+                "description": "also take the tools that tasks declare in their own `tools`, by the same `tools` and `exclude_tools`, as `mise upgrade --include-task-tools` does. A task's tool is upgraded by itself, and with bump or pin its new version is written where the task declares it, except that a version from a template expression or a remote task file stays as it is, with a warning"
               },
               "schedule": {
                 "description": "the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: \"daily\", a day such as \"monday\", or a list of days; overrides upgrade_prs.schedule",

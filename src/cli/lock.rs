@@ -15,7 +15,7 @@ use crate::install_before::resolve_cli_minimum_release_age;
 use crate::lockfile::generate::PlatformSelection;
 use crate::lockfile::{self, LockResolutionResult, Lockfile, LockfileUpdateMode};
 use crate::platform::Platform;
-use crate::task::Task;
+use crate::task::{Task, declared_tools};
 use crate::toolset::{
     ResolveOptions, ToolRequest, ToolSource, ToolVersion, Toolset, ToolsetBuilder,
 };
@@ -1155,6 +1155,11 @@ pub(super) struct LostPlatform {
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.iter().join("\n"))]
 pub(super) struct LostPlatforms(pub Vec<LostPlatform>);
+
+/// [`LostPlatforms`] of updates for the tools of tasks, which leave those of `[tools]` alone.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(super) struct LostTaskPlatforms(#[from] pub LostPlatforms);
 
 /// What the per-target phases accumulate for the final phases.
 #[derive(Default)]
@@ -4840,29 +4845,10 @@ impl Lock {
                     }
                     continue;
                 }
-                let Some(request) = tool.tvr else {
+                let Some(request) = &tool.tvr else {
                     continue;
                 };
-                // A task loads without trust because it is inert until it
-                // runs, but its tools are resolved here. Their options need
-                // the trust they need on a `[tools]` entry of the config the
-                // task is locked for.
-                if tool.ba.explicit_opts().is_some_and(|opts| !opts.is_empty()) {
-                    trust_check(&config_path)?;
-                }
-                // So does a tool key that is a URL off a public forge, which
-                // gets the user's logins for its host when it is fetched.
-                if crate::backend::url_logins::tool_key_login_url(&tool.ba.full()).is_some() {
-                    trust_check(&config_path)?;
-                }
-                let request = request
-                    .declared_in(tool.ba.clone(), ToolSource::MiseToml(config_path.clone()))
-                    .map_err(|err| {
-                        err.wrap_err(format!(
-                            "failed to prepare tool `{}` for task `{}`",
-                            tool.ba.short, task.name
-                        ))
-                    })?;
+                let request = declared_tools::trusted_request(task, &tool, request, &config_path)?;
                 let mut resolve_options = request
                     .resolve_options(context.resolve_options)
                     .map_err(|err| {

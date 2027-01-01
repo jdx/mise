@@ -397,6 +397,20 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.linux.systemd.units.<key>.restart_when` (`table`): hold a restart or stop of the active unit until a check passes; services only. Same keys as `bootstrap.services.<key>.restart_when`.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.windows` (`table`): Windows-specific machine bootstrap config.
+- `bootstrap.windows.firewall` (`table`): Windows firewall rules managed with `mise bootstrap firewall`.
+- `bootstrap.windows.firewall.allow_lockout` (`boolean`): apply rule changes that can cut off the SSH session that mise runs in. Default: `false`.
+- `bootstrap.windows.firewall.rules` (`table[]`): named firewall rules reconciled without deleting undeclared managed rules.
+- `bootstrap.windows.firewall.rules[].name` (`string`): stable managed rule identifier.
+- `bootstrap.windows.firewall.rules[].state` (`string`): present adds the rule; absent removes a rule mise added earlier. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.windows.firewall.rules[].direction` (`string`): traffic direction the rule matches. Choices: `"incoming"`, `"outgoing"`. Default: `"incoming"`.
+- `bootstrap.windows.firewall.rules[].action` (`"allow" | "deny"`): what to do with matching traffic; deny wins over every allow rule. Default: `"allow"`.
+- `bootstrap.windows.firewall.rules[].port` (`integer | string`): single port number or inclusive range at the destination of the traffic; needs protocol.
+- `bootstrap.windows.firewall.rules[].protocol` (`string`): protocol to match; any when unset. Choices: `"tcp"`, `"udp"`.
+- `bootstrap.windows.firewall.rules[].source` (`string`): source IPv4 or IPv6 CIDR network.
+- `bootstrap.windows.firewall.rules[].destination` (`string`): destination IPv4 or IPv6 CIDR network.
+- `bootstrap.windows.firewall.rules[].program` (`string`): absolute path of the program that receives or sends the traffic; any when unset.
+- `bootstrap.windows.firewall.rules[].profiles` (`("domain" | "private" | "public")[]`): network profiles that the rule is for; all when unset.
 - `bootstrap.user` (`table`): current-user bootstrap settings.
 - `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template.
 - `bootstrap.apt` (`table`): apt-specific bootstrap package config.
@@ -594,9 +608,9 @@ under `~/`; defaults to the config root.
 - `bootstrap.settings.macos.expect.screen_lock` (`boolean`): whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`).
 - `bootstrap.settings.macos.spotlight` (`table`): Spotlight, the machine-wide search index; set with sudo.
 - `bootstrap.settings.macos.spotlight.indexing` (`boolean`): whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine.
-- `bootstrap.settings.host` (`table`): the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin.
-- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone.
-- `bootstrap.settings.host.timezone` (`string`): the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template.
+- `bootstrap.settings.host` (`table`): the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin.
+- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName, and as the computer name on Windows, from the next restart on; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone.
+- `bootstrap.settings.host.timezone` (`string`): the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux, systemsetup on macOS, and as the matching Windows time zone on Windows; a Tera template.
 - `bootstrap.settings.git` (`table`): global Git configuration that `git config --global` writes, by section, such as user.email or url."git@github.com:".insteadOf; `git` is built in, not a plugin.
 - `bootstrap.settings.git.<key>` (`table`): a Git section, such as user.
 - `bootstrap.settings.git.<key>.<key>` (`string | boolean | integer | string[] | boolean[] | integer[] | table`): a Git variable's value, such as user.email, or a subsection, such as url."git@github.com:".
@@ -1187,6 +1201,42 @@ type = "oneshot"
 exec_start = "/usr/bin/rsync -a %h/notes /mnt/backup"
 on_calendar = "daily"
 persistent = true
+```
+
+### `bootstrap.windows`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+```
+
+### `bootstrap.windows.firewall`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+
+[[bootstrap.windows.firewall.rules]]
+name = "no-smtp"
+direction = "outgoing"
+action = "deny"
+port = 25
+protocol = "tcp"
+```
+
+### `bootstrap.windows.firewall.rules`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "app"
+program = "C:/tools/app.exe"
+profiles = ["domain", "private"]
 ```
 
 ### `bootstrap.user`

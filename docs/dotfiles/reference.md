@@ -382,12 +382,11 @@ Field details:
 | `edited`    | The target's content changed since mise last wrote it. This is the check behind the [warning of `mise dot apply`](/dotfiles/managed.html#conflicts). |
 | `unknown`   | mise has no record of the target, such as a file that predates the entry, or no regular file it can read is there.                                   |
 
-It compares content only, not permissions. For a directory `copy` in a [dotfile
-group](/dotfiles/groups.html), it is `edited` when any of its files is, and
-`unchanged` only when every file in place is. Name a path beneath the directory
-to check only that part. A directory `copy` outside a group is always
-`unknown`, because mise keeps no record of its files, and so is one whose
-source directory is gone.
+It compares content only, not permissions. For a directory `copy`, it is
+`edited` when any of its files is, and `unchanged` only when every file in place
+is. Name a path beneath the directory to check only that part. It is `unknown`
+when the source directory is gone, and for copies made by a mise from before it
+recorded them, until the next apply.
 
 An `edited` target can still be `applied`: a `create_if_missing` entry leaves
 it alone. To stop a script before it overwrites an edit, check both fields:
@@ -421,6 +420,7 @@ what it wrote.
 | `$MISE_STATE_DIR/dotfiles/targets/`            | For each target, a digest of what mise last wrote there and the parent directories it created                                                                                                                                            |
 | `$MISE_STATE_DIR/dotfiles/created_dirs.toml`   | The directories mise created under the target of each `symlink-each` or `copy` directory entry                                                                                                                                           |
 | `$MISE_STATE_DIR/dotfiles/copied_links.toml`   | The symlinks each `copy` directory entry recreated                                                                                                                                                                                       |
+| `$MISE_STATE_DIR/dotfiles/copies/`             | For each `copy` directory entry outside of a group, the files it copied with a digest of each, so [`--prune`](/dotfiles/managed.html#prune-directory-copies) can find those it no longer deploys                                         |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | What each [group](/dotfiles/groups.html) deployed, so its files can be found after the group stops deploying them                                                                                                                        |
 | `$MISE_STATE_DIR/dotfiles/merges/`             | For each merge entry with `prune = true`, the keys it last wrote and a digest of each value                                                                                                                                              |
 | `$MISE_STATE_DIR/history/repo.git`             | The history: a bare Git repository of checkpoints                                                                                                                                                                                        |
@@ -440,7 +440,7 @@ A single-file `copy` target is recorded the same way, which is how mise tells
 
 Without these records, mise cannot remove links or directories it created
 earlier, cannot tell its own output from your edits, and cannot find orphaned
-group files.
+group files or leftover copies.
 
 ## Checkpoint contents {#what-a-checkpoint-records}
 

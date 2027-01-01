@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+
+# `--include-task-tools` checks and upgrades the tools that only a task asks for.
+# The tiny plugin offers 1.0.0 to 3.1.0, and the dummy backend 1.0.0 to 2.0.0.
+
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+export MISE_LOCKFILE=1
+
+mkdir -p .mise/tasks
+write_project() {
+  cat >mise.toml <<'TOML'
+[tools]
+tiny = "3.0"
+
+[task_config]
+includes = ["tasks.toml", ".mise/tasks"]
+
+[task_templates.shared]
+tools = { tiny = "2.0" }
+
+[tasks.inline]
+run = "rtx-tiny"
+tools = { tiny = "1", dummy = "1.0.0" } # keep this comment
+
+[tasks.latest]
+run = "dummy"
+tools.dummy = "latest"
+
+[tasks.templated]
+extends = "shared"
+run = "rtx-tiny"
+TOML
+  cat >tasks.toml <<'TOML'
+[included]
+run = "rtx-tiny"
+tools.tiny = { version = "1.0.0" }
+TOML
+  cat >.mise/tasks/script <<'SH'
+#!/usr/bin/env bash
+#MISE description="a script"
+#MISE tools.tiny="2.0.0"
+rtx-tiny
+SH
+  chmod +x .mise/tasks/script
+}
+write_project
+touch mise.lock
+
+# What is installed is older than what the requests of [tools], `inline`, `latest` and
+# `templated` allow. `included` and `script` want exactly these versions.
+mise install tiny@3.0.0 tiny@1.0.0 tiny@2.0.0 dummy@1.0.0
+cat >mise.lock <<'TOML'
+lockfile_version = 5
+
+[[tools.dummy]]
+version = "1.0.0"
+backend = "asdf:dummy"
+specifiers = ["1.0.0", "latest"]
+
+[[tools.tiny]]
+version = "3.0.0"
+backend = "asdf:tiny"
+specifiers = ["3.0"]
+
+[[tools.tiny]]
+version = "2.0.0"
+backend = "asdf:tiny"
+specifiers = ["2.0", "2.0.0"]
+
+[[tools.tiny]]
+version = "1.0.0"
+backend = "asdf:tiny"
+specifiers = ["1", "1.0.0"]
+TOML
+locked() {
+  grep -A1 "^\[\[tools.$1\]\]" mise.lock | grep version | cut -d'"' -f2 | sort | xargs
+}
+installed() {
+  test -d "$MISE_DATA_DIR/installs/$1/$2"
+}
+export -f locked installed
+
+# Without the flag, tasks don't count.
+assert "mise outdated --json | jq -r 'keys | join(\" \")'" "tiny"
+assert_not_contains "mise upgrade --dry-run" "dummy"
+
+# Each task has an entry of its own, which says where its tool is declared.
+mise outdated --include-task-tools --json >outdated.json
+assert "jq -r 'keys[]' outdated.json" "dummy (task latest)
+tiny
+tiny (task inline)
+tiny (task templated)"
+assert "jq -r '.tiny | .current + \" \" + .latest + \" \" + .source.type' outdated.json" "3.0.0 3.0.1 mise.toml"
+assert "jq -r '.[\"tiny (task inline)\"] | [.name, .requested, .current, .latest, .source.type, .source.task] | join(\" \")' outdated.json" \
+  "tiny 1 1.0.0 1.0.1 task inline"
+assert "jq -r '.[\"dummy (task latest)\"] | [.requested, .current, .latest] | join(\" \")' outdated.json" "latest 1.0.0 2.0.0"
+rm outdated.json
+assert_contains "mise outdated --include-task-tools" "mise.toml (task templated)"
+assert_contains "mise outdated --include-task-tools --bump" ".mise/tasks/script (task script)"
+assert_contains "mise outdated --include-task-tools --bump" "tasks.toml (task included)"
+
+# Named tools can be ones that only tasks have.
+assert "mise outdated --include-task-tools dummy --json | jq -r 'keys | join(\" \")'" "dummy (task latest)"
+assert_fail_contains "mise upgrade --include-task-tools dummy@2.0.0" "name the tool without one"
+assert "mise upgrade --include-task-tools --dry-run dummy" "Would install dummy@2.0.0"
+assert_contains "mise upgrade --include-task-tools --dry-run tiny" "Would schedule tiny@3.0.0 for pruning"
+assert_not_contains "mise upgrade --include-task-tools --dry-run tiny" "Would schedule tiny@2.0.0"
+assert_fail "mise upgrade --include-task-tools --dry-run-code dummy"
+assert_not_contains "mise upgrade --include-task-tools --dry-run --exclude dummy" "dummy"
+
+# Everything moves within its range. Old versions go, but not those a task still pins.
+before=$(cat mise.toml tasks.toml .mise/tasks/script)
+mise upgrade --include-task-tools --prune
+assert "cat mise.toml tasks.toml .mise/tasks/script" "$before"
+assert_succeed "installed tiny 3.0.1"
+assert_succeed "installed tiny 2.0.1"
+assert_succeed "installed tiny 1.0.1"
+assert_succeed "installed dummy 2.0.0"
+assert_fail "installed tiny 3.0.0"
+assert_succeed "installed tiny 2.0.0"
+assert_succeed "installed tiny 1.0.0"
+assert_succeed "installed dummy 1.0.0"
+assert "locked tiny" "1.0.0 1.0.1 2.0.0 2.0.1 3.0.1"
+assert "locked dummy" "1.0.0 2.0.0"
+assert_contains "mise run latest" "This is Dummy 2.0.0!"
+assert_not_contains "mise upgrade --include-task-tools 2>&1" "Upgraded"
+assert_contains "mise upgrade --include-task-tools 2>&1" "mise outdated --bump --include-task-tools"
+
+# --bump writes each version where its task has it, and leaves the rest of the file alone.
+assert_contains "mise upgrade --include-task-tools --bump --dry-run" "Would bump tiny@3.1.0 in"
+mise upgrade --include-task-tools --bump --prune
+assert "cat mise.toml tasks.toml .mise/tasks/script" "$(sed \
+  -e 's/^tiny = "3.0"/tiny = "3.1"/' \
+  -e 's/{ tiny = "2.0" }/{ tiny = "3.1" }/' \
+  -e 's/{ tiny = "1", dummy = "1.0.0" }/{ tiny = "3", dummy = "2.0.0" }/' \
+  -e 's/version = "1.0.0"/version = "3.1.0"/' \
+  -e 's/tools.tiny="2.0.0"/tools.tiny="3.1.0"/' <<<"$before")"
+assert_succeed "test -x .mise/tasks/script"
+assert "locked tiny" "3.1.0"
+assert "locked dummy" "2.0.0"
+for version in 1.0.0 1.0.1 2.0.0 2.0.1 3.0.1; do
+  assert_fail "installed tiny $version"
+done
+assert_fail "installed dummy 1.0.0"
+assert_contains "mise run script" "3.1.0"
+
+# A table about a script can take its tools from a template, which wins over the script. A lazy
+# tool without a version is missing, as one in [tools] is.
+cat >mise.toml <<'TOML'
+[task_config]
+includes = [".mise/tasks"]
+
+[task_templates.base]
+tools.dummy = "1.1.0"
+
+[tasks.covered]
+extends = "base"
+
+[tasks.lazy]
+run = "rtx-tiny"
+tools.tiny = { version = "1", lazy = true }
+TOML
+cat >.mise/tasks/covered <<'SH'
+#!/usr/bin/env bash
+#MISE tools.dummy="1.1.0"
+dummy
+SH
+chmod +x .mise/tasks/covered
+rm -f .mise/tasks/script mise.lock
+mise install dummy@1.1.0
+mise uninstall --all tiny
+assert_contains "mise outdated --include-task-tools" "[MISSING] (lazy)"
+mise upgrade --include-task-tools --bump dummy
+assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "cat .mise/tasks/covered" '#MISE tools.dummy="1.1.0"'
+
+# A task that only has the version of its template in common with it keeps it to itself. Options
+# of one task don't stop the same version for another.
+cat >mise.toml <<'TOML'
+[task_templates.base]
+tools.dummy = "1.1.0"
+
+[tasks.own]
+extends = "base"
+run = "dummy"
+tools.dummy = "1.1.0"
+
+[tasks.options]
+run = "dummy"
+tools.dummy = { version = "1.1.0", os = ["linux", "macos"] }
+
+[tasks.fails]
+run = "dummy"
+tools.dummy = { version = "1", postinstall = "exit 1" }
+TOML
+rm -rf mise.lock .mise/tasks/covered
+mise uninstall --all dummy
+assert_fail_contains "mise upgrade --include-task-tools --bump dummy 2>&1" "Failed to install"
+assert "grep dummy mise.toml" 'tools.dummy = "1.1.0"
+run = "dummy"
+tools.dummy = "2.0.0"
+run = "dummy"
+tools.dummy = { version = "2.0.0", os = ["linux", "macos"] }
+run = "dummy"
+tools.dummy = { version = "1", postinstall = "exit 1" }'
+
+# A version mise can't write is left alone, and mise says so.
+cat >mise.toml <<'TOML'
+[vars]
+dummy = "1.0.0"
+
+[tasks.fixed]
+run = "dummy"
+tools.dummy = "{{ vars.dummy }}"
+
+[tasks.pinned]
+run = "dummy"
+tools.dummy = "latest"
+
+[tasks.elsewhere]
+run = "dummy"
+tools.dummy = { version = "1", os = ["windows"] }
+TOML
+rm -rf mise.lock tasks.toml .mise
+mise install dummy@1.0.0
+before=$(cat mise.toml)
+assert_contains "mise upgrade --include-task-tools --bump 2>&1" \
+  "not upgrading dummy to 2.0.0 for task fixed: its version 1.0.0 comes from a template"
+assert "cat mise.toml" "$before"
+
+# --pin writes the exact version.
+mise upgrade --include-task-tools --bump --pin
+assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "cat mise.toml" 'tools.dummy = "{{ vars.dummy }}"'
+assert_contains "cat mise.toml" 'tools.dummy = { version = "1", os = ["windows"] }'
+
+# What a project's task gets from a global template belongs to the global config.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[task_templates.shared]
+tools.dummy = "1.0.0"
+TOML
+cat >mise.toml <<'TOML'
+[tasks.project]
+extends = "shared"
+run = "dummy"
+TOML
+assert "mise outdated --include-task-tools --no-global --bump --json" "{}"
+mise upgrade --include-task-tools --no-global --bump
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" 'tools.dummy = "1.0.0"'
+mise upgrade --include-task-tools --bump
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" 'tools.dummy = "2.0.0"'
+rm "$MISE_CONFIG_DIR/config.toml"
+
+# With lockfile_mode = "generate", the lockfile also follows the tasks.
+export MISE_LOCKFILE_MODE=generate
+cat >mise.toml <<'TOML'
+[tools]
+tiny = "3.0.0"
+
+[tasks.one]
+run = "dummy"
+tools.dummy = "1.0.0"
+
+[tasks.two]
+run = "rtx-tiny"
+tools.tiny = "2.0.0"
+TOML
+mise install --include-task-tools
+mise lock
+assert "locked dummy" "1.0.0"
+assert "locked tiny" "2.0.0 3.0.0"
+mise upgrade --include-task-tools --bump dummy
+assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "cat mise.toml" 'tools.tiny = "2.0.0"'
+assert "locked dummy" "2.0.0"
+assert "locked tiny" "2.0.0 3.0.0"

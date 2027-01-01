@@ -762,11 +762,11 @@ Skip `restart_when` checks: restart services that need it without waiting
 A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
 """#
     }
-    flag --prune-dotfiles help="Remove files that dotfile groups deployed but no active entry deploys now" {
+    flag --prune-dotfiles help="Remove files that dotfile groups and directory copies deployed but no active entry deploys now" {
         long_help #"""
-Remove files that dotfile groups deployed but no active entry deploys now
+Remove files that dotfile groups and directory copies deployed but no active entry deploys now
 
-The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.
+The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, of a directory `copy` entry removed from its config file, and files that either stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, as do all copies of a `copy` entry outside of a group whose source directory has no files, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.
 """#
     }
     flag --only help="Run only these parts" var=#true conflicts=--skip {
@@ -1141,19 +1141,19 @@ Entries that deploy mise's own configuration are applied first and the configura
 
 The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the apply (with `--dry-run` they are printed, not run), and the matching `[history.reload]` commands run for the targets it wrote.
 
-With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
+With `--prune`, also removes files that dotfile groups and `copy` entries with a directory source deployed but no active entry deploys now: files of a group that is no longer selected or declared, of an entry removed from its config file, and files that are no longer deployed because of a new `exclude` or a deleted or renamed source. Files that mise has not recorded always stay. Recorded files that changed since stay unless `--force` is given. A file that already matched its source when it was applied counts as recorded. When the source directory of a `copy` entry outside of a group has no files, its copies stay.
 """#
             flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
             flag "-n --dry-run" help="Print the actions that would run without writing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
-            flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
+            flag --prune help="Also remove files that dotfile groups and directory copies deployed but no active entry deploys now"
             flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[TARGET]…" help="Only apply these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
             example "mise dot apply" help="Deploy every entry that is out of date"
             example "mise dot apply --dry-run" help="Print what would change"
             example "mise dot apply ~/.config/app" help="Apply only what deploys into one directory, such as part of a group"
-            example "mise dot apply --prune" help="Also remove files left by dotfile groups"
+            example "mise dot apply --prune" help="Also remove files left by dotfile groups and directory copies"
             example "mise dot apply --force --yes" help="Overwrite conflicting files without prompting"
         }
         cmd capture help="Run a command and save tracked files before and after it" {
@@ -1791,25 +1791,27 @@ ones that did succeed.
         example "mise bootstrap files apply --dry-run" help="Show what would change"
         example "mise bootstrap files apply --yes" help="Apply without a prompt"
     }
-    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
+    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`" effect=read {
         long_help #"""
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 
 On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
 separate from other host rules. On macOS it drives the Application Firewall
-with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
-current connection unless the config sets `allow_lockout = true`. Check
-`apply --dry-run` before applying a policy to a remote machine.
+with `socketfilterfw`. On Windows it manages its own rules in the Windows
+firewall and leaves the rest as it is. Over SSH, mise refuses a policy that
+would block the current connection unless the config sets
+`allow_lockout = true`. Check `apply --dry-run` before applying a policy to a
+remote machine.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=destructive {
+        cmd apply help="Apply the firewall config for this platform" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap firewall apply --dry-run" help="Preview firewall policy and rule changes"
             example "mise bootstrap firewall apply" help="Apply the configured firewall rules (prompts when stderr is a terminal)"
         }
-        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
+        cmd status help="Show the state of the firewall that the config declares for this platform" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if the firewall differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -2452,7 +2454,7 @@ An installed git plugin whose URL, subdirectory, or ref no longer matches its en
         long_help #"""
 Keep this host converged with a configuration repository, as root
 
-`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 fetches the ref from the pinned URL and applies its commit with
@@ -2460,6 +2462,7 @@ fetches the ref from the pinned URL and applies its commit with
 the pinned signers and it fast-forwards the last commit that applied.
 Unsigned commits, other signers, rewound or rewritten history, and a
 checkout whose origin changed are refused and reported by `status`.
+`install --skip-signature-verification` disables only the signature check.
 
 See https://mise.jdx.dev/bootstrap/pull.html.
 """#
@@ -2506,9 +2509,16 @@ The branch to follow, or a full ref such as `refs/tags/live`
                 long_help #"""
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time; installing again keeps the pinned copy.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time unless skipping signature verification. Reinstalling keeps the policy.
 """#
                 arg <FILE>
+            }
+            flag --skip-signature-verification help="Apply commits without checking their signatures" conflicts=--allowed-signers {
+                long_help #"""
+Apply commits without checking their signatures
+
+Anyone who can advance the pinned ref can run code as root, even with --user. Switching from signed mode requires confirmation at a terminal. Restore verification by installing with --allowed-signers.
+"""#
             }
             flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true conflicts=--no-env {
                 long_help #"""
@@ -2580,7 +2590,7 @@ Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pul
 Fetch, verify and apply the pinned repository once
 
 What the service runs. Fetches the pinned ref from the pinned URL and
-applies its commit only if it is signed by an allowed signer and
+applies its commit only if it meets the installed signature policy and
 fast-forwards the last good commit. The bootstrap runs non-interactively,
 from the checkout, with its output appended to `pull.log`.
 
@@ -4208,19 +4218,19 @@ Entries that deploy mise's own configuration are applied first and the configura
 
 The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the apply (with `--dry-run` they are printed, not run), and the matching `[history.reload]` commands run for the targets it wrote.
 
-With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
+With `--prune`, also removes files that dotfile groups and `copy` entries with a directory source deployed but no active entry deploys now: files of a group that is no longer selected or declared, of an entry removed from its config file, and files that are no longer deployed because of a new `exclude` or a deleted or renamed source. Files that mise has not recorded always stay. Recorded files that changed since stay unless `--force` is given. A file that already matched its source when it was applied counts as recorded. When the source directory of a `copy` entry outside of a group has no files, its copies stay.
 """#
         flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
         flag "-n --dry-run" help="Print the actions that would run without writing anything"
         flag "-y --yes" help="Skip the confirmation prompt"
-        flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
+        flag --prune help="Also remove files that dotfile groups and directory copies deployed but no active entry deploys now"
         flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[TARGET]…" help="Only apply these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
         example "mise dot apply" help="Deploy every entry that is out of date"
         example "mise dot apply --dry-run" help="Print what would change"
         example "mise dot apply ~/.config/app" help="Apply only what deploys into one directory, such as part of a group"
-        example "mise dot apply --prune" help="Also remove files left by dotfile groups"
+        example "mise dot apply --prune" help="Also remove files left by dotfile groups and directory copies"
         example "mise dot apply --force --yes" help="Overwrite conflicting files without prompting"
     }
     cmd capture help="Run a command and save tracked files before and after it" {
@@ -7372,6 +7382,14 @@ By default, `mise outdated` checks only tools that come from the current config.
 """#
         conflicts "--local" "--no-global"
     }
+    flag --include-task-tools help="Also check the tools that tasks declare in their `tools`" {
+        long_help #"""
+Also check the tools that tasks declare in their `tools`
+
+Each task gets a row of its own, also when `[tools]` or another task has the same tool in another version. The source is the file that declares the tool, with the task's name. With --json, the key is `<tool> (task <task>)`. Tools can be named only without a version.
+"""#
+        conflicts "--inactive" "--monorepo"
+    }
     flag "-g --global" help="Only check tools defined in the global config" {
         long_help #"""
 Only check tools defined in the global config
@@ -7431,6 +7449,12 @@ mise outdated --json
   }
 }
 """# help="Print the same information as JSON"
+    example #"""
+mise outdated --include-task-tools
+name  requested  current  latest  source
+node  20         20.0.0   20.1.0  ~/src/app/mise.toml
+jq    1.7        1.7.0    1.7.1   ~/src/app/mise.toml (task report)
+"""# help="Also show the tools that tasks declare"
     example "mise outdated --no-global" help="Skip tools that only the global config requests"
     example "mise outdated --global claude --json" help="Check the global config's request for claude, even inside a project that sets its own"
 }
@@ -8950,6 +8974,7 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
         arg <REPOSITORY_PREVIEW_DIRECTORY>
     }
     flag --global-config-directory hide=#true
+    flag --conf-d-state hide=#true
     flag --sudo-askpass help="Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket" hide=#true {
         arg <SOCKET>
     }
@@ -10784,6 +10809,14 @@ The npm provider updates the first existing lockfile. It checks aube-lock.yaml, 
 """#
         conflicts "--global" "--inactive" "--vulnerable" "--dry-run-code"
     }
+    flag --include-task-tools help="Also upgrade the tools that tasks declare in their `tools`" {
+        long_help #"""
+Also upgrade the tools that tasks declare in their `tools`
+
+Each task's request is upgraded by itself, also when `[tools]` or another task has the same tool in another version. With --bump, the new version is written where the task has the old one: its table in mise.toml or in an included file, the template it extends, or the `#MISE` lines of its script. A version that comes from a template expression or a remote file can't be written, so that tool is left alone with a warning. Tools can be named only without a version.
+"""#
+        conflicts "--inactive" "--interactive" "--vulnerable" "--monorepo"
+    }
     flag --minimum-release-age help="Only upgrade to versions released before this date or older than this duration" {
         alias "--before" hide=#true
         long_help #"""
@@ -10902,6 +10935,7 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --exclude go" help="Upgrade everything except go"
     example "mise upgrade --interactive" help="Choose tools from a menu"
     example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
+    example "mise upgrade --bump --include-task-tools" help="Also upgrade the tools that tasks declare"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
     example "mise upgrade --pr" help="Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
     example "mise upgrade --bump --pr" help="Open a pull request that upgrades every tool and relocks mise.lock"

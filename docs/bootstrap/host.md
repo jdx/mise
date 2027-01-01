@@ -1,5 +1,5 @@
 ---
-description: "Set a machine's hostname and timezone from mise.toml, with hostnamectl and timedatectl on Linux and scutil and systemsetup on macOS."
+description: "Set a machine's hostname and timezone from mise.toml, on Linux, macOS, and Windows."
 socialDescription: "Set a machine's hostname and timezone with mise bootstrap."
 ---
 
@@ -19,16 +19,18 @@ Both keys are optional. mise reads each value from the machine, compares it with
 the config, and changes only the ones that differ, so a second run changes
 nothing. Changing them needs root, so mise runs the commands with `sudo`,
 through the same privileged helper it uses for
-[system files](/bootstrap/files.html).
+[system files](/bootstrap/files.html). On Windows, run mise in a terminal opened
+with "Run as administrator".
 
-| Key        | Value                                                   | Linux                                                       | macOS                                                          |
-| ---------- | ------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------- |
-| `hostname` | A hostname, such as `web-1` or `web-1.example.com`      | `hostnamectl set-hostname`, and the `127.0.1.1` hosts entry | `scutil --set` for `HostName`, `LocalHostName`, `ComputerName` |
-| `timezone` | An IANA timezone name, such as `UTC` or `Europe/Berlin` | `timedatectl set-timezone`                                  | `systemsetup -settimezone`                                     |
+| Key        | Value                                                   | Linux                                                       | macOS                                                          | Windows                            |
+| ---------- | ------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------- |
+| `hostname` | A hostname, such as `web-1` or `web-1.example.com`      | `hostnamectl set-hostname`, and the `127.0.1.1` hosts entry | `scutil --set` for `HostName`, `LocalHostName`, `ComputerName` | The computer name, after a restart |
+| `timezone` | An IANA timezone name, such as `UTC` or `Europe/Berlin` | `timedatectl set-timezone`                                  | `systemsetup -settimezone`                                     | The matching Windows time zone     |
 
 A hostname is one or more dot-separated parts of letters, digits, and hyphens.
 Each part is 1 to 63 characters and does not start or end with a hyphen, and
-the whole name is at most 64 characters. A timezone must be a zone file under
+the whole name is at most 64 characters. Windows allows
+[fewer names](#on-windows). On Linux and macOS, a timezone must be a zone file under
 `/usr/share/zoneinfo`, not one of its tables such as `zone.tab`; a minimal
 container image may need the `tzdata` package first. A missing zone stops the
 apply before either key changes.
@@ -165,9 +167,31 @@ bootstrap roots that set a key to different values are an error.
 
 ## On Windows
 
-Windows is not supported. Status reports each key as unknown, and
-`mise bootstrap` and `mise bootstrap settings apply` fail rather than skip a
-hostname you declared.
+`hostname` is the computer name. **Windows starts using a new name when it
+restarts**, which mise does not do for you. Until then, status shows both names
+and mise reminds you to restart, but a second run changes nothing.
+<code v-pre>{{ bootstrap.host.hostname }}</code> is the new name as soon as mise
+has set it, also in later runs before the restart.
+
+Windows does not take every name:
+
+- It has no dots. Use `web-1`, not `web-1.example.com`.
+- It is not only digits.
+- Older network protocols see only the first 15 characters, so keep names that
+  differ only after those apart in another way.
+
+mise does not compare upper and lower case, as Windows does not. It refuses to
+rename a computer that is in an Active Directory domain, since the domain has to
+rename its account too. A name that mise refuses shows as unknown, and apply
+fails before it changes either key.
+
+Windows has its own names for time zones. mise translates the IANA name with the
+list that comes with Windows, so `Europe/Berlin` becomes
+`W. Europe Standard Time`, which status shows as the current value. Several IANA
+names can mean the same Windows time zone. Changing one for another then changes
+nothing. When someone turned off "Adjust for
+daylight saving time automatically", mise turns it on again for a zone that has it. Translating needs Windows 10 version 1703, Windows Server 2019, or
+later.
 
 ## See also
 

@@ -70,6 +70,7 @@ mod apply_backup;
 pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
+pub mod copied_dirs;
 mod copied_links;
 mod created_dirs;
 pub mod defaults;
@@ -79,10 +80,8 @@ pub mod driver;
 pub mod edits;
 pub mod expect;
 pub mod files;
-#[cfg(target_os = "linux")]
-pub mod firewall;
-#[cfg(not(target_os = "linux"))]
-#[path = "firewall_non_linux.rs"]
+#[cfg_attr(windows, path = "firewall_windows.rs")]
+#[cfg_attr(not(any(target_os = "linux", windows)), path = "firewall_non_linux.rs")]
 pub mod firewall;
 pub mod git_prerequisites;
 pub mod history;
@@ -156,6 +155,12 @@ pub mod unapply;
 pub mod user_services;
 #[cfg(windows)]
 mod windows_accounts;
+#[cfg(windows)]
+mod windows_firewall;
+#[cfg(windows)]
+mod windows_host;
+#[cfg(windows)]
+mod windows_lock;
 #[cfg(windows)]
 mod windows_security;
 #[cfg(windows)]
@@ -454,6 +459,10 @@ impl BootstrapMerge for BootstrapTomlConfig {
                 own,
                 Some(&mise_util::dirs::HOME),
             )),
+            (own, lower) => own.or(lower),
+        };
+        self.windows.firewall = match (self.windows.firewall.take(), lower.windows.firewall) {
+            (Some(own), Some(lower)) => Some(lower.merge(own)),
             (own, lower) => own.or(lower),
         };
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);

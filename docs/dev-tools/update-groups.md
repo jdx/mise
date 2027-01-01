@@ -267,6 +267,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                                                                            |
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                                                                      |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                                             |
+| `include_task_tools`  | `true` also takes the [tools that tasks declare](#task-tools), by the same `tools` and `exclude_tools` globs                                                                                                                                                                                                  |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, `pip`, or a custom `[deps.<name>.upgrade]` provider           |
 | `schedule`            | Overrides `upgrade_prs.schedule` for this group                                                                                                                                                                                                                                                               |
 | `security`            | Overrides `upgrade_prs.security` for this group                                                                                                                                                                                                                                                               |
@@ -318,6 +319,30 @@ Groups are matched in the order they appear in `mise.toml`:
   tools, and the next run tries again.
 - If a group fails, mise reports the error, runs the remaining groups, and
   exits non-zero at the end.
+
+#### Tools that only tasks use {#task-tools}
+
+A group leaves out the tools that tasks declare in their own
+[`tools`](/tasks/task-configuration.html#tools) until you set
+`include_task_tools`:
+
+```toml [mise.toml]
+[tasks.lint]
+tools.shellcheck = "0.10"
+run = "shellcheck scripts/*.sh"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+include_task_tools = true
+```
+
+The group's `tools` and `exclude_tools` select them by name, as they do those in
+`[tools]`. Each task's tool moves within its own request, and with `bump` or
+`pin` mise writes the new version
+[where the task declares it](/dev-tools/#upgrade-task-tools). A task file or
+script outside the repository is left alone. `mise upgrade --pr --dry-run` marks
+these tools with `(in tasks)`, and `--json` lists them in `task_tools`.
 
 #### Provider matching
 

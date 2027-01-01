@@ -14,6 +14,12 @@ pub enum ToolSource {
     MiseTomlDaemon(PathBuf),
     IdiomaticVersionFile(PathBuf),
     ToolStub(PathBuf),
+    /// The `tools` of the task `task`, declared in `path`. Only says where a tool comes from: a
+    /// task's request itself has the config it is locked for as its source.
+    Task {
+        path: PathBuf,
+        task: String,
+    },
     Argument,
     Environment(String, String),
     #[default]
@@ -28,6 +34,7 @@ impl Display for ToolSource {
             ToolSource::MiseTomlDaemon(path) => write!(f, "{} [daemons]", display_path(path)),
             ToolSource::IdiomaticVersionFile(path) => write!(f, "{}", display_path(path)),
             ToolSource::ToolStub(path) => write!(f, "{}", display_path(path)),
+            ToolSource::Task { path, task } => write!(f, "{} (task {task})", display_path(path)),
             ToolSource::Argument => write!(f, "--runtime"),
             ToolSource::Environment(k, v) => write!(f, "{k}={v}"),
             ToolSource::Unknown => write!(f, "unknown"),
@@ -41,7 +48,7 @@ impl ToolSource {
             ToolSource::ToolVersions(path) => Some(path),
             ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path) => Some(path),
             ToolSource::IdiomaticVersionFile(path) => Some(path),
-            ToolSource::ToolStub(path) => Some(path),
+            ToolSource::ToolStub(path) | ToolSource::Task { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -67,6 +74,11 @@ impl ToolSource {
             ToolSource::ToolStub(path) => indexmap! {
                 "type".to_string() => "tool-stub".to_string(),
                 "path".to_string() => path.to_string_lossy().to_string(),
+            },
+            ToolSource::Task { path, task } => indexmap! {
+                "type".to_string() => "task".to_string(),
+                "path".to_string() => path.to_string_lossy().to_string(),
+                "task".to_string() => task.to_string(),
             },
             ToolSource::Argument => indexmap! {
                 "type".to_string() => "argument".to_string(),
@@ -110,6 +122,11 @@ impl Serialize for ToolSource {
                 s.serialize_field("type", "tool-stub")?;
                 s.serialize_field("path", path)?;
             }
+            ToolSource::Task { path, task } => {
+                s.serialize_field("type", "task")?;
+                s.serialize_field("path", path)?;
+                s.serialize_field("task", task)?;
+            }
             ToolSource::Argument => {
                 s.serialize_field("type", "argument")?;
             }
@@ -152,6 +169,13 @@ mod tests {
         let ts = ToolSource::IdiomaticVersionFile(PathBuf::from("/home/user/.node-version"));
         assert_str_eq!(ts.to_string(), host("/home/user/.node-version"));
 
+        let ts = ToolSource::Task {
+            path: PathBuf::from("/home/user/tasks.toml"),
+            task: "lint".to_string(),
+        };
+        let shown = host("/home/user/tasks.toml");
+        assert_str_eq!(ts.to_string(), format!("{shown} (task lint)"));
+
         let ts = ToolSource::Argument;
         assert_str_eq!(ts.to_string(), "--runtime");
 
@@ -185,6 +209,19 @@ mod tests {
             indexmap! {
                 "type".to_string() => "idiomatic-version-file".to_string(),
                 "path".to_string() => "/home/user/.node-version".to_string(),
+            }
+        );
+
+        let ts = ToolSource::Task {
+            path: PathBuf::from("/home/user/tasks.toml"),
+            task: "lint".to_string(),
+        };
+        assert_eq!(
+            ts.as_json(),
+            indexmap! {
+                "type".to_string() => "task".to_string(),
+                "path".to_string() => "/home/user/tasks.toml".to_string(),
+                "task".to_string() => "lint".to_string(),
             }
         );
 

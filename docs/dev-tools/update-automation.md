@@ -427,7 +427,7 @@ those groups adds it again.
 ## Single pull request and single-provider runs {#single-pull-request}
 
 When you pass flags that say what to upgrade (such as `--bump`, `--deps`,
-`--vulnerable`, `--exclude`, `--pr-verify`, `--pr-branch`, or tool names) in a
+`--include-task-tools`, `--vulnerable`, `--exclude`, `--pr-verify`, `--pr-branch`, or tool names) in a
 project without `[upgrade_prs.groups]`, `mise upgrade --pr` puts everything
 into a single pull request on `mise/upgrade` instead of using built-in groups:
 
@@ -452,6 +452,9 @@ Key flags in single-PR mode:
   PR mode; unset `UV_CONFIG_FILE` so uv reads project config. A project that sets
   [`upgrade_providers`](/dev-tools/deps.html#upgrade-providers) runs those providers
   instead.
+- `--include-task-tools` also upgrades the [tools that tasks declare](/dev-tools/#upgrade-task-tools).
+  For update groups, set
+  [`include_task_tools`](/dev-tools/update-groups.html#task-tools) on a group.
 - `--pr-branch`, `--pr-base`, and `--pr-title` set the head branch (default
   `mise/upgrade`), target branch (default current branch), and pull request
   title.

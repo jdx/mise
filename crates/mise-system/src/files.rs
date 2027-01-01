@@ -4418,7 +4418,7 @@ fn state_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Whether `a` and `b` name the same path, letter case aside on Windows where the directory
 /// ignores it (one marked case-sensitive tells `foo` from `Foo`).
-fn same_path_any_case(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path_any_case(a: &Path, b: &Path) -> bool {
     file::same_location_ignoring_case(&lexical_normalize(a), &lexical_normalize(b))
 }
 
@@ -5402,20 +5402,19 @@ enum CopyRecord {
 }
 
 /// What mise last wrote to the files of a copy entry, by target: the entry's
-/// own record for a single file, and what its dotfile group deployed.
+/// own record for a single file, and for a directory or an entry of a dotfile
+/// group what was deployed.
 fn copy_records(req: &FileRequest) -> HashMap<PathBuf, CopyRecord> {
     let mut records = HashMap::new();
-    if let Some(record) = req
-        .group
-        .as_deref()
-        .and_then(crate::dotfile_groups::load_record)
-    {
-        for path in record.paths {
-            if let Some(digest) = path.digest {
-                records.insert(path.target, CopyRecord::Digest(digest));
-            } else if let Some(text) = path.link_text {
-                records.insert(path.target, CopyRecord::Link(text));
-            }
+    let deployed = match &req.group {
+        Some(group) => crate::dotfile_groups::load_record(group).map(|record| record.paths),
+        None => crate::copied_dirs::recorded(req),
+    };
+    for path in deployed.unwrap_or_default() {
+        if let Some(digest) = path.digest {
+            records.insert(path.target, CopyRecord::Digest(digest));
+        } else if let Some(text) = path.link_text {
+            records.insert(path.target, CopyRecord::Link(text));
         }
     }
     // a single file's own record follows every apply, grouped or not, so it is
@@ -8957,7 +8956,10 @@ pub fn execute_unapply(
             paths.push((plan.req.target.clone(), Capture::Shallow));
         }
         let pending = journal::begin_changes_with(DOTFILES_PART, &plan.req.target_raw, paths)?;
-        unapply_one(plan)?;
+        let unapplied = unapply_one(plan);
+        // also what went before a failure
+        crate::copied_dirs::forget_gone([plan.req.target.as_path()]);
+        unapplied?;
         if plan.clear_symlink_each_state {
             remove_symlink_each_state(plan.req)?;
         }
@@ -16057,7 +16059,7 @@ source = "oldrc""#,
             // without a record there is nothing to do
             assert!(plan_unapply_one(&req, &opts)?.is_none(), "{mode:?}");
         }
-        // a directory copy keeps no record and plans as before
+        // a directory copy keeps no such record and plans as before
         let each = link_req(&links, &dir.path().join("each"), FileMode::Copy);
         assert!(plan_unapply_one(&each, &opts)?.is_none());
         Ok(())

@@ -716,7 +716,8 @@ impl BootstrapRemote {
             remote_mise: self.remote_mise,
             bootstrap_command: self.bootstrap_command,
         };
-        let options = system::remote::RemoteRunOptions {
+        let mut options = system::remote::RemoteRunOptions {
+            conf_d: Default::default(),
             relay,
             dry_run: self.dry_run,
             yes: self.yes,
@@ -812,6 +813,8 @@ impl BootstrapRemote {
             None
         };
         let hosts = selected.values().collect::<Vec<_>>();
+        options.conf_d =
+            super::conf_d::archives(&hosts, repository.as_ref(), self.yes, self.update)?;
         let several = hosts.len() > 1;
         if let Some(size) = batch_size {
             let names = hosts

@@ -423,6 +423,8 @@ you support sets `url`, mise lists releases even if they have no assets; see
 
 mise refuses an archive that contains a symlink pointing outside the install
 directory, and a release asset whose name is not a plain file name.
+In a zip archive, a symlink to an absolute path, such as one to a system
+library, is left out with a warning instead.
 
 #### `format`
 

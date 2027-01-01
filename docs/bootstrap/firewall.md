@@ -1,6 +1,6 @@
 ---
-description: "Manage a Linux host firewall with nftables, firewalld, or UFW, or the macOS Application Firewall, from mise.toml."
-socialDescription: "Manage a Linux host firewall or the macOS Application Firewall from mise.toml."
+description: "Manage a Linux host firewall with nftables, firewalld, or UFW, the macOS Application Firewall, or rules in the Windows firewall, from mise.toml."
+socialDescription: "Manage the Linux, macOS, or Windows firewall from mise.toml."
 ---
 
 # Host firewall
@@ -13,6 +13,9 @@ firewall.
 On macOS, declare the built-in Application Firewall in
 [`[bootstrap.macos.firewall]`](#macos) instead. It filters by application, not
 by port or address, so it has its own, smaller set of keys.
+
+On Windows, declare rules for the built-in firewall in
+[`[bootstrap.windows.firewall]`](#windows).
 
 ## Example
 
@@ -485,24 +488,116 @@ An application marked `"allow"` or `"block"` must exist when `apply` runs, so
 install it earlier in the same `mise bootstrap`. An `"absent"` rule does not
 need the application, so you can remove the rule of one already uninstalled.
 
+## Windows firewall {#windows}
+
+`[bootstrap.windows.firewall]` adds rules to the Windows firewall. This one
+allows SSH from the local network:
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+```
+
+The same `mise bootstrap firewall status` and `mise bootstrap firewall apply`
+commands manage it, and the full `mise bootstrap` applies it at the same step
+as the Linux firewall. Applying changes needs administrator rights, and mise
+does not ask for them: run it in a terminal opened with "Run as administrator".
+`status`, `plan`, and `--dry-run` work without them.
+
+| Key of a rule | Values                                                    | Default      |
+| ------------- | --------------------------------------------------------- | ------------ |
+| `name`        | Letters, digits, `-`, and `_`; case does not matter       | Required     |
+| `state`       | `"present"`, `"absent"`                                   | `"present"`  |
+| `direction`   | `"incoming"`, `"outgoing"`                                | `"incoming"` |
+| `action`      | `"allow"`, `"deny"`                                       | `"allow"`    |
+| `protocol`    | `"tcp"`, `"udp"`                                          | Any          |
+| `port`        | A port or a range such as `"5000-5010"`; needs `protocol` | Any          |
+| `source`      | A network such as `"192.168.0.0/24"`                      | Any          |
+| `destination` | A network                                                 | Any          |
+| `program`     | Absolute path of a program                                | Any          |
+| `profiles`    | A list of `"domain"`, `"private"`, and `"public"`         | All three    |
+
+Most keys work as they do [on Linux](#write-rules). These are different:
+
+- **Order does not matter.** In the Windows firewall, a `deny` rule wins over
+  every `allow` rule.
+- `profiles` limits a rule to networks of that kind. Windows treats a new
+  network as `public` until you mark it as private.
+- `program` limits a rule to one program, for example
+  `"C:/Windows/System32/OpenSSH/sshd.exe"`.
+
+When several config files declare rules, they merge by name, and the most local
+file wins.
+
+### What mise leaves alone {#windows-scope}
+
+mise changes only its own rules. They are named `mise: <name>` and are in the
+group `mise bootstrap`. Rules from Windows, from other programs, and from people
+stay as they are, so a port can be open although no mise rule allows it. If such
+a rule has the name of one of mise's, `status` shows it as `unknown` and apply
+fails.
+
+Deleting a rule from the config leaves it in the firewall. Set
+`state = "absent"` to remove it.
+
+mise does not turn the firewall on or off, and does not change what happens to
+traffic that no rule matches. The keys that do this on Linux, `state`,
+`default_incoming`, `default_outgoing`, and `exclusive`, are errors here, as
+are `backend` and a rule's `interface`.
+
+Windows blocks incoming traffic by default. If that is not so, rules that allow
+some of it protect nothing, so `status`, `plan`, and apply warn and name the
+profile when:
+
+- a profile that applies to a current network is off,
+- it allows incoming traffic by default, or
+- it blocks all incoming traffic, also what a rule allows.
+
+They also warn when Group Policy manages the firewall, since local rules can
+then have no effect.
+
+### SSH on Windows {#windows-ssh}
+
+When mise runs over SSH, it reads `SSH_CONNECTION` and refuses, before it
+changes anything:
+
+- a `deny` rule that covers the connection
+- changing or removing a mise rule that allows the connection, unless another
+  rule for it remains
+
+mise relies on another rule only when it is sure that the rule allows the
+connection. That leaves out a rule for `LocalSubnet`, which the OpenSSH server
+of Windows comes with, and a rule that needs IPsec. Rules from mise do not
+allow edge traversal, so over IPv6 mise also refuses to replace the only rule
+that does. When mise cannot read the
+connection or find the SSH server's program, it refuses every change that could
+affect them. Set `allow_lockout = true` in
+`[bootstrap.windows.firewall]` only when you have another way into the computer.
+
+mise adds all new and changed rules before it removes an old one, so a port that
+is allowed before and after the change is not closed in between. A new `deny`
+rule takes effect as soon as mise adds it.
+
 ## Other platforms
 
-The Linux firewall runs only on Linux, and the Application Firewall only on
-macOS. Elsewhere, `mise bootstrap` and `mise bootstrap plan` skip the section
-with the warning `ignoring [bootstrap.linux.firewall] on non-Linux host` or
-`ignoring [bootstrap.macos.firewall] on non-macOS host`.
-`mise bootstrap firewall apply` fails on a Mac whose config has only
-`[bootstrap.linux.firewall]`, and on Windows when the config declares either
-section. With no firewall section, it reports that no bootstrap firewall is
+The Linux firewall runs only on Linux, the Application Firewall only on macOS,
+and the Windows firewall only on Windows. Elsewhere, `mise bootstrap` and `mise bootstrap plan` skip the section
+with a warning such as
+`ignoring [bootstrap.linux.firewall] on non-Linux host`.
+`mise bootstrap firewall apply` fails on a Mac or Windows when the config
+declares only the section of another platform. With no firewall section, it reports that no bootstrap firewall is
 configured and succeeds.
 
-mise still parses both sections on every platform. An invalid value, such as
+mise still parses every section on every platform. An invalid value, such as
 `backend = "iptables"`, is an error on a Mac that loads the config, not only on
 the Linux machines that apply it.
 
 To avoid the warning, keep each section in a config that only its platform
 loads, such as a [machine module](/bootstrap/modules.html) that only those
-machines select, or a `mise.linux.toml` or `mise.macos.toml` file with
+machines select, or a file such as `mise.linux.toml` or `mise.windows.toml` with
 [platform environments](/configuration/environments.html#platform-environments)
 turned on.
 

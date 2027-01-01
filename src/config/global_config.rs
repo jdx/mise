@@ -580,6 +580,11 @@ fn config_files_for_envs(
                 .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
         })
         .collect();
+    let mut conf_folders: Vec<_> = conf_folders.into_iter().collect();
+    if dir == *dirs::CONFIG {
+        conf_folders.extend(super::conf_d::folders(dir, environments));
+        conf_folders.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    }
     let conf_folder_files = |name: &str| {
         conf_folders
             .iter()

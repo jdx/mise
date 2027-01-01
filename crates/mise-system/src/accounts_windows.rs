@@ -12,6 +12,7 @@ use jdx_err::{Context, Result, bail};
 use crate::host::Config;
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
 use crate::windows_accounts as windows;
+use crate::windows_lock::Lock;
 use crate::windows_security::{ELEVATION_HINT, Sid, is_elevated};
 
 pub use mise_bootstrap::AccountState;
@@ -682,7 +683,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         return Ok(false);
     }
     // So that two runs do not each take a user out of a group that the other one keeps.
-    let _lock = windows::Lock::take().wrap_err("failed to lock the accounts of this computer")?;
+    let _lock = Lock::take("accounts").wrap_err("failed to lock the accounts of this computer")?;
     for action in actions {
         let description = action.description();
         info!("accounts: {description}");

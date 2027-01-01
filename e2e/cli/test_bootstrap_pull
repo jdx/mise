@@ -144,6 +144,40 @@ assert "cat '$dir/checkout/marker'" "v1"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  rejected"
 assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v1"
 
+# A separate pin can explicitly trust the ref. Never change the signed
+# installation from a non-interactive run, even with --yes.
+other="$PWD/unsigned"
+install="mise bootstrap pull install --dir '$other' --no-service"
+run="mise bootstrap pull run --dir '$other'"
+status="mise bootstrap pull status --dir '$other'"
+assert_fail "mise bootstrap pull install --dir '$dir' --no-service --skip-signature-verification --yes </dev/null" "confirmation at a terminal"
+assert_fail "$pull_run --force" "is not signed"
+assert_fail "$install --repo fleet --skip-signature-verification --allowed-signers '$keys/allowed_signers'"
+assert_contains "$install --repo fleet --skip-signature-verification --dry-run" "Commit signature verification disabled"
+assert_succeed "$install --repo fleet --skip-signature-verification"
+assert_succeed "$install --interval 1h"
+assert_contains "$status" "Commit signature verification disabled"
+assert_contains "$status --json" '"signature_verification": false'
+assert_succeed "$run"
+assert "cat ~/pull-out" "v2"
+assert_contains "cat '$other/pull.log'" "Commit signature verification disabled"
+assert_contains "$status --json" '"signer": null'
+assert_contains "cat '$other/last-applied.json'" '"format": 2'
+assert_succeed "$run --force"
+assert_fail "$install --allowed-signers '$keys/allowed_signers' --mise-bin /bin/true" "too old to read a record without a signer"
+assert_contains "$status --json" '"signature_verification": false'
+assert_contains "cat '$other/state.json'" '"signer": null'
+assert_succeed "$install --allowed-signers '$keys/allowed_signers'"
+assert_fail "$run" "is not signed"
+assert_contains "$status" "signature not checked"
+assert_contains "$status --json" '"signature_verification": true'
+assert_succeed "$status"
+# A broken pin could represent a signed installation.
+printf broken >"$other/pull.toml"
+assert_fail "$install --repo fleet --skip-signature-verification --yes </dev/null" "cannot keep the existing pin"
+assert "cat '$other/pull.toml'" "broken"
+printf v1 >~/pull-out
+
 # so is a head signed by a key that is not an allowed signer
 commit intruder v3
 assert_fail "$pull_run" "not in the allowed signers file"

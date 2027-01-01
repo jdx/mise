@@ -1,5 +1,5 @@
 ---
-description: "Keep a host converged with a configuration repository: a root service fetches it on a timer and applies only commits signed by allowed SSH keys."
+description: "Keep a host converged with a configuration repository: a root service fetches it on a timer and checks SSH commit signatures by default."
 socialDescription: "Keep hosts converged by pulling signed commits from a configuration repository."
 ---
 
@@ -12,8 +12,8 @@ for a fleet such as self-hosted CI runners, where
 [`mise bootstrap remote`](/bootstrap/remote.html) would need someone at a
 terminal for sudo on every apply.
 
-The service runs the repository's configuration as root, so pull mode applies
-only commits that are signed by an SSH key you allowed when you set it up.
+The service runs the repository's configuration as root. By default it applies
+only commits signed by an SSH key you allowed when you set it up.
 
 ## Set up a host
 
@@ -280,7 +280,7 @@ yourself. Each run:
 2. Checks that the checkout's `origin` is still the pinned URL.
 3. Stops if the ref still names the commit that last applied, unless a
    [scheduled mise update](#self-update) is due.
-4. Verifies the commit's SSH signature against the pinned allowed signers.
+4. Checks the commit against the installed signature policy.
 5. Checks that the commit descends from the last commit that applied.
 6. Checks out the commit and runs `mise bootstrap --yes` from it. The
    checkout is trusted for this run, and config search stops at the pull
@@ -301,7 +301,7 @@ timeout as its error.
 
 A run applies a commit only when it is new. To apply the current commit again,
 for example after fixing something on the host by hand, run
-`sudo mise bootstrap pull run --force`. The commit is verified as usual.
+`sudo mise bootstrap pull run --force`. The installed signature policy still applies.
 
 ### When a run fails
 
@@ -363,22 +363,22 @@ pin, `state.json`, and `last-applied.json` together, with the last apply as
 
 The pull directory holds:
 
-| File                       | Contents                                                                                                                                                                |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, `self_update_interval_secs`, and `allowed_signers_sha256`        |
-| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                                                                   |
-| `state.json`               | The last good commit, the last run, the last apply and its mise versions and resource counts, the last error, the backoff, and when mise last checked for a new release |
-| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                                                     |
-| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB; root's only                                                                                           |
-| `service.log`              | On macOS, what launchd captured from `mise bootstrap pull run` itself: its progress lines, without the bootstrap's output                                               |
-| `checkout/`                | The Git checkout the bootstrap runs from                                                                                                                                |
-| `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                                                    |
+| File                       | Contents                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, `self_update_interval_secs`, and `allowed_signers_sha256` or `skip_signature_verification` |
+| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                                                                                             |
+| `state.json`               | The last good commit, the last run, the last apply and its mise versions and resource counts, the last error, the backoff, and when mise last checked for a new release                           |
+| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                                                                               |
+| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB; root's only                                                                                                                     |
+| `service.log`              | On macOS, what launchd captured from `mise bootstrap pull run` itself: its progress lines, without the bootstrap's output                                                                         |
+| `checkout/`                | The Git checkout the bootstrap runs from                                                                                                                                                          |
+| `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                                                                              |
 
 `last-applied.json` is meant for tools that report on a fleet:
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "source": "pull",
   "repository": "https://github.com/example/fleet.git",
   "ref": "refs/heads/main",
@@ -391,6 +391,9 @@ The pull directory holds:
   "hostname": "ci-mac-01"
 }
 ```
+
+Format 2 allows a null `signer` when the host skipped verification. Format 1
+always contained a signer string. mise reads both versions.
 
 ## Change or remove the setup
 
@@ -477,13 +480,43 @@ in the repository can change them: a commit cannot add signers, and pull mode
 never follows a changed URL. Every fetch names the pinned URL itself, and a
 checkout whose `origin` was changed is refused.
 
-#### Signed commits only
+#### Commit signatures
+
+By default, mise requires a signature from an allowed SSH key.
 
 Unsigned commits, commits signed by a key that is not an allowed signer, and
 signatures that do not verify are refused. Git must verify the signature and
 report the key as fully trusted for the signing principal. GPG and X.509
 signatures, and commits with more than one signature header, are refused before
 Git checks them, even when root's keyring would trust them.
+
+#### Skipping signature verification
+
+Use this only when everyone who can advance the pinned ref is trusted to
+execute code as root on this host. That includes automation that merges changes.
+Even with `--user`, parts of bootstrap still run as root.
+
+```sh
+sudo mise bootstrap pull install --repo https://github.com/example/workstation.git \
+  --ref main --skip-signature-verification --interval 30m
+```
+
+This installation accepts unsigned commits and commits signed by any key.
+It skips the signature check entirely. The pinned URL and ref, transport checks,
+fast-forward requirement and verification of mise releases still apply.
+A missing or broken signers file never switches a signed installation to this mode.
+
+Use either `--allowed-signers` or `--skip-signature-verification`. Reinstalling
+without either flag preserves the policy. Disabling checks on a signed host
+requires confirmation at a terminal. Installing with `--allowed-signers` turns
+checks back on. The next run verifies the tip even if the same commit was
+previously applied without checking it. If mise cannot read the existing pin,
+restore it or replace it with `--repo` and `--allowed-signers` first. This
+prevents a broken pin from silently disabling checks.
+
+`mise bootstrap pull status --json` reports the active policy in
+`signature_verification`. The last applied record has a null `signer` if that
+apply skipped verification.
 
 #### No rollback
 

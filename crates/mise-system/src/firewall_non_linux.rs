@@ -1,6 +1,6 @@
-//! The host firewall outside Linux. On macOS this is `[bootstrap.macos.firewall]`, the
+//! The host firewall on macOS, and on systems where mise manages none. On macOS this is `[bootstrap.macos.firewall]`, the
 //! Application Firewall (see `macos_firewall`); `[bootstrap.linux.firewall]` is skipped with a
-//! warning so one config can be shared across hosts. Windows has neither.
+//! warning so one config can be shared across hosts. Windows has `firewall_windows.rs`.
 
 use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,9 @@ pub struct FirewallRequest {
 pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
     if linux_configured(config) {
         warn_once!("ignoring [bootstrap.linux.firewall] on non-Linux host");
+    }
+    if windows_configured(config) {
+        warn_once!("ignoring [bootstrap.windows.firewall] on non-Windows host");
     }
     macos_request(config)
 }
@@ -58,6 +61,9 @@ pub fn request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
         }
         if !cfg!(target_os = "macos") && macos_configured(config) {
             bail!("[bootstrap.macos.firewall] is only supported on macOS");
+        }
+        if windows_configured(config) {
+            bail!("[bootstrap.windows.firewall] is only supported on Windows");
         }
         return Ok(None);
     };
@@ -450,6 +456,13 @@ fn linux_configured(config: &Config) -> bool {
     config.config_files().values().any(|cf| {
         cf.bootstrap_config()
             .is_some_and(|bootstrap| bootstrap.linux.firewall.is_some())
+    })
+}
+
+fn windows_configured(config: &Config) -> bool {
+    config.config_files().values().any(|cf| {
+        cf.bootstrap_config()
+            .is_some_and(|bootstrap| bootstrap.windows.firewall.is_some())
     })
 }
 

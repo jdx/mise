@@ -134,7 +134,12 @@ pub struct Pin {
     /// `allowed_signers.<digest>` beside the pin. Naming the file by its
     /// content makes the pin and its signers one atomic change: replacing
     /// `pull.toml` switches both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub allowed_signers_sha256: String,
+    /// Only the host's installation can disable verification. A missing
+    /// signer digest by itself is always an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_signature_verification: bool,
 }
 
 impl Pin {
@@ -180,7 +185,11 @@ impl Pin {
         crate::remote_repository::validate_origin(&self.repository)?;
         local_repository_path(&self.repository)?;
         validate_ref(&self.git_ref)?;
-        if self.allowed_signers_sha256.len() != 64
+        if self.skip_signature_verification {
+            if !self.allowed_signers_sha256.is_empty() {
+                bail!("skip_signature_verification conflicts with allowed_signers_sha256");
+            }
+        } else if self.allowed_signers_sha256.len() != 64
             || !self
                 .allowed_signers_sha256
                 .chars()
@@ -613,7 +622,7 @@ pub struct LastApplied {
     pub git_ref: String,
     pub commit: String,
     /// The principal from the allowed signers file that signed the commit.
-    pub signer: String,
+    pub signer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<Vec<String>>,
     /// The account the bootstrap acted for, when the pin names one.
@@ -642,6 +651,8 @@ impl LastApplied {
 /// What the signature check found on a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signature {
+    /// The host explicitly disabled verification at install time.
+    Skipped,
     /// Signed by a key the allowed signers file lists for this principal.
     Good {
         principal: String,
@@ -697,7 +708,7 @@ pub enum Decision {
         until: u64,
     },
     Apply {
-        principal: String,
+        principal: Option<String>,
     },
     Reject(Rejection),
 }
@@ -765,7 +776,8 @@ pub fn decide(observed: &Observed<'_>) -> Decision {
         }
     }
     let principal = match observed.signature {
-        Signature::Good { principal } => principal.clone(),
+        Signature::Good { principal } => Some(principal.clone()),
+        Signature::Skipped => None,
         Signature::Unsigned => return Decision::Reject(Rejection::Unsigned),
         Signature::UnknownSigner { fingerprint } => {
             return Decision::Reject(Rejection::UnknownSigner {
@@ -1870,10 +1882,28 @@ mod tests {
             assert_eq!(
                 decide(&observed(&sig, relation, &state)),
                 Decision::Apply {
-                    principal: "ops@example.com".into()
+                    principal: Some("ops@example.com".into())
                 }
             );
         }
+    }
+
+    #[test]
+    fn skipping_verification_keeps_origin_and_history_checks() {
+        let state = State::default();
+        let mut obs = observed(&Signature::Skipped, Relation::First, &state);
+        assert_eq!(decide(&obs), Decision::Apply { principal: None });
+        obs.force = true;
+        obs.relation = Relation::Rewind;
+        assert_eq!(decide(&obs), Decision::Reject(Rejection::Rewind));
+        obs.relation = Relation::Diverged;
+        assert_eq!(decide(&obs), Decision::Reject(Rejection::Diverged));
+        obs.relation = Relation::FastForward;
+        obs.checkout_origin = Some("other");
+        assert!(matches!(
+            decide(&obs),
+            Decision::Reject(Rejection::UrlChanged { .. })
+        ));
     }
 
     #[test]
@@ -2077,6 +2107,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            skip_signature_verification: false,
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
         assert_eq!(pin("refs/tags/live").full_ref(), "refs/tags/live");
@@ -2226,6 +2257,7 @@ mod tests {
             self_update: true,
             self_update_interval_secs: Some(3600),
             allowed_signers_sha256: signers_digest("x"),
+            skip_signature_verification: false,
         };
         let text = toml::to_string(&pin).unwrap();
         assert_eq!(toml::from_str::<Pin>(&text).unwrap(), pin);
@@ -2276,6 +2308,7 @@ mod tests {
             self_update: true,
             self_update_interval_secs: interval_secs,
             allowed_signers_sha256: signers_digest("x"),
+            skip_signature_verification: false,
         }
     }
 
@@ -2462,6 +2495,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            skip_signature_verification: false,
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());
         let (service, timer) = systemd_units(&pin, &paths);

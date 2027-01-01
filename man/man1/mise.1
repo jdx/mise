@@ -207,13 +207,13 @@ Create, update, or remove the configured system files and directories
 Show the state of the configured system files and directories
 .TP
 \fBbootstrap firewall\fR
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 .TP
 \fBbootstrap firewall apply\fR
-Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Apply the firewall config for this platform
 .TP
 \fBbootstrap firewall status\fR
-Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Show the state of the firewall that the config declares for this platform
 .TP
 \fBbootstrap linux\fR
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -1851,9 +1851,9 @@ Skip `restart_when` checks: restart services that need it without waiting
 A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See https://mise.jdx.dev/bootstrap/services.html#restart\-when.
 .TP
 \fB\-\-prune\-dotfiles\fR
-Remove files that dotfile groups deployed but no active entry deploys now
+Remove files that dotfile groups and directory copies deployed but no active entry deploys now
 
-The same pruning as `mise dot apply \-\-prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `\-\-yes` is given or there is no terminal. With `\-\-dry\-run`, nothing is removed.
+The same pruning as `mise dot apply \-\-prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, of a directory `copy` entry removed from its config file, and files that either stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, as do all copies of a `copy` entry outside of a group whose source directory has no files, and mise asks before removing anything unless `\-\-yes` is given or there is no terminal. With `\-\-dry\-run`, nothing is removed.
 .TP
 \fB\-\-only\fR \fI<PART>\fR
 Run only these parts
@@ -2294,13 +2294,15 @@ Exit with status 1 if any file or directory differs
 mise bootstrap files status \-\-missing
 .RE
 .SH "MISE BOOTSTRAP FIREWALL"
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 
 On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
 separate from other host rules. On macOS it drives the Application Firewall
-with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
-current connection unless the config sets `allow_lockout = true`. Check
-`apply \-\-dry\-run` before applying a policy to a remote machine.
+with `socketfilterfw`. On Windows it manages its own rules in the Windows
+firewall and leaves the rest as it is. Over SSH, mise refuses a policy that
+would block the current connection unless the config sets
+`allow_lockout = true`. Check `apply \-\-dry\-run` before applying a policy to a
+remote machine.
 .PP
 \fBUsage:\fR mise bootstrap firewall [OPTIONS] <COMMAND>
 .PP
@@ -2323,7 +2325,7 @@ Show the policy and rules that would change
 mise bootstrap firewall apply \-\-dry\-run
 .RE
 .SH "MISE BOOTSTRAP FIREWALL APPLY"
-Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Apply the firewall config for this platform
 .PP
 \fBUsage:\fR mise bootstrap firewall apply [OPTIONS]
 .PP
@@ -2352,7 +2354,7 @@ Apply the configured firewall rules (prompts when stderr is a terminal)
 mise bootstrap firewall apply
 .RE
 .SH "MISE BOOTSTRAP FIREWALL STATUS"
-Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Show the state of the firewall that the config declares for this platform
 .PP
 \fBUsage:\fR mise bootstrap firewall status [OPTIONS]
 .PP
@@ -3619,7 +3621,7 @@ mise bootstrap plugins status \-\-missing
 .SH "MISE BOOTSTRAP PULL"
 Keep this host converged with a configuration repository, as root
 
-`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 fetches the ref from the pinned URL and applies its commit with
@@ -3627,6 +3629,7 @@ fetches the ref from the pinned URL and applies its commit with
 the pinned signers and it fast\-forwards the last commit that applied.
 Unsigned commits, other signers, rewound or rewritten history, and a
 checkout whose origin changed are refused and reported by `status`.
+`install \-\-skip\-signature\-verification` disables only the signature check.
 
 See https://mise.jdx.dev/bootstrap/pull.html.
 .PP
@@ -3676,7 +3679,12 @@ The branch to follow, or a full ref such as `refs/tags/live`
 \fB\-\-allowed\-signers\fR \fI<FILE>\fR
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line. Required the first time; installing again keeps the pinned copy.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line. Required the first time unless skipping signature verification. Reinstalling keeps the policy.
+.TP
+\fB\-\-skip\-signature\-verification\fR
+Apply commits without checking their signatures
+
+Anyone who can advance the pinned ref can run code as root, even with \-\-user. Switching from signed mode requires confirmation at a terminal. Restore verification by installing with \-\-allowed\-signers.
 .TP
 \fB\-E, \-\-env\fR \fI<ENV>\fR
 Config environments for the bootstrap, as `MISE_ENV`
@@ -3753,7 +3761,7 @@ sudo mise bootstrap pull install \-\-self\-update
 Fetch, verify and apply the pinned repository once
 
 What the service runs. Fetches the pinned ref from the pinned URL and
-applies its commit only if it is signed by an allowed signer and
+applies its commit only if it meets the installed signature policy and
 fast\-forwards the last good commit. The bootstrap runs non\-interactively,
 from the checkout, with its output appended to `pull.log`.
 
@@ -6298,7 +6306,7 @@ Entries that deploy mise's own configuration are applied first and the configura
 
 The `pre\-dotfiles` and `post\-dotfiles` bootstrap hooks run before and after the apply (with `\-\-dry\-run` they are printed, not run), and the matching `[history.reload]` commands run for the targets it wrote.
 
-With `\-\-prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
+With `\-\-prune`, also removes files that dotfile groups and `copy` entries with a directory source deployed but no active entry deploys now: files of a group that is no longer selected or declared, of an entry removed from its config file, and files that are no longer deployed because of a new `exclude` or a deleted or renamed source. Files that mise has not recorded always stay. Recorded files that changed since stay unless `\-\-force` is given. A file that already matched its source when it was applied counts as recorded. When the source directory of a `copy` entry outside of a group has no files, its copies stay.
 .PP
 \fBUsage:\fR mise dotfiles apply [OPTIONS] [<TARGET>] ...
 .PP
@@ -6315,7 +6323,7 @@ Print the actions that would run without writing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-prune\fR
-Also remove files that dotfile groups deployed but no active entry deploys now
+Also remove files that dotfile groups and directory copies deployed but no active entry deploys now
 .TP
 \fB\-\-prompt\-secrets\fR
 Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set
@@ -6347,7 +6355,7 @@ Apply only what deploys into one directory, such as part of a group
 mise dot apply ~/.config/app
 .RE
 .PP
-Also remove files left by dotfile groups
+Also remove files left by dotfile groups and directory copies
 .PP
 .RS 4
 mise dot apply \-\-prune
@@ -11128,6 +11136,11 @@ Also check installed tools that the current config does not request
 
 By default, `mise outdated` checks only tools that come from the current config.
 .TP
+\fB\-\-include\-task\-tools\fR
+Also check the tools that tasks declare in their `tools`
+
+Each task gets a row of its own, also when `[tools]` or another task has the same tool in another version. The source is the file that declares the tool, with the task's name. With \-\-json, the key is `<tool> (task <task>)`. Tools can be named only without a version.
+.TP
 \fB\-g, \-\-global\fR
 Only check tools defined in the global config
 
@@ -11194,6 +11207,15 @@ mise outdated \-\-json
     }
   }
 }
+.RE
+.PP
+Also show the tools that tasks declare
+.PP
+.RS 4
+mise outdated \-\-include\-task\-tools
+name  requested  current  latest  source
+node  20         20.0.0   20.1.0  ~/src/app/mise.toml
+jq    1.7        1.7.0    1.7.1   ~/src/app/mise.toml (task report)
 .RE
 .PP
 Skip tools that only the global config requests
@@ -13350,6 +13372,8 @@ Preview the transferred repository's installation without writing it
 \fB\-\-repository\-preview\-directory\fR \fI<REPOSITORY_PREVIEW_DIRECTORY>\fR
 .TP
 \fB\-\-global\-config\-directory\fR
+.TP
+\fB\-\-conf\-d\-state\fR
 .TP
 \fB\-\-sudo\-askpass\fR \fI<SOCKET>\fR
 Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket
@@ -15579,6 +15603,11 @@ Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With
 
 The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
 .TP
+\fB\-\-include\-task\-tools\fR
+Also upgrade the tools that tasks declare in their `tools`
+
+Each task's request is upgraded by itself, also when `[tools]` or another task has the same tool in another version. With \-\-bump, the new version is written where the task has the old one: its table in mise.toml or in an included file, the template it extends, or the `#MISE` lines of its script. A version that comes from a template expression or a remote file can't be written, so that tool is left alone with a warning. Tools can be named only without a version.
+.TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Only upgrade to versions released before this date or older than this duration
 
@@ -15710,6 +15739,12 @@ Upgrade only tools with a known vulnerability (see `mise audit`)
 .PP
 .RS 4
 mise upgrade \-\-vulnerable
+.RE
+.PP
+Also upgrade the tools that tasks declare
+.PP
+.RS 4
+mise upgrade \-\-bump \-\-include\-task\-tools
 .RE
 .PP
 Upgrade claude within the global config's request, leaving project config alone

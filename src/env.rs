@@ -181,7 +181,7 @@ pub(crate) fn auto_env_default_for_version(v: &versions::Versioning) -> bool {
 /// Ordered least to most specific: os family ("unix"), os, Linux distro family,
 /// "wsl", "{os}-{arch}".
 /// On Windows the family equals the os so it dedupes to ["windows", "windows-{arch}"].
-pub(crate) fn platform_env_names() -> Vec<String> {
+pub fn platform_env_names() -> Vec<String> {
     let linux = *crate::platform::OS == "linux";
     // Other systems, such as FreeBSD, have an os-release file too.
     let distro = linux
@@ -247,7 +247,7 @@ fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static s
 /// explicit environments keep their user-specified (higher) precedence.
 /// These are deliberately not part of MISE_ENV: they do not affect the
 /// `{{ mise_env }}` template variable or MISE_ENV propagation to subprocesses.
-pub(crate) static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
+pub static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
     let enabled =
         auto_env_setting().unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
     if !enabled {
@@ -261,7 +261,7 @@ pub(crate) static AUTO_ENV_NAMES: Lazy<Vec<String>> = Lazy::new(|| {
 
 /// Auto platform envs followed by explicit MISE_ENV entries, for "later wins"
 /// consumers like config filename enumeration.
-pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
+pub static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
     AUTO_ENV_NAMES
         .iter()
         .chain(MISE_ENV.iter())

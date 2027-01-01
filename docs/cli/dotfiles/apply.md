@@ -19,7 +19,7 @@ Entries that deploy mise's own configuration are applied first and the configura
 
 The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the apply (with `--dry-run` they are printed, not run), and the matching `[history.reload]` commands run for the targets it wrote.
 
-With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
+With `--prune`, also removes files that dotfile groups and `copy` entries with a directory source deployed but no active entry deploys now: files of a group that is no longer selected or declared, of an entry removed from its config file, and files that are no longer deployed because of a new `exclude` or a deleted or renamed source. Files that mise has not recorded always stay. Recorded files that changed since stay unless `--force` is given. A file that already matched its source when it was applied counts as recorded. When the source directory of a `copy` entry outside of a group has no files, its copies stay.
 
 ## Arguments
 - **`[TARGET]…`** — Only apply these targets, or the files a group or directory entry deploys at or below a path
@@ -28,7 +28,7 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 - **`-f --force`** — Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
 - **`-n --dry-run`** — Print the actions that would run without writing anything
 - **`-y --yes`** — Skip the confirmation prompt
-- **`--prune`** — Also remove files that dotfile groups deployed but no active entry deploys now
+- **`--prune`** — Also remove files that dotfile groups and directory copies deployed but no active entry deploys now
 - **`--prompt-secrets`** — Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set
 - **`-h --help`** — Print help
 
@@ -52,7 +52,7 @@ Apply only what deploys into one directory, such as part of a group
 mise dot apply ~/.config/app
 ```
 
-Also remove files left by dotfile groups
+Also remove files left by dotfile groups and directory copies
 
 ```
 mise dot apply --prune

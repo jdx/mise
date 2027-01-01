@@ -2,12 +2,16 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::configured_args::ConfiguredArgs;
+use super::task_updates::{NamedTools, TaskCheck, TaskLookup, TaskUpdate};
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::skills::{OutdatedSkill, SkillsScope};
+use crate::task::declared_tools;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::drop_replaced_inactive;
-use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
+use crate::toolset::{
+    ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, Toolset, ToolsetBuilder,
+};
 use crate::ui::table;
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -53,6 +57,11 @@ node  20         20.0.0   24    24.1.0  ~/src/app/mise.toml"###,
   }
 }"###,
         help = "Print the same information as JSON"),
+    example(r###"mise outdated --include-task-tools
+name  requested  current  latest  source
+node  20         20.0.0   20.1.0  ~/src/app/mise.toml
+jq    1.7        1.7.0    1.7.1   ~/src/app/mise.toml (task report)"###,
+        help = "Also show the tools that tasks declare"),
     example(r###"mise outdated --no-global"###,
         help = "Skip tools that only the global config requests"),
     example(r###"mise outdated --global claude --json"###,
@@ -86,6 +95,15 @@ pub(crate) struct Outdated {
     /// By default, `mise outdated` checks only tools that come from the current config.
     #[usage(long, conflicts = ["local", "no_global"])]
     pub inactive: bool,
+
+    /// Also check the tools that tasks declare in their `tools`
+    ///
+    /// Each task gets a row of its own, also when `[tools]` or another task has the
+    /// same tool in another version. The source is the file that declares the tool,
+    /// with the task's name. With --json, the key is `<tool> (task <task>)`.
+    /// Tools can be named only without a version.
+    #[usage(long, conflicts = ["inactive", "monorepo"])]
+    pub include_task_tools: bool,
 
     /// Only check tools defined in the global config
     ///
@@ -160,6 +178,19 @@ impl Outdated {
                 builder
             }
         };
+        // Naming tools leaves everything else alone.
+        let sweep = self.tool.is_empty();
+        let mut tasks = TaskCheck::default();
+        let mut named = NamedTools::default();
+        if self.include_task_tools {
+            let mut tools = declared_tools::task_tools(&config, scope).await?;
+            let effective = builder().build_unresolved(&config)?;
+            let configured = effective.versions.keys().map(|ba| ba.as_ref());
+            named = NamedTools::split(&self.tool, configured, &tools)?;
+            named.select(&mut tools, &[]);
+            self.tool.clone_from(&named.config);
+            tasks = TaskCheck::new(&config, tools, &ResolveOptions::default()).await?;
+        }
         let mut all_named_configured = true;
         if !self.tool.is_empty() {
             let effective = builder().build_unresolved(&config)?;
@@ -169,7 +200,12 @@ impl Outdated {
             all_named_configured = named.all_matched();
             self.tool = named.tools;
         }
-        let mut ts = builder().with_args(&self.tool).build(&config).await?;
+        // Nothing of `[tools]` is looked up when only the tools of tasks are named.
+        let mut ts = if named.only_tasks() {
+            Toolset::default()
+        } else {
+            builder().with_args(&self.tool).build(&config).await?
+        };
         let tool_set = self
             .tool
             .iter()
@@ -177,6 +213,7 @@ impl Outdated {
             .collect::<HashSet<_>>();
         ts.versions
             .retain(|_, tvl| tool_set.is_empty() || tool_set.contains(&tvl.backend));
+        let task_tools = named.tasks;
         // Naming a tool asks for it, even one that sets `bump = false`.
         let named = (!self.tool.is_empty()).then_some(self.tool.as_slice());
         let mut checked = ts
@@ -196,50 +233,86 @@ impl Outdated {
         if self.inactive {
             drop_replaced_inactive(&config, &ts, &mut outdated).await?;
         }
-        let bump_available = if !self.json && !self.bump && outdated.is_empty() {
-            let mut bumps = ts
-                .list_outdated_versions_selecting(
-                    &config,
-                    true,
-                    &ResolveOptions {
-                        inactive: self.inactive,
+        let (task_updates, unchecked) = tasks
+            .updates(
+                &config,
+                TaskLookup {
+                    bump: self.bump,
+                    opts: &ResolveOptions {
+                        outdated_release_urls: self.json,
                         ..Default::default()
                     },
-                    OutdatedSelection {
-                        filter_tools: named,
-                        exclude_tools: None,
-                        named_tools: named,
-                        show_progress: false,
-                        select: &|_| true,
-                    },
-                )
-                .await;
-            // A tool whose backend-wide lookup failed may be out of date too.
-            checked.unchecked.extend(bumps.unchecked);
-            if self.inactive {
-                drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
-            }
-            let available = bumps.outdated.iter().filter(|o| o.bump.is_some());
-            // A tool that sets `bump = false` shows up in `--bump` only when named.
-            let names = available
-                .clone()
-                .map(|o| quote_tool_name(&o.name))
-                .collect::<Vec<_>>();
-            available.clone().next().is_some().then(|| {
-                if available
-                    .clone()
-                    .any(|o| !o.tool_request.options().bump_enabled())
-                {
-                    format!("mise outdated --bump {}", names.join(" "))
-                } else {
-                    "mise outdated --bump".to_string()
+                    named: &task_tools,
+                    show_progress: false,
+                    missing_lazy: true,
+                },
+            )
+            .await;
+        checked.unchecked.extend(unchecked);
+        let bump_available =
+            if !self.json && !self.bump && outdated.is_empty() && task_updates.is_empty() {
+                let mut bumps = ts
+                    .list_outdated_versions_selecting(
+                        &config,
+                        true,
+                        &ResolveOptions {
+                            inactive: self.inactive,
+                            ..Default::default()
+                        },
+                        OutdatedSelection {
+                            filter_tools: named,
+                            exclude_tools: None,
+                            named_tools: named,
+                            show_progress: false,
+                            select: &|_| true,
+                        },
+                    )
+                    .await;
+                // A tool whose backend-wide lookup failed may be out of date too.
+                checked.unchecked.extend(bumps.unchecked);
+                if self.inactive {
+                    drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
                 }
-            })
-        } else {
-            None
-        };
+                let (task_bumps, unchecked) = tasks
+                    .updates(
+                        &config,
+                        TaskLookup {
+                            bump: true,
+                            opts: &ResolveOptions::default(),
+                            named: &task_tools,
+                            show_progress: false,
+                            missing_lazy: true,
+                        },
+                    )
+                    .await;
+                checked.unchecked.extend(unchecked);
+                let flags = if task_bumps.iter().any(|update| update.info.bump.is_some()) {
+                    "--bump --include-task-tools"
+                } else {
+                    "--bump"
+                };
+                (bumps.outdated).extend(task_bumps.into_iter().map(|update| update.info));
+                let available = bumps.outdated.iter().filter(|o| o.bump.is_some());
+                // A tool that sets `bump = false` shows up in `--bump` only when named.
+                let names = available
+                    .clone()
+                    .map(|o| quote_tool_name(&o.name))
+                    .collect::<Vec<_>>();
+                available.clone().next().is_some().then(|| {
+                    if available
+                        .clone()
+                        .any(|o| !o.tool_request.options().bump_enabled())
+                    {
+                        format!("mise outdated {flags} {}", names.iter().unique().join(" "))
+                    } else {
+                        format!("mise outdated {flags}")
+                    }
+                })
+            } else {
+                None
+            };
         // naming tools leaves skills alone, as `mise upgrade` does
-        let skills = if self.tool.is_empty() {
+        let skills = if sweep {
             let scope = match scope {
                 ConfigScope::GlobalOnly | ConfigScope::SystemOnly => SkillsScope::Global,
                 ConfigScope::LocalOnly => SkillsScope::Project,
@@ -249,7 +322,7 @@ impl Outdated {
         } else {
             Default::default()
         };
-        let plugins = if self.tool.is_empty() {
+        let plugins = if sweep {
             let global = match scope {
                 ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
                 ConfigScope::LocalOnly => Some(false),
@@ -278,14 +351,18 @@ impl Outdated {
             }))
             .collect();
         match self.json {
-            true => self.display_json(outdated, skills)?,
-            false => self.display_table(outdated, skills, bump_available, all_checked)?,
+            true => self.display_json(outdated, task_updates, skills)?,
+            false => {
+                outdated.extend(task_updates.into_iter().map(|update| update.info));
+                self.display_table(outdated, skills, bump_available, all_checked)?;
+            }
         }
         checked.warn_unchecked();
         // A tool nobody maintains is never out of date, and the install warning is long past.
         for (short, reason) in ts
             .versions
             .keys()
+            .chain(tasks.tools.iter().map(|tool| tool.ba()))
             .filter_map(|ba| ba.registry_deprecation())
             .unique()
         {
@@ -328,10 +405,20 @@ impl Outdated {
         Ok(())
     }
 
-    fn display_json(&self, outdated: Vec<OutdatedInfo>, skills: Vec<SkillRow>) -> Result<()> {
+    fn display_json(
+        &self,
+        outdated: Vec<OutdatedInfo>,
+        task_updates: Vec<TaskUpdate>,
+        skills: Vec<SkillRow>,
+    ) -> Result<()> {
         let mut map = IndexMap::new();
         for o in outdated {
             map.insert(o.name.to_string(), serde_json::to_value(o)?);
+        }
+        for TaskUpdate { tool, info } in task_updates {
+            // No tool has a space in its name, so no two rows share a key.
+            let key = format!("{} (task {})", info.name, tool.task);
+            map.insert(key, serde_json::to_value(info)?);
         }
         for skill in skills {
             // a project and the global config may declare one name, and the

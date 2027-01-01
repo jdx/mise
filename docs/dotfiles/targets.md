@@ -42,7 +42,7 @@ directories.
 For `symlink-each`, excluding a file that mise linked before removes its link
 on the next apply, as deleting the source would. A directory `copy` is
 additive: exclusions prevent future copies but leave existing target files in
-place. To leave files out of a [tracked directory](/dotfiles/history.html#exclude-files-from-one-directory),
+place until you [prune them](/dotfiles/managed.html#prune-directory-copies). To leave files out of a [tracked directory](/dotfiles/history.html#exclude-files-from-one-directory),
 use the tracked entry's own `exclude` list.
 
 To skip the same names in every entry and

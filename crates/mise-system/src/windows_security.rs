@@ -374,6 +374,19 @@ impl BackupPrivileges {
     }
 }
 
+/// Call `change` with a privilege that this process has but that is off, and turn it off again.
+pub(crate) fn with_privilege<T>(
+    name: &str,
+    change: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let previous = BackupPrivileges::enable_one(name)?;
+    let result = change();
+    if let Err(error) = BackupPrivileges::adjust(&previous) {
+        debug!("cannot turn {name} off again: {error}");
+    }
+    result
+}
+
 impl Drop for BackupPrivileges {
     fn drop(&mut self) {
         let mut held = HELD_PRIVILEGES
