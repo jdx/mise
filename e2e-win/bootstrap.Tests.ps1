@@ -193,6 +193,92 @@ backend = "nftables"
         $out | Should -BeLike '*use `[bootstrap.windows.firewall`]*'
     }
 
+    Context 'machine environment' {
+        BeforeAll {
+            $script:EnvironmentKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+            function Get-MachineValue($name) {
+                (Get-Item $script:EnvironmentKey).GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+            }
+            function Get-EnvironmentPlan {
+                $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+                $plan.resources | Where-Object { $_.id.kind -in 'windows-environment', 'windows-path' }
+            }
+        }
+
+        It 'compares variables and Path entries' {
+            @'
+[bootstrap.windows.environment]
+path = ['%SystemRoot%/system32/', 'C:\mise-e2e\none']
+variables = { MISE_E2E_NONE = false, MISE_E2E_NEW = "a" }
+'@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $path = Get-MachineValue Path
+            $plan = Get-EnvironmentPlan
+            ($plan | Where-Object { $_.id.name -eq 'MISE_E2E_NONE' }).action | Should -Be 'noop'
+            ($plan | Where-Object { $_.id.name -eq 'MISE_E2E_NEW' }).action | Should -Be 'create'
+            ($plan | Where-Object { $_.id.name -eq '%SystemRoot%/system32/' }).action | Should -Be 'noop'
+            ($plan | Where-Object { $_.id.name -eq 'C:\mise-e2e\none' }).action | Should -Be 'create'
+
+            $out = mise bootstrap --dry-run --only windows-environment 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*would change MISE_E2E_NEW*'
+            Get-MachineValue MISE_E2E_NEW | Should -BeNullOrEmpty
+            Get-MachineValue Path | Should -BeExactly $path
+        }
+
+        It 'refuses to replace the Path' {
+            @'
+[bootstrap.windows.environment.variables]
+PATH = 'C:\mise-e2e'
+'@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --dry-run --only windows-environment 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*list the directories to add*'
+        }
+
+        It 'sets and removes variables and adds Path entries' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+                Set-ItResult -Skipped -Because 'it changes the computer'; return
+            }
+            $path = Get-MachineValue Path
+            $key = Get-Item $script:EnvironmentKey
+            $kind = $key.GetValueKind('Path')
+            try {
+                @'
+[bootstrap.windows.environment]
+path = ['%ProgramFiles%\mise-e2e', 'C:\mise-e2e\bin']
+variables = { MISE_E2E_TEXT = 'a b', MISE_E2E_NUMBER = 1, MISE_E2E_EXPAND = '%SystemRoot%\x' }
+'@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $out = mise bootstrap --yes --only windows-environment 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                [Environment]::GetEnvironmentVariable('MISE_E2E_TEXT', 'Machine') | Should -BeExactly 'a b'
+                [Environment]::GetEnvironmentVariable('MISE_E2E_NUMBER', 'Machine') | Should -BeExactly '1'
+                [Environment]::GetEnvironmentVariable('MISE_E2E_EXPAND', 'Machine') | Should -BeExactly "$env:SystemRoot\x"
+                Get-MachineValue Path | Should -BeExactly "$($path.TrimEnd(';'));%ProgramFiles%\mise-e2e;C:\mise-e2e\bin"
+                (Get-Item $script:EnvironmentKey).GetValueKind('Path') | Should -Be 'ExpandString'
+
+                # A second run has nothing to do.
+                (Get-EnvironmentPlan).action | Select-Object -Unique | Should -Be 'noop'
+
+                @'
+[bootstrap.windows.environment.variables]
+mise_e2e_text = false
+MISE_E2E_NUMBER = false
+MISE_E2E_EXPAND = false
+'@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $out = mise bootstrap --yes --only windows-environment 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                Get-MachineValue MISE_E2E_TEXT | Should -BeNullOrEmpty
+                Get-MachineValue MISE_E2E_EXPAND | Should -BeNullOrEmpty
+            } finally {
+                Set-ItemProperty $script:EnvironmentKey -Name Path -Value $path -Type $kind
+                'TEXT', 'NUMBER', 'EXPAND' | ForEach-Object {
+                    Remove-ItemProperty $script:EnvironmentKey -Name "MISE_E2E_$_" -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+
     Context 'host settings' {
         It 'compares the computer name and the time zone' {
             $name = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').'NV Hostname'

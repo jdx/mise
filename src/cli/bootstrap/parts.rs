@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use heck::ToKebabCase;
 use usage_rs::spec::ValueEnum;
 
+use crate::system;
 use crate::system::resources::{ResourceAction, ResourceId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, usage_rs::ValueEnum)]
@@ -15,6 +16,7 @@ pub(super) enum BootstrapPart {
     Accounts,
     Files,
     Ssh,
+    WindowsEnvironment,
     Services,
     Firewall,
     Compose,
@@ -40,12 +42,13 @@ pub(super) enum BootstrapPart {
 impl BootstrapPart {
     // Keep this in sync with every enum variant. `--only` computes a
     // complement from ALL, so an omitted variant would always run.
-    pub(super) const ALL: [Self; 20] = [
+    pub(super) const ALL: [Self; 21] = [
         Self::Plugins,
         Self::Packages,
         Self::Accounts,
         Self::Files,
         Self::Ssh,
+        Self::WindowsEnvironment,
         Self::Services,
         Self::Firewall,
         Self::Compose,
@@ -126,6 +129,9 @@ pub(super) fn bootstrap_resource_is_skipped(
         "package" => BootstrapPart::Packages,
         "file" | "directory" => BootstrapPart::Files,
         "ssh-authorized-keys" | "ssh-config" | "ssh-hardware-key" => BootstrapPart::Ssh,
+        system::windows_environment::VARIABLE | system::windows_environment::PATH_ENTRY => {
+            BootstrapPart::WindowsEnvironment
+        }
         "service" | "user-service" => BootstrapPart::Services,
         "compose" => BootstrapPart::Compose,
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,

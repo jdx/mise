@@ -169,10 +169,13 @@ impl BootstrapPlan {
         let mut plan = system::resources::plan(
             &config,
             &secrets,
-            true,
-            true,
-            true,
-            bootstrap_hooks_enabled(),
+            system::resources::PlanParts {
+                firewall: true,
+                host: true,
+                windows_environment: true,
+                compose: true,
+                on_change: bootstrap_hooks_enabled(),
+            },
             system::managed_files::PlannedPrincipals::MustExist,
         )
         .await?;

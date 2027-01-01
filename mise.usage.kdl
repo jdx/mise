@@ -658,7 +658,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `windows-environment`, `services`,
+   `firewall`, and `compose`
 4. `repos`, then `dotfiles`
 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
    `macos-launchd-daemons`
@@ -782,6 +783,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice accounts
                 choice files
                 choice ssh
+                choice windows-environment
                 choice services
                 choice firewall
                 choice compose
@@ -844,6 +846,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice accounts
                 choice files
                 choice ssh
+                choice windows-environment
                 choice services
                 choice firewall
                 choice compose
@@ -2759,6 +2762,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice accounts
                     choice files
                     choice ssh
+                    choice windows-environment
                     choice services
                     choice firewall
                     choice compose
@@ -2857,6 +2861,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice accounts
                     choice files
                     choice ssh
+                    choice windows-environment
                     choice services
                     choice firewall
                     choice compose
