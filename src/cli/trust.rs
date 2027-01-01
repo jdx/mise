@@ -169,17 +169,37 @@ impl Trust {
             }
             if let Some(path) = &self.config_file {
                 // A named file can also be an env file or a task script.
-                return config::has_own_config_filename(path)
-                    .then(|| path.clone())
-                    .into_iter()
-                    .collect();
+                return if config::has_own_config_filename(path) {
+                    Self::configs_in_root(path)
+                } else {
+                    vec![]
+                };
             }
-            descendants.extend(config::load_config_paths(&self.config_filenames, false));
-            descendants
+            let mut paths = config::load_config_paths(&self.config_filenames, false);
+            // The descendant scan keeps just one representative per trust root.
+            for path in descendants {
+                paths.extend(Self::configs_in_root(&path));
+            }
+            paths
         })
         .await;
         Ok(())
     }
+
+    fn configs_in_root(path: &Path) -> Vec<PathBuf> {
+        let Ok(path) = std::path::absolute(path) else {
+            return vec![];
+        };
+        let root = config_trust_root(&path);
+        let dir = config_file::config_root::project_by_name(&path);
+        let mut files = config_files_in_dir(&dir);
+        files.insert(path);
+        files
+            .into_iter()
+            .filter(|file| config_trust_root(file) == root)
+            .collect()
+    }
+
     pub(crate) fn clean() -> Result<()> {
         // The scan asks whether each entry's target exists, which can stall on an offline
         // network share, so it runs without the trust lock and only the removal holds it, asking

@@ -490,7 +490,8 @@ mise anywhere inside them. In a new project the shim runs the global version
 until mise updates the script. If you use shims without shell activation, run
 `mise trust` in the project after reviewing its config. With the requested
 version already installed, the first invocation then uses the project version.
-You can repeat `mise trust` in an already trusted project. Running `mise install`,
+You can repeat `mise trust` in an already trusted project. Run it in each
+checkout or nested project you use, even if it inherits trust. Running `mise install`,
 `mise exec` or `mise reshim` there or entering it in an activated shell also
 updates the script.
 The same goes for a project whose `.miserc.toml` selects

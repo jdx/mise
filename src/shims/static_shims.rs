@@ -97,6 +97,9 @@ impl Index {
 /// The global config that static shims go by.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct GlobalConfig {
+    /// Names only. Backend specifications can contain credentials. Older indexes lack this list.
+    #[serde(default)]
+    backend_aliases: Option<BTreeSet<String>>,
     /// A hash of where mise looks for it, which a variable can change for one command.
     place: String,
     /// The files it includes, where mise keeps its copies of them.
@@ -125,7 +128,14 @@ impl GlobalConfig {
                 own.into_iter().chain(cf.included_texts())
             })
             .collect();
-        Self::read(included, &loaded)
+        let mut made_from = Self::read(included, &loaded);
+        made_from.backend_aliases = Some(
+            super::global_aliases(config)
+                .into_iter()
+                .filter_map(|(name, alias)| alias.backend.map(|_| name))
+                .collect(),
+        );
+        made_from
     }
 
     /// As it is now, for a command that selects no environment. A change of what it includes is
@@ -162,6 +172,7 @@ impl GlobalConfig {
         Self {
             // `MISE_USE_TOML=0` adds `~/.tool-versions`.
             place: Self::place(),
+            backend_aliases: None,
             included,
             contents: hash_contents(&paths, loaded),
         }
@@ -451,12 +462,16 @@ pub(super) fn listed_projects(shims_dir: &Path) -> BTreeSet<PathBuf> {
 /// Add the directories, of `projects`, `listed` and the current one, where a `.miserc.toml`
 /// selects other environments than apply elsewhere. The global config of those can say anything
 /// about any tool. mise does not track these files, so only `listed` has the ones seen before.
-pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, listed: BTreeSet<PathBuf>) {
+pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, mut listed: BTreeSet<PathBuf>) {
+    listed.extend(dirs::CWD.iter().cloned());
+    add_miserc_projects_for_dirs(projects, listed);
+}
+
+fn add_miserc_projects_for_dirs(projects: &mut Vec<ProjectUse>, listed: BTreeSet<PathBuf>) {
     let dirs: BTreeSet<&Path> = projects
         .iter()
         .map(|project| project.dir.as_path())
         .chain(listed.iter().map(PathBuf::as_path))
-        .chain(dirs::CWD.as_deref())
         .collect();
     let selecting: BTreeSet<PathBuf> = dirs
         .into_iter()
@@ -968,20 +983,33 @@ pub async fn register_trusted_configs(paths: impl FnOnce() -> Vec<PathBuf>) {
     let Some(index) = read_index(&shims_dir) else {
         return;
     };
-    if index.shims.is_empty()
-        || index
-            .config
-            .is_none_or(|config| config.place != GlobalConfig::place())
-    {
+    let Some(global) = index.config else {
+        return;
+    };
+    if index.shims.is_empty() || global.place != GlobalConfig::place() {
         return;
     }
-    let projects: Vec<_> = paths()
+    let mut projects: Vec<_> = paths()
         .into_iter()
         .filter_map(|path| std::path::absolute(path).ok())
         .filter(|path| !is_global(path) && !config_path_is_ignored(path, false))
         .filter(|path| path.is_file() && crate::config::config_file::is_path_trusted(path))
-        .map(|path| unread_project(&path, &AliasMap::default()))
+        .map(|path| {
+            let mut project = unread_project(&path, &AliasMap::default());
+            // Resolving a backend alias would require loading global config. Delegate to
+            // mise for this project instead, as for other ambiguous declarations.
+            project.any |= !project.tools.is_empty()
+                && global
+                    .backend_aliases
+                    .as_ref()
+                    .is_none_or(|names| !names.is_disjoint(&project.commands));
+            project
+        })
         .collect();
+    if projects.is_empty() {
+        return;
+    }
+    add_miserc_projects_for_dirs(&mut projects, BTreeSet::new());
     if let Err(err) = update_projects(&shims_dir, index.shims, &projects).await {
         debug!("updating static shims after trust: {err:#}");
     }

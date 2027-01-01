@@ -73,9 +73,19 @@ runs first 2.0.0
 mise -C first trust --untrust
 assert_fail_contains "cd first && which-one -c true 2>&1" "not trusted"
 mv first named
+mv named/mise.toml named/mise.local.toml
+touch named/mise.toml
 mise trust -q named/mise.toml
 runs named 2.0.0
 rm -r named
+
+mkdir -p batch/child
+touch batch/child/mise.local.toml
+echo '[tools]
+jq = "3.0.0"' >batch/child/mise.toml
+mise -C batch trust --all
+runs batch/child 3.0.0
+rm -r batch
 
 mkdir existing
 touch existing/mise.toml
@@ -213,6 +223,12 @@ MISE_ENV=ci mise reshim
 assert_succeed "$is_static"
 runs . 2.0.0
 # a project can select an environment without the variable
+mkdir selects-trust
+touch selects-trust/mise.toml
+echo 'env = ["ci"]' >selects-trust/.miserc.toml
+mise -C selects-trust trust
+runs selects-trust 3.0.0
+rm -r selects-trust
 mkdir -p selects/sub
 echo 'env = ["ci"]' >selects/.miserc.toml
 runs selects 2.0.0
@@ -326,6 +342,18 @@ runs . 3.0.0
 rm "$MISE_CONFIG_DIR/shared.toml"
 write_global 2.0.0
 mise reshim
+
+# A global backend alias can mask which command a declaration changes.
+echo '[tool_alias]
+custom = "github:jqlang/jq"' >>"$config"
+mise reshim --force
+mkdir uses-alias
+echo '[tools]
+custom = "3.0.0"' >uses-alias/mise.toml
+mise -C uses-alias trust
+assert_succeed "grep -q uses-alias '$shim_dir/which-one'"
+rm -r uses-alias
+write_global 2.0.0
 
 # a project's alias gives no other meaning to the global version
 mkdir aliased
