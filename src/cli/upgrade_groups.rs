@@ -676,8 +676,13 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     // listed: a later group takes none of the names one matches, and none of
     // the provider at all after one that is itself broken (None).
     let mut blocked: BTreeMap<&str, Vec<(&str, Option<GlobSet>)>> = BTreeMap::new();
-    let mut result = vec![];
-    for (name, group) in groups {
+    // Reserve both halves before ordinary groups can claim either mode.
+    // Keep declaration order within each class and return claims in the
+    // original order, which the caller uses to associate them with names.
+    let mut order = groups.iter().enumerate().collect_vec();
+    order.sort_by_key(|(_, (_, group))| !group.same_version);
+    let mut result = (0..groups.len()).map(|_| Claims::default()).collect_vec();
+    for (index, (name, group)) in order {
         let mut claims = Claims::default();
         let mut errors = vec![];
         for (key, unused) in [
@@ -947,7 +952,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
         if !errors.is_empty() {
             claims.error = Some(errors.join("; "));
         }
-        result.push(claims);
+        result[index] = claims;
     }
     for ((_, group), claims) in groups.iter().zip(&mut result) {
         if (group.bump || group.pin) && !group.same_version {
@@ -3652,6 +3657,11 @@ mod tests {
             assert!(claims[0].task_requirement_only.is_empty());
             assert!(!claims[1].tools.iter().any(|name| name == "aube"));
             assert!(claims[1].task_tools.is_empty());
+            let reversed = claim(&[("rest", &rest), ("pair", &pair)], &universe);
+            assert_eq!(reversed[1].tools, ["aube"]);
+            assert_eq!(reversed[1].task_tools, ["aube"]);
+            assert!(!reversed[0].tools.iter().any(|name| name == "aube"));
+            assert!(reversed[0].task_tools.is_empty());
         }
     }
 

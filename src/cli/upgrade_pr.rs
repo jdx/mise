@@ -1758,7 +1758,10 @@ where
             .iter()
             .filter(|(_, tv)| tv.ba().short == *tool)
             .map(|(_, tv)| tv.version.as_str());
-        check_same_version(tool, versions, package, &std::fs::read_to_string(lock)?)?;
+        let contents = std::fs::read_to_string(&lock)?;
+        check_same_version(tool, versions, package, &contents)?;
+        // Preserve the resolver's original check when it also verified age.
+        verified_cargo.get_or_insert((lock, contents));
     }
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
@@ -1911,7 +1914,7 @@ where
         }
         let blob = git.cmd().args(["cat-file", "blob"]).arg(object).output()?;
         if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
-            bail!("committed Cargo.lock differs from the release age check");
+            bail!("committed Cargo.lock differs from the verified lockfile");
         }
     }
 

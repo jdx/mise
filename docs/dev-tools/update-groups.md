@@ -347,8 +347,8 @@ these tools with `(in tasks)`, and `--json` lists them in `task_tools`.
 
 #### Keep a tool and a Cargo crate at the same version {#same-version}
 
-The `wasm-bindgen` CLI must match the crate exactly. Put this group before
-broader tool and Cargo groups so it can claim both updates.
+The `wasm-bindgen` CLI must match the crate exactly. A paired group claims both
+updates before ordinary groups, even when a catch-all comes first.
 
 ```toml [mise.toml]
 [upgrade_prs.groups.wasm-bindgen]
