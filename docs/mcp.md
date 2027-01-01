@@ -45,6 +45,32 @@ claude mcp add mise -- mise --cd /absolute/path/to/project mcp
 Restart or reconnect the server after changing its configuration or switching
 projects.
 
+## Task names on connect {#task-names}
+
+When a client connects, the server's instructions name the project's tasks, so
+the assistant knows that it can run `test` or `lint` without being told to look:
+
+```text
+The project's tasks, for run_task: build, lint, test. Use `mise tasks ls` or the
+mise://tasks resource for their descriptions.
+```
+
+- Only names are sent. Clients put a server's instructions in the model's
+  context, and descriptions are free text from the project.
+- The list holds up to 1000 bytes of names. In a project with more tasks, it ends with
+  the number of tasks that are left out.
+- It has the tasks `mise tasks ls --no-global` lists: hidden and global tasks,
+  and those of other projects in a monorepo, are left out. A name with spaces or
+  other characters that are unusual in a name is only counted.
+- Nothing from a project that is not trusted is sent. The instructions then say
+  that the project needs `mise trust`.
+- Listing the names runs nothing from the project: mise reads the config in
+  [safe mode](/security.html#safe-mode), and stops after five seconds. If that
+  fails, for example because the config is broken or a task's description calls
+  `exec()`, the server starts without the names and says so.
+
+The names are read once. Reconnect the server after adding a task.
+
 ## Security {#access-and-execution}
 
 Connect the server only to a project and a client you trust.
@@ -116,13 +142,15 @@ lists over the network when no installed version matches. A trimmed example:
 
 ## Tools {#available-tools}
 
-| Tool            | Arguments                                   | What it does                                                                                                                                                                                         |
-| --------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_commands` | `include_hidden` (boolean, default `false`) | Lists mise commands with their help and declared effect: `read`, `write` or `destructive`. A command with no effect is unclassified, not safe. It runs nothing.                                      |
-| `run_task`      | `task` (string), `args` (array of strings)  | Runs a task with its dependencies and environment, and returns its output when it finishes.                                                                                                          |
-| `install_tool`  | `tool` (string), `version` (string)         | Installs a tool, as `mise install` does. `version` defaults to the configured version, or latest. Returns JSON with `tool`, the installed `version`, `install_path` and the install log as `output`. |
+| Tool            | Arguments                                                     | What it does                                                                                                                                                                                                |
+| --------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_commands` | `query` (string), `include_hidden` (boolean, default `false`) | Finds mise commands, with their help and declared effect: `read`, `write` or `destructive`. A command with no `effect` is unclassified, not safe. Without `query`, it lists every command. It runs nothing. |
+| `run_task`      | `task` (string), `args` (array of strings)                    | Runs a task with its dependencies and environment, and returns its output when it finishes.                                                                                                                 |
+| `install_tool`  | `tool` (string), `version` (string)                           | Installs a tool, as `mise install` does. `version` defaults to the configured version, or latest. Returns JSON with `tool`, the installed `version`, `install_path` and the install log as `output`.        |
 
-`list_commands` returns entries like:
+`query` is a command, such as `tasks ls` or `mise install node@24`, or words for
+what the command should do, such as `remove tool`. It is matched against command
+names, aliases and help text. The best matches come first, up to 30:
 
 ```json
 {
@@ -131,12 +159,20 @@ lists over the network when no installed version matches. A trimmed example:
     {
       "command": "tasks ls",
       "help": "List available tasks",
-      "effect": "read",
-      "hidden": false
+      "effect": "read"
     }
   ]
 }
 ```
+
+Fields without a value are left out, such as `effect` for an unclassified
+command. `aliases` lists a command's other names, and `hidden` is `true` for a
+command that help does not show. A query can add a `note`, for example when more
+commands match than are returned. If nothing matches, `commands` is empty and
+`top_level` names the top-level commands to continue from.
+
+A query keeps the answer small: all commands together take about 32 KB of the
+model's context.
 
 An assistant calls `run_task` with arguments like:
 

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock as Lazy, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Normalize a version string for sorting by stripping leading 'v' or 'V' prefix.
 /// This ensures "v1.0.0" and "1.0.0" are sorted together correctly.
@@ -1639,69 +1639,6 @@ fn incomplete_markers_dir(tool_dir_name: impl AsRef<Path>) -> PathBuf {
     dirs::STATE.join("incomplete-installs").join(tool_dir_name)
 }
 
-// mise 2026.10.3 and earlier marked an install incomplete in the cache. Until
-// every such marker has been migrated, one there still counts, so an install an
-// older mise never finished is not taken for complete after an upgrade.
-remove_by!("2027.1.0", "legacy-incomplete-markers");
-
-fn legacy_incomplete_marker(tool_dir_name: impl AsRef<Path>, v: &str) -> PathBuf {
-    dirs::CACHE.join(tool_dir_name).join(v).join("incomplete")
-}
-
-/// Written once [`migrate_legacy_incomplete_markers`] has moved every marker.
-pub(crate) fn legacy_incomplete_markers_migrated_path() -> PathBuf {
-    dirs::STATE.join("incomplete-installs").join(".migrated")
-}
-
-/// Whether a marker may still be in the cache. Checked once per process: the
-/// migration runs at startup, after the first scan of installed versions.
-static LEGACY_INCOMPLETE_MARKERS_REMAIN: Lazy<bool> =
-    Lazy::new(|| !legacy_incomplete_markers_migrated_path().exists());
-
-/// Moves the incomplete markers an older mise left in the cache to the state
-/// dir. Returns false when an install in progress holds a version's lock: that
-/// marker stays where it is, still honored, and a later run moves it.
-pub(crate) fn migrate_legacy_incomplete_markers() -> Result<bool> {
-    let mut all_moved = true;
-    for tool_dir_name in file::dir_subdirs(&dirs::CACHE)? {
-        // One unreadable entry must not keep the rest from moving; it is left
-        // in place, still honored, for a later run.
-        let versions = match file::dir_subdirs(&dirs::CACHE.join(&tool_dir_name)) {
-            std::result::Result::Ok(versions) => versions,
-            Err(err) => {
-                debug!("migrate: reading {tool_dir_name} in the cache failed: {err:?}");
-                all_moved = false;
-                continue;
-            }
-        };
-        for v in versions {
-            let legacy = legacy_incomplete_marker(&tool_dir_name, &v);
-            if !legacy.is_file() {
-                continue;
-            }
-            // The legacy path is also the version's lock identity.
-            let Some(_lock) = LockFile::new(&legacy).try_lock().unwrap_or_else(|err| {
-                debug!("migrate: locking {}: {err:?}", display_path(&legacy));
-                None
-            }) else {
-                all_moved = false;
-                continue;
-            };
-            // The install that held the lock may have finished and cleared it.
-            if !legacy.is_file() {
-                continue;
-            }
-            let marker = incomplete_marker(&tool_dir_name, &v);
-            if let Some(parent) = marker.parent() {
-                file::create_dir_all(parent)?;
-            }
-            file::create(&marker)?;
-            remove_marker(&legacy)?;
-        }
-    }
-    Ok(all_moved)
-}
-
 /// `cache/<tool dir>` and the incomplete markers share the tool's directory name.
 fn marker_dir_name(ba: &BackendArg) -> &std::ffi::OsStr {
     ba.cache_path()
@@ -1710,10 +1647,7 @@ fn marker_dir_name(ba: &BackendArg) -> &std::ffi::OsStr {
 }
 
 fn is_incomplete_in(tool_dir_name: impl AsRef<Path>, v: &str) -> bool {
-    let tool_dir_name = tool_dir_name.as_ref();
     incomplete_marker(tool_dir_name, v).exists()
-        || (*LEGACY_INCOMPLETE_MARKERS_REMAIN
-            && legacy_incomplete_marker(tool_dir_name, v).exists())
 }
 
 /// Whether an install of `v` of `ba` started and never finished.
@@ -1897,14 +1831,13 @@ fn remove_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
 }
 
 fn remove_incomplete_marker_in(tool_dir_name: impl AsRef<Path>, v: &str) -> Result<()> {
-    let tool_dir_name = tool_dir_name.as_ref();
     let marker = incomplete_marker(tool_dir_name, v);
     remove_marker(&marker)?;
     if let Some(dir) = marker.parent() {
         // Only empty; anything else in it is not ours to remove.
         let _ = std::fs::remove_dir(dir);
     }
-    remove_marker(&legacy_incomplete_marker(tool_dir_name, v))
+    Ok(())
 }
 
 /// Drops every incomplete marker of `ba`, for a purge that removes all its versions.
@@ -2116,8 +2049,7 @@ pub fn reset_tools() {
 mod tests {
     use super::{
         InstallStateTool, PostinstallToken, clear_incomplete_marker, incomplete_marker,
-        is_incomplete, legacy_incomplete_marker, lock_tool_version, mark_incomplete,
-        marker_dir_name, merge_plugin_tools, migrate_legacy_incomplete_markers,
+        is_incomplete, lock_tool_version, mark_incomplete, marker_dir_name, merge_plugin_tools,
         normalize_version_for_sort, read_tool_manifest_from, scan_versions, tool_version_lock,
     };
     use crate::args::BackendArg;
@@ -2595,10 +2527,9 @@ explicit_backend = true
         assert_eq!(versions, ["1.0.0"]);
     }
 
-    /// Clearing the cache must not make an unfinished install look complete,
-    /// and a marker an older mise left in the cache still counts.
+    /// Clearing the cache must not make an unfinished install look complete.
     #[test]
-    fn incomplete_markers_live_outside_the_cache_and_honor_legacy_ones() {
+    fn incomplete_markers_live_outside_the_cache() {
         let ba = BackendArg::from(format!("marker_test_{}", std::process::id()).as_str());
         let tool_dir_name = marker_dir_name(&ba).to_owned();
         let marker = incomplete_marker(&tool_dir_name, "1.0.0");
@@ -2610,44 +2541,6 @@ explicit_backend = true
         clear_incomplete_marker(&ba, "1.0.0").unwrap();
         assert!(!is_incomplete(&ba, "1.0.0"));
         assert!(!marker.parent().unwrap().exists());
-
-        let legacy = legacy_incomplete_marker(&tool_dir_name, "2.0.0");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, "").unwrap();
-        assert!(is_incomplete(&ba, "2.0.0"));
-        clear_incomplete_marker(&ba, "2.0.0").unwrap();
-        assert!(!is_incomplete(&ba, "2.0.0"));
-        let _ = std::fs::remove_dir_all(ba.cache_path());
-    }
-
-    /// The migration moves a cache marker to the state dir, but leaves one
-    /// whose version an install in progress has locked.
-    #[test]
-    fn migration_moves_legacy_markers_except_locked_ones() {
-        let ba = BackendArg::from(format!("migrate_test_{}", std::process::id()).as_str());
-        let tool_dir_name = marker_dir_name(&ba).to_owned();
-        for v in ["1.0.0", "2.0.0"] {
-            let legacy = legacy_incomplete_marker(&tool_dir_name, v);
-            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-            std::fs::write(&legacy, "").unwrap();
-        }
-        let installing = lock_tool_version(&ba, "2.0.0").unwrap();
-
-        assert!(!migrate_legacy_incomplete_markers().unwrap());
-        assert!(incomplete_marker(&tool_dir_name, "1.0.0").is_file());
-        assert!(!legacy_incomplete_marker(&tool_dir_name, "1.0.0").exists());
-        assert!(legacy_incomplete_marker(&tool_dir_name, "2.0.0").is_file());
-        assert!(!incomplete_marker(&tool_dir_name, "2.0.0").exists());
-
-        drop(installing);
-        migrate_legacy_incomplete_markers().unwrap();
-        assert!(incomplete_marker(&tool_dir_name, "2.0.0").is_file());
-        assert!(!legacy_incomplete_marker(&tool_dir_name, "2.0.0").exists());
-
-        for v in ["1.0.0", "2.0.0"] {
-            clear_incomplete_marker(&ba, v).unwrap();
-        }
-        let _ = std::fs::remove_dir_all(ba.cache_path());
     }
 
     /// Also pins that `DirEntry::file_type()` reports a Windows junction as a symlink, which is

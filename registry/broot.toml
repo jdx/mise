@@ -7,6 +7,8 @@ bins = ["broot"]
 full = "github:canop/broot"
 
 [backends.options]
+# The musl builds are static, so they run on every distribution.
+libc = "musl"
 # Up to 1.63, one archive had a folder for each platform. Since 1.64, each platform
 # has its own archive, with a folder named after it.
-bin_path = '{% if (version | split(pat=".") | first | int) > 1 or (version | split(pat=".") | nth(n=1) | int) >= 64 %}broot-v{{ version }}-{% endif %}{{ arch(x64="x86_64", arm64="aarch64") }}-{{ os(macos="apple-darwin", linux="unknown-linux-gnu", windows="pc-windows-gnu") }}'
+bin_path = '{% if (version | split(pat=".") | first | int) > 1 or (version | split(pat=".") | nth(n=1) | int) >= 64 %}broot-v{{ version }}-{% endif %}{{ arch(x64="x86_64", arm64="aarch64") }}-{{ os(macos="apple-darwin", linux="unknown-linux-musl", windows="pc-windows-gnu") }}'
