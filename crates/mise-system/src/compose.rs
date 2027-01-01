@@ -134,7 +134,7 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
         .into_iter()
         .map(|(name, (config, origin))| {
             let mut inputs = secret_inputs(&name, &config.secrets, &secret_envs)?;
-            let fnox = fnox_inputs(&name, &config, &origin.config_root, &mut inputs)?;
+            let fnox = fnox_inputs(&name, &config, &mut inputs)?;
             let mut request = ComposeRequest::from_toml_with_origin(name, config, Some(origin))?;
             request.secrets.inputs = inputs;
             request.secrets.fnox = fnox;
@@ -169,11 +169,21 @@ fn secret_inputs(
     Ok(inputs)
 }
 
+/// Make `fnox_dir` absolute. Done before declarations are compared, since the same relative
+/// path names another directory in another config root.
+fn resolve_fnox_dir(project: &mut ComposeTomlConfig, config_root: &Path) {
+    if let Some(dir) = &mut project.fnox_dir
+        && !dir.trim().is_empty()
+    {
+        let path = config_root.join(mise_util::file::replace_path(&*dir));
+        *dir = path.to_string_lossy().into_owned();
+    }
+}
+
 /// An input for each key in a project's `fnox_secrets`, also added to `inputs`.
 fn fnox_inputs(
     project: &str,
     config: &ComposeTomlConfig,
-    config_root: &Path,
     inputs: &mut IndexMap<String, String>,
 ) -> Result<Vec<SecretDeclaration>> {
     let dir = match config.fnox_dir.as_deref() {
@@ -183,8 +193,13 @@ fn fnox_inputs(
         Some(dir) if dir.trim().is_empty() => {
             bail!("bootstrap compose project '{project}' has an empty fnox_dir")
         }
-        Some(dir) => config_root.join(mise_util::file::replace_path(dir)),
-        None => config.project_dir.clone(),
+        Some(dir) => PathBuf::from(dir),
+        // An earlier step of this run may still have to create `project_dir`. fnox looks in the
+        // directories above too, so start at the nearest one that exists.
+        None => (config.project_dir.ancestors())
+            .find(|dir| dir.is_dir())
+            .unwrap_or(&config.project_dir)
+            .to_path_buf(),
     };
     let mut declarations = vec![];
     for key in dedupe(config.fnox_secrets.clone()) {
@@ -263,7 +278,9 @@ fn compose_from_config_files(
         .into_iter()
         .filter(|(_, (project, _))| !project.skip)
         .map(|(name, (project, origin))| {
-            Ok((name, (project.render(config, &origin.config)?, origin)))
+            let mut project = project.render(config, &origin.config)?;
+            resolve_fnox_dir(&mut project, &origin.config_root);
+            Ok((name, (project, origin)))
         })
         .collect()
 }
@@ -1806,15 +1823,17 @@ mod tests {
 
     #[test]
     fn fnox_secrets_are_inputs_named_after_their_variable() {
-        let root = std::env::temp_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
         let project_dir = root.join("stacks/games");
         let declare = |fnox: &str, inputs: &mut IndexMap<String, String>| {
-            let config: ComposeTomlConfig = toml::from_str(&format!(
+            let mut config: ComposeTomlConfig = toml::from_str(&format!(
                 "project_dir = {}\n{fnox}",
                 toml::Value::String(project_dir.to_string_lossy().to_string())
             ))
             .unwrap();
-            fnox_inputs("games", &config, &root, inputs).map_err(|error| error.to_string())
+            resolve_fnox_dir(&mut config, &root);
+            fnox_inputs("games", &config, inputs).map_err(|error| error.to_string())
         };
         let mut inputs = IndexMap::from([("api_key".to_string(), "API_KEY".to_string())]);
         let declared = declare(r#"fnox_secrets = ["ONE", "TWO", "ONE"]"#, &mut inputs).unwrap();
@@ -1827,8 +1846,12 @@ mod tests {
             ]
             .map(|(name, env)| (name.to_string(), env.to_string()))
         );
+        // the project directory, or what is above it while it does not exist
         let fnox = declared[0].fnox.as_ref().unwrap();
-        assert_eq!((fnox.key.as_str(), &fnox.dir), ("ONE", &project_dir));
+        assert_eq!((fnox.key.as_str(), &fnox.dir), ("ONE", &root));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let declared = declare(r#"fnox_secrets = ["ONE"]"#, &mut IndexMap::new()).unwrap();
+        assert_eq!(declared[0].fnox.as_ref().unwrap().dir, project_dir);
 
         let declared = declare(
             "fnox_secrets = [\"ONE\"]\nfnox_dir = \"stacks/shared\"",
