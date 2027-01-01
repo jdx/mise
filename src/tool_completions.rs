@@ -55,6 +55,9 @@ fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<String>
             path.display()
         ))
     };
+    if crate::config::config_is_on_share(path) {
+        return Err(missing().into());
+    }
     match path.metadata() {
         Ok(meta) if meta.is_file() => read_script_file(path, command, missing),
         Ok(_) => Err(missing().into()),
@@ -172,6 +175,7 @@ pub(crate) async fn select_commands(
     ts: &Toolset,
     shell: &str,
     commands: &mut BTreeSet<String>,
+    session: &mut crate::hook_env::HookEnvSession,
 ) {
     // The directories active tools put on PATH. This runs at every prompt that changes
     // the environment, so they are listed once, and only when a command has to be looked
@@ -187,7 +191,7 @@ pub(crate) async fn select_commands(
             continue;
         }
         if let Some(path) = declared.global_file(shell) {
-            if path.is_file() {
+            if session.watch_completion(path) {
                 commands.insert(command.clone());
             } else {
                 commands.remove(command);

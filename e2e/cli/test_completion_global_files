@@ -49,3 +49,22 @@ assert_fail 'mise -C project completion zsh --tool otherprobe' 'not an active'
 mv scripts/hostprobe.bash scripts/removed
 assert 'mise completion bash --tool hostprobe 2>/dev/null; echo $?' 3
 assert_not_contains 'mise hook-env -s bash --force' __mise_complete_hostprobe
+
+# A package install can add the file after activation, with an old mtime.
+# Stay in the same directory and let the ordinary prompt refresh the loader.
+bash --noprofile --norc <<'BASH' >refresh.out
+set -eu
+complete -W original hostprobe
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+complete -p hostprobe
+mv scripts/removed scripts/hostprobe.bash
+eval "$(mise hook-env -s bash)"
+complete -p hostprobe
+mv scripts/hostprobe.bash scripts/removed
+eval "$(mise hook-env -s bash)"
+complete -p hostprobe
+BASH
+assert_contains 'sed -n 1p refresh.out' original
+assert_contains 'sed -n 2p refresh.out' __mise_complete_hostprobe
+assert_contains 'sed -n 3p refresh.out' original
