@@ -132,6 +132,7 @@ is `success` or `failure`.
 - `bootstrap.services.<key>.restart_when.timeout` (`string`): how long to keep running the check before giving up, such as "15m". Default: `"15m"`.
 - `bootstrap.services.<key>.restart_when.interval` (`string`): how long to wait between checks, such as "10s". Default: `"10s"`.
 - `bootstrap.services.<key>.restart_when.on_timeout` (`string`): what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending. Choices: `"fail"`, `"skip"`.
+- `bootstrap.services.<key>.requires_paths` (`string[]`): absolute paths that must all exist before mise enables or starts a systemd service.
 - `bootstrap.compose` (`table`): Docker Compose projects managed with `mise bootstrap compose`, keyed by project name. Text fields support Tera templates.
 - `bootstrap.compose.<key>` (`table`): Docker Compose project that mise brings up, stops, or removes.
 - `bootstrap.compose.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
@@ -402,6 +403,7 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.linux.systemd.units.<key>.unit` (`string`): write Unit in the [Timer] section.
 - `bootstrap.linux.systemd.units.<key>.start` (`boolean`): restart the unit after writing it; when false, stop the unit after writing it. Default: `true`.
 - `bootstrap.linux.systemd.units.<key>.restart_when` (`table`): hold a restart or stop of the active unit until a check passes; services only. Same keys as `bootstrap.services.<key>.restart_when`.
+- `bootstrap.linux.systemd.units.<key>.requires_paths` (`string[]`): absolute paths that must all exist before mise enables or starts a systemd service.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.windows` (`table`): Windows-specific machine bootstrap config.

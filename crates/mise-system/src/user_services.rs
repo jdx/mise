@@ -67,6 +67,7 @@ pub struct UserServiceRequest {
     pub environment: IndexMap<String, String>,
     pub working_directory: Option<String>,
     pub requires_tools: bool,
+    pub requires_paths: Vec<String>,
     pub state: ServiceState,
     pub enabled: bool,
     pub origin: Option<ResourceOrigin>,
@@ -93,6 +94,12 @@ impl UserServiceRequest {
             bail!(
                 "user service name '{name}' must contain only letters, numbers, '.', '_', or '-'"
             );
+        }
+        if !config.requires_paths.is_empty() {
+            if !cfg!(target_os = "linux") {
+                bail!("user service '{name}': `requires_paths` needs systemd");
+            }
+            systemd::validate_required_paths(&name, &config.requires_paths)?;
         }
         if config.masked {
             bail!("user service '{name}' cannot be masked; use `state = \"absent\"` to remove it");
@@ -183,6 +190,7 @@ impl UserServiceRequest {
             environment: config.environment,
             working_directory: config.working_directory,
             requires_tools: config.requires_tools,
+            requires_paths: config.requires_paths,
             state: config.state,
             enabled: config.enabled,
             origin,
@@ -219,6 +227,7 @@ impl UserServiceRequest {
             ),
             restart_sec: Some("5s".to_string()),
             start: self.start(),
+            requires_paths: self.requires_paths.clone(),
             wanted_by: (!self.enabled).then(Vec::new),
             ..Default::default()
         };
@@ -843,7 +852,14 @@ pub async fn apply(
     // A service whose restart waits for its `restart_when` check is applied
     // after the others, as soon as its check passes.
     let mut gated = vec![];
+    let mut waiting = vec![];
     for (request, restart) in targets {
+        if !request.requires_paths.is_empty()
+            && request.systemd_request()?.stage_if_waiting(dry_run)?
+        {
+            waiting.push(request.name);
+            continue;
+        }
         match &request.restart_when {
             Some(check) if is_running(&request).await? => gated.push(Gated {
                 name: request.name.clone(),
@@ -863,7 +879,7 @@ pub async fn apply(
     if !dry_run {
         let applied = list
             .into_iter()
-            .filter(|name| !outcome.held.contains(name))
+            .filter(|name| !outcome.held.contains(name) && !waiting.contains(name))
             .collect::<Vec<_>>();
         if !applied.is_empty() {
             info!("user services: applied {}", applied.join(", "));

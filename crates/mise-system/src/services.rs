@@ -24,6 +24,7 @@ pub struct ServiceRequest {
     pub origin: Option<ResourceOrigin>,
     /// Holds a reload, restart, or stop of the active unit until this check passes.
     pub restart_when: Option<crate::restart_gate::RestartWhen>,
+    requires_paths: Vec<String>,
     inspection: Option<ServiceInspection>,
 }
 
@@ -254,6 +255,7 @@ impl ServiceRequest {
     ) -> Result<Self> {
         let unit = normalize_unit_name(&name)?;
         validate_masked(&name, &config)?;
+        crate::systemd::validate_required_paths(&name, &config.requires_paths)?;
         let restart_when = crate::restart_gate::RestartWhen::from_toml(
             &format!("bootstrap service '{name}'"),
             config.restart_when,
@@ -268,6 +270,7 @@ impl ServiceRequest {
             user,
             origin,
             restart_when,
+            requires_paths: config.requires_paths,
             inspection: None,
         })
     }
@@ -338,8 +341,32 @@ impl ServiceRequest {
         }
     }
 
+    fn waiting_for(&self) -> Result<Option<&str>> {
+        if self.state != ServiceState::Running {
+            return Ok(None);
+        }
+        crate::systemd::missing_path(&self.requires_paths)
+    }
+
     fn plan_with_change(&self, change: ServiceChange) -> ResourcePlan {
         let mut plan = self.plan();
+        match self.waiting_for() {
+            Ok(Some(path)) => {
+                plan.current = format!("waiting for {path}");
+                plan.action = ResourceAction::Noop;
+                return plan;
+            }
+            Err(error) => {
+                plan.current = error.to_string();
+                plan.action = ResourceAction::Unknown;
+                return plan;
+            }
+            Ok(None) => {}
+        }
+        self.ready_plan(change, plan)
+    }
+
+    fn ready_plan(&self, change: ServiceChange, mut plan: ResourcePlan) -> ResourcePlan {
         if change.provides_unit && matches!(self.inspection, Some(ServiceInspection::Missing)) {
             plan.current = "unit not found; pending managed unit-file change".to_string();
             plan.action = ResourceAction::Update;
@@ -438,6 +465,7 @@ impl ServiceRequest {
             user: action.user,
             origin: None,
             restart_when: None,
+            requires_paths: vec![],
             inspection: None,
         }
     }
@@ -573,11 +601,18 @@ pub fn apply_with_notifications(
     let own_notifications = notifications;
     let notifications = &recorded.with(own_notifications);
     let mut actions = vec![];
+    let mut configured = vec![];
     let mut unknown = vec![];
     let mut gates = crate::service_apply::Gates::new();
     for request in requests {
+        if let Some(path) = request.waiting_for()? {
+            // Keep pending file notifications for the first apply after registration.
+            miseprintln!("services: {} waits for {path}", request.unit);
+            continue;
+        }
+        configured.push(request.name.clone());
         let change = notifications.change_for(request);
-        let plan = request.plan_with_change(change);
+        let plan = request.ready_plan(change, request.plan());
         if dry_run && plan.action == ResourceAction::Unknown {
             unknown.push(plan);
             continue;
@@ -590,6 +625,9 @@ pub fn apply_with_notifications(
             }
             actions.push(action);
         }
+    }
+    if configured.is_empty() && !requests.is_empty() {
+        return Ok(GatedServices::default());
     }
     if dry_run {
         let has_unknown = !unknown.is_empty();
@@ -632,10 +670,7 @@ pub fn apply_with_notifications(
             actions,
             gates,
             recorded,
-            configured: requests
-                .iter()
-                .map(|request| request.name.clone())
-                .collect(),
+            configured,
         },
         own_notifications,
         yes,
@@ -1498,6 +1533,30 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         assert_eq!(request.plan().action, ResourceAction::Noop);
         assert_eq!(
             plans_with_notifications(&[request], &notifications("/etc/example.conf"))[0].action,
+            ResourceAction::Update
+        );
+    }
+
+    #[test]
+    fn managed_unit_waits_for_registration_before_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registered");
+        let mut request = ServiceRequest::from_toml(
+            "example".into(),
+            ServiceTomlConfig {
+                requires_paths: vec![path.display().to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        request.inspection = Some(ServiceInspection::Missing);
+        let change = notifications("/etc/systemd/system/example.service").change_for(&request);
+        let plan = request.plan_with_change(change);
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(plan.current, format!("waiting for {}", path.display()));
+        std::fs::write(path, "").unwrap();
+        assert_eq!(
+            request.plan_with_change(change).action,
             ResourceAction::Update
         );
     }

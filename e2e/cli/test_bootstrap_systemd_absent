@@ -206,3 +206,26 @@ assert_fail "test -e $STATE/edit-on-check/dev.mise.backup-timer.timer"
 assert_succeed "test -f $UNITS/dev.mise.backup-timer.timer"
 assert_succeed "test -f $UNITS/dev.mise.backup-timer.service"
 assert_fail "test -e $UNITS/dev.mise.backup.service"
+
+# An unregistered service is installed but left disabled across applies.
+cat <<EOF >mise.toml
+[bootstrap.linux.systemd.units.runner]
+exec_start = "/bin/true"
+requires_paths = ["$STATE/registered"]
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --dry-run" "waits for $STATE/registered"
+assert_contains "mise bootstrap linux systemd-units apply --yes" "waits for $STATE/registered"
+assert_succeed "test -f $UNITS/dev.mise.runner.service"
+assert_fail "test -e $STATE/enabled/dev.mise.runner.service"
+assert_fail "test -e $STATE/active/dev.mise.runner.service"
+touch "$STATE/registered"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -e $STATE/enabled/dev.mise.runner.service"
+assert_succeed "test -e $STATE/active/dev.mise.runner.service"
+
+cat <<'EOF' >mise.toml
+[bootstrap.linux.systemd.units.runner]
+exec_start = "/bin/true"
+requires_paths = ["relative"]
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --dry-run 2>&1" "must be an absolute path"

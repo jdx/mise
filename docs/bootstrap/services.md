@@ -177,19 +177,20 @@ again; for [remote bootstrap](/bootstrap/remote.html), pass `--install-mise`.
 
 ### User service options
 
-| Key                 | Values                                                                                                             | Default                                       |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
-| `scope`             | `"user"` or `"system"`                                                                                             | `"user"` with `builtin`, otherwise `"system"` |
-| `command`           | Command line to run                                                                                                | Required unless `builtin` is set              |
-| `builtin`           | `"history-watch"` or `"tool-update"`                                                                               |                                               |
-| `description`       | Text the service manager shows                                                                                     |                                               |
-| `restart`           | `"on-failure"`, `"always"`, or `"never"`                                                                           | `"on-failure"`                                |
-| `environment`       | Table of environment variables, such as `{ LOG_LEVEL = "info" }`                                                   |                                               |
-| `working_directory` | Directory to run in; `~` is expanded                                                                               |                                               |
-| `state`             | `"running"`, `"stopped"` (installed but not running), or `"absent"`                                                | `"running"`                                   |
-| `enabled`           | `true` starts the service at login                                                                                 | `true`                                        |
-| `requires_tools`    | `true` starts the service after `mise bootstrap` installs `[tools]` and plugin packages                            | `false`                                       |
-| `restart_when`      | A check that must pass before mise restarts the running service; see [Restart only when it is safe](#restart-when) |                                               |
+| Key                 | Values                                                                                                                        | Default                                       |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| `scope`             | `"user"` or `"system"`                                                                                                        | `"user"` with `builtin`, otherwise `"system"` |
+| `command`           | Command line to run                                                                                                           | Required unless `builtin` is set              |
+| `builtin`           | `"history-watch"` or `"tool-update"`                                                                                          |                                               |
+| `description`       | Text the service manager shows                                                                                                |                                               |
+| `restart`           | `"on-failure"`, `"always"`, or `"never"`                                                                                      | `"on-failure"`                                |
+| `environment`       | Table of environment variables, such as `{ LOG_LEVEL = "info" }`                                                              |                                               |
+| `working_directory` | Directory to run in; `~` is expanded                                                                                          |                                               |
+| `state`             | `"running"`, `"stopped"` (installed but not running), or `"absent"`                                                           | `"running"`                                   |
+| `enabled`           | `true` starts the service at login                                                                                            | `true`                                        |
+| `requires_tools`    | `true` starts the service after `mise bootstrap` installs `[tools]` and plugin packages                                       | `false`                                       |
+| `requires_paths`    | Absolute paths needed before starting a systemd service. See [Wait for registration](/bootstrap/services.html#requires-paths) | `[]`                                          |
+| `restart_when`      | A check that must pass before mise restarts the running service; see [Restart only when it is safe](#restart-when)            |                                               |
 
 `command`, `builtin`, `description`, `restart`, `environment`,
 `working_directory`, `requires_tools`, and `state = "absent"` apply only to user
@@ -311,13 +312,14 @@ install the package or write the file first.
 
 ### System service options
 
-| Key            | Values                                                                                                                            | Default               |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
-| `state`        | `"running"`, `"stopped"`, or `"unchanged"`                                                                                        | `"running"`           |
-| `enabled`      | `true` starts the unit at boot                                                                                                    | `true`                |
-| `masked`       | `true` prevents the unit from starting at all                                                                                     | `false`               |
-| `on_change`    | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"`                                                                       | `"reload_or_restart"` |
-| `restart_when` | A check that must pass before mise reloads, restarts, or stops the active unit; see [Restart only when it is safe](#restart-when) |                       |
+| Key              | Values                                                                                                                            | Default               |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `state`          | `"running"`, `"stopped"`, or `"unchanged"`                                                                                        | `"running"`           |
+| `enabled`        | `true` starts the unit at boot                                                                                                    | `true`                |
+| `masked`         | `true` prevents the unit from starting at all                                                                                     | `false`               |
+| `on_change`      | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"`                                                                       | `"reload_or_restart"` |
+| `requires_paths` | Absolute paths needed before starting a systemd service. See [Wait for registration](/bootstrap/services.html#requires-paths)     | `[]`                  |
+| `restart_when`   | A check that must pass before mise reloads, restarts, or stops the active unit; see [Restart only when it is safe](#restart-when) |                       |
 
 ### Reload a service when its files change
 
@@ -443,6 +445,26 @@ changes any service. `status` and `plan` work without administrator rights for
 most services.
 
 mise does not install or remove Windows services, and leaves drivers alone.
+
+## Wait for registration {#requires-paths}
+
+A CI runner may need a separate registration step after installation. On Linux,
+set `requires_paths` to the files or directories that registration creates:
+
+```toml
+[bootstrap.services.runner]
+requires_paths = ["/var/lib/runner/.registered"]
+```
+
+If a required path is missing, bootstrap still installs managed files and writes
+new user units. It reports the first missing path, including on a dry run, and
+defers enabling, starting, or restarting the service. Once all paths exist, run
+`mise bootstrap` again to activate it. The user running mise must be able to
+check each path.
+
+This also works for [systemd user services](/bootstrap/systemd.html).
+The check applies when mise would start a service. It does not watch for
+changes, stop an already running service, or prevent starts outside mise.
 
 ## Restart only when it is safe {#restart-when}
 
