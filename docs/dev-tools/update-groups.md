@@ -366,6 +366,9 @@ By default each side updates independently. With `same_version`, mise compares
 the resolved tool versions (ignoring a leading `v`) with `Cargo.lock` after updating.
 If either is missing, has multiple distinct versions or differs from the other,
 the group reports an error and opens no PR. A security-only run can update the companion tool when it fixes the crate.
+Commit the paired tool's declaration and any lockfile used to resolve it.
+Mise checks these inputs against the commit, so an ignored local lockfile
+cannot supply a version that another checkout would miss.
 The next run tries again. Mise does not search for an older matching pair.
 A dry run only plans the updates.
 

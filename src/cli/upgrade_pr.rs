@@ -1766,13 +1766,27 @@ where
         if !lock.symlink_metadata()?.is_file() {
             bail!("same_version needs a regular Cargo.lock");
         }
-        let versions = after
-            .items
-            .iter()
-            .filter(|(_, tv)| tv.ba().short == *tool)
-            .map(|(_, tv)| tv.version.as_str());
+        // A deferred version echoes the request (possibly a range). Resolve
+        // only this pair, leaving unrelated lazy tools alone.
+        let mut versions = Vec::new();
+        for (_, tv) in after.items.iter().filter(|(_, tv)| tv.ba().short == *tool) {
+            let version = if tv.is_deferred() {
+                tv.request
+                    .resolve(&config, &ResolveOptions::default())
+                    .await?
+                    .version
+            } else {
+                tv.version.clone()
+            };
+            versions.push(version);
+        }
         let contents = std::fs::read_to_string(&lock)?;
-        check_same_version(tool, versions, package, &contents)?;
+        check_same_version(
+            tool,
+            versions.iter().map(String::as_str),
+            package,
+            &contents,
+        )?;
         // A pinned dependency can stay vulnerable even after a successful
         // cargo update. Do not publish a tool-only change as a security fix.
         if opts.label == Some("security") {
