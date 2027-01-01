@@ -1223,7 +1223,7 @@ mod tests {
         ] {
             assert!(!check(remove, &[&edited], &ssh), "{edited:?}");
         }
-        let with_ipsec = windows::with_ipsec_as_windows_reads(&allow).unwrap();
+        let with_ipsec = windows::with_ipsec_as_windows_reads(&windows_own).unwrap();
         assert!(with_ipsec.other_limits);
         assert!(!check(remove, &[&allow, &with_ipsec], &ssh));
         let local_subnet = Rule {
