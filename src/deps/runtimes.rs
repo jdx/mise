@@ -34,18 +34,7 @@ pub(crate) fn resolve(
     if runtimes.is_empty() {
         return BTreeMap::new();
     }
-    // `execute_command` applies `cmd.env` over the effective env, so its PATH wins.
-    let path: OsString = path_value(&cmd.env)
-        .or_else(|| path_value(effective_env))
-        .map(OsString::from)
-        .or_else(|| std::env::var_os(&*PATH_KEY))
-        .unwrap_or_default();
-    let cwd = cmd
-        .cwd
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    let path = absolute_path_value(&path, &cwd);
+    let path = command_path(cmd, effective_env);
     runtimes
         .iter()
         .map(|runtime| {
@@ -60,6 +49,26 @@ pub(crate) fn resolve(
             (runtime.to_string(), resolved)
         })
         .collect()
+}
+
+/// The PATH that `cmd` runs with, with relative entries taken from its working
+/// directory.
+pub(super) fn command_path(
+    cmd: &DepsCommand,
+    effective_env: &BTreeMap<String, String>,
+) -> OsString {
+    // `execute_command` applies `cmd.env` over the effective env, so its PATH wins.
+    let path: OsString = path_value(&cmd.env)
+        .or_else(|| path_value(effective_env))
+        .map(OsString::from)
+        .or_else(|| std::env::var_os(&*PATH_KEY))
+        .unwrap_or_default();
+    let cwd = cmd
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    absolute_path_value(&path, &cwd)
 }
 
 /// The PATH value in `env`, matching the key case-insensitively on Windows as
