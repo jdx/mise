@@ -194,7 +194,9 @@ async fn run_child(
 }
 
 /// The output of `child`, or `None` if it took longer than `limit`. Then it is killed with
-/// everything it started, such as a `git` that waits for a server.
+/// what it started, such as a `git` that waits for a server. Something that outlived the child
+/// is only found where mise gives its children a process group of their own, so not on Windows
+/// and not if this server leads its session.
 async fn wait_with_limit(
     mut child: tokio::process::Child,
     limit: Option<Duration>,

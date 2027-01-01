@@ -283,9 +283,9 @@ fn split_line(line: &str, escapes: bool) -> Vec<String> {
         let opens = word.is_empty() || (word.starts_with('-') && word.ends_with('='));
         if matches!(c, '"' | '\'')
             && opens
-            && let Some((quoted, after)) = rest.split_once(c)
+            && let Some((quoted, after)) = split_quoted(rest, c, escapes)
         {
-            word.push_str(quoted);
+            word.push_str(&quoted);
             rest = after;
         } else if c == '\\'
             && escapes
@@ -300,6 +300,27 @@ fn split_line(line: &str, escapes: bool) -> Vec<String> {
     }
     words.extend(word);
     words
+}
+
+/// What is before the closing `quote` in `text`, and what is after it. A backslash escapes the
+/// quote or itself in double quotes, and nothing in single ones.
+fn split_quoted(text: &str, quote: char, escapes: bool) -> Option<(String, &str)> {
+    let mut quoted = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            return Some((quoted, chars.as_str()));
+        }
+        let mut next = chars.clone();
+        match next.next() {
+            Some(escaped @ ('"' | '\\')) if c == '\\' && quote == '"' && escapes => {
+                quoted.push(escaped);
+                chars = next;
+            }
+            _ => quoted.push(c),
+        }
+    }
+    None
 }
 
 /// Whether `word`, a flag of `cmd` or a global one, has its value in the word after it.
@@ -457,6 +478,9 @@ mod tests {
             split("the project's 'own tasks", true),
             "the|project's|'own|tasks"
         );
+        assert_eq!(split(r#"-C "a\" ls \"b" rm"#, true), r#"-C|a" ls "b|rm"#);
+        assert_eq!(split(r#"-C "a\\" rm"#, true), r"-C|a\|rm");
+        assert_eq!(split(r"-C 'a\' rm", true), r"-C|a\|rm");
         assert_eq!(split("  ", true), "");
     }
 
