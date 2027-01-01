@@ -624,15 +624,16 @@ fn needs_install_tree(
         && crate::install_tree::recordable(backend, &tv, &target)
 }
 
-/// Preserve an existing tree even when verification is off. With verification
-/// on, record in `info`, the entry resolved for
-/// `tv` on `platform`, the digest of what an install there unpacks: download
-/// its artifacts, unpack them as that install would and hash the result. Not
-/// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts and tool options (a packslip's is recomputed, as the statement
-/// decides it too), which the merge keeps. A failure is reported and leaves
-/// the digest out: the entry is good without it, and the tool is then not
-/// verified on that platform.
+/// With verification off, keep the previous tree for matching artifacts
+/// and tool options. The lockfile doesn't identify the Packslip statement,
+/// so if only its layout changed, this preserves the earlier layout's digest.
+/// A later verified install can then report a mismatch.
+///
+/// With verification on, recompute a freshly resolved Packslip tree even
+/// when the artifacts match. Other backends can reuse a matching tree.
+/// To compute a tree, unpack the artifacts as an install of `tv` on
+/// `platform` would and hash the result. A failure leaves the digest out
+/// and the tool unverified on that platform.
 ///
 /// `resolved` says `info` was resolved in this run, so it carries the logins
 /// and headers its downloads need ([`may_ask_for_lists`]). An entry an install
