@@ -790,8 +790,11 @@ last release. Merges to `main` don't change that branch.
 `release-plz.yml` then waits for the checks of that commit. Meanwhile Claude writes
 the release notes and looks for obvious malware in what changed. @jdx confirms the
 release, and only then are the crates published and the tag pushed. The tag starts
-`release.yml`, which builds, signs and publishes the files. At the end, the release
-is merged back into `main` with a merge commit.
+`release.yml`, which reuses the Linux and FreeBSD archives and unsigned Windows
+zips built for that exact release commit during PR checks. Missing or expired
+artifacts are rebuilt. macOS rebuilds after confirmation because mise embeds
+two signed apps at compile time. The workflow signs and publishes the files,
+then the release is merged back into `main` with a merge commit.
 
 - **Release sooner:** run `start-release.yml` by hand.
 - **A check failed:** merge the fix into `main`. The next start replaces the release.
