@@ -1345,7 +1345,7 @@ impl Bootstrap {
             info!("bootstrap: firewall");
             system::firewall::apply(firewall, self.dry_run, self.yes)?;
         } else {
-            debug!("bootstrap: no [bootstrap.linux.firewall] configured");
+            debug!("bootstrap: no firewall configured");
         }
 
         if let Some(projects) = &mut managed_compose {

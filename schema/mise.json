@@ -12646,6 +12646,127 @@
           },
           "additionalProperties": false
         },
+        "windows": {
+          "type": "object",
+          "description": "Windows-specific machine bootstrap config",
+          "properties": {
+            "firewall": {
+              "type": "object",
+              "description": "Windows firewall rules managed with `mise bootstrap firewall`",
+              "properties": {
+                "allow_lockout": {
+                  "type": "boolean",
+                  "description": "apply rule changes that can cut off the SSH session that mise runs in",
+                  "default": false
+                },
+                "rules": {
+                  "type": "array",
+                  "description": "named firewall rules reconciled without deleting undeclared managed rules",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "stable managed rule identifier",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "pattern": "^[A-Za-z0-9_-]+$"
+                      },
+                      "state": {
+                        "type": "string",
+                        "description": "present adds the rule; absent removes a rule mise added earlier",
+                        "enum": ["present", "absent"],
+                        "default": "present"
+                      },
+                      "direction": {
+                        "type": "string",
+                        "description": "traffic direction the rule matches",
+                        "enum": ["incoming", "outgoing"],
+                        "default": "incoming"
+                      },
+                      "action": {
+                        "description": "what to do with matching traffic; deny wins over every allow rule",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "let matching traffic through",
+                            "const": "allow"
+                          },
+                          {
+                            "type": "string",
+                            "description": "block matching traffic, also when another rule allows it",
+                            "const": "deny"
+                          }
+                        ],
+                        "default": "allow"
+                      },
+                      "port": {
+                        "description": "single port number or inclusive range at the destination of the traffic; needs protocol",
+                        "oneOf": [
+                          {
+                            "type": "integer",
+                            "maximum": 65535,
+                            "minimum": 1
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^[0-9]+[-:][0-9]+$"
+                          }
+                        ]
+                      },
+                      "protocol": {
+                        "type": "string",
+                        "description": "protocol to match; any when unset",
+                        "enum": ["tcp", "udp"]
+                      },
+                      "source": {
+                        "type": "string",
+                        "description": "source IPv4 or IPv6 CIDR network"
+                      },
+                      "destination": {
+                        "type": "string",
+                        "description": "destination IPv4 or IPv6 CIDR network"
+                      },
+                      "program": {
+                        "type": "string",
+                        "description": "absolute path of the program that receives or sends the traffic; any when unset",
+                        "pattern": "^[A-Za-z]:[\\\\/]"
+                      },
+                      "profiles": {
+                        "type": "array",
+                        "description": "network profiles that the rule is for; all when unset",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "networks where the computer reaches its domain",
+                              "const": "domain"
+                            },
+                            {
+                              "type": "string",
+                              "description": "networks marked as private",
+                              "const": "private"
+                            },
+                            {
+                              "type": "string",
+                              "description": "all other networks",
+                              "const": "public"
+                            }
+                          ]
+                        },
+                        "minItems": 1
+                      }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "user": {
           "type": "object",
           "description": "current-user bootstrap settings",

@@ -422,13 +422,15 @@ struct BootstrapServicesStatus {
     missing: bool,
 }
 
-/// Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+/// Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 ///
 /// On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
 /// separate from other host rules. On macOS it drives the Application Firewall
-/// with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
-/// current connection unless the config sets `allow_lockout = true`. Check
-/// `apply --dry-run` before applying a policy to a remote machine.
+/// with `socketfilterfw`. On Windows it manages its own rules in the Windows
+/// firewall and leaves the rest as it is. Over SSH, mise refuses a policy that
+/// would block the current connection unless the config sets
+/// `allow_lockout = true`. Check `apply --dry-run` before applying a policy to a
+/// remote machine.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -449,7 +451,7 @@ enum BootstrapFirewallCommands {
     Status(BootstrapFirewallStatus),
 }
 
-/// Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+/// Apply the firewall config for this platform
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -471,7 +473,7 @@ struct BootstrapFirewallApply {
     yes: bool,
 }
 
-/// Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+/// Show the state of the firewall that the config declares for this platform
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise bootstrap firewall status", help = "Show the firewall's state"),

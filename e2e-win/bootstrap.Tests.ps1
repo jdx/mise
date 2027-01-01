@@ -190,7 +190,101 @@ backend = "nftables"
 
         $out = mise bootstrap firewall apply --yes 2>&1 | Out-String
         $LASTEXITCODE | Should -Not -Be 0
-        $out | Should -BeLike '*bootstrap firewall management is only supported on Linux*'
+        $out | Should -BeLike '*use `[bootstrap.windows.firewall`]*'
+    }
+
+    Context 'firewall' {
+        BeforeAll {
+            $script:Hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+        }
+
+        AfterAll {
+            if ($script:Hosted) {
+                Remove-NetFirewallRule -Group 'mise bootstrap' -ErrorAction Ignore
+                Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultInboundAction NotConfigured
+            }
+        }
+
+        It 'reads the firewall and plans a rule' {
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test-plan"
+port = 45871
+protocol = "tcp"
+source = "192.0.2.0/24"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --dry-run --only firewall 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*would add firewall rule test-plan: incoming allow tcp port 45871 from 192.0.2.0/24*'
+            Get-NetFirewallRule -DisplayName 'mise: test-plan' -ErrorAction Ignore | Should -BeNullOrEmpty
+        }
+
+        It 'says that Linux keys do not apply' {
+            @"
+# schema: invalid
+[bootstrap.windows.firewall]
+default_incoming = "deny"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap firewall status 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*does not support default_incoming*'
+        }
+
+        It 'adds, changes and removes its own rules' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes the firewall'; return }
+            $apply = {
+                $out = mise bootstrap firewall @args 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out
+            }
+            $count = @(Get-NetFirewallRule).Count
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test"
+port = "45871-45880"
+protocol = "tcp"
+source = "192.0.2.0/24"
+profiles = ["private", "public"]
+
+[[bootstrap.windows.firewall.rules]]
+name = "test-deny"
+action = "deny"
+program = "C:/Windows/System32/where.exe"
+source = "2001:db8::/32"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply apply --yes | Out-Null
+            $rule = Get-NetFirewallRule -DisplayName 'mise: test'
+            $rule.Enabled | Should -Be 'True'
+            $rule.Action | Should -Be 'Allow'
+            $rule.Profile | Should -Be 'Private, Public'
+            ($rule | Get-NetFirewallPortFilter).LocalPort | Should -Be '45871-45880'
+            (Get-NetFirewallRule -DisplayName 'mise: test-deny').Action | Should -Be 'Block'
+            & $apply apply --yes | Should -BeLike '*already converged*'
+
+            # A change by hand is put right, and the rule is not added twice.
+            Disable-NetFirewallRule -DisplayName 'mise: test'
+            & $apply status | Should -BeLike '*update*'
+            & $apply apply --yes | Out-Null
+            @(Get-NetFirewallRule -DisplayName 'mise: test*').Count | Should -Be 2
+            (Get-NetFirewallRule -DisplayName 'mise: test').Enabled | Should -Be 'True'
+
+            Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultInboundAction Allow
+            & $apply status | Should -BeLike '*allows incoming traffic by default*'
+
+            @"
+[[bootstrap.windows.firewall.rules]]
+name = "test"
+state = "absent"
+
+[[bootstrap.windows.firewall.rules]]
+name = "test-deny"
+state = "absent"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply apply --yes | Out-Null
+            @(Get-NetFirewallRule).Count | Should -Be $count
+            & $apply apply --yes | Should -BeLike '*already converged*'
+        }
     }
 
     Context 'accounts' {
