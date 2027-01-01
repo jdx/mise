@@ -799,6 +799,8 @@ pub fn run_on_terminal(
         None
     };
     let mut child = command.spawn()?;
+    // a signal sent to mise alone is passed on
+    let _tracked = mise_util::cmd::RunningPidGuard::new(Some(child.id()));
     // it holds the writing end of the shared pipe
     drop(command);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());

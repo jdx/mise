@@ -1309,7 +1309,11 @@ impl BootstrapComposeRun {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let status = system::compose::run(&config, &secrets, &self.project, &self.args)?;
+        // off this task, so that mise still handles signals while the command runs
+        let status = tokio::task::spawn_blocking(move || {
+            system::compose::run(&config, &secrets, &self.project, &self.args)
+        })
+        .await??;
         if status.success() {
             return Ok(());
         }

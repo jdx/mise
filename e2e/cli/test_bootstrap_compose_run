@@ -25,6 +25,10 @@ for arg in "\$@"; do
   fail) exit 42 ;;
   killed) kill -TERM \$\$ ;;
   endless) while echo "\$API_KEY"; do :; done ;;
+  follow)
+    echo started
+    exec sleep 60
+    ;;
   tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY" ;;
   ansi) echo "ansi \${COMPOSE_ANSI-unset}" ;;
   esac
@@ -101,13 +105,32 @@ assert "run_status killed" "143"
 assert "echo typed | mise bootstrap compose run household -- input" "typed"
 assert_not_contains "cat args.log" "sensitive-value"
 # the command ends when nothing reads its output
-{
-  status=0
-  timeout 60 mise bootstrap compose run household -- endless || status=$?
-  echo "$status" >endless.status
-} | head -n 1 >endless.log
-assert "cat endless.log" "[redacted]"
-assert_not_contains "cat endless.status" "124"
+assert "mise bootstrap compose run household -- endless | head -n 1" "[redacted]"
+
+# a signal sent to mise alone ends the command too
+stop_with() {
+  local status=0
+  : >follow.log
+  mise bootstrap compose run household -- follow >follow.log &
+  for _ in $(seq 100); do
+    if grep -q started follow.log; then break; fi
+    sleep 0.1
+  done
+  kill "-$1" $!
+  wait $! || status=$?
+  echo "$status" >follow.status
+}
+SECONDS=0
+stop_with TERM
+assert "cat follow.status" "143"
+# only Linux can tell this SIGINT from a Ctrl-C that reached the command already
+if [[ "$(uname)" == Linux ]]; then
+  stop_with INT
+  assert "cat follow.status" "130"
+fi
+if ((SECONDS >= 50)); then
+  fail "the command was not stopped"
+fi
 
 # output joined in one file stays in order
 mise bootstrap compose run household -- order >joined.log 2>&1
@@ -115,7 +138,7 @@ assert "cat joined.log" "$(for i in 1 2 3 4 5 6 7 8 9; do printf 'out %s\nerr %s
 
 # a prompt without a newline is shown before it is answered
 mkfifo answers
-timeout 60 mise bootstrap compose run household -- prompt <answers >prompt.log &
+mise bootstrap compose run household -- prompt <answers >prompt.log &
 exec 3>answers
 for _ in $(seq 100); do
   if grep -q 'Password: ' prompt.log; then break; fi
