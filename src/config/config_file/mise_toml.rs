@@ -15,10 +15,7 @@ use toml_edit::DocumentMut;
 use crate::args::BackendArg;
 use crate::config::EnvResults;
 use crate::config::config_file::config_root;
-use crate::config::config_file::{
-    ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, trust_after_write,
-    trust_check_before_write,
-};
+use crate::config::config_file::{ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate};
 use crate::config::env_directive::EnvDirective;
 use crate::config::settings::SettingsPartial;
 use crate::config::{
@@ -27,7 +24,7 @@ use crate::config::{
 };
 use crate::deps::{DepsConfig, DepsTemplateContext};
 use crate::file;
-use crate::file::{create_dir_all, display_path};
+use crate::file::display_path;
 use crate::hooks::{Hook, HookDef, Hooks};
 use crate::oci::OciConfig;
 use crate::redactions::Redactions;
@@ -306,20 +303,7 @@ impl ConfigFile for MiseToml {
             .map(|tvp| tvp.0.len())
             .sum();
         ensure_tool_request_count(&self.path, count)?;
-        let contents = self.dump()?;
-        super::symlink_check_before_write(&self.path)?;
-        trust_check_before_write(&self.path)?;
-        // The trust prompt can wait on the user while the checkout changes, so where the file
-        // leads is checked again, and the write goes to the destination that passed.
-        let destination = super::checked_write_destination(&self.path)?;
-        if let Some(parent) = destination.parent() {
-            create_dir_all(parent)?;
-        }
-        let trusted_before = super::trusted_before_write(&self.path, &destination);
-        file::write_atomic(&destination, &contents)?;
-        super::note_saved(&self.path, &contents);
-        trust_after_write(trusted_before, &contents)?;
-        Ok(())
+        super::save_mise_toml(&self.path, &self.dump()?)
     }
 
     fn dump(&self) -> jdx_err::Result<String> {

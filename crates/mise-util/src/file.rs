@@ -4514,7 +4514,7 @@ fn extract_zip<R: std::io::Read + std::io::Seek>(
     let mut defaults = std::collections::HashMap::new();
     #[cfg(unix)]
     sample_default_modes(dest, &dirs, &mut defaults)?;
-    zip.extract(dest)?;
+    extract_without_absolute_links(zip, dest)?;
     // And after, for `dest` if it was not there and for directories that
     // extracting made writable.
     #[cfg(unix)]
@@ -4523,6 +4523,85 @@ fn extract_zip<R: std::io::Read + std::io::Seek>(
         set_default_dir_modes(dest, &dirs, &defaults)?;
     }
     Ok(())
+}
+
+/// Extracts `zip` into `dest` without the links that name an absolute path,
+/// such as one to a system library, and warns about those.
+///
+/// `ZipArchive::extract` refuses an archive with such a link. mise does not
+/// make the link: an installed tool may not link out of its directory, whatever
+/// format it came in. The rest is still extracted with the checks of the zip
+/// crate, which refuses a relative link that leads out of `dest`.
+fn extract_without_absolute_links<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    dest: &Path,
+) -> zip::result::ZipResult<()> {
+    /// How many of the links the warning names.
+    const NAMED: usize = 5;
+
+    let mut left_out = std::collections::HashSet::new();
+    let mut named = vec![];
+    for i in 0..zip.len() {
+        if let Some(target) = absolute_link_target(zip, i)? {
+            left_out.insert(i);
+            if named.len() < NAMED {
+                // Quoted, as both come from the archive.
+                let name = zip.by_index_data(i)?.name()?.into_owned();
+                named.push(format!("{name:?} -> {target:?}"));
+            }
+        }
+    }
+    if left_out.is_empty() {
+        return zip.extract(dest);
+    }
+    // Entries that share their data would make the copy below larger than the
+    // archive.
+    if zip.has_overlapping_files()? {
+        return Err(zip::result::ZipError::InvalidArchive(
+            "links to an absolute path and has entries that overlap".into(),
+        ));
+    }
+    let more = match left_out.len() - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    warn!(
+        "left out links to absolute paths when extracting a zip archive into {}: {}{more}",
+        dest.display(),
+        named.join(", "),
+    );
+
+    // The zip crate cannot skip single entries, so extract a copy of the archive
+    // that does not have them. The others keep their order, names and modes.
+    std::fs::create_dir_all(dest)?;
+    let mut copy = zip::ZipWriter::new(tempfile::tempfile_in(dest)?);
+    for i in (0..zip.len()).filter(|i| !left_out.contains(i)) {
+        copy.raw_copy_file(zip.by_index_raw(i)?)?;
+    }
+    copy.finish_into_readable()?.extract(dest)
+}
+
+/// The target of entry `i` of `zip` if it is a link that is resolved from a root
+/// and not from where the link is. On Windows that includes `\dir` and `C:dir`.
+fn absolute_link_target<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    i: usize,
+) -> zip::result::ZipResult<Option<String>> {
+    use std::io::Read;
+    use std::path::Component;
+
+    if !zip.by_index_data(i)?.is_symlink() {
+        return Ok(None);
+    }
+    // `ZipArchive::extract` refuses a target that is longer.
+    let mut target = vec![];
+    zip.by_index(i)?.take(4096).read_to_end(&mut target)?;
+    let target = String::from_utf8_lossy(&target).into_owned();
+    let absolute = matches!(
+        Path::new(&target).components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    );
+    Ok(absolute.then_some(target))
 }
 
 /// The directories, relative to `dest`, that extracting `zip` will create

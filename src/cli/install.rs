@@ -10,7 +10,7 @@ use crate::config::{Config, LockedProjects, SettingsExt};
 use crate::errors::split_install_result;
 use crate::hooks::Hooks;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
-use crate::task::TaskLoadContext;
+use crate::task::declared_tools;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
@@ -384,8 +384,7 @@ impl Install {
             return Ok(vec![]);
         }
 
-        let task_context = self.monorepo.then(TaskLoadContext::all);
-        let tasks = config.tasks_with_context(task_context.as_ref()).await?;
+        let tasks = declared_tools::tasks_with_tools(config, self.monorepo).await?;
         let context_builder = TaskContextBuilder::new();
         let installer = TaskToolInstaller::new(&context_builder, &[]);
         installer

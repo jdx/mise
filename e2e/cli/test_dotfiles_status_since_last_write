@@ -83,8 +83,7 @@ ln -s "$PWD/other" "$HOME/.rendered"
 assert "since ~/.copied" "differs,unknown"
 assert "since ~/.rendered" "differs,unknown"
 
-# Targets that predate their entries have no record, and neither do the files
-# of a directory copy outside a group.
+# Targets that predate their entries have no record.
 echo "hand written" >"$HOME/.old-copy"
 echo "hand written" >"$HOME/.old-template"
 mkdir tree
@@ -102,7 +101,32 @@ assert "since ~/.old-template" "differs,unknown"
 assert_succeed "mise dot apply --yes"
 assert "since ~/.old-copy" "applied,unchanged"
 assert "since ~/.old-template" "applied,unchanged"
-assert "since ~/tree" "applied,unknown"
+
+# A directory copy outside of a group gets one answer for its files, or for the
+# part that is named.
+assert "since ~/tree" "applied,unchanged"
+echo a2 >tree/a.conf
+echo b >tree/b.conf
+assert "since ~/tree" "differs,unchanged"
+assert_not_contains "mise dot apply --yes 2>&1" "edited since"
+echo a3 >tree/a.conf
+# an apply of one file is the latest write of that file only
+echo b2 >tree/b.conf
+assert_succeed "mise dot apply --yes ~/tree/a.conf"
+echo a4 >tree/a.conf
+assert "since ~/tree" "differs,unchanged"
+echo local >>"$HOME/tree/b.conf"
+assert "since ~/tree" "differs,edited"
+assert "since ~/tree/a.conf" "differs,unchanged"
+assert "since ~/tree/b.conf" "differs,edited"
+assert_contains "mise dot apply --dry-run 2>&1" "1 edited since mise last wrote them"
+assert_contains "mise dot apply --yes 2>&1" "tree/b.conf was edited since mise last wrote it"
+assert "since ~/tree" "applied,unchanged"
+# without its record nothing is known
+rm -r "$MISE_STATE_DIR/dotfiles/copies"
+echo local >>"$HOME/tree/b.conf"
+assert "since ~/tree" "differs,unknown"
+assert_succeed "mise dot apply --yes"
 
 # An entry that only seeds its target leaves the edit alone, so it is applied.
 echo mine >"$HOME/.seeded"

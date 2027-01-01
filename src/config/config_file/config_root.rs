@@ -91,6 +91,9 @@ fn enclosing_project(path: &Path) -> PathBuf {
 
 /// [`enclosing_project`] for the config at `path` whose config root is `root`.
 fn project_of_root(path: &Path, root: PathBuf) -> PathBuf {
+    if let Some(owner) = crate::config::conf_d::project(path) {
+        return owner;
+    }
     if is_conf_d_folder_file(path)
         && let Some(conf_d) = root.parent()
     {
@@ -108,6 +111,11 @@ pub fn nested_root_project(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
+    // An installed Git folder belongs to its declaring project even
+    // though its files are stored outside that project's directory.
+    if let Some(project) = crate::config::conf_d::project(&path) {
+        return Some(project);
+    }
     let root = config_root(&path);
     let project = outer_project(&path);
     (project != root && root.starts_with(&project)).then_some(project)

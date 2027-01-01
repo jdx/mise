@@ -118,6 +118,53 @@ impl MiseHeaderEntry {
     }
 }
 
+/// The `#MISE` lines of one header entry, for changing the entry in the script.
+pub(super) struct HeaderLines(MiseHeaderEntry);
+
+impl HeaderLines {
+    pub(super) fn scan(body: &str) -> Vec<Self> {
+        let entries = scan_mise_header_entries(file::strip_utf8_bom(body));
+        entries.into_iter().map(Self).collect()
+    }
+
+    pub(super) fn toml(&self) -> &str {
+        &self.0.toml
+    }
+
+    /// `body`, which the entry was scanned from, with `toml` in its place. The comment markers
+    /// and line endings stay.
+    pub(super) fn replaced_in(&self, body: &str, toml: &str) -> Result<String> {
+        let Self(entry) = self;
+        let mut new_lines = toml.strip_suffix('\n').unwrap_or(toml).split('\n');
+        let mut old_lines = entry.toml.split('\n');
+        let mut replaced = String::with_capacity(body.len() + toml.len());
+        for (i, line) in body.split_inclusive('\n').enumerate() {
+            if !(entry.start..=entry.end).contains(&i) {
+                replaced.push_str(line);
+                continue;
+            }
+            // The entry is the end of its line, after the marker.
+            let text = line.trim_end_matches(['\r', '\n']);
+            let (Some(old), Some(new)) = (old_lines.next(), new_lines.next()) else {
+                bail!("could not change the task header on line {}", i + 1);
+            };
+            let Some(marker) = text.strip_suffix(old) else {
+                bail!("could not change the task header on line {}", i + 1);
+            };
+            replaced.push_str(marker);
+            replaced.push_str(new);
+            replaced.push_str(&line[text.len()..]);
+        }
+        if new_lines.next().is_some() {
+            bail!(
+                "could not change the task header on line {}",
+                entry.start + 1
+            );
+        }
+        Ok(replaced)
+    }
+}
+
 /// Whether `line`, the text after a `#MISE` marker, starts a TOML key assignment, which is
 /// what makes it config rather than a usage directive.
 ///

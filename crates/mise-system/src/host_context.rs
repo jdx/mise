@@ -95,10 +95,20 @@ fn entry_from_env() -> Option<HostEntry> {
 static HOST: LazyLock<RwLock<TemplateHost>> = LazyLock::new(|| {
     RwLock::new(TemplateHost::new(
         entry_from_env(),
-        crate::history::store::hostname(),
+        machine_hostname(),
         current_user(),
     ))
 });
+
+#[cfg(not(windows))]
+use crate::history::store::hostname as machine_hostname;
+
+/// The name from the settings, which a new name is in before the computer restarts, so that
+/// templates do not change back to the old one until then.
+#[cfg(windows)]
+fn machine_hostname() -> String {
+    crate::windows_host::configured_hostname().unwrap_or_else(|_| crate::history::store::hostname())
+}
 
 /// Add `bootstrap.host` to a bootstrap template context.
 pub(crate) fn insert(context: &mut tera::Context) {

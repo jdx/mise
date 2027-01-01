@@ -91,6 +91,8 @@ With these built-in groups:
   `minimum_release_age` explicitly, which it then reports as an error.
 - Planning the `bundler` group runs the project's `Gemfile`, which is Ruby code,
   also in a preview.
+- Tools that only tasks declare are left alone; [add a group with
+  `include_task_tools`](/dev-tools/update-groups.html#task-tools) for them.
 - Images in Kubernetes manifests are left alone; [add a `kubernetes`
   group](/dev-tools/deps.html#kubernetes) for them.
 - An action or Docker image that names a tag moves to the new tag, and one that

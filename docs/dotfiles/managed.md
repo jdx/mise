@@ -166,7 +166,8 @@ environment, such as `mise -E work dot apply`, removes links that only the old
 source had, repoints shared paths, and leaves unmanaged files alone.
 
 A directory `copy` is additive. It keeps target files whose sources you
-deleted or excluded, so remove those leftover copies yourself.
+deleted, renamed or excluded, until you
+[prune the leftover copies](#prune-directory-copies).
 
 A copied file takes its source's permissions as well as its content. When only
 the permissions differ, for example after `chmod +x` on the source, `status` and
@@ -200,6 +201,46 @@ Applying a `copy` entry overwrites changes made directly to the target. Save
 them to the source first with `mise dot add`; see
 [Adopt files and capture edits](#capturing-changes).
 :::
+
+### Remove leftover copies {#prune-directory-copies}
+
+`--prune` removes the copies of a directory `copy` entry that it no longer
+deploys, and leaves every other file in the target alone:
+
+```toml
+[dotfiles]
+"~/.config/app/conf.d" = { source = "conf.d", mode = "copy" }
+```
+
+```sh
+mv conf.d/20-old.conf conf.d/20-new.conf
+mise dot apply --prune --dry-run  # copies 20-new.conf, then: rm ~/.config/app/conf.d/20-old.conf
+mise dot apply --prune            # asks before it removes anything, unless you pass --yes or there is no terminal
+mise bootstrap --prune-dotfiles   # the same, as part of a bootstrap run
+```
+
+- mise removes only what it has recorded in its
+  [state directory](/dotfiles/reference.html#state-files). Each apply records
+  the files that hold what their source holds. Copies made by a mise from before
+  it kept this record therefore need one `mise dot apply` while their source is
+  still there. A file that already had the same content before the first apply
+  counts as mise's.
+- A copy that changed since stays, and mise says so each time. `--force`, which
+  also replaces [conflicting files](#conflicts), removes it.
+- A file that an [edit](/dotfiles/edits.html) in your config manages a part of
+  stays.
+- A symlink that mise recreated is removed as a link. A path that is reached
+  through a linked directory stays.
+- A directory goes with its last file if mise created it.
+- If the source has no files at all, as when its disk is not mounted, nothing is
+  removed and mise warns. An apply with a missing source fails.
+- When you remove the entry from its config file, its copies are pruned too.
+  They stay when the entry is only disabled, not valid, or for another machine,
+  and when its config file is not loaded or no longer exists. Pruning in one
+  project therefore leaves the copies of another alone.
+
+The files of a [group](/dotfiles/groups.html#deselecting-and-removing-groups)
+are pruned by the same command, with the rules described there.
 
 ## Adopt files and capture edits {#capturing-changes}
 
@@ -310,9 +351,7 @@ When `apply` is about to overwrite a `template` or `copy` target that you
 edited since mise last wrote it, it warns first, so you can move the edit into
 the source. For a `copy` target, `--dry-run` and the confirmation list mark it
 too. A file mise has no record of, such as one that predates the entry, is not
-warned about. A directory `copy` outside a
-[dotfile group](/dotfiles/groups.html) has no per-file record, so its files
-are not checked. Scripts can read the same check from
+warned about. Scripts can read the same check from
 [`mise dot status --json`](/dotfiles/reference.html#since-last-write) before
 they apply. Check `mise dot diff` before you change which source a target
 uses.

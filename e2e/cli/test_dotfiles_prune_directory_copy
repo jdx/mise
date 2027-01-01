@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+
+# `mise dot apply --prune` removes the copies that one directory `copy` entry
+# made and no longer deploys, and nothing else.
+#
+# Each case has its own project and target. The entries of earlier cases are in
+# config files that are not loaded then, so their copies have to stay.
+work="$PWD"
+
+# `entry [OPTIONS]` writes the config of the case; `setup NAME` starts one.
+entry() {
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/$name" = { source = "tree", mode = "copy"${1:-} }
+EOF2
+}
+
+setup() {
+  name="$1"
+  out="$HOME/$name"
+  mkdir -p "$work/$name/tree/sub"
+  cd "$work/$name" || exit 1
+  echo keep >tree/keep
+  echo old >tree/old
+  echo nested >tree/sub/nested
+  entry
+}
+
+# The example of https://github.com/jdx/mise/discussions/18008.
+setup example
+assert_succeed "mise dot apply --yes"
+echo local >"$out/local"
+mv tree/old tree/renamed
+assert_succeed "mise dot apply --yes"
+assert "cat $out/old" "old"
+assert_contains "mise dot apply --prune --dry-run" "rm ~/example/old"
+assert_not_contains "mise dot apply --prune --dry-run" "rm ~/example/local"
+assert "cat $out/old" "old"
+assert_contains "mise dot apply --prune --yes 2>&1" "removed ~/example/old"
+assert_fail "test -e $out/old"
+assert "cat $out/keep $out/local $out/renamed $out/sub/nested" "keep
+local
+old
+nested"
+assert_not_contains "mise dot apply --prune --yes 2>&1" "removed"
+
+# A rename that changes only case is one file where the file system ignores it.
+setup renamed_case
+assert_succeed "mise dot apply --yes"
+mv tree/old tree/moving
+mv tree/moving tree/OLD
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/OLD" "old"
+assert "ls $out | wc -l | tr -d ' '" "3"
+
+# A copy edited afterwards stays and is reported, also when an apply without
+# --prune ran in between and on every later prune.
+setup edited
+assert_succeed "mise dot apply --yes"
+echo edited >"$out/old"
+rm tree/old
+assert_succeed "mise dot apply --yes"
+assert_contains "mise dot apply --prune --yes 2>&1" "~/edited/old changed since mise deployed it, leaving it (use --force to remove it)"
+assert_contains "mise dot apply --prune --dry-run 2>&1" "~/edited/old changed since mise deployed it"
+assert_not_contains "mise dot apply --prune --dry-run" "rm ~/edited/old"
+assert "cat $out/old" "edited"
+assert_succeed "mise dot apply --prune --force --yes"
+assert_fail "test -e $out/old"
+
+# A copy from before the record existed stays until an apply has recorded it,
+# which takes a source that is still there.
+setup unrecorded
+assert_succeed "mise dot apply --yes"
+mv "$MISE_STATE_DIR/dotfiles/copies" "$work/old-records"
+rm tree/old
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/old" "old"
+rm tree/keep
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/old" "old"
+assert_fail "test -e $out/keep"
+
+# What was at the target before is only mise's when it holds what the source
+# holds, as for a dotfile group.
+setup existing
+mkdir "$out"
+echo old >"$out/old"
+echo mine >"$out/other"
+assert_succeed "mise dot apply --yes"
+rm tree/old
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -e $out/old"
+assert "cat $out/other" "mine"
+
+# A directory mise made goes with its last file; one the user made, or one that
+# holds something else, stays.
+setup directories
+mkdir -p tree/shared tree/mine "$out/mine"
+echo a >tree/shared/a
+echo a >tree/mine/a
+assert_succeed "mise dot apply --yes"
+echo local >"$out/shared/local"
+mkdir retired
+mv tree/sub tree/shared tree/mine retired
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -e $out/sub"
+assert "ls $out/shared" "local"
+assert_succeed "test -d $out/mine"
+assert "ls -A $out/mine" ""
+
+# A directory that cannot be removed does not keep the file recorded that went
+# from it: one made there later is the user's. Root may remove any directory.
+if [[ $(id -u) != 0 ]]; then
+  setup locked_directory
+  assert_succeed "mise dot apply --yes"
+  mv tree/sub retired
+  chmod 500 "$out"
+  assert_contains "mise dot apply --prune --yes 2>&1" "removed ~/locked_directory/sub/nested"
+  chmod 700 "$out"
+  assert_succeed "test -d $out/sub"
+  echo nested >"$out/sub/nested"
+  assert_succeed "mise dot apply --prune --yes"
+  assert "cat $out/sub/nested" "nested"
+fi
+
+# A symlink in the source is recreated, and removed as a link: what it leads to
+# stays.
+setup source_links
+mkdir elsewhere
+echo precious >elsewhere/file
+ln -s "$PWD/elsewhere" tree/dir-link
+ln -s keep tree/file-link
+assert_succeed "mise dot apply --yes"
+assert_succeed "test -L $out/dir-link"
+rm tree/dir-link tree/file-link
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -L $out/dir-link"
+assert_fail "test -L $out/file-link"
+assert "cat elsewhere/file $out/keep" "precious
+keep"
+
+# A copy that the user replaced with a link stays.
+setup target_link
+echo old >elsewhere
+assert_succeed "mise dot apply --yes"
+ln -sf "$PWD/elsewhere" "$out/old"
+rm tree/old
+assert_contains "mise dot apply --prune --yes 2>&1" "~/target_link/old changed since mise deployed it"
+assert_succeed "test -L $out/old"
+assert "cat elsewhere" "old"
+
+# A path that now leads out of the target through a linked directory is left
+# alone, even with --force and the same content.
+setup linked_directory
+assert_succeed "mise dot apply --yes"
+mv "$out/sub" elsewhere
+ln -s "$PWD/elsewhere" "$out/sub"
+mv tree/sub retired
+assert_succeed "mise dot apply --prune --force --yes"
+assert "cat elsewhere/nested" "nested"
+
+# So is one that a damaged record places outside of the target.
+setup outside
+assert_succeed "mise dot apply --yes"
+echo old >"$HOME/precious"
+record="$(grep -l "$out/old" "$MISE_STATE_DIR"/dotfiles/copies/*.toml)"
+sed 's|/outside/old"|/outside/../precious"|' "$record" >record.toml
+assert_contains "cat record.toml" "/outside/../precious"
+mv record.toml "$record"
+rm tree/old
+assert_succeed "mise dot apply --prune --force --yes"
+assert "cat ~/precious" "old"
+
+# An empty source looks like a disk that is not mounted: nothing goes, and mise
+# says so. A missing one fails the apply before the prune.
+setup unmounted
+assert_succeed "mise dot apply --yes"
+mv tree disk
+mkdir tree
+assert_contains "mise dot apply --prune --yes 2>&1" "not pruning ~/unmounted: the source"
+assert_contains "mise dot apply --prune --dry-run --force 2>&1" "not pruning ~/unmounted: the source"
+assert_contains "mise bootstrap --only dotfiles --prune-dotfiles --yes 2>&1" "not pruning ~/unmounted: the source"
+rmdir tree
+assert_fail "mise dot apply --prune --yes" "sources do not exist"
+assert_fail "mise bootstrap --only dotfiles --prune-dotfiles --yes" "sources do not exist"
+assert "cat $out/keep $out/old $out/sub/nested" "keep
+old
+nested"
+mv disk tree
+
+# An entry that only does not apply here keeps its copies: one that is disabled,
+# for another machine, or not valid.
+setup inactive
+assert_succeed "mise dot apply --yes"
+entry ', enabled = false'
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/keep" "keep"
+entry ', variants = [{ profile = "elsewhere" }]'
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/keep" "keep"
+entry ', relative = true'
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/keep" "keep"
+
+# An entry removed from its config file is retired whole, but not what changed
+# or what another entry deploys now.
+echo edited >"$out/old"
+echo local >"$out/local"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/inactive/sub" = { source = "tree/sub", mode = "copy" }
+EOF2
+assert_contains "mise dot apply --prune --yes 2>&1" "~/inactive/old changed since mise deployed it"
+assert_fail "test -e $out/keep"
+assert "cat $out/old $out/local $out/sub/nested" "edited
+local
+nested"
+
+# Two projects can copy into one directory. Pruning in one leaves the copies of
+# the other, also one that both made.
+setup shared
+assert_succeed "mise dot apply --yes"
+mkdir -p "$work/second/tree"
+cp mise.toml "$work/second"
+cd "$work/second" || exit 1
+echo old >tree/old
+echo second >tree/second
+assert_succeed "mise dot apply --yes"
+rm tree/old tree/second
+echo third >tree/third
+assert_contains "mise dot apply --prune --yes 2>&1" "removed ~/shared/second"
+assert "ls $out" "keep
+old
+sub
+third"
+cd "$work/shared" || exit 1
+rm tree/keep
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "old
+sub
+third"
+
+# An entry that moved to another config file still retires what the first one
+# copied, but not if it no longer applies at all.
+setup moved
+assert_succeed "mise dot apply --yes"
+rm tree/old
+entry ', relative = true'
+mv mise.toml mise.local.toml
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/old $out/keep" "old
+keep"
+entry
+mv mise.toml mise.local.toml
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "keep
+sub"
+
+# A new exclude retires a copy too, and applying one path of the entry keeps the
+# record of the rest.
+setup excluded
+assert_succeed "mise dot apply --yes"
+rm tree/old
+assert_succeed "mise dot apply --yes $out/sub"
+entry ', exclude = ["sub"]'
+assert_contains "mise dot apply --prune --dry-run" "rm ~/excluded/sub/nested"
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "keep"
+
+# An apply that fails partway records what it wrote before that.
+setup interrupted
+mkdir -p "$out/zdir"
+echo z >tree/zdir
+echo mine >"$out/zdir/mine"
+assert_fail "mise dot apply --yes --force"
+assert "cat $out/old" "old"
+rm tree/zdir tree/old
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -e $out/old"
+assert "cat $out/zdir/mine" "mine"
+
+# After an unapply, a file made again at the same place is the user's.
+setup unapplied
+assert_succeed "mise dot apply --yes"
+assert_succeed "mise dot unapply --yes $out"
+assert_fail "test -e $out/old"
+mkdir -p "$out"
+echo old >"$out/old"
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "cat $out/old" "old"
+
+# Nor does it matter which entry the file was unapplied through.
+setup unapplied_file
+assert_succeed "mise dot apply --yes"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/unapplied_file/old" = { source = "tree/old", mode = "copy" }
+EOF2
+assert_succeed "mise dot unapply --yes $out/old"
+echo old >"$out/old"
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "old"
+
+# A file that an active edit manages a part of stays, also when the edit found
+# nothing to change in the copy.
+setup edit_entry
+assert_succeed "mise dot apply --yes"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/edit_entry/old/line" = { line = "old" }
+EOF2
+assert_succeed "mise dot apply --prune --yes"
+assert "ls $out" "old"
+assert "cat $out/old" "old"
+
+# `mise bootstrap --prune-dotfiles` does the same.
+setup bootstrap
+assert_succeed "mise bootstrap --only dotfiles --yes"
+echo local >"$out/local"
+rm tree/old
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat $out/old" "old"
+assert_contains "mise bootstrap --only dotfiles --prune-dotfiles --dry-run" "rm ~/bootstrap/old"
+assert "cat $out/old" "old"
+assert_succeed "mise bootstrap --only dotfiles --prune-dotfiles --yes"
+assert_fail "test -e $out/old"
+assert "cat $out/local $out/keep" "local
+keep"
+
+# None of that touched the copies of the other projects.
+assert "cat ~/unrecorded/old ~/unmounted/old ~/target_link/keep" "old
+old
+keep"

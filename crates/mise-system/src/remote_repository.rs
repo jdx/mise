@@ -155,6 +155,42 @@ pub fn validate_origin(origin: &str) -> Result<()> {
 }
 
 impl Source {
+    /// Read only the static source list of the pinned bundle. Never check
+    /// out the repository or evaluate its templates on the controller.
+    pub fn export_miserc(&self, dest: &Path) -> Result<()> {
+        let repo = self._directory.path().join("repo");
+        let history = git(
+            &repo,
+            &[
+                "cat-file",
+                "-e",
+                &format!("{}:.mise-history/format.toml", self.revision),
+            ],
+        )
+        .is_ok();
+        for name in ["miserc.toml", "miserc.local.toml"] {
+            let path = if history {
+                format!("config/{name}")
+            } else {
+                name.to_owned()
+            };
+            let entry = git(&repo, &["ls-tree", &self.revision, "--", &path])?;
+            if entry.is_empty() {
+                continue;
+            }
+            if !entry.starts_with("100") {
+                bail!("expected a regular {path} in the adopted repository")
+            }
+            let spec = format!("{}:{path}", self.revision);
+            let size = git(&repo, &["cat-file", "-s", &spec])?.parse::<u64>()?;
+            if size > mise_util::file::CONFIG_FILE_LIMIT {
+                bail!("oversized {path}")
+            }
+            std::fs::write(dest.join(name), git(&repo, &["show", &spec])?)?;
+        }
+        Ok(())
+    }
+
     /// Clones `origin` and bundles one branch of it: `branch` when `?ref=`
     /// named one, else the repository's default branch.
     pub async fn fetch(origin: String, branch: Option<String>) -> Result<Self> {

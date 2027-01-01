@@ -425,6 +425,18 @@ pub(crate) fn get_override_tool_versions_filenames() -> Option<&'static Vec<Stri
     get().override_tool_versions_filenames.as_ref()
 }
 
+/// Read an additional section of a local miserc file with the same template
+/// context and project restrictions as the early settings loader. Do not
+/// render a remote checkout on the controller or before source approval.
+pub fn parse_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    content: &str,
+) -> std::result::Result<T, toml::de::Error> {
+    let root = path.parent().unwrap_or(Path::new("."));
+    let rendered = render_miserc_template(&mut None, content, root, startup_dir());
+    toml::from_str(&rendered)
+}
+
 /// Render any Tera template syntax in miserc content before TOML parsing.
 /// Uses a minimal context that is safe to build before the main config is loaded:
 /// - `env` – OS environment variables (from PRISTINE_ENV), in the global and
@@ -564,6 +576,18 @@ enum TemplateToken<'a> {
 /// lexer (strings with `\` escapes, the tag delimiters) and rejects anything it
 /// does not recognize.
 fn check_project_template(content: &str) -> std::result::Result<(), String> {
+    scan_project_template(content).map(|_| ())
+}
+
+/// Use the same size bound and comment lexer as the remote project loader.
+/// Only comments can be rendered without knowing the target's context.
+pub fn comments_only(content: &str) -> bool {
+    matches!(scan_project_template(content), Ok(false))
+}
+
+/// Returns whether an expression or a statement occurs outside comments.
+fn scan_project_template(content: &str) -> std::result::Result<bool, String> {
+    let mut dynamic = false;
     if content.len() > PROJECT_TEMPLATE_MAX_LEN {
         return Err(format!(
             "a template may be at most {PROJECT_TEMPLATE_MAX_LEN} bytes"
@@ -590,6 +614,7 @@ fn check_project_template(content: &str) -> std::result::Result<(), String> {
                 continue;
             }
         };
+        dynamic = true;
         let (tokens, end) = scan_tag(content, open + 2, close)?;
         if close == "%}" {
             match tokens.first() {
@@ -603,7 +628,7 @@ fn check_project_template(content: &str) -> std::result::Result<(), String> {
         check_tag_tokens(&tokens)?;
         i = end;
     }
-    Ok(())
+    Ok(dynamic)
 }
 
 /// Splits the tag that starts at `start` into identifiers and symbols, and
@@ -1503,6 +1528,16 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
         let content = r#"env = ["{{ env.HOME | default(value='none') }}"]"#;
         let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"), None);
         assert_eq!(result, r#"env = ["none"]"#);
+    }
+
+    #[test]
+    fn remote_comments_follow_the_project_lexer_and_size_limit() {
+        assert!(comments_only("{# {{ {% #} env = ['work']"));
+        assert!(!comments_only("{# {{ #} {{ 'env' }} = ['work']"));
+        assert!(!comments_only(&format!(
+            "{{# {} #}} env = ['work']",
+            "x".repeat(PROJECT_TEMPLATE_MAX_LEN)
+        )));
     }
 
     #[test]

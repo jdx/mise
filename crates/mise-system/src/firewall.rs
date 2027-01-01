@@ -186,6 +186,12 @@ pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallReq
     }) {
         warn_once!("ignoring [bootstrap.macos.firewall] on non-macOS host");
     }
+    if config.config_files().values().any(|cf| {
+        cf.bootstrap_config()
+            .is_some_and(|bootstrap| bootstrap.windows.firewall.is_some())
+    }) {
+        warn_once!("ignoring [bootstrap.windows.firewall] on non-Windows host");
+    }
     let mut merged = None;
     // config_files is ordered local -> global; merge global -> local so a
     // more local scalar or same-named rule overrides its inherited value.

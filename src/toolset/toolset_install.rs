@@ -1512,7 +1512,8 @@ fn requested_by_trusted_config(tv: &ToolVersion) -> bool {
         ToolSource::ToolVersions(path)
         | ToolSource::MiseToml(path)
         | ToolSource::MiseTomlDaemon(path)
-        | ToolSource::IdiomaticVersionFile(path) => {
+        | ToolSource::IdiomaticVersionFile(path)
+        | ToolSource::Task { path, .. } => {
             config::is_global_config(path) || config::config_file::is_path_trusted(path)
         }
         ToolSource::ToolStub(_)

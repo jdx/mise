@@ -71,6 +71,19 @@ assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.0.0"
 assert_unchanged "mise install of a tool that depends on one in the shared folder"
 mise upgrade tiny
 assert_unchanged "mise upgrade"
+cat >mise.toml <<'TOML'
+[tasks.stays]
+run = "rtx-tiny"
+tools.tiny = "2.1.0"
+
+[tasks.moves]
+run = "rtx-tiny"
+tools.tiny = "3"
+TOML
+mise upgrade --include-task-tools tiny
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.1.0"
+assert_unchanged "mise upgrade --include-task-tools"
+rm mise.toml
 mise reshim
 assert_unchanged "mise reshim"
 mise uninstall tiny@3.0.0
@@ -133,6 +146,22 @@ dummy = "1"
 TOML
 mise upgrade --prune dummy
 assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"
+
+# So does an upgrade of a task's tool.
+mise uninstall --all dummy
+owner_mise uninstall --all dummy
+owner_mise install dummy@1.0.0 dummy@2.0.0
+rm "$MISE_CONFIG_DIR/config.toml"
+cat >mise.toml <<'TOML'
+[tasks.moves]
+run = "dummy"
+tools.dummy = "1"
+TOML
+mise upgrade --include-task-tools --prune dummy
+assert_directory_not_exists "$SHARED/dummy/1.0.0"
+assert_directory_exists "$SHARED/dummy/2.0.0"
+assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"
+rm mise.toml
 
 # In the identity layout the installations are beside the tool's folder.
 owner_mise uninstall --all dummy

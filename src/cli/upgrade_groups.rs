@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
-use super::lock::LostPlatforms;
+use super::lock::{LostPlatforms, LostTaskPlatforms};
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use super::upgrade_pr::{Comment, Outcome};
 use crate::args::ToolArg;
@@ -62,6 +62,7 @@ use crate::config::config_file::config_root::spelled_project;
 use crate::config::shared_upgrade_prs::{self, SharedSource};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::task::declared_tools::{self, TaskTool};
 use crate::toolset::install_state::state_short;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 
@@ -531,6 +532,11 @@ struct Claims {
     /// The tools of a group with bump that a group without also takes: this
     /// group upgrades them only when it changes their requirement.
     requirement_only: Vec<String>,
+    /// The tools of tasks, claimed apart from those of `[tools]`: a task can
+    /// have another version of one.
+    task_tools: Vec<String>,
+    /// What `requirement_only` is for `task_tools`.
+    task_requirement_only: Vec<String>,
     providers: IndexMap<String, Selection>,
     /// The packages earlier groups excluded, by provider: this group's update
     /// must not move them either.
@@ -545,6 +551,8 @@ struct Claims {
 #[derive(Debug, Default)]
 struct Universe {
     tools: Vec<String>,
+    /// The tools the tasks here declare, if a group takes any.
+    task_tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
     /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
@@ -660,6 +668,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     // A group with bump and one without each take a tool: the first changes
     // its requirement, the second updates it within the requirement.
     let mut taken_tools: [BTreeSet<&String>; 2] = Default::default();
+    let mut taken_task_tools: [BTreeSet<&String>; 2] = Default::default();
     let mut taken: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut taken_whole = BTreeSet::new();
     let mut withheld: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -680,6 +689,11 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     "[upgrade_prs.groups.{name}] {key} applies to packages, and this group takes none"
                 ));
             }
+        }
+        if group.include_task_tools && group.tools.is_empty() {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] include_task_tools applies to tools, and this group takes none"
+            ));
         }
         if !group.exclude_paths.is_empty()
             && !group
@@ -737,12 +751,17 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             let exclude = globs(name, "exclude_tools", &group.exclude_tools);
             match (include, exclude) {
                 (Ok(include), Ok(exclude)) => {
-                    for tool in &universe.tools {
-                        if include.is_match(tool)
-                            && !exclude.is_match(tool)
-                            && taken_tools[usize::from(group.bump || group.pin)].insert(tool)
-                        {
+                    let moves = usize::from(group.bump || group.pin);
+                    let matches =
+                        |tool: &&String| include.is_match(tool) && !exclude.is_match(tool);
+                    for tool in universe.tools.iter().filter(matches) {
+                        if taken_tools[moves].insert(tool) {
                             claims.tools.push(tool.clone());
+                        }
+                    }
+                    for tool in universe.task_tools.iter().filter(matches) {
+                        if group.include_task_tools && taken_task_tools[moves].insert(tool) {
+                            claims.task_tools.push(tool.clone());
                         }
                     }
                 }
@@ -910,12 +929,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     }
     for ((_, group), claims) in groups.iter().zip(&mut result) {
         if group.bump || group.pin {
-            claims.requirement_only = claims
-                .tools
-                .iter()
-                .filter(|tool| taken_tools[0].contains(tool))
-                .cloned()
-                .collect();
+            let shared = |tools: &[String], taken: &BTreeSet<&String>| {
+                let tools = tools.iter().filter(|tool| taken.contains(tool));
+                tools.cloned().collect()
+            };
+            claims.requirement_only = shared(&claims.tools, &taken_tools[0]);
+            claims.task_requirement_only = shared(&claims.task_tools, &taken_task_tools[0]);
         }
     }
     result
@@ -1122,6 +1141,9 @@ struct Job {
     tools: Vec<String>,
     /// The tools it upgrades only when it changes their requirement.
     requirement_only: Vec<String>,
+    /// The same for the tools of tasks.
+    task_tools: Vec<String>,
+    task_requirement_only: Vec<String>,
     /// Whether it also moves the project's `[skills]`.
     skills: bool,
     packages: Vec<Package>,
@@ -1135,6 +1157,9 @@ struct Report {
     branch: String,
     dir: String,
     tools: Vec<String>,
+    /// The tools of tasks that it takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    task_tools: Vec<String>,
     /// Whether it also moves the project's `[skills]` that have an update.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills: bool,
@@ -1403,6 +1428,7 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
 /// could fail.
 fn only_advisories(group: &mut UpgradePrGroup) {
     group.tools.clear();
+    group.include_task_tools = false;
     group
         .providers
         .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
@@ -2009,6 +2035,13 @@ fn is_branch_of(config: &UpgradePrsConfig, name: &str, branch: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
 }
 
+/// Whether the task that declares `tool` is one of the project in `dir`, rather
+/// than of one above it. `dir` has its links resolved.
+pub(super) fn is_declared_in(tool: &TaskTool, dir: &Path) -> bool {
+    let config = tool.request.source().path();
+    config.is_some_and(|path| canonical(&spelled_project(path)) == dir)
+}
+
 /// What groups here can take, and every tool the config here resolves.
 async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<String>)> {
     let mut universe = Universe::default();
@@ -2042,6 +2075,16 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
         }
         universe.tools = tools.into_iter().collect();
         all_tools = every.into_iter().collect();
+        if groups.iter().any(|(_, group)| group.include_task_tools) {
+            let mut tools = declared_tools::task_tools(&config, ConfigScope::LocalOnly).await?;
+            tools.retain(|tool| tool.request.is_os_supported() && is_declared_in(tool, &cwd));
+            super::upgrade_pr::keep_in_repository(&mut tools, &crate::git::Git::get_root()?, true);
+            universe.task_tools = tools
+                .iter()
+                .map(|tool| tool.ba().short.clone())
+                .unique()
+                .collect();
+        }
     }
     let excluded = excluded_actions(groups);
     let mut referenced: IndexMap<&str, Vec<&UpgradePrGroup>> = IndexMap::new();
@@ -2173,6 +2216,7 @@ async fn run_group(
                     && several
                     && !job.skills
                     && job.tools.is_empty()
+                    && job.task_tools.is_empty()
                     && job.packages.is_empty())
                     && ctx.wants(&job.branch)
             })
@@ -2181,6 +2225,7 @@ async fn run_group(
                 branch: job.branch,
                 dir: ctx.dir.clone(),
                 tools: job.tools,
+                task_tools: job.task_tools,
                 skills: job.skills,
                 packages: job.packages,
                 bump_waits_for: ctx.bump_waits.get(name).cloned(),
@@ -2256,6 +2301,8 @@ async fn run_group(
             breaking: false,
             tools: vec![],
             requirement_only: vec![],
+            task_tools: vec![],
+            task_requirement_only: vec![],
             skills: false,
             packages: vec![],
             upgrades: Default::default(),
@@ -2421,6 +2468,11 @@ async fn plan_group(
             false => claims.tools.clone(),
         },
         requirement_only: claims.requirement_only.clone(),
+        task_tools: match ctx.security {
+            true => vec![],
+            false => claims.task_tools.clone(),
+        },
+        task_requirement_only: claims.task_requirement_only.clone(),
         skills: !ctx.security && ctx.skills_group.as_deref() == Some(name),
         packages: vec![],
         upgrades: Default::default(),
@@ -2499,6 +2551,8 @@ async fn plan_group(
                 breaking: true,
                 tools: vec![],
                 requirement_only: vec![],
+                task_tools: vec![],
+                task_requirement_only: vec![],
                 skills: false,
                 packages: vec![],
                 upgrades: Default::default(),
@@ -2520,7 +2574,8 @@ async fn plan_group(
             resolved,
         });
     }
-    main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
+    let no_tools = main.tools.is_empty() && main.task_tools.is_empty();
+    main.title = match (no_tools, single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
         (false, _) if main.packages.is_empty() => None,
         (true, None) if main.skills && main.packages.is_empty() => Some("Upgrade skills".into()),
@@ -2703,7 +2758,8 @@ async fn forget_upgrade() -> Result<()> {
 /// The tools among `tools`, by the names the config gives them, whose updates
 /// `err` says would drop a locked platform.
 fn losing_platforms(err: &jdx_err::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
-    let Some(LostPlatforms(lost)) = err.downcast_ref() else {
+    let in_tasks = || err.downcast_ref().map(|LostTaskPlatforms(lost)| lost);
+    let Some(LostPlatforms(lost)) = err.downcast_ref().or_else(in_tasks) else {
         return Ok(vec![]);
     };
     let mut held = vec![];
@@ -2744,7 +2800,7 @@ async fn publish_job(
     job: Job,
     kind: Kind,
 ) -> Result<Outcome> {
-    let tools = !job.tools.is_empty() || job.skills;
+    let tools = !job.tools.is_empty() || !job.task_tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
     let rebase = ctx
         .rebase
@@ -2778,6 +2834,7 @@ async fn publish_job(
         scope: Some(ConfigScope::LocalOnly),
         defer_lazy: true,
         tools,
+        task_tools: !job.task_tools.is_empty(),
         upgrades: job.upgrades,
         unplanned: kind.unplanned,
         retire: kind.retire,
@@ -2822,6 +2879,7 @@ async fn publish_job(
         .map(|tool| tool.parse::<ToolArg>())
         .collect::<Result<Vec<_>>>()?;
     let mut take = job.tools;
+    let mut take_from_tasks = job.task_tools;
     loop {
         let exclude = ctx
             .all_tools
@@ -2834,6 +2892,8 @@ async fn publish_job(
             bump: group.bump || group.pin,
             pin: group.pin,
             requirement_only: requirement_only.clone(),
+            task_tools: take_from_tasks.clone(),
+            task_requirement_only: job.task_requirement_only.clone(),
             skills: job.skills,
             skill_names: ctx.skill_names.clone(),
             jobs: ctx.args.jobs,
@@ -2854,7 +2914,12 @@ async fn publish_job(
         };
         // A release can come out before all of its builds. Its tool waits for
         // them at the version it has, and the group updates the others.
-        let held = losing_platforms(&err, &take)?;
+        // The same tool in the other place can move to another version.
+        let take = match err.is::<LostTaskPlatforms>() {
+            true => &mut take_from_tasks,
+            false => &mut take,
+        };
+        let held = losing_platforms(&err, take)?;
         if held.is_empty() {
             return Err(err);
         }
@@ -3034,6 +3099,9 @@ fn print_report(report: &Report) -> Result<()> {
     for tool in &report.tools {
         miseprintln!("  tool {tool}");
     }
+    for tool in &report.task_tools {
+        miseprintln!("  tool {tool} (in tasks)");
+    }
     if report.skills {
         miseprintln!("  skills");
     }
@@ -3051,7 +3119,11 @@ fn print_report(report: &Report) -> Result<()> {
             _ => miseprintln!("  {} {}", package.provider, package.name),
         }
     }
-    if report.tools.is_empty() && !report.skills && report.packages.is_empty() {
+    if report.tools.is_empty()
+        && report.task_tools.is_empty()
+        && !report.skills
+        && report.packages.is_empty()
+    {
         miseprintln!("  nothing to update");
     }
     if let Some(condition) = &report.bump_waits_for {
@@ -3182,6 +3254,7 @@ mod tests {
     fn universe() -> Universe {
         Universe {
             tools: vec!["node".into(), "aube".into(), "python".into()],
+            task_tools: vec![],
             providers: BTreeMap::from([
                 (
                     "cargo".into(),
@@ -3508,6 +3581,45 @@ mod tests {
         );
         assert_eq!(losing_platforms(&err, &tools[..1]).unwrap(), []);
         assert_eq!(losing_platforms(&err!("{err}"), &tools).unwrap(), []);
+        assert!(!err.is::<LostTaskPlatforms>());
+        let in_tasks = LostTaskPlatforms(LostPlatforms(vec![lost("jq", "linux-x64")]));
+        let err = jdx_err::Report::from(in_tasks).wrap_err("while locking");
+        assert!(err.is::<LostTaskPlatforms>());
+        assert_eq!(losing_platforms(&err, &tools).unwrap()[0].short, "jq");
+    }
+
+    #[test]
+    fn a_group_takes_the_tools_of_tasks_only_when_it_says_so() {
+        let plain = group(r#"tools = ["*"]"#);
+        let tasks = group(
+            r#"
+            tools = ["*"]
+            exclude_tools = ["node"]
+            include_task_tools = true
+            "#,
+        );
+        let major = group(
+            r#"
+            tools = ["jq"]
+            include_task_tools = true
+            bump = true
+            "#,
+        );
+        let universe = Universe {
+            task_tools: vec!["jq".into(), "node".into(), "python".into()],
+            ..universe()
+        };
+        let groups = [("plain", &plain), ("tasks", &tasks), ("major", &major)];
+        let claims = claim(&groups, &universe);
+        assert!(claims[0].task_tools.is_empty());
+        assert!(claims[1].tools.is_empty());
+        assert_eq!(claims[1].task_tools, ["jq", "python"]);
+        assert_eq!(claims[2].task_tools, ["jq"]);
+        assert_eq!(claims[2].task_requirement_only, ["jq"]);
+
+        let none = group("include_task_tools = true");
+        let claims = claim(&[("none", &none)], &universe);
+        assert!(claims[0].error.as_deref().unwrap().contains("takes none"));
     }
 
     #[test]

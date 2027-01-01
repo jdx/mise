@@ -36,7 +36,7 @@ while test "$#" -gt 0; do
     case "$1" in
     starter@*) export FAKE_UID=0 ;;
     *)
-      if ! test -s "$HOME/.ssh/authorized_keys"; then
+      if ! test -s "$HOME/.ssh/authorized_keys" || { test -n "$EXPECT_REFRESH" && ! grep -q refreshed "$HOME/.ssh/authorized_keys"; }; then
         echo "$1: Permission denied (publickey)." >&2
         exit 255
       fi
@@ -178,3 +178,27 @@ output=$(mise bootstrap remote box --initial-user starter --yes 2>&1) || fail "s
 assert_contains_text "$output" "$me@box.test can log in and sudo already; no first run as starter needed"
 assert "cat $HOME/after-handover" "applied by the inventory user"
 assert_not_contains "cat $ssh_log" "starter@box.test"
+
+# The key needed to hand over the host can also live in an imported folder.
+require_cmd git
+rm "$HOME/.ssh/authorized_keys"
+git init -q -b main ../access.git
+mkdir ../access.git/access
+sed -n '/^\[bootstrap.ssh.authorized_keys/,/^$/p' mise.toml >../access.git/access/mise.toml
+sed -i.bak '/^\[bootstrap.ssh.authorized_keys/,/^$/d' mise.toml
+git -C ../access.git add .
+git -C ../access.git -c user.name=Test -c user.email=test@example.invalid commit -qm first
+cat >.miserc.toml <<EOF2
+[conf.d]
+access = "git::file://$(cd ../access.git && pwd)//access?ref=main"
+EOF2
+assert_succeed "mise bootstrap remote box --initial-user starter --yes"
+assert_contains "cat $HOME/.ssh/authorized_keys" "$key"
+
+# The fake accounts share a data directory. Handover must use the delivered
+# update even when the initial account has a previous snapshot.
+rm "$HOME/.ssh/authorized_keys"
+sed -i.bak 's/ e2e"/ refreshed"/' ../access.git/access/mise.toml
+git -C ../access.git -c user.name=Test -c user.email=test@example.invalid commit -qam refreshed
+assert_succeed "EXPECT_REFRESH=1 mise bootstrap remote box --initial-user starter --yes --update"
+assert_contains "cat $HOME/.ssh/authorized_keys" "refreshed"

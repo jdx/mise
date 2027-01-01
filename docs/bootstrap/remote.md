@@ -134,6 +134,30 @@ These rules decide each host's final settings:
   `MISE_ENVIRONMENT` on the host and the host's own
   [miserc](/configuration/environments.html) chooses the environments. An
   explicit `mise_env = []` selects no environments instead.
+- For [Git-backed conf.d folders](/bootstrap/modules.html#git-folders), enable
+  experimental features on both ends. The controller reads the source's
+  static miserc files and exports only the folders selected for each host.
+  The target reports its active environments, including platform names.
+  Its global environment sets take precedence over project sets. If this
+  would add a role the controller did not select, name the role explicitly
+  in `mise_env` or `--remote-env` before sending its folders. Tera comments
+  are fine in files that select environments. If a file uses expressions
+  or control flow, the controller cannot determine which selections it
+  overrides. Name the roles directly instead of using a set from that file
+  or an earlier one. Keep Git declarations in plain TOML. The controller
+  sends the selected files and revisions without the Git checkout or its
+  credentials. Repeat runs reuse matching snapshots on the target without
+  fetching them again. Pass `--update` to refresh selected folders.
+  When sending a project, an excluded miserc file contributes no folders.
+  If an exclusion matches part of a selected Git folder, mise stops before
+  sending the folder. `--adopt` sends the complete Git bundle. Project
+  exclusions do not apply to that bundle or its Git folders. If the bundle
+  leaves the account's `miserc.local.toml` in place, the host fetches its
+  personal folders with its own Git credentials.
+  With `--initial-user`, enable experimental features for both the initial
+  account and the inventory user so the account and authorized key steps
+  can use those folders. The target account handles its own global sources
+  separately when you send a project.
 - mise checks only the hosts you select, and it checks all of them, with
   command-line overrides applied, before it opens any connection. A stale entry
   you did not select does not block a run, and an invalid selected one cannot
@@ -433,7 +457,8 @@ config directory, with the original credential-free origin, branch, and
 upstream. The checkout stays after the run. On the host:
 
 - An existing checkout with the same origin is reused, and `--update`
-  fast-forwards it.
+  fast-forwards it. Until then, mise reuses installed Git folders from the
+  retained checkout and skips new sources declared only in the latest bundle.
 - Uncommitted changes, a different origin, conflicting files, or repository
   files ending in `.local.toml` stop the run for you to fix.
 - A non-empty directory that is not a Git checkout can be adopted after you

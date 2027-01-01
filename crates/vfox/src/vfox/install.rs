@@ -575,8 +575,8 @@ impl Vfox {
             move_to_install()?;
         } else if filename.ends_with(".zip") {
             let limit = extract_limit(file)?;
-            // `extract_zip` creates symlink entries (rejecting ones that escape the
-            // destination); `xx::archive::unzip` would write them as regular files.
+            // `extract_zip` creates symlink entries (leaving out ones to absolute paths and
+            // rejecting others that escape the destination); `xx::archive::unzip` would write them as regular files.
             zip::ZipArchive::new(std::fs::File::open(file)?)
                 .and_then(|mut archive| extract_zip(&mut archive, tmp.path(), limit))
                 .map_err(|err| format!("failed to extract {file:?}: {err}"))?;
@@ -1033,6 +1033,46 @@ mod tests {
         let npm = install_dir.join("bin/npm");
         assert!(npm.is_symlink());
         assert_eq!(std::fs::read_to_string(&npm).unwrap(), "// npm\n");
+    }
+
+    /// V's macOS archives link to a system library, next to links of their own.
+    #[cfg(unix)]
+    #[test]
+    fn extracting_a_zip_leaves_out_symlinks_to_absolute_paths() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("v_macos_arm64.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            zip.add_symlink(
+                "v/thirdparty/tcc/lib/libc.dylib",
+                "/System/DriverKit/usr/lib/libSystem.dylib",
+                options,
+            )
+            .unwrap();
+            zip.add_symlink("v/thirdparty/tcc/lib/libgc.dylib", "libgc.1.dylib", options)
+                .unwrap();
+            for file in ["v/thirdparty/tcc/lib/libgc.1.dylib", "v/v"] {
+                zip.start_file(file, options).unwrap();
+                zip.write_all(file.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let install_dir = temp.path().join("installs/vlang-abcd1234");
+        Vfox::test().extract(&archive, &install_dir).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(install_dir.join("v")).unwrap(),
+            "v/v"
+        );
+        let lib = install_dir.join("thirdparty/tcc/lib");
+        assert!(lib.join("libc.dylib").symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read_link(lib.join("libgc.dylib")).unwrap(),
+            Path::new("libgc.1.dylib")
+        );
+        assert!(lib.join("libgc.dylib").is_file());
     }
 
     #[cfg(unix)]

@@ -167,7 +167,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Provision a remote host](https://mise.jdx.dev/bootstrap/remote-provisioning.md): Connect to a fresh server as root, hand off to a regular account and choose how to install mise on the host.
 - [Roll out to several hosts](https://mise.jdx.dev/bootstrap/remote-fleet.md): Select hosts from your inventory, forward sudo credentials and roll out changes in batches with health checks.
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.md): Lend a remote host read-only access to private GitHub repositories for one SSH session, without copying your token to it.
-- [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and applies only commits signed by allowed SSH keys.
+- [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and checks SSH commit signatures by default.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/index.md): Declare machine-wide packages in mise.toml and install them with apt, Homebrew, WinGet, and other package managers.
 - [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install and upgrade Alpine Linux packages with apk from mise.toml, including version pins and rootless elevation behavior.
 - [apt](https://mise.jdx.dev/bootstrap/packages/apt.md): Install and remove Debian, Ubuntu and Termux packages with apt-get from mise.toml, including version pins, and manage apt sources on Debian and Ubuntu.
@@ -187,14 +187,14 @@ pages for the version that is installed, as a skill for coding agents:
 - [winget](https://mise.jdx.dev/bootstrap/packages/winget.md): Install and upgrade Windows packages with WinGet from mise.toml, including version pins.
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.md): Install and remove openSUSE and SUSE Linux Enterprise packages with zypper from mise.toml.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.md): Extend bootstrap packages with plugins for VS Code extensions, Helm plugins, and similar state.
-- [Hostname and timezone](https://mise.jdx.dev/bootstrap/host.md): Set a machine's hostname and timezone from mise.toml, with hostnamectl and timedatectl on Linux and scutil and systemsetup on macOS.
+- [Hostname and timezone](https://mise.jdx.dev/bootstrap/host.md): Set a machine's hostname and timezone from mise.toml, on Linux, macOS, and Windows.
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.md): Create, update, and remove local users and groups on Linux, macOS, and Windows with mise bootstrap.
 - [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.md): Install tools as another account, such as a CI runner's service account, with mise bootstrap.
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.md): Write system files and directories with exact content, owner, and permissions, using sudo only where a change needs it.
 - [SSH keys and agents](https://mise.jdx.dev/bootstrap/ssh.md): Declare which public keys may log in as each user, create SSH keys held by the Secure Enclave or TPM, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.md): Declare the secret values that bootstrap templates and Compose projects need without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.md): Run your own programs and mise's built-in services in the background, or start and enable existing Linux units and Windows services.
-- [Host firewall](https://mise.jdx.dev/bootstrap/firewall.md): Manage a Linux host firewall with nftables, firewalld, or UFW, or the macOS Application Firewall, from mise.toml.
+- [Host firewall](https://mise.jdx.dev/bootstrap/firewall.md): Manage a Linux host firewall with nftables, firewalld, or UFW, the macOS Application Firewall, or rules in the Windows firewall, from mise.toml.
 - [Docker Compose projects](https://mise.jdx.dev/bootstrap/compose.md): Keep Docker Compose projects running, stopped, or removed on a host, after mise bootstrap installs Docker and writes their files.
 - [Repeated entries](https://mise.jdx.dev/bootstrap/repeat.md): Declare bootstrap entries once and apply them once per item, with the count or list taken from a host's inventory vars.
 - [Git repositories](https://mise.jdx.dev/bootstrap/repos.md): Clone Git repositories to declared paths and keep them on a branch, tag, or commit with mise bootstrap.

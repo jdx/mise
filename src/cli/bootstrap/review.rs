@@ -15,6 +15,7 @@ use jdx_err::{Result, bail, err};
 use serde::Deserialize;
 
 use super::source::git_stdout;
+use crate::config::SettingsExt;
 use crate::config::miserc::{self, MachineEnvironments};
 use crate::ui::{ctrlc, prompt, theme};
 
@@ -59,12 +60,27 @@ pub(super) async fn approve_source(
     let roles = find_roles(checkout, config_dir, &miserc);
     let args = crate::env::ARGS.read().unwrap().clone();
     let role = if let Some(names) = crate::env::arg_environment(&args) {
+        // A machine role is valid for -E without becoming a choice offered
+        // by the repository. --config-dir replaces the machine's global files.
+        let mut global_folders = Roles::new();
+        if config_dir.is_none()
+            && crate::env::MISE_GLOBAL_CONFIG_FILE.is_none()
+            && !crate::config::Settings::no_config()
+        {
+            let dir = *crate::dirs::CONFIG;
+            for name in super::conf_d::manifests(true) {
+                if let Some(file) = parse_miserc(dir, &dir.join(name)) {
+                    global_folders.extend(file.conf.roles());
+                }
+            }
+        }
         // `-E mca` would otherwise apply only the parts that need no role
         for name in &names {
             // a miserc that is not read yet may declare the name as a set
             if !miserc.unread
                 && !roles.contains_key(name)
                 && !machine.env_sets.contains_key(name)
+                && !global_folders.contains_key(name)
                 && !machine.above.env_sets.contains_key(name)
                 && !crate::config::environment_file_above(&run_dir, name)
                 // the run loads the config of this machine too
@@ -91,23 +107,7 @@ pub(super) async fn approve_source(
     };
 
     let commit = Commit::read(checkout)?;
-    let signature = match github_repository(url) {
-        Some(repo) => {
-            let url = commit_api_url(&repo, &commit.sha);
-            // a mirror's answer is not GitHub's
-            if mise_util::versions_host::github_api_url_is_replaced(&url) {
-                "not checked: url_replacements sends GitHub's API elsewhere".to_string()
-            } else {
-                match fetch_commit(&url).await {
-                    Ok(remote) => remote.signature(),
-                    Err(err) => {
-                        format!("could not be checked: {}", printable(&format!("{err:#}")))
-                    }
-                }
-            }
-        }
-        None => "not checked: the repository is not on github.com".to_string(),
-    };
+    let signature = signature(url, &commit.sha).await;
     let mut lines = vec![
         ("repository", printable(url)),
         (
@@ -206,6 +206,7 @@ fn unknown_role(name: &str, roles: &Roles) -> String {
 /// What the miserc files say, with the precedence of the loader.
 #[derive(Debug, Default)]
 struct Miserc {
+    folder_roles: Roles,
     /// The environments a run without `-E` gets. An empty list is a selection
     /// as well: no environment.
     env: Option<Vec<String>>,
@@ -221,6 +222,8 @@ struct Miserc {
 
 #[derive(Debug, Default, Deserialize)]
 struct MisercFile {
+    #[serde(default)]
+    conf: super::conf_d::Conf,
     env: Option<Vec<String>>,
     #[serde(default)]
     env_sets: IndexMap<String, Vec<String>>,
@@ -243,6 +246,7 @@ fn read_miserc(
     machine: &MachineEnvironments,
 ) -> Miserc {
     let mut unread = false;
+    let mut folder_roles = Roles::new();
     // `paths` start with the highest precedence
     let mut merge = |paths: Vec<PathBuf>| {
         let mut merged = MisercFile::default();
@@ -255,6 +259,7 @@ fn read_miserc(
                 unread = true;
                 continue;
             };
+            folder_roles.extend(file.conf.roles());
             merged.env = merged.env.or(file.env);
             merged.env_conf_d = merged.env_conf_d.or(file.env_conf_d);
             for (name, members) in file.env_sets {
@@ -292,6 +297,7 @@ fn read_miserc(
         (global, project) => project.or(global),
     };
     Miserc {
+        folder_roles,
         env,
         env_sets,
         env_conf_d: crate::env::env_conf_d_given(project_env_conf_d.or(global_env_conf_d)),
@@ -449,7 +455,7 @@ fn find_roles(checkout: &Path, config_dir: Option<&Path>, miserc: &Miserc) -> Ro
         .into_iter()
         .filter(|(env, _)| env != "local" && !env.ends_with(".local"));
     let mut roles = Roles::new();
-    for (name, source) in sets.chain(files) {
+    for (name, source) in sets.chain(files).chain(miserc.folder_roles.clone()) {
         if is_role_name(&name) {
             roles.entry(name).or_insert_with(|| printable(&source));
         }
@@ -532,6 +538,26 @@ impl Commit {
             date: next(),
             subject: next(),
         })
+    }
+}
+
+pub(super) async fn signature(url: &str, sha: &str) -> String {
+    match github_repository(url) {
+        Some(repo) => {
+            let url = commit_api_url(&repo, sha);
+            // a mirror's answer is not GitHub's
+            if mise_util::versions_host::github_api_url_is_replaced(&url) {
+                "not checked: url_replacements sends GitHub's API elsewhere".to_string()
+            } else {
+                match fetch_commit(&url).await {
+                    Ok(remote) => remote.signature(),
+                    Err(err) => {
+                        format!("could not be checked: {}", printable(&format!("{err:#}")))
+                    }
+                }
+            }
+        }
+        None => "not checked: the repository is not on github.com".to_string(),
     }
 }
 

@@ -14,7 +14,7 @@ pub(crate) fn properties(settings: &toml::Table) -> Map<String, Value> {
 /// `schema/miserc.json`: the top-level settings marked `rc`, which mise reads from
 /// `.miserc.toml` before it loads any config file.
 pub(crate) fn miserc(settings: &toml::Table) -> Value {
-    let properties: Map<String, Value> = settings
+    let mut properties: Map<String, Value> = settings
         .iter()
         .filter_map(|(key, node)| {
             let props = leaf(node)?;
@@ -22,6 +22,36 @@ pub(crate) fn miserc(settings: &toml::Table) -> Value {
                 .then(|| (key.clone(), element(key, props)))
         })
         .collect();
+    // Bootstrap reads these declarations as static metadata. They never
+    // become settings that a discovered config can set for the next load.
+    let source = json!({"type": "string", "pattern": "^git::"});
+    properties.insert("conf".into(), json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "d": {
+                "description": crate::experimental::GIT_CONF_D.label(
+                    "Git folders prepared by mise bootstrap before loading conf.d. Each key is a folder name."
+                ),
+                "type": "object",
+                "additionalProperties": {
+                    "oneOf": [source, {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["source"],
+                        "properties": {
+                            "source": source,
+                            "env": {
+                                "description": "Select the folder when any listed environment is active.",
+                                "type": "array",
+                                "items": {"type": "string"}
+                            }
+                        }
+                    }]
+                }
+            }
+        }
+    }));
     json!({
         "$schema": super::DRAFT,
         "title": "mise rc config",

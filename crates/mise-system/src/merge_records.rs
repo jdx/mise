@@ -96,7 +96,7 @@ pub(crate) fn project_identity(source: &Path) -> String {
 
 /// The [`project_identity`] that the controlling machine sent, if this run
 /// applies a project copied from one. An older mise there sends none.
-fn sent_project() -> Option<String> {
+pub(crate) fn sent_project() -> Option<String> {
     std::env::var(PROJECT_ENV)
         .ok()
         .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()))
