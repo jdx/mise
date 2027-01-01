@@ -570,7 +570,9 @@ changes anything:
 
 mise relies on another rule only when it is sure that the rule allows the
 connection. That leaves out a rule for `LocalSubnet`, which the OpenSSH server
-of Windows comes with, and a rule that needs IPsec. When mise cannot read the
+of Windows comes with, and a rule that needs IPsec. Rules from mise do not
+allow edge traversal, so over IPv6 mise also refuses to replace the only rule
+that does. When mise cannot read the
 connection or find the SSH server's program, it refuses every change that could
 affect them. Set `allow_lockout = true` in
 `[bootstrap.windows.firewall]` only when you have another way into the computer.
