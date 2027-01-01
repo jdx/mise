@@ -1077,6 +1077,13 @@ impl RecordedPath {
         self.digest == other.digest && self.link_text == other.link_text
     }
 
+    /// Whether a prune may handle the path after a prompt that listed `shown`.
+    /// One that could not be removed then, such as an edited file, was not
+    /// listed. It is only reported, and stays if it can be removed by now.
+    pub(crate) fn is_agreed(&self, shown: &HashSet<PathBuf>, opts: &RemoveOpts) -> bool {
+        shown.contains(&self.target) || !self.is_removable(opts)
+    }
+
     /// Whether [`remove_paths`] would remove what is there now.
     pub(crate) fn is_removable(&self, opts: &RemoveOpts) -> bool {
         self.exists()
@@ -1464,6 +1471,15 @@ fn is_another_hard_link(a: &Path, b: &Path) -> bool {
     dir_a != dir_b || a.file_name() != b.file_name() && is_listed(a) && is_listed(b)
 }
 
+/// Whether `a` and `b` are two spellings of one file's path that differ only in
+/// letter case, on a file system that ignores it.
+pub(crate) fn is_respelled(a: &Path, b: &Path) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    lower(a) == lower(b)
+        && file_id(a).is_some_and(|id| file_id(b) == Some(id))
+        && !is_another_hard_link(a, b)
+}
+
 /// Every target path an active entry deploys: its target, and each file of
 /// a tree it walks. Tracking only observes a file, a permissions-only entry
 /// only adjusts one, and an absent entry removes one, so none of them takes
@@ -1518,12 +1534,14 @@ pub struct RemoveOpts {
 }
 
 impl GroupRecord {
-    /// Only the paths that `asked` holds for the same group.
-    pub fn among(mut self, asked: &[Self]) -> Self {
+    /// Only the paths that `asked` holds for the same group, without those that
+    /// the user did not agree to, see [`RecordedPath::is_agreed`].
+    pub fn among(mut self, asked: &[Self], shown: &HashSet<PathBuf>, opts: &RemoveOpts) -> Self {
         self.paths.retain(|path| {
-            asked
-                .iter()
-                .any(|record| record.group == self.group && record.paths.contains(path))
+            path.is_agreed(shown, opts)
+                && asked
+                    .iter()
+                    .any(|record| record.group == self.group && record.paths.contains(path))
         });
         self
     }

@@ -122,6 +122,18 @@ assert "since ~/tree/b.conf" "differs,edited"
 assert_contains "mise dot apply --dry-run 2>&1" "1 edited since mise last wrote them"
 assert_contains "mise dot apply --yes 2>&1" "tree/b.conf was edited since mise last wrote it"
 assert "since ~/tree" "applied,unchanged"
+# A file renamed only in case keeps its record where the file system ignores case.
+mv tree/b.conf tree/moving
+mv tree/moving tree/B.conf
+if [[ -e "$HOME/tree/B.conf" ]]; then
+  assert "since ~/tree" "applied,unchanged"
+  echo b3 >tree/B.conf
+  assert "since ~/tree" "differs,unchanged"
+  echo local >>"$HOME/tree/B.conf"
+  assert "since ~/tree" "differs,edited"
+  assert_succeed "mise dot apply --yes"
+fi
+mv tree/B.conf tree/b.conf
 # without its record nothing is known
 rm -r "$MISE_STATE_DIR/dotfiles/copies"
 echo local >>"$HOME/tree/b.conf"

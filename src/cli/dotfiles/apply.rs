@@ -292,14 +292,19 @@ pub(crate) fn prune_orphans(
     let edits = system::edits::edits_from_config(config)?;
     let orphaned = system::dotfile_groups::orphaned(&active, &edits);
     let copies = system::copied_dirs::orphaned(config, &active, &edits);
-    let present = orphaned
+    let shown = orphaned
         .iter()
         .flat_map(|record| &record.paths)
         .filter(|path| path.target.symlink_metadata().is_ok())
         .chain(copies.iter().flat_map(|record| record.removable(&opts)))
-        .map(|path| path.target.display_user())
+        .map(|path| path.target.clone())
         .unique()
         .collect::<Vec<_>>();
+    let present = shown
+        .iter()
+        .map(|path| path.display_user())
+        .collect::<Vec<_>>();
+    let shown = shown.into_iter().collect();
     if present.is_empty() && copies.is_empty() {
         return Ok(());
     }
@@ -315,7 +320,7 @@ pub(crate) fn prune_orphans(
     }
     // again, since a source can be back by the time that the user agreed
     for record in system::dotfile_groups::orphaned(&active, &edits) {
-        let record = record.among(&orphaned);
+        let record = record.among(&orphaned, &shown, &opts);
         if record.paths.is_empty() {
             continue;
         }
@@ -323,7 +328,7 @@ pub(crate) fn prune_orphans(
     }
     // after the groups, so a file that a group took over is gone already
     written.extend(system::copied_dirs::remove(
-        config, &active, &edits, &copies, &opts,
+        config, &active, &edits, &copies, &shown, &opts,
     )?);
     Ok(())
 }

@@ -456,6 +456,7 @@ pub fn remove(
     active: &[FileRequest],
     edits: &[EditRequest],
     asked: &[CopiedDir],
+    shown: &HashSet<PathBuf>,
     opts: &RemoveOpts,
 ) -> Result<Vec<PathBuf>> {
     if opts.dry_run {
@@ -476,9 +477,10 @@ pub fn remove(
     for mut orphan in find(config, active, edits, |_| {}) {
         let file = orphan.path();
         orphan.paths.retain(|path| {
-            asked
-                .iter()
-                .any(|record| record.path() == file && record.paths.contains(path))
+            path.is_agreed(shown, opts)
+                && asked
+                    .iter()
+                    .any(|record| record.path() == file && record.paths.contains(path))
         });
         let Removal {
             removed, failed, ..
@@ -562,11 +564,16 @@ mod tests {
         file::remove_file(tree.join("old"))?;
         let asked = ours(orphaned(&*config, &active, &[]));
         assert_eq!(asked.len(), 1);
+        let shown = HashSet::from([out.join("old")]);
         file::write(tree.join("old"), "old")?;
-        assert!(remove(&*config, &active, &[], &asked, &opts)?.is_empty());
+        assert!(remove(&*config, &active, &[], &asked, &shown, &opts)?.is_empty());
         assert!(out.join("old").exists());
         file::remove_file(tree.join("old"))?;
-        let removed = remove(&*config, &active, &[], &asked, &opts)?;
+        // one that the prompt left out, because it was edited then
+        let none = HashSet::new();
+        assert!(remove(&*config, &active, &[], &asked, &none, &opts)?.is_empty());
+        assert!(out.join("old").exists());
+        let removed = remove(&*config, &active, &[], &asked, &shown, &opts)?;
         assert_eq!(removed, [out.join("old")]);
         assert!(out.join("keep").exists());
         Ok(())
