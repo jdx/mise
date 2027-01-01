@@ -585,6 +585,22 @@ fn confirms(configured: &str, recorded: &str) -> bool {
         && (!is_strong_pin(configured) || algorithm(configured) == algorithm(recorded))
 }
 
+/// A fresh resolution describes the full set, so an empty list means any
+/// additional artifacts in the previous entry have been removed.
+fn same_tree_artifacts(old: &PlatformInfo, new: &PlatformInfo) -> bool {
+    old.url.is_some()
+        && old.url == new.url
+        && old.install == new.install
+        && old.checksum.is_some()
+        && old.checksum == new.checksum
+        && old.additional_artifacts.len() == new.additional_artifacts.len()
+        && old
+            .additional_artifacts
+            .iter()
+            .zip(&new.additional_artifacts)
+            .all(|(a, b)| a.url == b.url && a.checksum.is_some() && a.checksum == b.checksum)
+}
+
 /// With install verification on, whether `info`, the entry of `tv` on
 /// `platform`, still needs the digest of what an install unpacks.
 fn needs_install_tree(
@@ -608,7 +624,8 @@ fn needs_install_tree(
         && crate::install_tree::recordable(backend, &tv, &target)
 }
 
-/// With install verification on, record in `info`, the entry resolved for
+/// Preserve an existing tree even when verification is off. With verification
+/// on, record in `info`, the entry resolved for
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
@@ -632,7 +649,11 @@ async fn record_install_tree(
     let Ok(backend) = tv.backend() else {
         return;
     };
-    if !needs_install_tree(backend.as_ref(), tv, platform, info) {
+    let verify = crate::install_tree::enabled(false);
+    if verify && !needs_install_tree(backend.as_ref(), tv, platform, info) {
+        return;
+    }
+    if !verify && (info.tree.is_some() || previous.is_none_or(|old| old.tree.is_none())) {
         return;
     }
     let target = PlatformTarget::new(platform.clone());
@@ -645,15 +666,16 @@ async fn record_install_tree(
             .tree
             .as_deref()
             .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
-        && old.url == info.url
-        && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
-        && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+        && same_tree_artifacts(old, info)
         // The tree also holds what the statement, not the artifact, decides:
         // linked executables and fetched resources.
-        && backend.get_type() != crate::backend::backend_type::BackendType::Packslip
+        && (!verify || backend.get_type() != crate::backend::backend_type::BackendType::Packslip)
     {
         info.tree = old.tree.clone();
         info.tree_source = old.tree_source;
+        return;
+    }
+    if !verify {
         return;
     }
     // The backend unpacks the entry `mise lock` just resolved. Some backends
@@ -3721,6 +3743,47 @@ mod tests {
         let tv = ToolVersion::new(request, "1.0".into());
         let result = resolve_tool_lock_info(ba.clone(), tv, Platform::current(), None).await;
         assert_eq!(result.2, ba.stored_full());
+    }
+
+    #[tokio::test]
+    async fn packslip_keeps_the_tree_without_verification_only_for_unchanged_artifacts() {
+        crate::backend::load_tools().await.unwrap();
+        let ba = BackendArg::from("packslip:github.com/jdx/hk");
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "2.19.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "2.19.0".into());
+        let platform = Platform::parse("linux-x64").unwrap();
+        let options = crate::install_tree::options_fingerprint(&tv);
+        let fresh = PlatformInfo {
+            url: Some("https://example.com/hk.tar.gz".into()),
+            checksum: Some("sha256:aa".into()),
+            ..Default::default()
+        };
+        let old = PlatformInfo {
+            tree: Some(crate::install_tree::recorded_value(
+                "v1-sha256:00",
+                options.as_deref(),
+            )),
+            tree_source: Some(ChecksumSource::VersionsHost),
+            ..fresh.clone()
+        };
+        let mut same = fresh.clone();
+        record_install_tree(&ba, &tv, &platform, Some(&old), &mut same, true).await;
+        assert_eq!(same, old);
+
+        let mut changed = old.clone();
+        changed.checksum = Some("sha256:bb".into());
+        let mut moved = old.clone();
+        moved.url = Some("https://example.com/other.tar.gz".into());
+        let mut extra = old.clone();
+        extra.additional_artifacts.push(ArtifactInfo::default());
+        let mut other_options = old.clone();
+        other_options.tree = Some("v1-sha256:00;options=other".into());
+        for previous in [changed, moved, extra, other_options] {
+            let mut info = fresh.clone();
+            record_install_tree(&ba, &tv, &platform, Some(&previous), &mut info, true).await;
+            assert_eq!(info, fresh);
+        }
     }
 
     /// A source build leaves other files on each machine, so `mise lock`
