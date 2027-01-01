@@ -73,6 +73,33 @@ EOF2
   assert "cat ~/real/$name/file" "same"
 done
 
+# The same where the file system ignores case and the group spells the file in
+# another one.
+if [[ -e "$HOME/REAL" ]]; then
+  mkdir upper lower
+  echo same >upper/Name
+  echo same >lower/name
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/real/cased" = { source = "upper", mode = "copy" }
+EOF2
+  assert_succeed "mise dot apply --yes"
+  cat <<EOF2 >mise.toml
+[dotfile_groups.cased]
+root = "$PWD/lower"
+target = "~/real/cased"
+mode = "copy"
+EOF2
+  assert_succeed "mise dot apply --yes"
+  assert_succeed "mise dot unapply --group cased --yes"
+  assert_fail "test -e ~/real/cased/name"
+  echo >mise.toml
+  mkdir -p "$HOME/real/cased"
+  echo mine >"$HOME/real/cased/Name"
+  assert_succeed "mise dot apply --prune --force --yes"
+  assert "cat ~/real/cased/Name" "mine"
+fi
+
 # An unapply forgets only what it was for. A copy that is missing for now, as
 # while its disk is not mounted, is still known when it is back.
 echo other >other

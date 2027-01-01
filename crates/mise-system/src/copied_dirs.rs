@@ -214,11 +214,14 @@ fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Resu
     save(&record)
 }
 
-/// `path` without links on the way, as far as it exists.
-fn resolved(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find_map(|dir| Some(dir.canonicalize().ok()?.join(path.strip_prefix(dir).ok()?)))
-        .unwrap_or_else(|| path.to_path_buf())
+/// What a file that is gone is recognized by: its path without links on the way, as far as it
+/// exists, and without letter case, as nothing tells any more whether the file system ignored it.
+fn gone_key(path: &Path) -> PathBuf {
+    let resolved = path
+        .ancestors()
+        .find_map(|dir| Some(dir.canonicalize().ok()?.join(path.strip_prefix(dir).ok()?)));
+    let resolved = resolved.as_deref().unwrap_or(path);
+    PathBuf::from(resolved.to_string_lossy().to_lowercase())
 }
 
 /// Forget the copied files at or beneath the `unapplied` targets that are gone, whichever entry
@@ -229,13 +232,13 @@ pub(crate) fn forget_gone<'a>(unapplied: impl IntoIterator<Item = &'a Path>) {
         return;
     }
     let forget = || -> Result<()> {
-        let unapplied = unapplied.into_iter().map(resolved).collect::<HashSet<_>>();
+        let unapplied = unapplied.into_iter().map(gone_key).collect::<HashSet<_>>();
         let _lock = lock()?;
         for mut record in load_all() {
             let known = record.paths.len();
             record.paths.retain(|path| {
                 !is_gone(&path.target)
-                    || !resolved(&path.target)
+                    || !gone_key(&path.target)
                         .ancestors()
                         .any(|path| unapplied.contains(path))
             });
