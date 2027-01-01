@@ -64,20 +64,6 @@ impl log::Log for Logger {
             return;
         }
 
-        // iroh's info spans include every UDP send and its addresses.
-        if record.level() >= Level::Info
-            && !*env::MISE_LOG_VERBOSE_DEPS
-            && matches!(
-                record
-                    .module_path()
-                    .unwrap_or(record.target())
-                    .split("::")
-                    .next(),
-                Some("iroh" | "iroh_relay" | "iroh_dns" | "noq" | "noq_proto")
-            )
-        {
-            return;
-        }
         let term_level = env::term_log_level();
         let file_level = self.file_level(term_level);
         let will_log_file = record.level() <= file_level;
@@ -239,6 +225,14 @@ pub fn init() {
             Ok(settings) => settings.log_level(),
             Err(_) => Settings::cli_log_level().unwrap_or(LevelFilter::Info),
         };
+        // iroh's UDP stack turns on tracing's fallback to log for the
+        // entire binary, including unrelated dependencies such as Conda.
+        // Keep tracing events opt-in. An existing subscriber takes priority.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !*env::MISE_LOG_VERBOSE_DEPS {
+            use tracing_core::dispatcher::{Dispatch, set_global_default};
+            let _ = set_global_default(Dispatch::none());
+        }
         let logger = LOGGER.get_or_init(|| Logger::init(*env::MISE_LOG_FILE_LEVEL));
         if let Err(err) = log::set_logger(logger) {
             safe_eprintln!("mise: could not initialize logger: {err}");
