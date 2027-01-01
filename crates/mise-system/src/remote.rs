@@ -68,8 +68,34 @@ pub struct RemoteOverrides {
     pub bootstrap_command: Option<String>,
 }
 
+pub fn staged_project_id() -> Option<String> {
+    crate::merge_records::sent_project()
+}
+
+pub const CONF_D_PACKAGE: &str = "__MISE_CONF_D_PACKAGE";
+
+pub const CONF_D_PROJECT: &str = "__MISE_CONF_D_PROJECT";
+
+/// Only identifiers for the current project's selected and installed folders are needed.
+/// Repository URLs and credentials never have to come back from the host.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FolderState {
+    pub platforms: Vec<String>,
+    pub envs: Vec<String>,
+    pub selected: std::collections::BTreeSet<String>,
+    pub installed: std::collections::BTreeSet<String>,
+}
+
+/// Prepared by the controller once the target reports its platform.
+#[async_trait::async_trait]
+pub trait FolderSource: Send + Sync + std::fmt::Debug {
+    async fn archive(&self, state: FolderState) -> Result<tempfile::NamedTempFile>;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoteRunOptions {
+    /// One archive of selected conf.d trees per inventory host.
+    pub conf_d: IndexMap<String, std::sync::Arc<dyn FolderSource>>,
     pub relay: Option<mise_util::github_relay::Scope>,
     pub dry_run: bool,
     pub yes: bool,
@@ -904,6 +930,37 @@ struct StagedAccess {
     first_run_grant: bool,
 }
 
+pub(crate) async fn stage_folders(
+    session: &SshSession<'_>,
+    folders: &dyn FolderSource,
+    staging: &str,
+    project: &str,
+    mise: &str,
+    argv: &mut Vec<String>,
+) -> Result<()> {
+    let imports = format!("{staging}/imports");
+    let mut probe = argv.to_vec();
+    probe.extend([
+        mise.into(),
+        "--cd".into(),
+        project.into(),
+        "ssh".into(),
+        "--conf-d-state".into(),
+    ]);
+    let args = probe.iter().map(String::as_str).collect::<Vec<_>>();
+    let state = session
+        .output_async(&args)
+        .await
+        .wrap_err("the remote mise needs Git conf.d support")?;
+    let archive = folders.archive(serde_json::from_str(&state)?).await?;
+    session.output_async(&["mkdir", &imports]).await?;
+    session
+        .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &imports], archive.reopen()?)
+        .await?;
+    argv.push(format!("{CONF_D_PACKAGE}={imports}"));
+    Ok(())
+}
+
 async fn run_staged(
     session: &SshSession<'_>,
     tar: &Path,
@@ -940,6 +997,7 @@ async fn run_staged(
         let after = super::last_applied::Source::local(&session.host.source);
         before.unless_changed(&after)
     });
+    let folders = options.conf_d.get(&session.host.name);
     let provisioned =
         provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
     let mise = provisioned.path.clone();
@@ -1084,7 +1142,20 @@ async fn run_staged(
     }
     if preview_setup {
         argv.push(format!("MISE_CONFIG_DIR={project}"));
-        argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
+        if folders.is_none() {
+            argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
+        }
+    }
+    if let Some(folders) = folders {
+        stage_folders(
+            session,
+            folders.as_ref(),
+            staging,
+            &project,
+            &mise,
+            &mut argv,
+        )
+        .await?;
     }
     #[cfg(unix)]
     if relay.is_some() {
@@ -1292,6 +1363,7 @@ pub(crate) fn bootstrap_env(
             crate::merge_records::PROJECT_ENV,
             crate::merge_records::project_identity(&session.host.source)
         ));
+        argv.push(format!("{CONF_D_PROJECT}={project}"));
     }
     // One `env` word, quoted with the rest of the command, so no value in the
     // inventory entry is ever read by the host's shell.
@@ -1594,6 +1666,24 @@ pub async fn ssh(
 const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SOURCE_FILES: u64 = 100_000;
 
+/// Share the source archive's exclusion rules with separately staged trees.
+pub fn archive_excludes(patterns: &[String]) -> Result<globset::GlobSet> {
+    let mut globs = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        // tar wildcards are `*`, `?` and `[..]`; globset also reads braces as
+        // alternation, which would skip files tar archives.
+        if let Ok(glob) = globset::Glob::new(&literal_braces(pattern)) {
+            globs.add(glob);
+        }
+    }
+    Ok(globs.build()?)
+}
+
+/// A match on a directory also omits all the files beneath it.
+pub fn excluded_path(globs: &globset::GlobSet, path: &Path) -> bool {
+    path.ancestors().any(|ancestor| excluded(globs, ancestor))
+}
+
 /// Whether `tar --exclude=PATTERN` would skip `relative`. GNU and BSD tar match
 /// an exclude against the member name as archived (`./a/b`) and against every
 /// trailing run of its components (`a/b`, `b`), and `*` matches `/`.
@@ -1760,15 +1850,7 @@ fn check_source(host: &RemoteHost, home: &Path, max_bytes: u64, max_files: u64) 
             canonical.display()
         );
     }
-    let mut globs = globset::GlobSetBuilder::new();
-    for exclude in &host.exclude {
-        // tar wildcards are `*`, `?` and `[..]`; globset also reads braces as
-        // alternation, which would skip files tar archives
-        if let Ok(glob) = globset::Glob::new(&literal_braces(exclude)) {
-            globs.add(glob);
-        }
-    }
-    let globs = globs.build()?;
+    let globs = archive_excludes(&host.exclude)?;
     let mut tally = SourceTally {
         bytes: 0,
         files: 0,

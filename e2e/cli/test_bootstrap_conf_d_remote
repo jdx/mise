@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# The host has neither access to the controller's repositories nor a Git login.
+require_cmd git
+export MISE_EXPERIMENTAL=1
+binary=$(command -v mise)
+export HOST_HOME="$PWD/remote"
+mkdir -p fakebin remote/bin source shared.git/editor
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o|-p|-i|-S) shift 2 ;;
+  -tt|-T) shift ;;
+  -O) exit 0 ;;
+  *)
+    shift
+    export HOME="$HOST_HOME" PATH="$HOST_HOME/bin:$PATH"
+    export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_DATA_DIR="$HOME/.local/share/mise"
+    export MISE_CACHE_DIR="$HOME/.cache/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+    unset MISE_GLOBAL_CONFIG_FILE MISE_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN
+    cd "$HOME" || exit 1
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+cat >remote/bin/git <<'EOF'
+#!/bin/sh
+case " $* " in
+*" fetch "*|*" clone "*) touch "$HOME/fetched"; exit 1 ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x fakebin/ssh remote/bin/git
+export PATH="$PWD/fakebin:$PATH"
+git init -q -b main shared.git
+echo hello >shared.git/editor/profile
+echo unrelated >shared.git/secret
+mkdir shared.git/platform shared.git/personal
+echo '[env]' >shared.git/personal/mise.toml
+printf '#!/bin/sh\necho executable\n' >shared.git/platform/tool
+chmod +x shared.git/platform/tool
+cat >shared.git/platform/mise.toml <<'EOF'
+[dotfiles]
+"~/.platform-test" = { source = "tool", mode = "symlink" }
+EOF
+cat >shared.git/editor/mise.toml <<'EOF'
+[dotfiles]
+"~/.profile-test" = { source = "profile", mode = "symlink" }
+
+[tasks.read-profile]
+run = "cat profile"
+EOF
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm first
+mkdir source/child
+touch source/child/file
+cat >source/mise.toml <<'EOF'
+[bootstrap.hooks]
+pre-dotfiles = 'cd child && mise run --skip-tools read-profile > "$HOME/nested"'
+EOF
+cat >source/.miserc.toml <<EOF
+auto_env = true
+
+[env_sets]
+laptop = ["work"]
+
+[conf.d]
+editor = { source = "git::file://$PWD/shared.git//editor?ref=main", env = ["work"] }
+platform = { source = "git::file://$PWD/shared.git//platform?ref=main", env = ["unix"] }
+never = { source = "git::file://$PWD/missing.git//unused", env = ["other"] }
+EOF
+run="mise bootstrap remote --host test --source source --remote-env laptop --remote-mise '$binary' --only dotfiles --yes"
+# Exclusions must also protect imported folders and declarations.
+assert_fail_contains "$run --dry-run --exclude profile" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude .mise/conf.d/editor" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude mise/conf.d/editor" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude .config/mise/conf.d/editor/profile" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude ./editor/profile" "incomplete snapshot"
+echo "[conf.d]
+private = 'git::file://$PWD/missing.git//private'" >source/.miserc.local.toml
+assert_succeed "$run --dry-run --exclude .miserc.local.toml --exclude '*.json'"
+# Only the host renders this file. A Tera comment must not be mistaken
+# for another folder by either the controller or the host.
+echo '{# no extra conf.d/ folders #}
+auto_env = true' >source/.miserc.local.toml
+assert_succeed "$run --dry-run"
+# Tera in a TOML comment leaves the controller's environment choices
+# readable. Exercise both the default and an explicit alias on a fresh host.
+echo '{# default {{ name }} {% if #} env = ["work"] # {# use the work folders #}
+{# role aliases #} [env_sets]
+office = ["work"]' >source/.miserc.local.toml
+assert_succeed "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run"
+assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
+# A template can generate keys as well as values. Require explicit
+# roles when the controller cannot know which assignments take effect.
+cat >source/.miserc.local.toml <<'EOF'
+[env_sets]
+laptop = ["{{ 'work' }}"]
+office = ["work"]
+EOF
+assert_fail_contains "$run --dry-run" "outside the controller's selection"
+assert_succeed "mise bootstrap remote --host test --source source --remote-env work --remote-mise '$binary' --only dotfiles --yes --dry-run"
+assert_fail_contains "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run" "outside the controller's selection"
+cat >source/.miserc.local.toml <<'EOF'
+# {% if true %}
+env = ["work"]
+# {% endif %}
+EOF
+assert_fail_contains "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run" "outside the controller's selection"
+rm source/.miserc.local.toml
+assert_succeed "$run --dry-run"
+assert_fail "test -e remote/.profile-test"
+assert_succeed "$run"
+assert "cat remote/.profile-test" "hello"
+assert "remote/.platform-test" "executable"
+assert "cat remote/nested" "hello"
+first=$(readlink remote/.profile-test)
+# Matching folders still work offline. An explicit refresh needs the source.
+mv shared.git offline
+assert_succeed "$run"
+assert "readlink remote/.profile-test" "$first"
+assert_fail "$run --update"
+mv offline shared.git
+assert_fail "test -e remote/fetched"
+assert_empty 'find remote -name .git -o -name secret'
+
+# A new name for an existing source needs a fresh export. Only --update
+# may switch the existing name to that export.
+echo "original = 'git::file://$PWD/shared.git//personal?ref=main'" >>source/.miserc.toml
+assert_succeed "$run"
+before=$(git -C shared.git rev-parse HEAD)
+echo second >shared.git/personal/asset
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm second
+after=$(git -C shared.git rev-parse HEAD)
+echo "alias = 'git::file://$PWD/shared.git//personal?ref=main'" >>source/.miserc.toml
+index=remote/.local/share/mise/conf-d/installed.json
+assert_succeed "$run"
+assert_contains "grep -A 4 '\"original\"' $index" "$before"
+assert_contains "grep -A 4 '\"alias\"' $index" "$after"
+assert_succeed "$run --update"
+assert_not_contains "cat $index" "$before"
+
+# The target's global set wins. Do not fetch the missing source for "other".
+mkdir -p remote/.config/mise
+printf '[env_sets]\nlaptop = ["work", "unix"]\n' >remote/.config/mise/miserc.toml
+# The host's global set still selects work even when a later project
+# layer removes it. Do not restore the earlier, broader authorization.
+cat >source/.miserc.local.toml <<'EOF'
+[env_sets]
+laptop = ["{{ 'personal' }}"]
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+cat >source/.miserc.local.toml <<'EOF'
+["{{ 'env_sets' }}"]
+laptop = ["personal"]
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+cat >source/.miserc.local.toml <<'EOF'
+# {% if true %}
+[env_sets]
+laptop = ["personal"]
+# {% endif %}
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+rm source/.miserc.local.toml
+sed -i.bak 's/^laptop = .*/laptop = ["work", "other"]/' source/.miserc.toml
+assert_succeed "$run --update --dry-run"
+# A target cannot request an extra private folder in the same way.
+printf '[env_sets]\nlaptop = ["personal"]\n' >remote/.config/mise/miserc.toml
+echo "extra = { source = 'git::file://$PWD/shared.git//personal', env = ['personal'] }" >>source/.miserc.toml
+assert_fail_contains "$run --update --dry-run" "name the role explicitly"
+mv source/.miserc.toml.bak source/.miserc.toml
+
+# A transferred project leaves the account's own source on the host.
+rm remote/bin/git
+cat >remote/.config/mise/miserc.toml <<EOF
+[conf.d]
+personal = "git::file://$PWD/shared.git//personal?ref=main"
+EOF
+assert_succeed "$run --update --dry-run"
+
+# --adopt sends a complete bundle. An inventory exclusion cannot hide the
+# manifest from the controller, or filter a folder declared in the bundle.
+REAL_GIT=$(command -v git)
+export HOST_HOME="$PWD/adopted" REAL_GIT SHARED="$PWD/shared.git"
+mkdir -p adopted/bin adopted/.config/mise setup shared.git/editor/target
+cat >adopted/.config/mise/miserc.local.toml <<EOF
+[conf.d]
+personal = "git::file://$PWD/shared.git//personal?ref=main"
+EOF
+echo 'in the bundle' >shared.git/editor/target/data
+git -C shared.git add .
+git -C shared.git -c user.name=Test -c user.email=test@example.invalid commit -qm target
+git init -q -b main setup
+echo '[env]' >setup/config.toml
+printf '[conf.d]\neditor = "git::https://example.invalid/shared.git//editor?ref=main"\n' >setup/miserc.toml
+git -C setup add .
+git -C setup -c user.name=Test -c user.email=test@example.invalid commit -qm setup
+cat >fakebin/git <<'EOF'
+#!/bin/sh
+exec "$REAL_GIT" -c "url.file://$SHARED.insteadOf=https://example.invalid/shared.git" "$@"
+EOF
+cat >adopted/bin/git <<'EOF'
+#!/bin/sh
+case "$*" in
+*example.invalid/shared.git*) touch "$HOME/fetched"; exit 1 ;;
+esac
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x fakebin/git adopted/bin/git
+printf '[bootstrap.remote]\nexclude = ["miserc.toml"]\n' >mise.toml
+assert_succeed "mise bootstrap remote --host test --adopt '$PWD/setup' --remote-mise '$binary' --only dotfiles --yes"
+assert "cat adopted/.profile-test" "hello"
+assert_contains "cat adopted/.local/share/mise/conf-d/installed.json" '"personal"'
+assert_fail "test -e adopted/fetched"
+
+# Without --update the adopted checkout still selects editor. Neither a
+# changed source under that name nor a new folder should cause a fetch.
+printf '[conf.d]\neditor = "git::https://example.invalid/shared.git//missing"\nnew = "git::https://example.invalid/shared.git//absent"\n' >setup/miserc.toml
+git -C setup add .
+git -C setup -c user.name=Test -c user.email=test@example.invalid commit -qm changed
+adopt="mise bootstrap remote --host test --adopt '$PWD/setup' --remote-mise '$binary' --only dotfiles --yes"
+previous=$(git -C adopted/.config/mise rev-parse HEAD)
+assert_succeed "$adopt --dry-run"
+assert_contains "$adopt --dry-run --update 2>&1" "previewing installed conf.d/editor"
+assert_succeed "$adopt"
+assert "git -C adopted/.config/mise rev-parse HEAD" "$previous"
+assert "cat adopted/.profile-test" "hello"
+assert_fail_contains "$adopt --update" "missing"

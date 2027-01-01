@@ -1827,7 +1827,9 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>)
         std::env::current_exe()?
     };
     let mut command = Command::new(exe);
-    command.args(["bootstrap", "--yes"]);
+    command
+        .env(crate::config::conf_d::PULL, "1")
+        .args(["bootstrap", "--yes"]);
     if self_update {
         command.arg("--self-update");
     }

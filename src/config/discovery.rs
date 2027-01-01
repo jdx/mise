@@ -494,7 +494,27 @@ fn load_config_glob_for_envs(dir: &Path, pattern: &str, environments: &[String])
     if !env_conf_d && (is_environment_conf_d_pattern(pattern) || is_local_conf_d_pattern(pattern)) {
         return vec![];
     }
-    let paths = config_glob(dir, pattern);
+    let mut paths = config_glob(dir, pattern);
+    // A walk up through $HOME can reach the global conf.d before the
+    // global pass. Merge the same folders here so deduplication keeps
+    // their alphabetical position in either pass.
+    if let Some((prefix, filename)) = pattern.split_once("/conf.d/*/")
+        && !super::conf_d::empty()
+    {
+        let owner = dir.join(prefix);
+        if owner != *dirs::CONFIG || env::MISE_GLOBAL_CONFIG_FILE.is_none() {
+            for folder in super::conf_d::folders(&owner, environments) {
+                // Reuse the same filename matching, including escaped
+                // environment names and any-environment glob patterns.
+                paths.extend(config_glob(&folder, filename));
+            }
+        }
+        paths.sort_by(|a, b| {
+            a.parent()
+                .and_then(Path::file_name)
+                .cmp(&b.parent().and_then(Path::file_name))
+        });
+    }
     if !env_conf_d {
         for path in &paths {
             warn_on_dotted_conf_d_file(path);
@@ -543,6 +563,9 @@ pub fn config_files_in_dir_for_any_env(dir: &Path) -> IndexSet<PathBuf> {
 pub fn project_config_files(dir: &Path, filenames: &[String]) -> IndexSet<PathBuf> {
     let mut files = config_files_in_dir_for_any_env(dir);
     files.extend(filenames.iter().flat_map(|f| config_glob(dir, f)));
+    for folder in super::conf_d::all_project_folders(dir) {
+        files.extend(config_glob(&folder, "mise*.toml"));
+    }
     files
 }
 

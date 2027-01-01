@@ -238,6 +238,9 @@ single-file `conf.d/<name>.local.toml` fragments load in the same place, before
 the folders' `mise.local.toml` files.
 Tools declared in a project folder fragment share the project's lockfile.
 
+To install a folder from a separate repository, see
+[Load folders from Git](/bootstrap/modules.html#git-folders).
+
 For tasks, a folder is its own root. Its `[task_config]` applies only to the
 tasks it defines, and `task_config.includes = ["tasks"]` loads file tasks from
 the folder's `tasks/` directory without replacing the default task directories

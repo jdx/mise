@@ -62,6 +62,42 @@
       "items": {
         "type": "string"
       }
+    },
+    "conf": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "d": {
+          "description": "[experimental] Git folders prepared by mise bootstrap before loading conf.d. Each key is a folder name.",
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^git::"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source"],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "pattern": "^git::"
+                  },
+                  "env": {
+                    "description": "Select the folder when any listed environment is active.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }

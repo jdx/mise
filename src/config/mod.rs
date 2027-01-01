@@ -34,6 +34,7 @@ use crate::{backend, dirs, env, file, registry, timeout, version};
 
 mod bootstrap;
 pub(crate) mod command_wrapper;
+pub mod conf_d;
 pub mod config_file;
 mod config_roots;
 mod discovery;

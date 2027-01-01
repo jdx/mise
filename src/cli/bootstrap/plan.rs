@@ -162,6 +162,7 @@ impl BootstrapPlan {
         if self.unprivileged {
             crate::ui::sudo::set_inspection_without_prompt(true);
         }
+        let folders = super::conf_d::prepare(true, false, config::Settings::get().yes).await?;
         let config = Config::get().await?;
         system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
@@ -179,7 +180,13 @@ impl BootstrapPlan {
             .await?;
         let output = plan.output()?;
         if self.json {
-            miseprintln!("{}", serde_json::to_string_pretty(&output)?);
+            if let Some(folders) = folders {
+                let mut json = serde_json::to_value(&output)?;
+                json["conf_d"] = serde_json::to_value(&folders.selected)?;
+                miseprintln!("{}", serde_json::to_string_pretty(&json)?);
+            } else {
+                miseprintln!("{}", serde_json::to_string_pretty(&output)?);
+            }
         } else if output.resources.is_empty() {
             info!("nothing configured for bootstrap planning");
         } else {

@@ -65,6 +65,79 @@ selection from `miserc.local.toml` for that run instead of adding to it. For
 inventory, so one repository can describe machines with different combinations
 of modules.
 
+## Load folders from Git {#git-folders}
+
+With [experimental features](/configuration/settings.html#experimental)
+enabled, one bootstrap can use folders from several repositories. Put the
+sources in `~/.config/mise/miserc.toml` for your account, or in a project's
+`.miserc.toml` and run bootstrap from the project root. You can add private
+entries in `miserc.local.toml` or `.miserc.local.toml` respectively. The
+alternate project location `.config/miserc.toml` also works.
+
+```toml [~/.config/mise/miserc.toml]
+[env_sets]
+laptop = ["work", "personal"]
+
+[conf.d]
+editor = "git::https://github.com/example/shared.git//modules/editor?ref=v1"
+shell = "git::https://github.com/example/personal.git//shell?ref=main"
+team = { source = "git::ssh://git@github.com/example/team.git//cli?ref=v2", env = ["work"] }
+```
+
+```sh
+mise -E laptop bootstrap --dry-run
+mise -E laptop bootstrap
+mise -E laptop config ls
+mise -E laptop bootstrap plan --json
+```
+
+The key gives the [conf.d folder](/configuration.html#conf-d-folders)
+its name and alphabetical position. In this example, `modules/editor/mise.toml`
+and the files beside it act like `conf.d/editor/`. Tasks run there, and a
+relative dotfile source such as `"profile"` reads `modules/editor/profile`.
+The optional `env` list selects the whole folder when any listed environment
+is active, after expanding sets. Files like `mise.work.toml` inside a selected
+folder follow the usual environment rules.
+
+Use the same `git::` syntax as a file include, with a directory after `//`.
+A file include merges into its caller. A folder keeps its own root.
+[`--from`](/bootstrap/from-repository.html) still selects one project,
+which can list several folders.
+
+Only approve sources you trust. They can run commands with your privileges.
+mise asks before fetching a new source unless you pass `--yes`. Use Git's
+credential helper or SSH. Keep credentials out of URLs. Use a full commit SHA
+for a fixed revision. A plain branch or tag stays at its installed commit until
+`mise bootstrap --update` or a change to the source. A first bootstrap needs Git
+and access to every selected source.
+
+With [paranoid config trust](/paranoid.html), pin every source to a full
+commit SHA. For a project, approve the file declaring the sources with
+`mise trust .miserc.toml` and each snapshot config with `mise trust` using
+the path bootstrap reports. Changing a file invalidates its approval.
+`mise untrust <project>` also revokes approvals for that project's managed
+snapshots, including files for inactive environments.
+
+- Bootstrap prepares the folders before the package phase and runs the
+  combined hooks once. A dry run or plan uses temporary copies. The JSON plan
+  lists the selected sources and commits under `conf_d`.
+- Normal commands read installed copies under the mise data directory. They
+  never fetch these folders. Run bootstrap with a newly selected environment
+  to prepare its folders. Selecting another environment leaves those copies
+  available.
+- Remove an entry and run bootstrap to retire it before any hooks run.
+  Previously deployed files and services remain. Keep the declarations until
+  you have removed any resources you want gone. Old snapshots stay on disk
+  so existing symlinks keep working.
+- A conflicting folder, a failed fetch, or edits to a managed copy stop the
+  switch. Save local edits elsewhere and restore the original files before
+  retrying. If a later bootstrap phase fails, the selected copies stay active.
+
+Use plain TOML for source declarations. Each directory must contain a
+`mise.toml` or `mise.<env>.toml`. Links, submodules, nested source lists,
+and duplicate names are unsupported. Signed bootstrap pull rejects Git
+folders because the signature on the parent does not cover their contents.
+
 ## Combine modules {#how-modules-combine}
 
 Declarations with different keys all contribute to the same run. When two
