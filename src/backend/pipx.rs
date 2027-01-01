@@ -2256,6 +2256,7 @@ impl PIPXBackend {
                 before_date: None,
                 keep_unless_replaced: false,
                 dependency_override: None,
+                named_tool_dirs: Default::default(),
                 dependency_context: Default::default(),
             };
             if let Err(err) = b.install_version(ctx, tv).await {
@@ -3266,6 +3267,7 @@ mod tests {
             before_date: None,
             keep_unless_replaced: false,
             dependency_override: None,
+            named_tool_dirs: Default::default(),
             dependency_context: Default::default(),
         }
     }

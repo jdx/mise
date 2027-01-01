@@ -83,6 +83,7 @@ impl InstallInto {
             before_date,
             keep_unless_replaced: false,
             dependency_override: None,
+            named_tool_dirs: Default::default(),
             dependency_context: OnceCell::new(),
         };
         // Refuse before anything is created, so a rejected destination leaves

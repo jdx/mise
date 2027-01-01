@@ -445,6 +445,7 @@ pub async fn auto_prune() -> Result<()> {
             entries_to_remove.push((key, entry));
             continue;
         }
+        let changed = crate::runtime_symlinks::changed_by_removal(install_path);
         let remove_missing_links = |dir: &Option<PathBuf>| match dir {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
             None => Ok(true),
@@ -482,7 +483,7 @@ pub async fn auto_prune() -> Result<()> {
                     uninstalled.push(info);
                     install_state_changed = true;
                     // Its shims are due now, also when links beside it have to wait.
-                    removed_paths.push(install_path.clone());
+                    removed_paths.extend(changed);
                     match remove_missing_links(&installs_dir) {
                         Ok(true) => entries_awaiting_reconciliation.push((key, entry)),
                         Ok(false) => debug!(
@@ -511,7 +512,7 @@ pub async fn auto_prune() -> Result<()> {
             match remove_links_to_missing(install_path, installs_dir.as_deref()) {
                 Ok(true) => {
                     install_state_changed = true;
-                    removed_paths.push(install_path.clone());
+                    removed_paths.extend(changed);
                     entries_awaiting_reconciliation.push((key, entry));
                 }
                 Ok(false) => debug!(

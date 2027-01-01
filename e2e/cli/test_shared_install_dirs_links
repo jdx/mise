@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# A folder in `shared_install_dirs` is only read, also when this user can write
+# to it: its version links stay as they are unless a command names the folder or
+# changes something in it.
+# Regression test for https://github.com/jdx/mise/issues/18086
+
+# Another setup of the same user, with its own config and data.
+OWNER="$HOME/owner"
+SHARED="$OWNER/data/installs"
+mkdir -p "$OWNER/data/plugins" "$OWNER/config"
+ln -s "$MISE_DATA_DIR/plugins/dummy" "$OWNER/data/plugins/dummy"
+ln -s "$MISE_DATA_DIR/plugins/needs-dummy" "$OWNER/data/plugins/needs-dummy"
+cat >"$OWNER/config/config.toml" <<'TOML'
+[tools]
+dummy = "1.0.0"
+tiny = "2.1.0"
+TOML
+owner_mise() {
+  MISE_DATA_DIR="$OWNER/data" MISE_CONFIG_DIR="$OWNER/config" \
+    MISE_CACHE_DIR="$OWNER/cache" MISE_STATE_DIR="$OWNER/state" mise "$@"
+}
+owner_mise install dummy@1.0.0 dummy@2.0.0 tiny@2.1.0
+assert "readlink $SHARED/dummy/global" "./1.0.0"
+assert "readlink $SHARED/tiny/global" "./2.1.0"
+# Links that a rebuild would change: one is gone, one names another version, one
+# leads nowhere.
+rm "$SHARED/dummy/latest"
+ln -sfn ./1.0.0 "$SHARED/dummy/2"
+ln -s ./9.9.9 "$SHARED/dummy/9"
+
+contents() {
+  (cd "$SHARED" && find . | sort | while read -r path; do
+    echo "$path $(readlink "$path")"
+  done)
+}
+before="$(contents)"
+assert_unchanged() {
+  local after
+  after="$(contents)"
+  [[ $before == "$after" ]] ||
+    fail "$1 changed the shared folder: $(diff <(echo "$before") <(echo "$after"))"
+  ok "$1 leaves the shared folder alone"
+}
+
+export MISE_SHARED_INSTALL_DIRS="$SHARED"
+
+mise install
+assert_unchanged "mise install with nothing to install"
+
+mise install tiny@1.0.0
+assert_unchanged "mise install of another version"
+
+# These tools come from the shared folder.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+dummy = "2.0.0"
+tiny = "1"
+
+[tool_alias.dummy.versions]
+mine = "1.0.0"
+TOML
+mise install
+assert_unchanged "mise install of a tool in the shared folder"
+mise install dummy@2.0.0
+assert_unchanged "mise install of a version in the shared folder"
+mise use -g dummy@1.0.0
+assert_unchanged "mise use"
+# Publishes the links of its dependency before the install.
+mise install "tiny[depends=dummy]@3.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.0.0"
+assert_unchanged "mise install of a tool that depends on one in the shared folder"
+mise upgrade tiny
+assert_unchanged "mise upgrade"
+mise reshim
+assert_unchanged "mise reshim"
+mise uninstall tiny@3.0.0
+assert_unchanged "mise uninstall"
+mise prune --yes
+assert_unchanged "mise prune"
+
+# It does not name the tool that this one depends on.
+mise install --shared "$SHARED" "needs-dummy[depends=dummy]@1.0.0"
+assert_directory_exists "$SHARED/needs-dummy/1.0.0"
+assert "readlink $SHARED/dummy/2" "./1.0.0"
+assert_fail "test -L $SHARED/dummy/latest"
+assert "readlink $SHARED/dummy/global" "./1.0.0"
+
+# A command that names the folder repairs the links of its tools there.
+mise install --shared "$SHARED" dummy@2.0.0
+assert "readlink $SHARED/dummy/latest" "./2.0.0"
+assert "readlink $SHARED/dummy/2" "./2.0.0"
+assert_fail "test -L $SHARED/dummy/9"
+# It did not name this tool.
+assert "readlink $SHARED/tiny/global" "./2.1.0"
+
+# So does one that removes a version from it.
+mise uninstall dummy@2.0.0
+assert_directory_not_exists "$SHARED/dummy/2.0.0"
+assert "readlink $SHARED/dummy/latest" "./1.0.0"
+assert_fail "test -L $SHARED/dummy/2"
+
+# It can name the folder by another path than the setting does.
+owner_mise install dummy@2.0.0
+rm "$SHARED/dummy/latest"
+ln -s "$SHARED" "$HOME/shared-link"
+MISE_SHARED_INSTALL_DIRS="$HOME/shared-link" mise install --shared "$SHARED" dummy@2.0.0
+assert "readlink $SHARED/dummy/latest" "./2.0.0"
+owner_mise uninstall dummy@2.0.0
+
+# The own installs folder keeps its links when a listed folder leads to it.
+ln -s "$MISE_DATA_DIR/installs" "$HOME/own-link"
+echo 'tools.tiny = "1.1.0"' >"$MISE_CONFIG_DIR/config.toml"
+MISE_SHARED_INSTALL_DIRS="$HOME/own-link" mise install --force tiny@1.1.0
+assert "readlink $MISE_DATA_DIR/installs/tiny/global" "./1.1.0"
+
+# A failed install that named the folder leaves no link that leads nowhere.
+owner_mise install dummy@1.1.0
+assert "readlink $SHARED/dummy/latest" "./1.1.0"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+dummy = { version = "1.1.0", postinstall = "exit 1" }
+TOML
+assert_fail "mise install --force --shared $SHARED dummy@1.1.0"
+assert_succeed "test -e $SHARED/dummy/latest"
+assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"
+
+# An upgrade that removes the old version from the folder removes its links.
+mise uninstall --all dummy
+owner_mise install dummy@1.0.0 dummy@2.0.0
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+dummy = "1"
+TOML
+mise upgrade --prune dummy
+assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"
+
+# In the identity layout the installations are beside the tool's folder.
+owner_mise uninstall --all dummy
+MISE_INSTALL_LAYOUT=identity owner_mise install dummy@1.0.0 dummy@2.0.0
+before="$(contents)"
+MISE_INSTALL_LAYOUT=identity mise install tiny@1.1.0
+assert_unchanged "mise install with an identity layout folder"
+ln -s ./9.9.9 "$SHARED/tiny/9"
+before_tiny="$(contents | grep "^./tiny/")"
+mise uninstall dummy@2.0.0
+[[ $before_tiny == "$(contents | grep "^./tiny/")" ]] ||
+  fail "mise uninstall changed another tool in the shared folder"
+assert "readlink $SHARED/dummy/latest" "./1.0.0"
+assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"
