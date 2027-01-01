@@ -229,6 +229,7 @@ fn remap_state(store: &Store, map: &ObjectMap, checkpoints: &[Checkpoint]) -> Re
     // Checkpoint numbers are kept by uuid, which is the commit id; a record
     // made without git keeps its own uuid and exists only as its cache.
     let mut index = store::load_index_in(state_dir)?;
+    index.annotation_head = index.annotation_head.as_deref().map(id);
     for entry in &mut index.entries {
         entry.uuid = id(&entry.uuid);
         entry.commit = id(&entry.commit);
