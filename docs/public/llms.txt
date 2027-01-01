@@ -184,6 +184,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [pacman](https://mise.jdx.dev/bootstrap/packages/pacman.md): Install and remove Arch Linux packages with pacman from mise.toml.
 - [scoop](https://mise.jdx.dev/bootstrap/packages/scoop.md): Install, pin, and remove Windows apps with Scoop from mise.toml.
 - [snap](https://mise.jdx.dev/bootstrap/packages/snap.md): Install, move between channels, and remove Snap packages with snapd from mise.toml.
+- [windows-capability](https://mise.jdx.dev/bootstrap/packages/windows-capability.md): Install and remove optional parts of Windows, such as the OpenSSH server, from mise.toml.
 - [winget](https://mise.jdx.dev/bootstrap/packages/winget.md): Install and upgrade Windows packages with WinGet from mise.toml, including version pins.
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.md): Install and remove openSUSE and SUSE Linux Enterprise packages with zypper from mise.toml.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.md): Extend bootstrap packages with plugins for VS Code extensions, Helm plugins, and similar state.

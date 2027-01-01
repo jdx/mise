@@ -3120,6 +3120,9 @@ fn validate_package_name(mgr: &str, name: &str) -> jdx_err::Result<()> {
     if mgr == "snap" {
         packages::snap::validate_name(name)?;
     }
+    if mgr == "windows-capability" {
+        packages::windows_capability::validate_name(name)?;
+    }
     if mgr == "macports" {
         // `use` passes `name@version`; the version is split off later
         packages::macports::validate_name(name.rsplit_once('@').map_or(name, |(name, _)| name))?;

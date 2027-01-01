@@ -7824,6 +7824,7 @@ dependencies = [
  "url",
  "urlencoding",
  "walkdir 3.1.1",
+ "winreg",
  "zip",
 ]
 

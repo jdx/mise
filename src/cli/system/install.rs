@@ -138,8 +138,8 @@ pub(crate) struct SystemInstall {
     /// Refresh package manager metadata first, where the manager supports it
     ///
     /// For example, apt runs `apt-get update` and dnf adds `--refresh`. brew,
-    /// brew-cask, choco, flatpak, flatpak-user, macos-app, mas, and snap ignore
-    /// this flag.
+    /// brew-cask, choco, flatpak, flatpak-user, macos-app, mas, snap, and
+    /// windows-capability ignore this flag.
     #[usage(long)]
     update: bool,
 }

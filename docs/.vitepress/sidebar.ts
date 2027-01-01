@@ -313,6 +313,10 @@ export const sidebar: SidebarItem[] = [
           { text: "pacman", link: "/bootstrap/packages/pacman" },
           { text: "scoop", link: "/bootstrap/packages/scoop" },
           { text: "snap", link: "/bootstrap/packages/snap" },
+          {
+            text: "windows-capability",
+            link: "/bootstrap/packages/windows-capability",
+          },
           { text: "winget", link: "/bootstrap/packages/winget" },
           { text: "zypper", link: "/bootstrap/packages/zypper" },
           {

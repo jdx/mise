@@ -556,6 +556,42 @@ config_roots = ["service-root"]
         $out | Should -BeLike '*choco*mise-does-not-exist-0123456789*missing*'
     }
 
+    Context 'Windows capabilities' {
+        It 'reads the state and plans without changing anything' {
+            @"
+[bootstrap.packages]
+"windows-capability:mise.DoesNotExist" = "latest"
+"windows-capability:mise.DoesNotExist.Either~~~nl-NL~0.0.1.0" = { state = "absent" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+            $out = mise bootstrap packages status 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*windows-capability*mise.DoesNotExist*missing*'
+
+            $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*dism /Online /Add-Capability /CapabilityName:mise.DoesNotExist /NoRestart*'
+            $out | Should -Not -BeLike '*Remove-Capability*'
+        }
+
+        # Changes the computer, so only where it is thrown away afterwards.
+        It 'removes and adds a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            $before = (Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State
+            foreach ($state in 'absent', 'present', 'absent', 'present') {
+                @"
+[bootstrap.packages]
+"windows-capability:openssh.server" = { state = "$state" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $out = mise bootstrap packages apply --yes 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because "$before, $state`: $out"
+                $expected = if ($state -eq 'present') { 'Installed' } else { 'NotPresent' }
+                (Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State | Should -Be $expected
+                $out = mise bootstrap packages status --missing 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+            }
+        }
+    }
+
     It 'passes Chocolatey version pins without interpreting them' -Skip:(-not $script:ChocoReady) {
         @"
 [bootstrap.packages]
