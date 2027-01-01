@@ -372,6 +372,7 @@ impl DepsUpgrade {
             defer_lazy: true,
             tools: false,
             same_version: None,
+            other_paired_crates: Default::default(),
             task_tools: false,
             upgrades,
             retire: false,

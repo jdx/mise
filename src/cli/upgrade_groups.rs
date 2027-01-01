@@ -2874,6 +2874,15 @@ async fn publish_job(
         } else {
             None
         },
+        other_paired_crates: ctx
+            .config
+            .groups
+            .iter()
+            .filter(|(other, group)| group.same_version && other.as_str() != name)
+            .filter_map(|(_, group)| group.providers.get("cargo"))
+            .flatten()
+            .cloned()
+            .collect(),
         task_tools: !job.task_tools.is_empty() || (group.same_version && group.include_task_tools),
         upgrades: job.upgrades,
         unplanned: kind.unplanned,

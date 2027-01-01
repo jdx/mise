@@ -228,6 +228,8 @@ pub(super) struct PrOptions {
     pub task_tools: bool,
     /// The tool and Cargo package whose resolved versions must agree.
     pub same_version: Option<(String, String)>,
+    /// Cargo can also move a different group's crate as a transitive dependency.
+    pub other_paired_crates: BTreeSet<String>,
     pub upgrades: deps_upgrade::Upgrades,
     /// The run no longer plans this branch's update: a branch without an
     /// open pull request is left as it is.
@@ -1963,6 +1965,20 @@ where
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
+    if !opts.other_paired_crates.is_empty() {
+        for path in files.iter().filter(|path| path.ends_with("Cargo.lock")) {
+            let path = path
+                .to_str()
+                .ok_or_else(|| err!("invalid Cargo.lock path"))?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let read = |rev: &str| git.git(&["cat-file", "blob", &format!("{rev}:{path}")]);
+            check_other_pairs(
+                &opts.other_paired_crates,
+                &read(&start.head.commit)?,
+                &read(&commit)?,
+            )?;
+        }
+    }
     if let Some((path, contents)) = verified_cargo {
         // Check the immutable blob, including any changes a later resolver
         // or Git clean filter might have introduced before staging.
@@ -2678,28 +2694,47 @@ impl SavedFiles {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct PairLock {
+    package: Vec<PairPackage>,
+}
+#[derive(serde::Deserialize)]
+struct PairPackage {
+    name: String,
+    version: String,
+}
+
+impl PairLock {
+    fn versions(&self, package: &str) -> BTreeSet<&str> {
+        self.package
+            .iter()
+            .filter(|p| p.name == package)
+            .map(|p| p.version.as_str())
+            .collect()
+    }
+}
+
+fn check_other_pairs(packages: &BTreeSet<String>, before: &str, after: &str) -> Result<()> {
+    let before: PairLock = toml::from_str(before)?;
+    let after: PairLock = toml::from_str(after)?;
+    for package in packages {
+        if before.versions(package) != after.versions(package) {
+            bail!(
+                "Cargo changed {package} outside its same_version group, so no pull request was opened"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_same_version<'a>(
     tool: &str,
     versions: impl Iterator<Item = &'a str>,
     package: &str,
     lock: &str,
 ) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Lock {
-        package: Vec<Package>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Package {
-        name: String,
-        version: String,
-    }
-    let lock: Lock = toml::from_str(lock)?;
-    let crates: BTreeSet<_> = lock
-        .package
-        .iter()
-        .filter(|p| p.name == package)
-        .map(|p| p.version.as_str())
-        .collect();
+    let lock: PairLock = toml::from_str(lock)?;
+    let crates = lock.versions(package);
     let tools: BTreeSet<_> = versions.map(|v| v.strip_prefix('v').unwrap_or(v)).collect();
     if tools.len() != 1 || tools != crates {
         bail!(
@@ -4185,6 +4220,17 @@ mod tests {
             b"version = 3\npackage = []\n",
             verified
         ));
+    }
+
+    #[test]
+    fn another_group_cannot_move_a_paired_crate_indirectly() {
+        let protected = BTreeSet::from([String::from("paired")]);
+        let before = "package = [{name='paired', version='1'}, {name='other', version='2'}]";
+        let unrelated = before.replace("'2'", "'3'");
+        assert!(check_other_pairs(&protected, before, &unrelated).is_ok());
+        let indirect = unrelated.replace("'1'", "'2'");
+        assert!(check_other_pairs(&protected, before, &indirect).is_err());
+        assert!(check_other_pairs(&protected, before, "package = []").is_err());
     }
 
     #[test]

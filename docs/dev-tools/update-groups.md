@@ -369,6 +369,8 @@ the group reports an error and opens no PR. A security-only run can update the c
 Commit the paired tool's declaration and any lockfile used to resolve it.
 Mise checks these inputs against the commit, so an ignored local lockfile
 cannot supply a version that another checkout would miss.
+If Cargo changes the paired crate’s version while updating another group,
+mise also blocks that group’s PR.
 The next run tries again. Mise does not search for an older matching pair.
 A dry run only plans the updates.
 
