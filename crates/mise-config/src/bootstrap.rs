@@ -72,6 +72,9 @@ pub struct BootstrapTomlConfig {
     /// Linux-specific bootstrap config
     #[serde(default)]
     pub linux: BootstrapLinuxTomlConfig,
+    /// Windows-specific machine bootstrap config
+    #[serde(default)]
+    pub windows: BootstrapWindowsTomlConfig,
     /// current-user bootstrap settings
     #[serde(default)]
     pub user: BootstrapUserTomlConfig,
@@ -703,6 +706,13 @@ pub struct BootstrapLinuxTomlConfig {
     /// systemd user service and timer bootstrap config
     #[serde(default)]
     pub systemd: BootstrapLinuxSystemdTomlConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct BootstrapWindowsTomlConfig {
+    /// Windows firewall rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::WindowsFirewallTomlConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]

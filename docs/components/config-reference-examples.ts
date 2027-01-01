@@ -2368,6 +2368,33 @@ exec_start = "/usr/bin/rsync -a %h/notes /mnt/backup"
 on_calendar = "daily"
 persistent = true
 `,
+  "bootstrap.windows": toml`
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+`,
+  "bootstrap.windows.firewall": toml`
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+
+[[bootstrap.windows.firewall.rules]]
+name = "no-smtp"
+direction = "outgoing"
+action = "deny"
+port = 25
+protocol = "tcp"
+`,
+  "bootstrap.windows.firewall.rules": toml`
+[[bootstrap.windows.firewall.rules]]
+name = "app"
+program = "C:/tools/app.exe"
+profiles = ["domain", "private"]
+`,
 
   // ---------------------------------------------------------------- depends and run, as tables
   "tasks.<name>.depends.task": toml`

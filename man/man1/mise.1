@@ -204,13 +204,13 @@ Create, update, or remove the configured system files and directories
 Show the state of the configured system files and directories
 .TP
 \fBbootstrap firewall\fR
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 .TP
 \fBbootstrap firewall apply\fR
-Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Apply the firewall config for this platform
 .TP
 \fBbootstrap firewall status\fR
-Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Show the state of the firewall that the config declares for this platform
 .TP
 \fBbootstrap linux\fR
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -2246,13 +2246,15 @@ Exit with status 1 if any file or directory differs
 mise bootstrap files status \-\-missing
 .RE
 .SH "MISE BOOTSTRAP FIREWALL"
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 
 On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
 separate from other host rules. On macOS it drives the Application Firewall
-with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
-current connection unless the config sets `allow_lockout = true`. Check
-`apply \-\-dry\-run` before applying a policy to a remote machine.
+with `socketfilterfw`. On Windows it manages its own rules in the Windows
+firewall and leaves the rest as it is. Over SSH, mise refuses a policy that
+would block the current connection unless the config sets
+`allow_lockout = true`. Check `apply \-\-dry\-run` before applying a policy to a
+remote machine.
 .PP
 \fBUsage:\fR mise bootstrap firewall [OPTIONS] <COMMAND>
 .PP
@@ -2275,7 +2277,7 @@ Show the policy and rules that would change
 mise bootstrap firewall apply \-\-dry\-run
 .RE
 .SH "MISE BOOTSTRAP FIREWALL APPLY"
-Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Apply the firewall config for this platform
 .PP
 \fBUsage:\fR mise bootstrap firewall apply [OPTIONS]
 .PP
@@ -2304,7 +2306,7 @@ Apply the configured firewall rules (prompts when stderr is a terminal)
 mise bootstrap firewall apply
 .RE
 .SH "MISE BOOTSTRAP FIREWALL STATUS"
-Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Show the state of the firewall that the config declares for this platform
 .PP
 \fBUsage:\fR mise bootstrap firewall status [OPTIONS]
 .PP

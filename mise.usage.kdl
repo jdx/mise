@@ -1774,25 +1774,27 @@ ones that did succeed.
         example "mise bootstrap files apply --dry-run" help="Show what would change"
         example "mise bootstrap files apply --yes" help="Apply without a prompt"
     }
-    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
+    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`" effect=read {
         long_help #"""
-Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]`, `[bootstrap.macos.firewall]`, or `[bootstrap.windows.firewall]`
 
 On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
 separate from other host rules. On macOS it drives the Application Firewall
-with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
-current connection unless the config sets `allow_lockout = true`. Check
-`apply --dry-run` before applying a policy to a remote machine.
+with `socketfilterfw`. On Windows it manages its own rules in the Windows
+firewall and leaves the rest as it is. Over SSH, mise refuses a policy that
+would block the current connection unless the config sets
+`allow_lockout = true`. Check `apply --dry-run` before applying a policy to a
+remote machine.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=destructive {
+        cmd apply help="Apply the firewall config for this platform" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap firewall apply --dry-run" help="Preview firewall policy and rule changes"
             example "mise bootstrap firewall apply" help="Apply the configured firewall rules (prompts when stderr is a terminal)"
         }
-        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
+        cmd status help="Show the state of the firewall that the config declares for this platform" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if the firewall differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true

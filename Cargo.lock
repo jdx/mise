@@ -7780,6 +7780,7 @@ dependencies = [
  "vfox",
  "walkdir 3.1.1",
  "which",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
  "xattr",
  "zeroize",

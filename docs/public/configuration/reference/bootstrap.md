@@ -393,6 +393,20 @@ Compose commands, each in the variable its `env` names.
 - `bootstrap.linux.systemd.units.<key>.restart_when` (`table`): hold a restart or stop of the active unit until a check passes; services only. Same keys as `bootstrap.services.<key>.restart_when`.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.windows` (`table`): Windows-specific machine bootstrap config.
+- `bootstrap.windows.firewall` (`table`): Windows firewall rules managed with `mise bootstrap firewall`.
+- `bootstrap.windows.firewall.allow_lockout` (`boolean`): apply rule changes that can cut off the SSH session that mise runs in. Default: `false`.
+- `bootstrap.windows.firewall.rules` (`table[]`): named firewall rules reconciled without deleting undeclared managed rules.
+- `bootstrap.windows.firewall.rules[].name` (`string`): stable managed rule identifier.
+- `bootstrap.windows.firewall.rules[].state` (`string`): present adds the rule; absent removes a rule mise added earlier. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.windows.firewall.rules[].direction` (`string`): traffic direction the rule matches. Choices: `"incoming"`, `"outgoing"`. Default: `"incoming"`.
+- `bootstrap.windows.firewall.rules[].action` (`"allow" | "deny"`): what to do with matching traffic; deny wins over every allow rule. Default: `"allow"`.
+- `bootstrap.windows.firewall.rules[].port` (`integer | string`): single port number or inclusive range at the destination of the traffic; needs protocol.
+- `bootstrap.windows.firewall.rules[].protocol` (`string`): protocol to match; any when unset. Choices: `"tcp"`, `"udp"`.
+- `bootstrap.windows.firewall.rules[].source` (`string`): source IPv4 or IPv6 CIDR network.
+- `bootstrap.windows.firewall.rules[].destination` (`string`): destination IPv4 or IPv6 CIDR network.
+- `bootstrap.windows.firewall.rules[].program` (`string`): absolute path of the program that receives or sends the traffic; any when unset.
+- `bootstrap.windows.firewall.rules[].profiles` (`("domain" | "private" | "public")[]`): network profiles that the rule is for; all when unset.
 - `bootstrap.user` (`table`): current-user bootstrap settings.
 - `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template.
 - `bootstrap.apt` (`table`): apt-specific bootstrap package config.
@@ -1175,6 +1189,42 @@ type = "oneshot"
 exec_start = "/usr/bin/rsync -a %h/notes /mnt/backup"
 on_calendar = "daily"
 persistent = true
+```
+
+### `bootstrap.windows`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+```
+
+### `bootstrap.windows.firewall`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "ssh-lan"
+port = 22
+protocol = "tcp"
+source = "192.168.0.0/24"
+
+[[bootstrap.windows.firewall.rules]]
+name = "no-smtp"
+direction = "outgoing"
+action = "deny"
+port = 25
+protocol = "tcp"
+```
+
+### `bootstrap.windows.firewall.rules`
+
+```toml
+[[bootstrap.windows.firewall.rules]]
+name = "app"
+program = "C:/tools/app.exe"
+profiles = ["domain", "private"]
 ```
 
 ### `bootstrap.user`
