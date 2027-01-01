@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock as Lazy, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Normalize a version string for sorting by stripping leading 'v' or 'V' prefix.
 /// This ensures "v1.0.0" and "1.0.0" are sorted together correctly.
