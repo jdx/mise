@@ -693,9 +693,7 @@ pub(crate) struct Completion {
 impl Completion {
     pub(crate) async fn run(self) -> Result<()> {
         let shell = self.shell.or(self.shell_type).unwrap();
-        // Activation uses the same lazy loader for mise as for installed tools.
-        // Its script comes from this binary and needs no project config.
-        if let Some(tool) = self.tool.as_deref().filter(|tool| *tool != "mise") {
+        if let Some(tool) = &self.tool {
             if self.install {
                 self.install_tool_stub(tool, shell.into())?;
                 Self::check_tool_completion(tool, shell).await;

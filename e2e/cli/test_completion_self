@@ -4,6 +4,11 @@ export MISE_OFFLINE=1 MISE_EXPERIMENTAL=1
 mkdir off
 printf '[completions]\nmise = false\n' >off/mise.toml
 
+assert 'mise completion bash --tool mise' "$(mise completion bash)"
+mkdir shadow
+printf '#!/bin/sh\nexit 1\n' >shadow/mise
+chmod +x shadow/mise
+
 # No installed tools. Re-register twice and check that cleanup still restores
 # the completion from before activation.
 bash --noprofile --norc <<'BASH'
@@ -20,12 +25,11 @@ COMP_POINT=${#COMP_LINE}
 COMP_WORDS=(mise activ)
 COMP_CWORD=1
 compopt() { :; } # Outside Readline, the builtin would fail.
-# Readline retries after the loader returns 124 on newer bash.
-"$loader" mise activ mise || {
-  [[ $? == 124 ]]
-  read -r _ _ loader _ <<<"$(complete -p mise)"
-  "$loader" mise activ mise
-}
+# A different mise on PATH must not answer for the activated binary.
+original_path=$PATH
+PATH="$PWD/shadow:$PATH"
+"$loader" mise activ mise
+PATH=$original_path
 [[ ${COMPREPLY[*]} == 'activate ' ]]
 cd off
 eval "$(command mise hook-env -s bash --force)"
@@ -83,3 +87,18 @@ PS
   pwsh -NoProfile -File self.ps1 >pwsh.out
   assert 'cat pwsh.out' $'activate\noriginal'
 fi
+
+# A managed executable can already have its own completion declaration.
+mkdir -p custom/bin
+printf '#!/bin/sh\necho "complete -W custom mise"\n' >custom/bin/mise
+chmod +x custom/bin/mise
+mise link http:custom@1 "$PWD/custom"
+cat >custom/mise.toml <<'TOML'
+[tools]
+"http:custom" = "1"
+
+[completions]
+mise = "mise completion {shell}"
+TOML
+assert_contains "mise -C custom hook-env -s bash --force" "__mise_complete_mise"
+assert "mise -C custom completion bash --tool mise" "complete -W custom mise"
