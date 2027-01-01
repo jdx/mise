@@ -24,7 +24,7 @@ Neither flake.lock nor mise.lock is written.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
-- **`--build-import <DRV^OUTPUT>`** — On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash-pinned single files and reuse them offline without this flag.
+- **`--build-import <DRV^OUTPUT>`** — On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both --no-build and nix.local_builds = false block them.
 - **`--dev-shell`** — Select a development shell using the nix develop search order
 - **`--app`** — Show the logical program path for a flake app without running it
 - **`--allow-shallow-git <PIN>`** — Allow one pinned shallow Git tree for this whole root. Repeat up to 32 times with root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI from an independently verified source. Any code in the evaluation can read each approved tree. Repeat approvals for offline use.

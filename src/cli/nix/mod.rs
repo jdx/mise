@@ -117,7 +117,9 @@ struct Source {
     /// run a builder in Bubblewrap. Repeat each /nix/store/...drv^output
     /// approval for offline reuse. Trusted flakes on Linux and macOS can
     /// download supported hash-pinned single files and reuse them offline
-    /// without this flag.
+    /// without this flag. Unlike direct pinned sources, these derivation
+    /// outputs require local builds even when cached. Both --no-build and
+    /// nix.local_builds = false block them.
     #[usage(long, value_name = "DRV^OUTPUT")]
     build_import: Vec<String>,
 }

@@ -57,7 +57,7 @@ version, or set MISE_NIX_AUTO_GC=0.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
-- **`--build-import <DRV^OUTPUT>`** — On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash-pinned single files and reuse them offline without this flag.
+- **`--build-import <DRV^OUTPUT>`** — On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both --no-build and nix.local_builds = false block them.
 - **`--output <NAME>`** — Select one output instead of the package’s default output
 - **`-o --out-link <PATH>`** — Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise-link-* directory beside PATH and names it.
 - **`--no-build`** — Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
