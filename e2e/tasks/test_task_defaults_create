@@ -166,6 +166,12 @@ assert "mise run //other:all 2>/dev/null" "one"
 printf '[task_templates.x]\ncreate = true\nrun = "true"\n' >>mise.toml
 assert_contains "mise tasks ls 2>&1" "task_templates.x.create"
 
+# Only a script goes by its name without the extension, so this TOML task is another one.
+printf '[tasks."one.sh"]\nrun = "true"\n' >other/mise.toml
+assert "mise tasks ls --all --name-only 2>/dev/null | grep //other:one" "//other:one
+//other:one.sh"
+rm other/mise.toml
+
 # A config root whose config does not load, such as one that paranoid mode does not trust, has
 # none of its tasks, and so no created one either.
 assert_contains "mise tasks ls --all --name-only 2>/dev/null" "//other:one"

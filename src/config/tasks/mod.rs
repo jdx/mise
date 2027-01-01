@@ -1217,8 +1217,11 @@ async fn finish_inline_task(
 }
 
 /// Whether `task` is what a config root calls `name`, so that no root default creates it there.
+/// Only a script goes by its name without the extension: a TOML task `lint.sh` is not `lint`.
 fn declares_task(task: &Task, name: &str) -> bool {
-    task.answers_to(name) || task.aliases.iter().any(|alias| alias == name)
+    task.name == name
+        || (task.name_from_file && task.answers_to(name))
+        || task.aliases.iter().any(|alias| alias == name)
 }
 
 /// The tasks that root task defaults with `create = true` add to the config root `dir`, whose
