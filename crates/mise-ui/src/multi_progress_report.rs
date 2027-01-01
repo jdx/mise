@@ -121,8 +121,15 @@ static INSTANCE: Mutex<Option<Arc<MultiProgressReport>>> = Mutex::new(None);
 /// logger takes it for every line.
 static PAUSE_FLAG: Mutex<()> = Mutex::new(());
 
-fn lock_pause_flag() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_pause_flag() -> MutexGuard<'static, ()> {
     PAUSE_FLAG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Never block the progress reader while a writer is holding this lock.
+#[cfg(unix)]
+pub(crate) fn try_render() -> Option<MutexGuard<'static, ()>> {
+    let guard = PAUSE_FLAG.try_lock().ok()?;
+    (!progress::is_paused()).then_some(guard)
 }
 
 /// clx's pause flag is process-wide, so tests that change it take turns.
@@ -139,6 +146,8 @@ pub fn print_above_progress(print: impl FnOnce()) {
         print();
         return;
     }
+    #[cfg(unix)]
+    crate::terminal_host::clear();
     progress::pause();
     print();
     progress::resume();
@@ -238,6 +247,8 @@ impl MultiProgressReport {
             let _flag = self.use_progress_ui.then(lock_pause_flag);
             let renderer_is_paused = !self.use_progress_ui || progress::is_paused();
             if state.acquire(renderer_is_paused) {
+                #[cfg(unix)]
+                crate::terminal_host::clear();
                 progress::pause();
             }
         }

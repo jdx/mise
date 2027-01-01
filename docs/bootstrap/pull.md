@@ -351,6 +351,19 @@ while later runs find nothing new or refuse a commit:
   kinds that changed. A bootstrap that counted no resources, such as one
   with only hooks and tasks, has no `changes` line
 
+On Unix a running service also writes a small `progress.json` heartbeat.
+The `progress` field of `mise bootstrap pull status --json` gives the phase,
+elapsed seconds, activity counts, retries, waits and bytes transferred by
+active downloads. A transfer counts as stalled after 15 seconds without a
+change in its byte count. A heartbeat older than ten seconds is ignored.
+Between runs `progress` is `null`. The last run and last failure remain in
+`state` until superseded or cleared.
+
+Use `mise bootstrap status --watch` to follow the local machine or
+[watch a fleet](/bootstrap/remote-fleet.html#watch-a-fleet) by tag.
+`mise bootstrap status --live --json` returns one compact snapshot for
+automation. Set `MISE_BOOTSTRAP_PULL_DIR` to monitor a custom pull directory.
+
 None of this includes the bootstrap's output, secret inputs, or environment
 values. Those stay in `pull.log`.
 

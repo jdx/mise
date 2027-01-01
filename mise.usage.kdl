@@ -3319,6 +3319,11 @@ The rest of `[bootstrap.settings]` is not checked yet: use
 an `on_change` command of a file or directory is due; it still lists every
 entry.
 """#
+        flag --live help="Read the local pull activity or last apply without checking for drift"
+        flag --tag help="Read live status over SSH for inventory hosts matching any given tag" var=#true {
+            arg <TAG>
+        }
+        flag --watch help="Refresh live status every two seconds. With --json, print one array per poll"
         flag "-J --json" help="Output in JSON format"
         flag --last-applied help="Show only the record of the last successful `mise bootstrap` apply" {
             long_help #"""

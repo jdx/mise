@@ -108,7 +108,9 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
             ));
         }
     };
-    let mut host = Host::new(label).format(format);
+    let mut host = Host::new(label)
+        .format(format)
+        .rex(env::var_is_true("CLX_REX"));
     if let Some(path) = std::env::var_os("MISE_CLX_EVENTS") {
         host = host.events(path);
     }
@@ -118,6 +120,30 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
         .env("MISE_CLX", "off")
         .env_remove("MISE_CLX_EVENTS");
     host.run(cmd).map(Some)
+}
+
+// Keep the controlling terminal and all three standard streams intact.
+// In particular a task can decide to prompt after mise has parsed its flags.
+#[cfg(unix)]
+fn terminal_host(args: &[String]) -> Option<mise_ui::terminal_host::Host> {
+    use std::io::IsTerminal;
+    if std::env::var_os("MISE_CLX").is_some()
+        || std::env::var_os("CLX_PROGRESS_FD").is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+        || std::env::var("TERM").as_deref() == Ok("dumb")
+        || *env::AI_AGENT
+        || env::var_is_true("CI")
+        || env::var_is_true("MISE_RAW")
+        || clx::progress::is_disabled()
+        || !args
+            .first()
+            .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
+    {
+        return None;
+    }
+    mise_ui::terminal_host::Host::start(cli::progress_label(args)?).ok()
 }
 
 fn main() -> ExitCode {
@@ -199,6 +225,8 @@ fn main() -> ExitCode {
             let sender = mise_ui::remote_progress::Sender::connect(socket.as_ref()).ok()?;
             clx::execution::protocol::attach().then_some(sender)
         });
+    #[cfg(unix)]
+    let terminal = terminal_host(&early_args);
     let nprocs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or_default();
@@ -227,6 +255,8 @@ fn main() -> ExitCode {
     // real size, so little headroom is left and aqua version filters fail (mise#14449). `maybe_grow`
     // moves to a stack with known bounds when the detected space looks small and is a no-op otherwise.
     let result = stacker::maybe_grow(256 * 1024, 16 * 1024 * 1024, || runtime.block_on(main_()));
+    #[cfg(unix)]
+    drop(terminal);
     let (code, requested_exit) = match result {
         Ok(()) => (0, false),
         Err(err) => match exit::requested_exit_code(&err) {

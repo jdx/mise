@@ -922,12 +922,23 @@ impl TaskExecutor {
         // first, or whose program is missing or not executable, keeps the last log.
         let spawned_log = run_log.clone();
         #[cfg(unix)]
+        let terminal_owner = raw && mise_ui::terminal_host::enabled();
+        #[cfg(unix)]
+        let _direct =
+            (!raw && output == TaskOutput::Interleave && mise_ui::terminal_host::enabled())
+                .then(mise_ui::terminal_host::direct_output);
+        #[cfg(unix)]
+        let _pause = terminal_owner
+            .then(|| mise_ui::multi_progress_report::MultiProgressReport::get().pause_progress());
+        #[cfg(unix)]
         let activity = {
             use clx::execution::protocol;
             // A task may only check the protocol version before writing to
             // the descriptor. Never hand it a stale fd or a partial context.
             let fd = protocol::descriptor().filter(|_| {
-                protocol::attached() && self.output_handler.show_progress(task, output)
+                !terminal_owner
+                    && protocol::attached()
+                    && self.output_handler.show_progress(task, output)
             });
             if let Some(fd) = fd {
                 let activity = mise_ui::activity::Activity::start(&task.name, None);

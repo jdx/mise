@@ -663,6 +663,45 @@ pub async fn status(
     Ok(report)
 }
 
+/// Read a compact snapshot from the installed binary without provisioning a
+/// project, forwarding credentials or prompting for input.
+pub async fn live_status(host: &RemoteHost) -> Result<String> {
+    host.validate_ssh_config()?;
+    let session = SshSession {
+        ssh: mise_util::file::which_spawnable("ssh").ok_or_else(|| err!("ssh not found"))?,
+        host,
+        relay: false,
+        connect_timeout: 5,
+        control_path: None,
+        quiet: true,
+        prefix: None,
+        batch_mode: true,
+    };
+    let mise = if let Some(path) = host.remote_mise.as_deref() {
+        if path.contains('/') && !path.starts_with('/') && !path.starts_with("~/") {
+            bail!("a relative remote_mise needs a staged project");
+        }
+        resolve_configured_remote_mise(&session, path, "/").await?
+    } else if let Some(path) = host.install_mise.as_deref() {
+        resolve_remote_install_path(&session, path).await?
+    } else {
+        resolve_remote_mise(&session).await?
+    };
+    session
+        .output_limited_async(
+            &[
+                &mise,
+                "--no-config",
+                "bootstrap",
+                "status",
+                "--live",
+                "--json",
+            ],
+            16384,
+        )
+        .await
+}
+
 /// The version of the mise the host keeps: at its `install_mise` path, or
 /// else the first one its login shell finds.
 async fn installed_mise_version(session: &SshSession<'_>) -> Option<String> {

@@ -1,0 +1,240 @@
+//! In-process CLX host. Only events travel over the pipe. Commands and
+//! prompts retain the original terminal, process group and signal handlers.
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+use clx::execution::{
+    Run, State,
+    protocol::{self, Session},
+    render,
+};
+use mise_util::env;
+
+static SCREEN: OnceLock<Mutex<render::Screen>> = OnceLock::new();
+
+pub fn enabled() -> bool {
+    SCREEN.get().is_some()
+}
+
+pub(crate) fn clear() {
+    if let Some(screen) = SCREEN.get() {
+        let mut screen = screen.lock().unwrap();
+        if !screen.is_empty() {
+            let _ = io::stderr().write_all(
+                screen
+                    .redraw(vec![], console::Term::stderr().size())
+                    .as_bytes(),
+            );
+        }
+    }
+}
+
+/// Serialize a task line with a repaint without pausing unrelated displays.
+pub fn print(print: impl FnOnce()) {
+    let _guard = enabled().then(super::multi_progress_report::lock_pause_flag);
+    clear();
+    print();
+}
+
+// An interleaved task may write directly to the tty at any time. No
+// cursor movement is safe until the last such child has returned.
+static DIRECT: AtomicUsize = AtomicUsize::new(0);
+#[must_use]
+pub struct DirectOutput;
+
+pub fn direct_output() -> DirectOutput {
+    let _guard = super::multi_progress_report::lock_pause_flag();
+    clear();
+    DIRECT.fetch_add(1, Ordering::Relaxed);
+    DirectOutput
+}
+
+impl Drop for DirectOutput {
+    fn drop(&mut self) {
+        DIRECT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct Host {
+    _writer: io::PipeWriter,
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Host {
+    /// Called once during single-threaded startup.
+    pub fn start(label: &'static str) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        // SAFETY: only the reader thread uses this end of the pipe.
+        if unsafe {
+            nix::libc::fcntl(
+                reader.as_raw_fd(),
+                nix::libc::F_SETFL,
+                nix::libc::O_NONBLOCK,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        super::remote_progress::inherit(&writer)?;
+        let (stop, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("clx-terminal".into())
+            .spawn(move || display(label, reader, rx))
+            .inspect_err(|_| {
+                // No reader was started. Do not leave a stale fd in the environment.
+                for key in ["CLX_PROGRESS_FD", "CLX_PARENT_ID", "CLX_PROTOCOL_VERSION"] {
+                    env::remove_var(key);
+                }
+            })?;
+        if !protocol::attach() {
+            return Err(io::Error::other("cannot attach progress reader"));
+        }
+        SCREEN.get_or_init(Default::default);
+        Ok(Self {
+            _writer: writer,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        clear();
+    }
+}
+
+fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
+    let mut session = Session::new(label.into());
+    let mut bytes = [0; 8192];
+    let start = Instant::now();
+    let mut next = start + Duration::from_millis(180);
+    let mut last = String::new();
+    let mut direct_at = None;
+    let ghostty = std::env::var("TERM_PROGRAM").as_deref() == Ok("ghostty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some();
+    let rex = env::var_is_true("CLX_REX");
+    loop {
+        let elapsed = start.elapsed();
+        let t = elapsed.as_secs() as u32;
+        // Drain promptly, but check for shutdown even with a busy descendant.
+        let mut busy = false;
+        for _ in 0..32 {
+            match reader.read(&mut bytes) {
+                Ok(0) | Err(_) => {
+                    busy = false;
+                    break;
+                }
+                Ok(n) => {
+                    busy = true;
+                    session.feed(t, &bytes[..n], |_| {});
+                }
+            }
+        }
+        if Instant::now() >= next && session.run.activities.len() > 1 {
+            let settings = mise_settings::last_cached();
+            if settings
+                .as_ref()
+                .is_some_and(|s| !s.ci && !s.raw && !s.quiet && !s.verbose)
+                && let Some(_guard) = super::multi_progress_report::try_render()
+                && let Some(screen) = SCREEN.get()
+            {
+                let run = &session.run;
+                let active = run
+                    .activities
+                    .values()
+                    .any(|a| a.parent.is_some() && !matches!(a.state, State::Done | State::Failed));
+                let direct = DIRECT.load(Ordering::Relaxed) != 0;
+                let nested = run
+                    .activities
+                    .values()
+                    .any(|a| run.depth(a) > 1 && !matches!(a.state, State::Done | State::Failed));
+                if !direct || !nested {
+                    direct_at = None;
+                }
+                if active
+                    && (!direct
+                        || (nested
+                            && direct_at.is_none_or(|previous: Instant| {
+                                previous.elapsed() >= Duration::from_secs(10)
+                            })))
+                {
+                    let size = console::Term::stderr().size();
+                    let lines = render::frame_at(
+                        run,
+                        t,
+                        elapsed.as_millis() as usize / 100,
+                        size.1.into(),
+                        size.0.into(),
+                        console::colors_enabled_stderr(),
+                    );
+                    if direct {
+                        direct_at = Some(Instant::now());
+                        let _ = writeln!(io::stderr(), "{}", lines.join("\n"));
+                    } else {
+                        let frame = screen.lock().unwrap().redraw(lines, size);
+                        let _ = io::stderr().write_all(frame.as_bytes());
+                    }
+                } else {
+                    clear();
+                }
+                if settings.is_some_and(|s| s.terminal_progress) {
+                    let state = metadata(run, ghostty, rex, active);
+                    if last != state {
+                        let _ = io::stderr().write_all(state.as_bytes());
+                        last = state;
+                    }
+                }
+            }
+            next = Instant::now() + Duration::from_millis(100);
+        }
+        let wait = if busy {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(10)
+        };
+        if !matches!(
+            stop.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+    }
+    if !last.is_empty() {
+        let _ = io::stderr().write_all(metadata(&session.run, ghostty, rex, false).as_bytes());
+    }
+}
+
+// Emit fixed states only. No user text belongs inside OSC.
+fn metadata(run: &Run, ghostty: bool, rex: bool, active: bool) -> String {
+    let mut text = String::new();
+    if ghostty {
+        let (state, percent) = if !active {
+            (0, 0)
+        } else if matches!(run.focus().state, State::Blocked { .. }) {
+            (4, 0)
+        } else {
+            run.percent().map_or((3, 0), |percent| (1, percent))
+        };
+        text.push_str(&format!("\x1b]9;4;{state};{percent}\x1b\\"));
+    }
+    if rex {
+        if active {
+            text.push_str(&render::rex(run));
+        } else {
+            text.push_str("\x1b]7501;state=done:app=clx\x1b\\");
+        }
+    }
+    text
+}

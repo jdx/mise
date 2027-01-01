@@ -399,29 +399,35 @@ style is deprecated; use `--output interleave --quiet` instead.
 
 ### Shared progress on Unix
 
-To see a task and the work it starts in one display, try:
+On a Unix terminal, `mise run lint` can show individual checks from a
+compatible `hk check` under the task that started them. The same display
+works with `mise bootstrap`, including rolling remote applies. No separate
+clx executable is required.
+
+The automatic display keeps stdin, stdout and stderr connected to the
+terminal. With `--output prefix`, progress redraws around task output.
+When an interleaved task writes directly to the terminal, mise prints
+occasional snapshots of nested work so a redraw cannot erase the task's
+own lines. Raw and interactive tasks keep the terminal to themselves.
+Set `MISE_CLX=off` to opt out. Set `CLX_REX=1` for Rex status updates or
+`MISE_TERMINAL_PROGRESS=0` to disable terminal progress indicators.
+
+When all three streams are noninteractive, CI gets plain updates and
+detected coding agents get a compact summary. A mix of terminal and
+redirected streams keeps the usual output. Explicit `MISE_CLX=auto`,
+`terminal`, `ci`, `agent` or `jsonl` runs the command under a supervisor
+that pipes its output. Use the default for commands that need a terminal.
+
+To inspect a running task from another shell, choose a new snapshot file.
 
 ```sh
-MISE_CLX=auto mise run lint
+MISE_CLX=jsonl MISE_CLX_EVENTS=run.jsonl mise run lint
 ```
 
-For example, if `lint` runs a compatible `hk check`, you can follow individual
-checks under `lint`. The same option works with `mise bootstrap`, including
-rolling remote applies. No separate clx executable is required.
-
-`auto` chooses a live terminal display, plain CI updates or a compact agent
-summary. You can also select `terminal`, `ci` or `agent` explicitly.
-
-In CI and detected coding agents, mise starts a shared display automatically
-when stdin, stdout and stderr are all noninteractive. Set `MISE_CLX=off` to
-disable automatic hosting. A command with a terminal on any of those streams
-keeps direct terminal access by default. The live display is opt-in because
-it pipes the child's terminal output so it can redraw around it.
-
-Set `MISE_CLX_EVENTS` to a **new** file to record progress separately from
-command output. For example, `MISE_CLX=jsonl MISE_CLX_EVENTS=run.jsonl mise run lint`
-writes live snapshots and the final exit code. The other modes record worker
-events. Treat these files as logs, since they can include task and host names.
+Run `clx inspect run.jsonl --json` in the other shell to read the latest
+complete snapshot. The final snapshot includes the exit code. Other
+supervised modes record individual events. Treat recordings as logs
+since they can include task and host names.
 
 Tasks written in any language can use the [clx protocol](https://clx.jdx.dev/)
 to report progress. When `CLX_PROTOCOL_VERSION=1`, write events to

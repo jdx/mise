@@ -146,6 +146,25 @@ impl Drop for Receiver {
     }
 }
 
+/// Give workers only the write end during single-threaded startup.
+pub(crate) fn inherit(writer: &io::PipeWriter) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = writer.as_raw_fd();
+    if fd < 3 {
+        return Err(io::Error::other("missing standard descriptor"));
+    }
+    // Just like a local host, pass only the write end on to workers.
+    // SAFETY: writer is live, and startup is still single-threaded.
+    if unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    mise_util::env::set_var("CLX_PROTOCOL_VERSION", protocol::VERSION);
+    mise_util::env::set_var("CLX_PARENT_ID", protocol::ROOT);
+    mise_util::env::set_var("CLX_PROGRESS_FD", fd.to_string());
+    Ok(())
+}
+
 /// Keep the pipe alive until the remote command has finished writing.
 pub struct Sender {
     writer: Option<io::PipeWriter>,
@@ -154,24 +173,11 @@ pub struct Sender {
 impl Sender {
     /// Called during single-threaded startup, before any progress jobs.
     pub fn connect(path: &Path) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
         let mut socket = UnixStream::connect(path)?;
         socket.set_write_timeout(Some(Duration::from_millis(500)))?;
         let (mut reader, writer) = io::pipe()?;
-        let fd = writer.as_raw_fd();
-        if fd < 3 {
-            return Err(io::Error::other("missing standard descriptor"));
-        }
-        // Just like a local host, pass only the write end on to workers.
-        // SAFETY: writer is live, and startup is still single-threaded.
-        if unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        inherit(&writer)?;
         let (tx, done) = std::sync::mpsc::channel();
-        // The new pipe is private to the remote process tree.
-        mise_util::env::set_var("CLX_PROTOCOL_VERSION", protocol::VERSION);
-        mise_util::env::set_var("CLX_PARENT_ID", protocol::ROOT);
-        mise_util::env::set_var("CLX_PROGRESS_FD", fd.to_string());
         std::thread::Builder::new()
             .name("clx-ssh".into())
             .spawn(move || {

@@ -57,6 +57,18 @@ use crate::ui::table::MiseTable;
     )
 )]
 pub(super) struct BootstrapStatus {
+    /// Read the local pull activity or last apply without checking for drift
+    #[usage(long)]
+    live: bool,
+
+    /// Read live status over SSH for inventory hosts matching any given tag
+    #[usage(long, value_name = "TAG")]
+    tag: Vec<String>,
+
+    /// Refresh live status every two seconds. With --json, print one array per poll
+    #[usage(long)]
+    watch: bool,
+
     /// Output in JSON format
     #[usage(long, short = 'J')]
     json: bool,
@@ -121,6 +133,14 @@ impl BootstrapStatusReport {
 
 impl BootstrapStatus {
     pub(super) async fn run(self) -> Result<()> {
+        if self.live || self.watch || !self.tag.is_empty() {
+            if self.missing || self.prompt_secrets || self.last_applied {
+                jdx_err::bail!(
+                    "live status cannot be combined with --missing, --prompt-secrets or --last-applied"
+                );
+            }
+            return super::fleet::run(&self.tag, self.watch, self.json).await;
+        }
         mise_util::output::ignore_closed_if(self.missing);
         if self.last_applied {
             // an unreadable record is an error, so `null` always means none;

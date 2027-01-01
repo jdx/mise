@@ -49,8 +49,8 @@ the command succeeds excludes setup and health checks.
 
 With [shared progress](/tasks/running-tasks.html#shared-progress-on-unix),
 you can follow each host's Brew transfers, service phases, hooks and health
-check under its name. Use `MISE_CLX=auto mise bootstrap remote --tag canary`
-to opt in from a terminal. While the bootstrap runs, mise asks SSH to forward
+check under its name. Run `mise bootstrap remote --tag canary`
+from a terminal. While the bootstrap runs, mise asks SSH to forward
 a private Unix socket for progress records. The host sends progress separately
 from command output. If the server refuses forwarding or the remote mise is
 too old to send records, the apply continues with host-level progress.
@@ -67,6 +67,32 @@ host: sudo uses the password mise collected, or fails at once, and
 `--prompt-secrets` is refused. A sequential run of several hosts in a terminal
 without those options gives each host the terminal in turn, as a single host
 gets it, with no prefixes.
+
+### Watch a fleet {#watch-a-fleet}
+
+To check what the machines in an inventory are doing between deployments,
+run this from the project that defines the hosts.
+
+```sh
+mise bootstrap status --tag mac-ci --watch
+```
+
+Each host gets one row. During a [pull run](/bootstrap/pull.html), the row
+shows the current phase, waits and stalled downloads. An idle host reports
+the last pull result. A host without a pull pin shows its last recorded apply
+when available. To compare a host with the current configuration instead,
+use `mise bootstrap remote status`.
+
+Each poll uses noninteractive SSH and the mise already installed on each
+host. It never uploads the project or installs mise. Set up SSH access first.
+An inaccessible host or one with an older mise that lacks `--live` shows
+`unavailable`. Requests time out after ten seconds. Up to eight hosts are
+queried at once. The next poll starts two seconds after the last finishes.
+
+For a single snapshot, omit `--watch`. Add `--json` for one JSON array per
+poll, including every host even when the terminal is too short for all rows.
+Check each row's `status` and `action` to find hosts that need attention.
+A failed host does not make the status command itself fail.
 
 ### Sudo {#sudo}
 
