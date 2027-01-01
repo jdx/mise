@@ -228,9 +228,7 @@ fn names<'a>(name: &'a str, cmd: &'a usage::SpecCommand) -> impl Iterator<Item =
 /// a command line. One that starts with `mise` is, and the words after the command are its
 /// arguments. Without that they make the query a description, such as `run tests in ci`.
 fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec<&'a str>, bool)> {
-    // An apostrophe in a description is no quote, so what does not parse is split at spaces.
-    let words = shell_words::split(query)
-        .unwrap_or_else(|_| query.split_whitespace().map(String::from).collect());
+    let words = split_line(query, !cfg!(windows));
     let mut words = words.iter().map(String::as_str).peekable();
     let is_command_line = words.next_if_eq(&"mise").is_some();
     let mut cmd = root;
@@ -266,6 +264,42 @@ fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec
     }
     let complete = is_command_line || words.peek().is_none();
     (complete && !path.is_empty()).then_some((path, is_command_line))
+}
+
+/// The words of a command line that may as well be a description, so this never fails: a quote
+/// counts only at the start of a word or a flag's value, and only if it is closed. A backslash
+/// escapes a space, a quote or itself if `escapes`, which is not so in the paths of Windows.
+fn split_line(line: &str, escapes: bool) -> Vec<String> {
+    let mut words = vec![];
+    let mut word: Option<String> = None;
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c.is_whitespace() {
+            words.extend(word.take());
+            continue;
+        }
+        let word = word.get_or_insert_default();
+        let opens = word.is_empty() || (word.starts_with('-') && word.ends_with('='));
+        if matches!(c, '"' | '\'')
+            && opens
+            && let Some((quoted, after)) = rest.split_once(c)
+        {
+            word.push_str(quoted);
+            rest = after;
+        } else if c == '\\'
+            && escapes
+            && let Some(next) = rest.chars().next()
+            && (next.is_whitespace() || matches!(next, '"' | '\'' | '\\'))
+        {
+            word.push(next);
+            rest = &rest[next.len_utf8()..];
+        } else {
+            word.push(c);
+        }
+    }
+    words.extend(word);
+    words
 }
 
 /// Whether `word`, a flag of `cmd` or a global one, has its value in the word after it.
@@ -400,14 +434,30 @@ mod tests {
             "mise -Cls uninstall node",
             "mise --cd=ls uninstall node",
             "mise -q uninstall --cd ls node",
-            r"mise -C my\ ls uninstall node",
             "mise -C 'my ls' uninstall node",
+            "mise --cd=\"my ls\" uninstall node",
+            "mise -C 'my ls' uninstall node # it's old",
         ] {
             let answer = answer(query);
             assert_eq!(paths(&answer), ["uninstall"], "{query:?}");
             assert_eq!(answer["commands"][0]["effect"], "destructive");
         }
         assert_eq!(first("mise tasks -C ls ls"), "tasks ls");
+    }
+
+    #[test]
+    fn a_line_is_split_at_what_separates_its_words() {
+        let split = |line, escapes| split_line(line, escapes).join("|");
+        assert_eq!(split(r"-C my\ ls  rm", true), "-C|my ls|rm");
+        assert_eq!(split(r"-C C:\ls\ rm", false), r"-C|C:\ls\|rm");
+        assert_eq!(split(r"-C C:\ls rm", true), r"-C|C:\ls|rm");
+        assert_eq!(split(r#"-C "C:\my ls\" rm"#, false), r"-C|C:\my ls\|rm");
+        assert_eq!(split("--cd='my ls' rm", true), "--cd=my ls|rm");
+        assert_eq!(
+            split("the project's 'own tasks", true),
+            "the|project's|'own|tasks"
+        );
+        assert_eq!(split("  ", true), "");
     }
 
     #[test]
