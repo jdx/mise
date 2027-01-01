@@ -185,19 +185,15 @@ run = "dropdb app && createdb app"
 ### `monorepo.task_defaults.<key>.depends`
 
 ```toml
-[monorepo.task_defaults.cargo-test]
-depends = ["build", "lint"]
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# `test` in a project runs that project's build and lint (in parallel) first
+[monorepo.task_defaults.test]
+depends = [":build", ":lint"]
 run = "cargo test"
-
-[tasks.build]
-run = "cargo build"
-
-[tasks.lint]
-run = "cargo clippy"
-
-# `mise run test` runs build and lint (in parallel) first
-[tasks.test]
-extends = "cargo-test"
 ```
 
 ### `monorepo.task_defaults.<key>.daemons`
@@ -245,31 +241,29 @@ run = "playwright test"
 ### `monorepo.task_defaults.<key>.depends_post`
 
 ```toml
-[monorepo.task_defaults.cargo-build]
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# `build` in a project also runs that project's notify afterwards
+[monorepo.task_defaults.build]
 run = "cargo build"
-depends_post = ["notify"]
-
-[tasks.notify]
-run = "echo build finished"
-
-# `mise run build` also runs notify afterwards
-[tasks.build]
-extends = "cargo-build"
+depends_post = [":notify"]
 ```
 
 ### `monorepo.task_defaults.<key>.wait_for`
 
 ```toml
-[monorepo.task_defaults.cargo-build]
-run = "cargo build"
-wait_for = ["lint"]
+monorepo_root = true
 
-[tasks.lint]
-run = "cargo clippy"
+[monorepo]
+config_roots = ["packages/*"]
 
 # lint is not required, but if it is part of the run, build waits for it
-[tasks.build]
-extends = "cargo-build"
+[monorepo.task_defaults.build]
+run = "cargo build"
+wait_for = [":lint"]
 ```
 
 ### `monorepo.task_defaults.<key>.description`

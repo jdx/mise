@@ -62,3 +62,31 @@ rm "$MISE_DATA_DIR/installs/dummy/sub-1-newest"
 cd proj3 || exit 1
 assert_not_contains "mise prune --dry-run 2>&1" "dummy@1.1.0"
 assert_contains "mise prune --dry-run 2>&1" "dummy@1.0.0"
+
+# A task that a root task default creates can use a [tool_alias] of any config above its config
+# root, which may have no config. A default that creates no task keeps nothing.
+cd .. || exit 1
+mkdir -p mono/group/bare
+cat >mono/mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["group/bare"]
+
+[monorepo.task_defaults.check]
+create = true
+run = "true"
+tools = { renamed = "1.1.0" }
+
+[monorepo.task_defaults.nothing]
+create = true
+tools = { renamed = "2.0.1" }
+TOML
+printf '[tool_alias]\nrenamed = "tiny"\n' >mono/group/mise.toml
+assert "mise trust mono/mise.toml"
+assert "mise trust mono/group/mise.toml"
+assert "mise install -C mono/group/bare renamed@1.1.0 renamed@2.0.1"
+assert "MISE_EXPERIMENTAL=1 mise ls -C mono/group/bare"
+cd other || exit 1
+assert_not_contains "mise prune --dry-run 2>&1" "renamed@1.1.0"
+assert_contains "mise prune --dry-run 2>&1" "renamed@2.0.1"

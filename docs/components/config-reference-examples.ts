@@ -1220,6 +1220,40 @@ raw_args = true
 sources = ["src/**/*.ts"]
 outputs = ["dist/**"]
 `,
+  // Unlike a template, a default applies to the task of its own name, without `extends`.
+  "monorepo.task_defaults.<key>.depends": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# \`test\` in a project runs that project's build and lint (in parallel) first
+[monorepo.task_defaults.test]
+depends = [":build", ":lint"]
+run = "cargo test"
+`,
+  "monorepo.task_defaults.<key>.depends_post": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# \`build\` in a project also runs that project's notify afterwards
+[monorepo.task_defaults.build]
+run = "cargo build"
+depends_post = [":notify"]
+`,
+  "monorepo.task_defaults.<key>.wait_for": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# lint is not required, but if it is part of the run, build waits for it
+[monorepo.task_defaults.build]
+run = "cargo build"
+wait_for = [":lint"]
+`,
   "monorepo.path_aliases": toml`
 monorepo_root = true
 

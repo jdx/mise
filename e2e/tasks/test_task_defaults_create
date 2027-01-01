@@ -101,6 +101,20 @@ assert_contains "mise tasks info //stacks/media/video:compose" "$(basename "$roo
 assert_contains "mise tasks ls --all --complete" '//stacks/media/video\:compose'
 assert_succeed "mise tasks validate"
 
+# A config root whose config is ignored has no tasks, from its own directory as with `--all`. A
+# link that a glob ignores has none either, though the directory it points to does.
+ln -s media/video stacks/link
+assert_contains "mise tasks ls --all --name-only" "//stacks/link:compose"
+(
+  export MISE_IGNORED_CONFIG_PATHS="$root/stacks/web/mise.toml:$root/stacks/li*"
+  assert "mise tasks ls --all --name-only | grep compose" "//stacks/media/tv:compose
+//stacks/media/video:compose
+//stacks/own:compose
+//stacks/script:compose"
+  assert_not_contains "cd stacks/web && mise tasks ls --name-only" "compose"
+)
+rm stacks/link
+
 # It is exactly the task of an empty table.
 created=$(mise tasks info //stacks/web:compose --json)
 echo '[tasks.compose]' >>stacks/web/mise.toml

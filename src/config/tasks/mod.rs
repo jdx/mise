@@ -104,7 +104,7 @@ impl Config {
                     writers.contains(&default.source)
                         || roots.iter().any(|(root, tasks)| {
                             defaults.creates_tasks_in(root)
-                                && !tasks.iter().any(|task| task.name == *name)
+                                && !tasks.iter().any(|task| declares_task(task, name))
                         })
                 })
             })
@@ -1216,6 +1216,11 @@ async fn finish_inline_task(
     }
 }
 
+/// Whether `task` is what a config root calls `name`, so that no root default creates it there.
+fn declares_task(task: &Task, name: &str) -> bool {
+    task.answers_to(name) || task.aliases.iter().any(|alias| alias == name)
+}
+
 /// The tasks that root task defaults with `create = true` add to the config root `dir`, whose
 /// `configs` and `tasks` are given. Each is what an empty `[tasks.<name>]` in the root's own
 /// config would be. A root that has a task of that name, or with that alias, keeps its own.
@@ -1235,11 +1240,18 @@ async fn created_tasks(
     else {
         return Ok(vec![]);
     };
+    // A config that did not load, such as an ignored one, may declare anything.
+    if configs.is_empty()
+        && config_paths_in_dir(dir)
+            .iter()
+            .any(|path| templates.includes_config(path))
+    {
+        return Ok(vec![]);
+    }
     // A task that failed to load is declared too, and has been warned about.
     let declares = |name: &str| {
         let own = configs.iter().flat_map(|cf| cf.tasks());
-        own.chain(tasks)
-            .any(|task| task.answers_to(name) || task.aliases.iter().any(|alias| alias == name))
+        own.chain(tasks).any(|task| declares_task(task, name))
     };
     let missing = defaults
         .created_tasks()

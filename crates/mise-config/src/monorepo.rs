@@ -59,6 +59,25 @@ pub struct TaskDefault {
     pub template: TaskTemplate,
 }
 
+impl TaskDefault {
+    /// Whether `create = true` adds a task: one with nothing to run is not created.
+    pub fn creates_task(&self) -> bool {
+        self.create && self.has_something_to_run()
+    }
+
+    fn has_something_to_run(&self) -> bool {
+        let template = &self.template;
+        !template.run.is_empty()
+            || template
+                .run_windows
+                .as_ref()
+                .is_some_and(|run| !run.is_empty())
+            || template.file.is_some()
+            || !template.depends.is_empty()
+            || !template.depends_post.is_empty()
+    }
+}
+
 // Not `#[serde(flatten)]`, which takes every key and so hides the unknown ones from
 // `serde_ignored`: this keeps `create` and passes the other keys on to the template.
 impl<'de> Deserialize<'de> for TaskDefault {

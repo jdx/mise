@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::config_roots::{config_roots_that_take_created_tasks, expand_config_root_dirs};
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_config;
-use crate::config::{Config, ConfigMap, configs_at_root, desymlink_project_root};
+use crate::config::{
+    Config, ConfigMap, config_dir_is_ignored, configs_at_root, desymlink_project_root,
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TaskDefinitions {
@@ -89,9 +91,10 @@ impl WorkspaceTaskDefaults {
 
     /// Whether `dir` is a config root that gets the created tasks.
     pub(super) fn creates_tasks_in(&self, dir: &Path) -> bool {
-        self.created
-            .as_ref()
-            .is_some_and(|created| created.roots.contains(&file::desymlink_path(dir)))
+        // An ignored link can point to a config root that gets them.
+        self.created.as_ref().is_some_and(|created| {
+            created.roots.contains(&file::desymlink_path(dir)) && !config_dir_is_ignored(dir, false)
+        })
     }
 
     /// Every default that creates its task, by name.
@@ -188,18 +191,14 @@ fn created_tasks(
     let names = defaults
         .iter()
         .filter(|(_, default)| default.create)
-        .filter(|(name, TaskDefault { template, .. })| {
-            let runs = !template.run.is_empty()
-                || template.run_windows.as_ref().is_some_and(|run| !run.is_empty())
-                || template.file.is_some()
-                || !template.depends.is_empty()
-                || !template.depends_post.is_empty();
-            if !runs {
+        .filter(|(name, default)| {
+            let creates = default.creates_task();
+            if !creates {
                 warn_once!(
                     "[monorepo.task_defaults.{name}] has `create = true` but nothing to run, so it creates no task. Add `run`, `file` or `depends`."
                 );
             }
-            runs
+            creates
         })
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
