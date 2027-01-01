@@ -340,7 +340,7 @@ impl BackupPrivileges {
     }
 
     /// Turns the privilege on, returning what restores it.
-    fn enable_one(name: &str) -> io::Result<TOKEN_PRIVILEGES> {
+    pub(crate) fn enable_one(name: &str) -> io::Result<TOKEN_PRIVILEGES> {
         let name = wide(OsStr::new(name))?;
         let mut id = LUID::default();
         // SAFETY: the name is NUL-terminated and `id` receives the result

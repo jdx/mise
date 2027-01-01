@@ -157,6 +157,8 @@ mod windows_accounts;
 #[cfg(windows)]
 mod windows_firewall;
 #[cfg(windows)]
+mod windows_host;
+#[cfg(windows)]
 mod windows_lock;
 #[cfg(windows)]
 mod windows_security;
