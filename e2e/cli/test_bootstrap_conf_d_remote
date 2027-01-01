@@ -80,6 +80,11 @@ assert_fail_contains "$run --dry-run --exclude ./editor/profile" "incomplete sna
 echo "[conf.d]
 private = 'git::file://$PWD/missing.git//private'" >source/.miserc.local.toml
 assert_succeed "$run --dry-run --exclude .miserc.local.toml --exclude '*.json'"
+# Only the host renders this file. A Tera comment must not be mistaken
+# for another folder by either the controller or the host.
+echo '{# no extra conf.d/ folders #}
+auto_env = true' >source/.miserc.local.toml
+assert_succeed "$run --dry-run"
 rm source/.miserc.local.toml
 assert_succeed "$run --dry-run"
 assert_fail "test -e remote/.profile-test"

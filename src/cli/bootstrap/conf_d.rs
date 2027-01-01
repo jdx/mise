@@ -85,10 +85,15 @@ pub(super) fn manifests(global: bool) -> &'static [&'static str] {
     }
 }
 
+enum Discovery<'a> {
+    Local,
+    Remote { names: Option<&'a [String]> },
+}
+
 fn declarations(
     dir: &Path,
     files: &[&str],
-    names: Option<&[String]>,
+    discovery: Discovery<'_>,
 ) -> Result<(Declarations, Vec<String>)> {
     let mut result = Declarations::new();
     let mut defaults = vec![];
@@ -98,19 +103,21 @@ fn declarations(
         let Some(text) = file::read_config_to_string_if_exists(&path)? else {
             continue;
         };
-        let manifest = match toml::from_str::<Manifest>(&text) {
-            Ok(m) => m,
-            Err(_) if !text.contains("conf.d") && !text.contains("[conf") => {
-                continue;
-            }
-            Err(_) => bail!(
+        let templated = crate::tera::contains_template_syntax(&text);
+        let manifest: Manifest = match discovery {
+            Discovery::Local => crate::config::miserc::parse_file(&path, &text),
+            // The controller must not evaluate the target's templates.
+            // The target validates them with its own miserc loader.
+            Discovery::Remote { .. } if templated => continue,
+            Discovery::Remote { .. } => toml::from_str(&text),
+        }
+        .map_err(|_| {
+            err!(
                 "{}: expected static [conf.d] entries with a Git source and optional env list",
                 path.display()
-            ),
-        };
-        if !manifest.conf.d.is_empty()
-            && (path.is_symlink() || crate::tera::contains_template_syntax(&text))
-        {
+            )
+        })?;
+        if !manifest.conf.d.is_empty() && (path.is_symlink() || templated) {
             bail!(
                 "{}: conf.d declarations require a plain, untemplated file",
                 path.display()
@@ -147,6 +154,10 @@ fn declarations(
             result.insert(name, declaration);
         }
     }
+    let names = match discovery {
+        Discovery::Local => None,
+        Discovery::Remote { names } => names,
+    };
     let envs = names
         .unwrap_or(&defaults)
         .iter()
@@ -382,7 +393,7 @@ struct Request {
 
 impl Request {
     fn read(dir: &Path, global: bool) -> Result<Self> {
-        let (declarations, _) = declarations(dir, manifests(global), None)?;
+        let (declarations, _) = declarations(dir, manifests(global), Discovery::Local)?;
         let owner = if global {
             dir.to_owned()
         } else {

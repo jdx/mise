@@ -60,7 +60,9 @@ pub(in crate::cli::bootstrap) fn archives(
         let (sources, envs) = declarations(
             dir,
             filtered.as_deref().unwrap_or(files),
-            host.mise_env.as_deref(),
+            super::Discovery::Remote {
+                names: host.mise_env.as_deref(),
+            },
         )?;
         if sources.is_empty() {
             continue;

@@ -425,6 +425,18 @@ pub(crate) fn get_override_tool_versions_filenames() -> Option<&'static Vec<Stri
     get().override_tool_versions_filenames.as_ref()
 }
 
+/// Read an additional section of a local miserc file with the same template
+/// context and project restrictions as the early settings loader. Do not
+/// render a remote checkout on the controller or before source approval.
+pub fn parse_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    content: &str,
+) -> std::result::Result<T, toml::de::Error> {
+    let root = path.parent().unwrap_or(Path::new("."));
+    let rendered = render_miserc_template(&mut None, content, root, startup_dir());
+    toml::from_str(&rendered)
+}
+
 /// Render any Tera template syntax in miserc content before TOML parsing.
 /// Uses a minimal context that is safe to build before the main config is loaded:
 /// - `env` – OS environment variables (from PRISTINE_ENV), in the global and

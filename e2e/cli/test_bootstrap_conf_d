@@ -4,6 +4,32 @@ require_cmd git
 export MISE_EXPERIMENTAL=1
 unset MISE_GLOBAL_CONFIG_FILE
 mkdir -p "$MISE_CONFIG_DIR/conf.d/00-base"
+
+# Tera comments and ordinary values mentioning conf.d are not declarations.
+cat >"$MISE_CONFIG_DIR/miserc.toml" <<'EOF'
+auto_env = true
+{# Modules come from conf.d/ #}
+env = {{ ["devbox"] | json_encode }}
+EOF
+echo '[env]
+DEVBOX_ACTIVE = "yes"' >"$MISE_CONFIG_DIR/config.devbox.toml"
+assert_succeed "mise bootstrap --dry-run"
+assert_contains "mise env -s bash" "DEVBOX_ACTIVE=yes"
+assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
+echo '# [conf.d]' >>"$MISE_CONFIG_DIR/miserc.toml"
+assert_succeed "MISE_EXPERIMENTAL=0 mise bootstrap --dry-run"
+echo '[conf.d]
+broken = { env = ["devbox"] }' >>"$MISE_CONFIG_DIR/miserc.toml"
+assert_fail "mise bootstrap --dry-run" "expected static [conf.d]"
+echo '[conf.d]
+broken = 42' >"$MISE_CONFIG_DIR/miserc.toml"
+assert_fail "mise bootstrap --dry-run" "expected static [conf.d]"
+echo '{# a real declaration still needs a plain file #}
+[conf.d]
+example = "git::https://example.invalid/shared.git//editor"' >"$MISE_CONFIG_DIR/miserc.toml"
+assert_fail "mise bootstrap --dry-run" "plain, untemplated file"
+rm "$MISE_CONFIG_DIR/miserc.toml" "$MISE_CONFIG_DIR/config.devbox.toml"
+
 for repo in shared.git personal.git; do
   git init -q -b main "$repo"
   git -C "$repo" config user.name Test
