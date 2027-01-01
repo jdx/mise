@@ -173,9 +173,9 @@ pub(crate) fn get_global_env() -> Option<&'static Vec<String>> {
     global()?.env.as_ref()
 }
 
-/// `dir` and the directories above it whose project miserc file has a run there select other
-/// environments than the system and global files do.
-pub(crate) fn dirs_selecting_environments(dir: &Path) -> Vec<PathBuf> {
+/// Directories where a static shim must delegate to mise because a project miserc
+/// selects different environments or config filenames from the global defaults.
+pub(crate) fn dirs_selecting_other_configs(dir: &Path) -> Vec<PathBuf> {
     if super::Settings::no_config() {
         return vec![];
     }
@@ -202,7 +202,12 @@ pub(crate) fn dirs_selecting_environments(dir: &Path) -> Vec<PathBuf> {
     dirs.into_iter()
         .filter(|dir| {
             let selected = settings_in(dir).unwrap_or_default();
-            global().is_none_or(|global| environments(&selected) != environments(global))
+            global().is_none_or(|global| {
+                environments(&selected) != environments(global)
+                    || selected.override_config_filenames != global.override_config_filenames
+                    || selected.override_tool_versions_filenames
+                        != global.override_tool_versions_filenames
+            })
         })
         .collect()
 }

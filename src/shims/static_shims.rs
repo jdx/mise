@@ -461,8 +461,8 @@ pub(super) fn listed_projects(shims_dir: &Path) -> BTreeSet<PathBuf> {
 }
 
 /// Add the directories, of `projects`, `listed` and the current one, where a `.miserc.toml`
-/// selects other environments than apply elsewhere. The global config of those can say anything
-/// about any tool. mise does not track these files, so only `listed` has the ones seen before.
+/// selects other environments or filenames. Their configs can change any command.
+/// mise does not track these files, so only `listed` has the ones seen before.
 pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, mut listed: BTreeSet<PathBuf>) {
     listed.extend(dirs::CWD.iter().cloned());
     add_miserc_projects_for_dirs(projects, listed);
@@ -476,7 +476,7 @@ fn add_miserc_projects_for_dirs(projects: &mut Vec<ProjectUse>, listed: BTreeSet
         .collect();
     let selecting: BTreeSet<PathBuf> = dirs
         .into_iter()
-        .flat_map(miserc::dirs_selecting_environments)
+        .flat_map(miserc::dirs_selecting_other_configs)
         .collect();
     projects.extend(selecting.iter().map(|dir| ProjectUse {
         any: true,

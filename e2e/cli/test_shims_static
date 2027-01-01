@@ -125,6 +125,15 @@ mise trust outer/inner
 runs outer/inner 2.0.0
 rm -r outer
 
+# A caller outside the project uses different filenames.
+mkdir renamed
+echo 'override_config_filenames = ["deps.toml"]' >renamed/.miserc.toml
+echo '[tools]
+jq = "2.0.0"' >renamed/deps.toml
+mise trust renamed
+runs renamed 2.0.0
+rm -r renamed
+
 mkdir existing
 touch existing/mise.toml
 mise -C existing trust

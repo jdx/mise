@@ -494,8 +494,8 @@ You can repeat `mise trust` in an already trusted project. Run it in each
 checkout or nested project you use, even if it inherits trust. Running `mise install`,
 `mise exec` or `mise reshim` there or entering it in an activated shell also
 updates the script.
-The same goes for a project whose `.miserc.toml` selects
-[environments](/configuration/environments.html). What counts is the directory
+The same goes for a project whose `.miserc.toml` overrides config filenames or
+selects [environments](/configuration/environments.html). What counts is the directory
 the command starts in.
 
 Outside those projects the shim does not load any config, so it:
