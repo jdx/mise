@@ -207,7 +207,7 @@ jobs:
           max_wait=$((MAX_WAIT_MINUTES * 60))
           # Every failure ends here, before anything is written to GITHUB_OUTPUT.
           keep_self_hosted() {
-            echo "$1: using the self-hosted runners"
+            echo "$1: keeping the original Windows and macOS choices and hosted Linux"
             exit 0
           }
 
@@ -229,7 +229,13 @@ jobs:
           done
           # Keep the run ids before counting: a status with no runs leaves an empty
           # line, which sorts first and would take one of the MAX_RUNS places.
-          runs=$(printf '%s' "$listed" | sort | cut -f2 | grep -E '^[0-9]+$' | head -n "$MAX_RUNS")
+          all_runs=$(printf '%s' "$listed" | sort -u | cut -f2 | grep -E '^[0-9]+$')
+          runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
+          # Sampling the oldest runs works for wait times, but a newer run
+          # may already be using a slot. Never infer free slots from a sample.
+          if [ "$runs" != "$all_runs" ]; then
+            BAMBOO=false
+          fi
 
           # A run created earlier can queue its self-hosted jobs later, so the
           # oldest queued job is the minimum over the runs, not the first one found.
@@ -243,7 +249,8 @@ jobs:
               keep_self_hosted "Could not read the jobs of run $id"
             all_past=true
             if [ "$BAMBOO" = true ]; then
-              busy=$(jq -er '[.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1"))) | if .status == "in_progress" then 1 else 2 end] | add // 0' <<<"$jobs") ||
+              busy=$(jq -er 'if (.total_count // 0) > (.jobs | length) then 2 else
+                  [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1"))) | if .status == "in_progress" then 1 else 2 end] | add // 0 end' <<<"$jobs") ||
                 keep_self_hosted "Could not read Linux jobs"
               bamboo_busy=$((bamboo_busy + busy))
               [ "$bamboo_busy" -ge 2 ] || all_past=false
