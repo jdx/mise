@@ -119,7 +119,8 @@ by `--dry-run` and visible to other programs while the installer runs.
 mise runs WinGet once per package. Installs and upgrades also get `--scope`,
 `--installer-type`, and `--override` for the options that the entry sets. An
 entry with a value that WinGet does not accept, such as a misspelled scope, is
-skipped with a warning.
+skipped with a warning. If you name that package on the command line, the command
+fails instead.
 
 ## Remove packages
 
