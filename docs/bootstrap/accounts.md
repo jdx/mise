@@ -1,11 +1,10 @@
 ---
-description: "Create, update, and remove local Linux and macOS users and groups with mise bootstrap."
+description: "Create, update, and remove local users and groups on Linux, macOS, and Windows with mise bootstrap."
 ---
 
 # Users and groups
 
-`[bootstrap.groups]` and `[bootstrap.users]` declare local accounts on Linux
-and macOS, such as a service user and its groups. mise applies them before it writes
+`[bootstrap.groups]` and `[bootstrap.users]` declare local accounts, such as a service user and its groups. mise applies them before it writes
 [system files](/bootstrap/files.html), so a file can name an account from the
 same config as its owner.
 
@@ -38,11 +37,11 @@ mise bootstrap accounts apply --dry-run
 mise bootstrap accounts apply
 ```
 
-For macOS, see [On macOS](#on-macos).
+For the others, see [On macOS](#on-macos) and [On Windows](#on-windows).
 
 ## Before you apply
 
-Applying changes needs root. Unless you are already root, mise starts a
+On Linux and macOS, applying changes needs root. Unless you are already root, mise starts a
 privileged copy of itself with sudo. On Linux that copy runs the shadow-utils
 commands `groupadd`, `groupmod`, `groupdel`, `useradd`, `usermod`, and
 `userdel`. sudo can prompt for a password in an interactive terminal; otherwise
@@ -263,24 +262,24 @@ present accounts of the same kind cannot declare the same `uid` or `gid`.
 
 User fields:
 
-| Field              | Default                                 | Effect                                                                    |
-| ------------------ | --------------------------------------- | ------------------------------------------------------------------------- |
-| `group`            | Required, unless `state = "absent"`     | Primary group. Declare it in the same config or have it exist on the host |
-| `groups`           | Not managed                             | Supplementary groups to add                                               |
-| `exclusive_groups` | `false`                                 | Remove supplementary groups that `groups` does not list; needs `groups`   |
-| `uid`              | Not managed                             | Numeric user ID                                                           |
-| `home`             | Not managed                             | Home directory, as an absolute path without `..`                          |
-| `create_home`      | `true`, or `false` with `system = true` | Create the home directory for a new user                                  |
-| `move_home`        | `false`                                 | Move the existing home directory when `home` changes; needs `home`        |
-| `shell`            | Not managed                             | Login shell, as an absolute path without `..`                             |
-| `comment`          | Not managed                             | Comment (GECOS) field, or `RealName` on macOS, without `:` or line breaks |
-| `system`           | `false`                                 | Create the user in the system ID range                                    |
-| `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`             |
-| `remove_home`      | `false`                                 | With `state = "absent"`, also delete the home directory and mail spool    |
-| `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists            |
-| `subuids`          | Not managed                             | Linux only: the user's only `/etc/subuid` range, as `{ start, count }`    |
-| `subgids`          | Not managed                             | Linux only: the user's only `/etc/subgid` range, as `{ start, count }`    |
-| `linger`           | Not managed                             | Linux only: keep the user's systemd manager running without a login       |
+| Field              | Default                                 | Effect                                                                                          |
+| ------------------ | --------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `group`            | Required, unless `state = "absent"`     | Linux and macOS only: primary group. Declare it in the same config or have it exist on the host |
+| `groups`           | Not managed                             | Supplementary groups to add                                                                     |
+| `exclusive_groups` | `false`                                 | Remove supplementary groups that `groups` does not list; needs `groups`                         |
+| `uid`              | Not managed                             | Numeric user ID                                                                                 |
+| `home`             | Not managed                             | Home directory, as an absolute path without `..`                                                |
+| `create_home`      | `true`, or `false` with `system = true` | Create the home directory for a new user                                                        |
+| `move_home`        | `false`                                 | Move the existing home directory when `home` changes; needs `home`                              |
+| `shell`            | Not managed                             | Login shell, as an absolute path without `..`                                                   |
+| `comment`          | Not managed                             | Comment (GECOS) field, or `RealName` on macOS, without `:` or line breaks                       |
+| `system`           | `false`                                 | Create the user in the system ID range                                                          |
+| `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`                                   |
+| `remove_home`      | `false`                                 | With `state = "absent"`, also delete the home directory and mail spool                          |
+| `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists                                  |
+| `subuids`          | Not managed                             | Linux only: the user's only `/etc/subuid` range, as `{ start, count }`                          |
+| `subgids`          | Not managed                             | Linux only: the user's only `/etc/subgid` range, as `{ start, count }`                          |
+| `linger`           | Not managed                             | Linux only: keep the user's systemd manager running without a login                             |
 
 Group fields:
 
@@ -368,15 +367,57 @@ UID and adds only the memberships the user lacks at that moment.
 
 ## On Windows
 
-Accounts are supported on Linux and macOS only. On another platform,
-`mise bootstrap`, `mise bootstrap status`, and `mise bootstrap plan` ignore
-these declarations with a warning, so one config can serve several platforms,
-while the explicit `mise bootstrap accounts` commands fail instead of doing
-nothing. When a [system file or directory](/bootstrap/files.html) names one of
-the ignored accounts as its owner or group, that field is ignored with a
-warning too; the file's content, mode, and any other owner or group are still
-applied. On Windows the field is not ignored: mise can set the owner and the
-`acl` of a file there, so an account they name has to exist.
+On Windows, mise manages the local users and groups of the computer. This
+declares an account for a CI job that people log in to with an SSH key:
+
+```toml
+[bootstrap.groups.ci-readers]
+
+[bootstrap.users.mise-ci]
+groups = ["Users", "ci-readers"]
+comment = "mise CI"
+
+[bootstrap.directories."C:/ci/work"]
+owner = "mise-ci"
+acl = { Administrators = "full", mise-ci = "modify", ci-readers = "read" }
+```
+
+Changing accounts needs administrator rights, and mise does not ask for them:
+run it in a terminal opened with "Run as administrator". Without them, plans
+mark the change as `needs administrator`, and apply fails before it changes an
+account. `status` and `plan` work without them.
+
+- **Password:** a new user gets a long random password that mise neither shows
+  nor keeps, so nobody can log in with it. SSH keys work. mise never changes the
+  password of an account; an administrator can set one later.
+- **Groups:** the user joins only the groups in `groups`. List `Users` too for an
+  account that should have what normal accounts have. Groups can also be given
+  as a SID, such as `S-1-5-32-545` for Users, which is the same on a Windows in
+  any language.
+- **Removal:** `state = "absent"` removes the account and keeps its profile
+  directory with its files.
+
+A Windows service cannot run as such a user until an administrator sets a
+password. Use the service's own account, `NT SERVICE\<name>`, which needs none.
+
+mise does not change or remove the accounts that come with Windows, such as
+Administrator, or remove the one that it runs as. Those show as `unknown`. Names
+of users have at most 20 characters, and a user and a group cannot have the same
+name.
+
+### Fields on Windows
+
+Only `state`, `groups`, `exclusive_groups`, and `comment`, which is the full name
+of the user, work on Windows. The other fields, such as `group`, `uid`, `home`,
+and `shell`, have no meaning there.
+
+Every present user for Linux or macOS sets `group`, so one config can declare
+accounts for all of them. `mise bootstrap` on Windows leaves out, with a
+warning, users and groups that set a field it does not have, and groups that
+only such users are in. `mise bootstrap accounts` fails for them instead. A group
+without any fields, such as `[bootstrap.groups.docker]`, is also created on
+Windows. Keep it in a config that only the other machines load, such as a
+[machine module](/bootstrap/modules.html), if you don't want that.
 
 ## See also
 

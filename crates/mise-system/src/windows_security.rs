@@ -142,12 +142,42 @@ impl Sid {
 
     /// # Safety
     /// `sid` points to a valid SID.
-    unsafe fn from_raw(sid: PSID) -> io::Result<Self> {
+    pub(crate) unsafe fn from_raw(sid: PSID) -> io::Result<Self> {
         let mut text = null_mut();
         // SAFETY: the caller vouches for the SID; Windows allocates the text
         check(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
         // SAFETY: a successful call returns a NUL-terminated string to free
         Ok(Self(unsafe { take_string(text) }))
+    }
+
+    /// Call `use_it` with the SID in the form that Windows functions take.
+    pub(crate) fn with_raw<T>(&self, use_it: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+        let text = wide(OsStr::new(&self.0))?;
+        let mut sid = null_mut();
+        // SAFETY: as in `parse`
+        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        let result = use_it(sid);
+        // SAFETY: allocated by ConvertStringSidToSidW
+        unsafe { LocalFree(sid) };
+        result
+    }
+
+    /// Whether `text` is this identifier itself, and not a name.
+    pub(crate) fn is_written_as(&self, text: &str) -> bool {
+        self.0.eq_ignore_ascii_case(text)
+    }
+
+    /// Whether the account comes with Windows, as Administrator and Users do. Those that are
+    /// made later are numbered from 1000.
+    pub(crate) fn is_built_in(&self) -> bool {
+        match self.0.strip_prefix("S-1-5-21-") {
+            Some(numbers) => numbers
+                .rsplit('-')
+                .next()
+                .and_then(|number| number.parse::<u32>().ok())
+                .is_some_and(|number| number < 1000),
+            None => true,
+        }
     }
 
     /// The account's name as a person writes it, or the SID when it has none. The domain is
@@ -1081,7 +1111,7 @@ pub(crate) fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
     wide(&path)
 }
 
-fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
     let mut wide = text.encode_wide().collect::<Vec<_>>();
     if wide.contains(&0) {
         return Err(io::Error::new(
@@ -1095,17 +1125,24 @@ fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
 
 /// # Safety
 /// `text` is a NUL-terminated string that Windows allocated for the caller to free.
-unsafe fn take_string(text: *mut u16) -> String {
+unsafe fn take_string(allocated: *mut u16) -> String {
+    // SAFETY: the caller vouches for the string
+    let string = unsafe { text(allocated) };
+    // SAFETY: the caller vouches that the string is freed this way
+    unsafe { LocalFree(allocated.cast()) };
+    string
+}
+
+/// # Safety
+/// `text` is a NUL-terminated string.
+pub(crate) unsafe fn text(text: *const u16) -> String {
     let mut length = 0;
     // SAFETY: the string ends in a NUL, which stops the walk
     while unsafe { *text.add(length) } != 0 {
         length += 1;
     }
     // SAFETY: the characters up to the NUL were just read
-    let string = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
-    // SAFETY: the caller vouches that the string is freed this way
-    unsafe { LocalFree(text.cast()) };
-    string
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
 }
 
 /// The last error, when a Windows function returned `FALSE`.

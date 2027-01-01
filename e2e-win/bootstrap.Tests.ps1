@@ -193,6 +193,94 @@ backend = "nftables"
         $out | Should -BeLike '*bootstrap firewall management is only supported on Linux*'
     }
 
+    Context 'accounts' {
+        BeforeAll {
+            $script:Hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+            function script:Get-Groups([string]$Name) {
+                @(Get-LocalGroup | Where-Object {
+                        (Get-LocalGroupMember $_ -ErrorAction Ignore).Name -contains "$env:COMPUTERNAME\$Name"
+                    } | ForEach-Object Name | Sort-Object)
+            }
+        }
+
+        AfterAll {
+            if ($script:Hosted) {
+                Remove-LocalUser mise-test-user -ErrorAction Ignore
+                Remove-LocalGroup mise-test-group -ErrorAction Ignore
+            }
+        }
+
+        It 'creates, changes and removes accounts' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes accounts'; return }
+            $apply = {
+                $out = mise bootstrap @args 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out
+            }
+            @"
+[bootstrap.groups.mise-test-group]
+
+[bootstrap.users.mise-test-user]
+groups = ["S-1-5-32-545", "mise-test-group"]
+comment = "mise test"
+
+[bootstrap.files."$script:FileTarget"]
+content = "managed"
+owner = "mise-test-user"
+acl = { Administrators = "full", mise-test-group = "read" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply --dry-run --only accounts,files | Should -BeLike '*would create user mise-test-user in *'
+            Get-LocalUser mise-test-user -ErrorAction Ignore | Should -BeNullOrEmpty
+
+            & $apply --yes --only accounts,files | Out-Null
+            $user = Get-LocalUser mise-test-user
+            $user.Enabled | Should -BeTrue
+            $user.FullName | Should -Be 'mise test'
+            $user.PasswordRequired | Should -BeTrue
+            Get-Groups mise-test-user | Should -Be @('mise-test-group', 'Users')
+            (Get-Acl $script:FileTarget).Owner | Should -BeLike '*\mise-test-user'
+            & $apply accounts apply --yes | Should -BeLike '*already converged*'
+
+            @"
+[bootstrap.users.mise-test-user]
+groups = ["mise-test-group"]
+exclusive_groups = true
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply accounts apply --yes | Out-Null
+            Get-Groups mise-test-user | Should -Be @('mise-test-group')
+
+            @"
+[bootstrap.groups.mise-test-group]
+state = "absent"
+
+[bootstrap.users.mise-test-user]
+state = "absent"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            & $apply accounts apply --yes | Out-Null
+            Get-LocalUser mise-test-user -ErrorAction Ignore | Should -BeNullOrEmpty
+            Get-LocalGroup mise-test-group -ErrorAction Ignore | Should -BeNullOrEmpty
+            & $apply accounts apply --yes | Should -BeLike '*already converged*'
+        }
+
+        It 'leaves out accounts for Linux, unless asked for them' {
+            @"
+[bootstrap.groups.deploy]
+
+[bootstrap.users.deploy]
+group = "deploy"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --dry-run --only accounts 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*skipping user deploy*'
+            $out | Should -Not -BeLike '*would create*'
+
+            $out = mise bootstrap accounts apply --dry-run 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*list its groups in groups*'
+        }
+    }
+
     Context 'services' {
         # These make and change services, so they only run on a hosted runner, which is thrown
         # away afterwards.

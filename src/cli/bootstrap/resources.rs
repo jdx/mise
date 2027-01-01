@@ -15,10 +15,10 @@ use crate::system::history::OperationScope;
 use crate::system::resources::ResourceAction;
 use crate::ui::table::MiseTable;
 
-/// Manage Linux and macOS users and groups
+/// Manage local users and groups
 ///
 /// Creates, updates, or removes the local accounts declared in
-/// `[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
+/// `[bootstrap.users]` and `[bootstrap.groups]`. Run `status` or
 /// `apply --dry-run` before changing user IDs, group memberships, or account
 /// state.
 #[derive(Debug, usage_rs::Args)]
@@ -826,7 +826,7 @@ impl BootstrapFilesApply {
             }
         };
         let accounts = if system::accounts::SUPPORTED {
-            Some(system::accounts::requests_from_config(&config)?)
+            Some(system::accounts::prepare_requests_from_config(&config)?)
         } else {
             None
         };

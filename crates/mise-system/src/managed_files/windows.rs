@@ -1027,6 +1027,18 @@ pub(super) fn owner_needs_elevation(owner: Option<&str>) -> Result<bool> {
     Ok(!is_elevated() && Sid::lookup(owner)? != Some(Sid::current_user()?))
 }
 
+fn names_unknown_account(owner: Option<&str>, acl: Option<&Acl>) -> Result<bool> {
+    for name in owner
+        .into_iter()
+        .chain(acl.into_iter().flat_map(Acl::keys).map(String::as_str))
+    {
+        if Sid::lookup(name)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The directories that earlier changes of a batch create, or give an access list, which decide
 /// what the later ones may do inside them.
 #[derive(Default)]
@@ -1249,6 +1261,10 @@ pub(super) fn change_needs_elevation(
                         || keeps_foreign_owner()?)
             } else if same_kind {
                 let refused = || -> Result<bool> {
+                    // One that this run creates first, which takes the rights too.
+                    if names_unknown_account(request.owner.as_deref(), request.acl.as_ref())? {
+                        return Ok(!is_elevated());
+                    }
                     let mut security =
                         resolve(request.owner.as_deref(), request.acl.as_ref(), true)?;
                     leave_out_current_owner(path, &mut security)?;

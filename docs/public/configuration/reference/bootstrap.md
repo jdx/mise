@@ -480,21 +480,21 @@ empty without `allow_empty`; fnox runs only when a template or Compose project n
 - `bootstrap.secrets.<key>.fnox_profile` (`string`): fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default".
 - `bootstrap.secrets.<key>.fnox_dir` (`string`): directory where fnox looks for `fnox.toml`, relative to the config root unless absolute or
 under `~/`; defaults to the config root.
-- `bootstrap.groups` (`table`): Linux groups that bootstrap creates or removes, keyed by group name.
-- `bootstrap.groups.<key>` (`table`): local Linux or macOS group that bootstrap creates, updates, or removes.
+- `bootstrap.groups` (`table`): local groups that bootstrap creates or removes, keyed by group name.
+- `bootstrap.groups.<key>` (`table`): local group that bootstrap creates, updates, or removes.
 - `bootstrap.groups.<key>.state` (`string`): whether the group should exist. Choices: `"present"`, `"absent"`. Default: `"present"`.
-- `bootstrap.groups.<key>.gid` (`integer`): numeric group ID; required to create a group on macOS.
-- `bootstrap.groups.<key>.system` (`boolean`): create a system group. Default: `false`.
-- `bootstrap.users` (`table`): Linux users that bootstrap creates or removes, keyed by user name.
-- `bootstrap.users.<key>` (`table`): local Linux or macOS user that bootstrap creates, updates, or removes.
+- `bootstrap.groups.<key>.gid` (`integer`): numeric group ID; required to create a group on macOS, not on Windows.
+- `bootstrap.groups.<key>.system` (`boolean`): create a system group; Linux only. Default: `false`.
+- `bootstrap.users` (`table`): local users that bootstrap creates or removes, keyed by user name.
+- `bootstrap.users.<key>` (`table`): local user that bootstrap creates, updates, or removes.
 - `bootstrap.users.<key>.state` (`string`): whether the user should exist. Choices: `"present"`, `"absent"`. Default: `"present"`.
-- `bootstrap.users.<key>.uid` (`integer`): numeric user ID; required to create a user on macOS.
-- `bootstrap.users.<key>.group` (`string`): primary group; required for a present user.
-- `bootstrap.users.<key>.groups` (`string[]`): supplementary groups.
+- `bootstrap.users.<key>.uid` (`integer`): numeric user ID; required to create a user on macOS, not on Windows.
+- `bootstrap.users.<key>.group` (`string`): primary group; required for a present user on Linux and macOS, not on Windows.
+- `bootstrap.users.<key>.groups` (`string[]`): supplementary groups; on Windows the local groups, by name or SID.
 - `bootstrap.users.<key>.exclusive_groups` (`boolean`): remove the user from supplementary groups not listed in groups. Default: `false`.
 - `bootstrap.users.<key>.home` (`string`): home directory; an absolute path without '..', ':', CR or LF.
 - `bootstrap.users.<key>.shell` (`string`): login shell; an absolute path without '..', ':', CR or LF.
-- `bootstrap.users.<key>.comment` (`string`): comment (GECOS) field, or RealName on macOS, without ':', CR or LF.
+- `bootstrap.users.<key>.comment` (`string`): comment (GECOS) field, RealName on macOS, or full name on Windows, without ':', CR or LF.
 - `bootstrap.users.<key>.system` (`boolean`): create a system user. Default: `false`.
 - `bootstrap.users.<key>.create_home` (`boolean`): create the home directory.
 - `bootstrap.users.<key>.move_home` (`boolean`): move the existing home directory to home. Default: `false`.

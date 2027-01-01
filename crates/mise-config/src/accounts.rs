@@ -7,7 +7,7 @@ use serde::Deserialize;
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// local Linux or macOS group that bootstrap creates, updates, or removes
+/// local group that bootstrap creates, updates, or removes
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[schemars(extend(
     "if" = {
@@ -25,15 +25,15 @@ pub struct GroupTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "account_state")]
     pub state: AccountState,
-    /// numeric group ID; required to create a group on macOS
+    /// numeric group ID; required to create a group on macOS, not on Windows
     #[schemars(range(max = 4294967295u32))]
     pub gid: Option<u32>,
-    /// create a system group
+    /// create a system group; Linux only
     #[serde(default)]
     pub system: bool,
 }
 
-/// local Linux or macOS user that bootstrap creates, updates, or removes
+/// local user that bootstrap creates, updates, or removes
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[schemars(extend("allOf" = [
     {
@@ -62,7 +62,6 @@ pub struct GroupTomlConfig {
             "additionalProperties": true
         },
         "else": {
-            "required": ["group"],
             "properties": {"remove_home": {"const": false}},
             "additionalProperties": true
         }
@@ -89,14 +88,16 @@ pub struct UserTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "account_state")]
     pub state: AccountState,
-    /// numeric user ID; required to create a user on macOS
+    /// numeric user ID; required to create a user on macOS, not on Windows
     #[schemars(range(max = 4294967295u32))]
     pub uid: Option<u32>,
-    /// primary group; required for a present user
+    /// primary group; required for a present user on Linux and macOS, not on Windows
     #[schemars(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$"))]
     pub group: Option<String>,
-    /// supplementary groups
-    #[schemars(inner(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")))]
+    /// supplementary groups; on Windows the local groups, by name or SID
+    #[schemars(inner(regex(
+        pattern = r"^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\$|[^\\/]* [^\\/]*|S-1-[0-9-]+)$"
+    )))]
     pub groups: Option<Vec<String>>,
     /// remove the user from supplementary groups not listed in groups
     #[serde(default)]
@@ -111,7 +112,7 @@ pub struct UserTomlConfig {
         pattern = r"^(/(|\.|[^./:\r\n][^/:\r\n]*|\.[^./:\r\n][^/:\r\n]*|\.\.[^/:\r\n]+))+$"
     ))]
     pub shell: Option<PathBuf>,
-    /// comment (GECOS) field, or RealName on macOS, without ':', CR or LF
+    /// comment (GECOS) field, RealName on macOS, or full name on Windows, without ':', CR or LF
     #[schemars(regex(pattern = r"^[^:\r\n]*$"))]
     pub comment: Option<String>,
     /// create a system user
