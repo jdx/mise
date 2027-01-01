@@ -1162,20 +1162,27 @@ fn package_requests_collecting(
                     }
                 };
                 let is_bare = !spec.contains(':');
-                if is_bare && skipped_specs.contains(&(mgr.clone(), name.clone())) {
+                let is_skipped = || {
+                    skipped_specs.iter().any(|(skipped_mgr, skipped)| {
+                        *skipped_mgr == mgr && is_same_package_name(&mgr, skipped, &name)
+                    })
+                };
+                if is_bare && is_skipped() {
                     debug!("[bootstrap.packages]: '{spec}' is skipped as {mgr}:{name}");
                     continue;
                 }
                 if is_bare {
-                    let key = (mgr.clone(), name.clone());
-                    let existing = by_mgr
-                        .get(&mgr)
-                        .and_then(|requests| requests.iter().find(|r| r.name == name));
+                    let existing = by_mgr.get(&mgr).and_then(|requests| {
+                        requests
+                            .iter()
+                            .find(|request| is_same_package_name(&mgr, &request.name, &name))
+                    });
                     if let Some(existing) = existing {
+                        let key = (mgr.clone(), existing.name.clone());
                         let same = existing.version == version
                             && existing.desired == package.desired()
                             && snap_options.get(&name) == incoming_snap.as_ref()
-                            && winget_options.get(&name) == incoming_winget.as_ref();
+                            && winget_options.get(&existing.name) == incoming_winget.as_ref();
                         if same {
                             debug!("[bootstrap.packages]: '{spec}' repeats {mgr}:{name}");
                         } else if bare_origin.contains(&key) {
@@ -1192,7 +1199,7 @@ fn package_requests_collecting(
                         }
                         continue;
                     }
-                    bare_origin.insert(key);
+                    bare_origin.insert((mgr.clone(), name.clone()));
                 }
                 if let Err(err) = validate_package_name(&mgr, &name) {
                     warn!("[bootstrap.packages]: {err}");
@@ -3453,8 +3460,8 @@ fn check_winget_entries_agree<'a>(
 /// The options that a full apply would use for `winget:<name>`, for a package
 /// named on the command line. `skipped` are the keys that `skip = true` takes
 /// out of a full apply. Like a full apply, it skips entries that do not apply
-/// here, lets an earlier entry with the same spelling win, and rejects
-/// other spellings that disagree. Naming a package also installs one whose
+/// here, rejects prefixed ones that disagree, and uses the first unprefixed one
+/// when there is no prefixed one. Naming a package also installs one whose
 /// entries all do not apply here, so then those count.
 fn named_winget_options(
     package_configs: &IndexMap<String, PackageTomlConfig>,
@@ -3462,21 +3469,15 @@ fn named_winget_options(
     available: &[String],
     skipped: &std::collections::HashSet<String>,
 ) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
-    let mut entries = prefixed_winget_entries(package_configs, name);
-    entries.extend(unprefixed_winget_entries(package_configs, name, available));
-    let mut applied: Vec<&WingetEntry> = vec![];
+    let prefixed = prefixed_winget_entries(package_configs, name);
+    let unprefixed = unprefixed_winget_entries(package_configs, name, available);
     let applies = |entry: &&WingetEntry| entry.applies() && !skipped.contains(entry.key);
-    for entry in entries.iter().filter(applies) {
-        if !applied.iter().any(|earlier| earlier.id == entry.id) {
-            applied.push(entry);
-        }
-    }
-    check_winget_entries_agree(applied.iter().copied())?;
-    let entry = applied
-        .first()
-        .copied()
-        .or_else(|| entries.iter().find(|entry| entry.id == name))
-        .or_else(|| entries.first());
+    check_winget_entries_agree(prefixed.iter().filter(applies))?;
+    let entries = || prefixed.iter().chain(&unprefixed);
+    let entry = entries()
+        .find(applies)
+        .or_else(|| entries().find(|entry| entry.id == name))
+        .or_else(|| entries().next());
     match entry {
         Some(entry) => winget_options_for("winget", name, entry.package),
         None => Ok(None),
@@ -3761,14 +3762,18 @@ pub fn is_same_manager(a: &str, b: &str) -> bool {
     a.replace('_', "-") == b.replace('_', "-")
 }
 
+/// Whether `manager` takes two names for the same package. WinGet IDs are
+/// case-insensitive.
+fn is_same_package_name(manager: &str, a: &str, b: &str) -> bool {
+    a == b || (manager == "winget" && a.eq_ignore_ascii_case(b))
+}
+
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
 /// `brew-cask:firefox` do. WinGet IDs are case-insensitive.
 pub fn is_same_package(a: &str, b: &str) -> bool {
     match (a.split_once(':'), b.split_once(':')) {
         (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            let same_name =
-                a_name == b_name || (a_mgr == "winget" && a_name.eq_ignore_ascii_case(b_name));
-            same_name && is_same_manager(a_mgr, b_mgr)
+            is_same_manager(a_mgr, b_mgr) && is_same_package_name(a_mgr, a_name, b_name)
         }
         _ => a == b,
     }
@@ -4422,8 +4427,14 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         let error = scope(disagree, "git.git").unwrap_err().to_string();
         assert!(error.contains("'winget:GIT.Git'"), "{error}");
         assert!(scope(disagree, "Git.Git").is_err());
-        let bare_disagree = "a = { names = { winget = \"git.git\" } }\nb = { names = { winget = \"Git.Git\" }, scope = \"user\" }\n";
-        assert!(scope(bare_disagree, "Git.Git").is_err());
+        // of two unprefixed entries the first wins, and a prefixed one beats both
+        let bare = "a = { names = { winget = \"git.git\" } }\nb = { names = { winget = \"Git.Git\" }, scope = \"user\" }\n";
+        assert_eq!(scope(bare, "Git.Git")?, None);
+        let with_prefixed = format!("{bare}\"winget:GIT.git\" = {{ scope = \"machine\" }}\n");
+        assert_eq!(
+            scope(&with_prefixed, "Git.Git")?.as_deref(),
+            Some("machine")
+        );
         for skipped in ["scope = \"system\"", "scope = \"machine\", os = \"OTHER\""] {
             let entries = format!(
                 "\"winget:GIT.Git\" = {{ {skipped} }}\n\"winget:Git.Git\" = {{ scope = \"user\" }}\n"

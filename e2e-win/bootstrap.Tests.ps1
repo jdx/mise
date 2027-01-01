@@ -751,12 +751,15 @@ config_roots = ["service-root"]
 "winget:Microsoft.AppInstaller" = { scope = "user" }
 "winget:Mise.Does.Not.Exist.0123456789" = { scope = "machine", installer_type = "exe", override = "--quiet --wait" }
 "winget:Mise.Bad.Scope" = { scope = "system" }
+appinstaller = { names = { winget = "microsoft.appinstaller" }, scope = "machine" }
 "@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
 
         $out = mise bootstrap packages status 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0
         $out | Should -BeLike '*winget*Microsoft.AppInstaller*installed*'
         $out | Should -BeLike "*winget:Mise.Bad.Scope: invalid scope 'system'*"
+        # a prefixed entry wins over an unprefixed one, also in another case
+        $out | Should -BeLike "*'appinstaller' resolves to 'winget:microsoft.appinstaller', which another entry already declares*"
 
         $out = mise bootstrap packages apply --manager winget --dry-run --yes 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0
