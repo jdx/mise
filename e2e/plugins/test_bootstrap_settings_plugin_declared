@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+# Keys of a settings plugin can depend on each other, so both hooks get the whole
+# declared section, also when only one key is written and read back.
+
+export MISE_EXPERIMENTAL=1
+skip_unless_system_plugin_path_is_trusted
+export MISE_SYSTEM_PLUGINS_DIRS="$PWD/system-plugins"
+plugin=system-plugins/shelf
+mkdir -p "$plugin/hooks"
+
+cat >"$plugin/metadata.lua" <<'LUA'
+PLUGIN = { name = "shelf", version = "0.1.0" }
+LUA
+
+# An item's color is stored in a file named after `prefix` and the item's name, two
+# other keys. This hook goes through ctx.declared rather than ctx.keys, so after a
+# write it returns more than mise asked for, with a wrong value for `prefix`.
+cat >"$plugin/hooks/settings_read.lua" <<'LUA'
+function PLUGIN:SettingsRead(ctx)
+  local home = os.getenv("HOME")
+  local seen = {}
+  for key in pairs(ctx.declared) do
+    table.insert(seen, key)
+  end
+  table.sort(seen)
+  local log = io.open(home .. "/shelf.read", "w")
+  log:write("keys: " .. table.concat(ctx.keys, " ") .. "\n")
+  log:write("declared: " .. table.concat(seen, " ") .. "\n")
+  log:close()
+
+  local values = { serial = 9007199254740994, undeclared = "extra" }
+  for key, value in pairs(ctx.declared) do
+    local id = key:match("^item%.(.+)%.color$")
+    if id then
+      local name = ctx.declared["item." .. id .. ".name"]
+      local f = io.open(home .. "/" .. ctx.declared["prefix"] .. "-" .. name, "r")
+      if f then
+        values[key] = f:read("*a")
+        f:close()
+      end
+    else
+      values[key] = value
+    end
+  end
+  if #ctx.keys == 1 then values["prefix"] = "wrong" end
+  return { values = values }
+end
+LUA
+
+cat >"$plugin/hooks/settings_write.lua" <<'LUA'
+function PLUGIN:SettingsWrite(ctx)
+  local home = os.getenv("HOME")
+  local log = io.open(home .. "/shelf.write", "a")
+  for _, change in ipairs(ctx.changes) do
+    log:write(change.key .. " serial=" .. tostring(ctx.declared["serial"]) .. "\n")
+    local id = change.key:match("^item%.(.+)%.color$")
+    local name = ctx.declared["item." .. id .. ".name"]
+    local f = io.open(home .. "/" .. ctx.declared["prefix"] .. "-" .. name, "w")
+    f:write(change.to)
+    f:close()
+  end
+  log:close()
+end
+LUA
+chmod -R go-w system-plugins
+
+# The section is split across two files, and the more local `prefix` wins.
+mkdir -p "$HOME/.config/mise"
+cat >"$HOME/.config/mise/config.toml" <<'TOML'
+[bootstrap.settings.shelf]
+prefix = "global"
+
+[bootstrap.settings.shelf.item.book]
+name = "Book"
+color = "red"
+TOML
+# `serial` is beyond 2^53, so the hooks don't see its value. It is set already, so it
+# doesn't stop mise from writing another key.
+cat >mise.toml <<'TOML'
+[bootstrap.settings.shelf]
+prefix = "local"
+serial = 9007199254740994
+TOML
+assert_succeed "mise bootstrap settings apply shelf"
+assert "cat $HOME/local-Book" "red"
+assert_fail "test -e $HOME/global-Book"
+assert "cat $HOME/shelf.write" "item.book.color serial=nil"
+assert "cat $HOME/shelf.read" "keys: item.book.color
+declared: item.book.color item.book.name prefix"
+assert_succeed "mise bootstrap settings status --missing"
+
+# One of several items changes.
+cat >mise.toml <<'TOML'
+[bootstrap.settings.shelf]
+prefix = "local"
+
+[bootstrap.settings.shelf.item.lamp]
+name = "Lamp"
+color = "blue"
+TOML
+assert_succeed "mise bootstrap --only settings --yes"
+assert "cat $HOME/local-Lamp" "blue"
+assert "cat $HOME/shelf.read" "keys: item.lamp.color
+declared: item.book.color item.book.name item.lamp.color item.lamp.name prefix"
+
+# A value beyond 2^53 that would have to be written stops the section before any write.
+cat >mise.toml <<'TOML'
+[bootstrap.settings.shelf]
+prefix = "local"
+serial = 9007199254740996
+
+[bootstrap.settings.shelf.item.lamp]
+name = "Lamp"
+color = "green"
+TOML
+assert_fail_contains "mise bootstrap settings apply" "an integer Lua cannot hold exactly"
+assert "cat $HOME/local-Lamp" "blue"

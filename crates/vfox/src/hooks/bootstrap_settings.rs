@@ -10,7 +10,8 @@ use crate::{Plugin, error::Result};
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsReadContext {
     pub keys: Vec<String>,
-    /// The values the config declares for `keys`, by key.
+    /// Every value the config declares in the plugin's section, by key. It can hold more keys
+    /// than `keys`, and lacks a value Lua cannot hold exactly.
     pub declared: IndexMap<String, serde_json::Value>,
 }
 
@@ -32,6 +33,8 @@ pub struct SettingChange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsWriteContext {
     pub changes: Vec<SettingChange>,
+    /// The same as `SettingsReadContext::declared`.
+    pub declared: IndexMap<String, serde_json::Value>,
 }
 
 /// Steps the user must take for a change to show, such as logging out.
@@ -60,15 +63,22 @@ impl Plugin {
     }
 }
 
+fn declared_table(
+    lua: &Lua,
+    declared: IndexMap<String, serde_json::Value>,
+) -> mlua::Result<mlua::Table> {
+    let table = lua.create_table()?;
+    for (key, value) in declared {
+        table.set(key, lua.to_value(&value)?)?;
+    }
+    Ok(table)
+}
+
 impl IntoLua for SettingsReadContext {
     fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
         let table = lua.create_table()?;
         table.set("keys", lua.create_sequence_from(self.keys)?)?;
-        let declared = lua.create_table()?;
-        for (key, value) in self.declared {
-            declared.set(key, lua.to_value(&value)?)?;
-        }
-        table.set("declared", declared)?;
+        table.set("declared", declared_table(lua, self.declared)?)?;
         Ok(Value::Table(table))
     }
 }
@@ -87,6 +97,7 @@ impl IntoLua for SettingsWriteContext {
         }
         let table = lua.create_table()?;
         table.set("changes", changes)?;
+        table.set("declared", declared_table(lua, self.declared)?)?;
         Ok(Value::Table(table))
     }
 }
@@ -170,6 +181,9 @@ mod tests {
                 assert(ctx.changes[1].to == true)
                 assert(ctx.changes[2].from == nil)
                 assert(ctx.changes[2].to[2] == "b")
+                assert(ctx.declared["appearance.blur"] == true)
+                assert(ctx.declared["appearance.size"] == 3)
+                assert(ctx.declared["monitors"][1] == "a")
                 return { follow_up = { "reload waybar" } }
             end"#,
         );
@@ -200,6 +214,11 @@ mod tests {
                         to: json!(["a", "b"]),
                     },
                 ],
+                declared: IndexMap::from([
+                    ("appearance.blur".into(), json!(true)),
+                    ("appearance.size".into(), json!(3)),
+                    ("monitors".into(), json!(["a", "b"])),
+                ]),
             })
             .await
             .unwrap();
@@ -221,7 +240,10 @@ mod tests {
             .unwrap();
         assert!(read.values.is_empty());
         let write = plugin
-            .settings_write(SettingsWriteContext { changes: vec![] })
+            .settings_write(SettingsWriteContext {
+                changes: vec![],
+                declared: IndexMap::new(),
+            })
             .await
             .unwrap();
         assert!(write.follow_up.is_empty());
