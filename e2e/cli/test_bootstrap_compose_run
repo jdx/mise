@@ -27,7 +27,8 @@ for arg in "\$@"; do
   endless) while echo "\$API_KEY"; do :; done ;;
   follow)
     echo "started \$\$"
-    exec sleep 60
+    # longer than a test may take, so it never ends by itself
+    exec sleep 1000
     ;;
   tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY" ;;
   ansi) echo "ansi \${COMPOSE_ANSI-unset}" ;;
