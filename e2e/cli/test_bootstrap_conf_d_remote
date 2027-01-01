@@ -92,6 +92,21 @@ echo 'env = ["work"] # {# use the work folders #}
 office = ["work"]' >source/.miserc.local.toml
 assert_succeed "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run"
 assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
+# A quoted template must not overwrite the project's known laptop set.
+# The unrelated literal office set is still available.
+cat >source/.miserc.local.toml <<'EOF'
+[env_sets]
+laptop = ["{{ 'work' }}"]
+office = ["work"]
+EOF
+assert_succeed "$run --dry-run"
+assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
+cat >source/.miserc.local.toml <<'EOF'
+# {% if true %}
+env = ["work"]
+# {% endif %}
+EOF
+assert_fail_contains "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run" "outside the controller's selection"
 rm source/.miserc.local.toml
 assert_succeed "$run --dry-run"
 assert_fail "test -e remote/.profile-test"

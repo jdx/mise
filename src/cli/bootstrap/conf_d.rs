@@ -58,6 +58,32 @@ struct Manifest {
     env_sets: BTreeMap<String, Vec<String>>,
 }
 
+impl Manifest {
+    // Only literal choices can authorize sending private folders. A tag in
+    // a TOML comment can hide entire lines with a conditional or a multiline
+    // comment. In that case require explicit roles from the controller.
+    fn keep_static_choices(&mut self, text: &str) {
+        let dynamic = crate::tera::contains_template_syntax;
+        if text.contains("{%")
+            || text.split("{#").skip(1).any(|part| {
+                part.split_once("#}")
+                    .is_none_or(|(body, _)| body.contains('\n'))
+            })
+        {
+            self.env = None;
+            self.env_sets.clear();
+            return;
+        }
+        self.env = self
+            .env
+            .take()
+            .filter(|names| !names.iter().any(|n| dynamic(n)));
+        self.env_sets.retain(|name, members| {
+            !dynamic(name) && !members.iter().any(|member| dynamic(member))
+        });
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct Conf {
     #[serde(default)]
@@ -108,7 +134,11 @@ fn declarations(
             Discovery::Local => crate::config::miserc::parse_file(&path, &text),
             // Read static env and env_sets even if a TOML comment contains
             // Tera. Only the host may render a file that needs templating.
-            Discovery::Remote { .. } => match toml::from_str(&text) {
+            Discovery::Remote { .. } => match toml::from_str::<Manifest>(&text) {
+                Ok(mut file) if templated => {
+                    file.keep_static_choices(&text);
+                    Ok(file)
+                }
                 Err(_) if templated => continue,
                 result => result,
             },
