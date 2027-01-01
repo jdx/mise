@@ -940,7 +940,7 @@ impl OutputHandler {
     /// a silent default, and verbose can override the MISE_QUIET default
     /// that the run subcommand also reads independently.
     #[cfg(unix)]
-    pub(crate) fn show_progress(&self, task: &Task, output: TaskOutput) -> bool {
+    pub fn show_progress(&self, task: &Task, output: TaskOutput) -> bool {
         output != TaskOutput::Silent
             && !task.silent.suppresses_stderr()
             && !self.task_quiet(Some(task))

@@ -2530,7 +2530,20 @@ impl Run {
                 .as_ref()
                 .zip(env_resolved.clone())
                 .and_then(|(history, flag)| start_task_run(history, &task, flag));
-            let (result, panicked) = match AssertUnwindSafe(this.run_task_sched(TaskRunContext {
+            // One public activity per task, including cache restores, skips and
+            // multiple run entries. The task-local parent isolates parallel jobs.
+            #[cfg(unix)]
+            let activity = this
+                .output_handler
+                .as_ref()
+                .filter(|oh| {
+                    oh.show_progress(&task, oh.output(Some(&task)))
+                        && !(mise_ui::terminal_host::enabled() && (task.raw || task.interactive))
+                })
+                .and_then(|_| mise_ui::activity::Activity::start(&task.name, None));
+            #[cfg(not(unix))]
+            let activity = None;
+            let work = this.run_task_sched(TaskRunContext {
                 task: &task,
                 config: &ctx.config,
                 sched_tx: ctx.sched_tx.clone(),
@@ -2545,16 +2558,18 @@ impl Run {
                 covered,
                 env_resolved,
                 report_id,
-            }))
-            .catch_unwind()
-            .await
-            {
-                Ok(result) => (result, false),
-                Err(payload) => (
-                    Err(err!("task panicked: {}", panic_payload_message(&payload))),
-                    true,
-                ),
-            };
+            });
+            let (result, panicked) =
+                match AssertUnwindSafe(mise_ui::activity::Activity::scope(activity.as_ref(), work))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(result) => (result, false),
+                    Err(payload) => (
+                        Err(err!("task panicked: {}", panic_payload_message(&payload))),
+                        true,
+                    ),
+                };
             // Whatever it did, a task that starts now has to see it.
             this.context_builder.note_env_change();
             let abandoned = result.as_ref().is_err_and(never_started);
@@ -2651,6 +2666,18 @@ impl Run {
             // ends with "task sequence aborted". The run report and task history share
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
+            #[cfg(unix)]
+            if let Some(activity) = activity {
+                use crate::task::task_history::RunStatus;
+                use clx::execution::protocol::Completion;
+                activity.complete(match history_status(&result, panicked, stopped).0 {
+                    RunStatus::Ok => Completion::Success,
+                    RunStatus::Failed => Completion::Failure,
+                    RunStatus::Cached => Completion::Cached,
+                    RunStatus::Skipped => Completion::Skipped,
+                    RunStatus::Cancelled => Completion::Cancelled,
+                });
+            }
             // Provisional, for a `--timeout` that aborts this job before it records.
             // Nothing awaits between the task ending and this.
             if !abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {

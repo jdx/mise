@@ -127,8 +127,24 @@ impl Receiver {
                 if n == 0 {
                     break;
                 }
-                session.feed(0, &buf[..n], |event| {
-                    namespace.forward(event, protocol::send);
+                session.feed_frames(Duration::ZERO, &buf[..n], |frame| {
+                    namespace.forward(&frame.record, |record| {
+                        let forwarded = protocol::Frame {
+                            record: record.clone(),
+                            metrics: frame.metrics.clone(),
+                            result: frame.result,
+                        };
+                        match forwarded.send() {
+                            // A longer local ID may leave no room for optional counters.
+                            Err(e)
+                                if e.kind() == io::ErrorKind::InvalidInput
+                                    && !frame.metrics.is_empty() =>
+                            {
+                                protocol::send(record)
+                            }
+                            result => result,
+                        }
+                    });
                 });
             }
         })))
