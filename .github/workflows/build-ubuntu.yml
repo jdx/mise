@@ -5,6 +5,9 @@ on:
       trusted:
         type: boolean
         required: true
+      namespace-scheduling:
+        type: string
+        required: true
       bamboo:
         type: boolean
         required: true
@@ -86,7 +89,7 @@ jobs:
   hosted:
     needs: local-build
     if: ${{ !cancelled() && (needs.local-build.result == 'skipped' || (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     env:
       # Keep the binary at target/debug/mise, where the steps below copy it from,
