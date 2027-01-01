@@ -54,6 +54,34 @@ run = "true"
 TOML
 assert "mise bootstrap health --json | jq -r 'map(.state) | join(\",\")'" "ok,ok"
 
+# Independent roots contribute checks once and must agree on redeclarations.
+mkdir selected
+cat >>mise.toml <<'TOML'
+[bootstrap]
+config_roots = ["selected"]
+TOML
+cat >selected/mise.toml <<'TOML'
+[bootstrap.health.selected]
+run = "true"
+
+[bootstrap.health.other]
+run = "true"
+TOML
+assert "mise bootstrap health -J | jq -r 'map(.name) | sort | join(\",\")'" "literal,other,selected"
+cat >selected/mise.toml <<'TOML'
+[bootstrap.health.other]
+run = "false"
+TOML
+assert_fail "mise bootstrap health" "conflicting bootstrap health declarations"
+: >"$MISE_CONFIG_DIR/config.toml"
+cat >mise.toml <<'TOML'
+[bootstrap.health.background]
+run = """sh -c '(sleep 1; touch leaked) >/dev/null 2>&1 &'"""
+TOML
+assert_succeed "mise bootstrap health"
+sleep 2
+assert_fail "test -e leaked"
+
 # A project cannot get a command run simply by being the current directory.
 mkdir untrusted
 cat >untrusted/mise.toml <<'TOML'

@@ -1,13 +1,11 @@
 //! Machine health is independent of whether the configured resources are in sync.
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use jdx_err::{Result, bail};
 use mise_config::bootstrap::BootstrapHealth;
+use mise_util::cmd::CmdLineRunner;
 use serde::Serialize;
-use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 
@@ -44,21 +42,42 @@ impl Health {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let mut health = BootstrapHealth::default();
-        for file in config.config_files.values().rev() {
-            let Some(bootstrap) = file.bootstrap_config() else {
-                continue;
-            };
-            let next = bootstrap.health;
-            if !next.checks.is_empty() {
-                if Settings::safe_mode() {
-                    bail!("custom health checks cannot run in safe mode");
+        for files in config.bootstrap_config_maps() {
+            let mut root = BootstrapHealth::default();
+            for file in files.values().rev() {
+                let Some(bootstrap) = file.bootstrap_config() else {
+                    continue;
+                };
+                let next = bootstrap.health;
+                if !next.checks.is_empty() {
+                    if Settings::safe_mode() {
+                        bail!("custom health checks cannot run in safe mode");
+                    }
+                    if !config_file::is_path_trusted(file.get_path()) {
+                        bail!("{} is not trusted", file.get_path().display());
+                    }
                 }
-                if !config_file::is_path_trusted(file.get_path()) {
-                    bail!("{} is not trusted", file.get_path().display());
+                root.os_updates = next.os_updates.or(root.os_updates);
+                root.checks.extend(next.checks);
+            }
+            // Each root overlays its own files. Independent roots must agree.
+            if let Some(enabled) = root.os_updates
+                && health
+                    .os_updates
+                    .replace(enabled)
+                    .is_some_and(|other| other != enabled)
+            {
+                bail!("conflicting bootstrap health declarations for os_updates");
+            }
+            for (name, command) in root.checks {
+                if let Some(other) = health.checks.get(&name) {
+                    if other.run != command.run {
+                        bail!("conflicting bootstrap health declarations for {name:?}");
+                    }
+                } else {
+                    health.checks.insert(name, command);
                 }
             }
-            health.os_updates = next.os_updates.or(health.os_updates);
-            health.checks.extend(next.checks);
         }
         for name in health.checks.keys() {
             if name.trim().is_empty() || name.contains(char::is_control) {
@@ -69,10 +88,10 @@ impl Health {
         mise_util::output::ignore_closed_if(true);
         let mut checks = Vec::new();
         if health.os_updates == Some(true) {
-            checks.push(check("os_updates".into(), updates()).await);
+            checks.push(check("os_updates".into(), updates().await));
         }
         for (name, command) in health.checks {
-            checks.push(check(name, custom(&command.run)).await);
+            checks.push(check(name, custom(&command.run).await));
         }
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&checks)?);
@@ -98,10 +117,10 @@ impl Health {
 
 type Outcome = (State, String);
 
-async fn check(name: String, probe: impl Future<Output = Outcome>) -> Check {
-    let (state, text) = timeout(Duration::from_secs(15), probe)
-        .await
-        .unwrap_or_else(|_| (State::Warn, "timed out after 15 seconds".into()));
+const DEADLINE: Duration = Duration::from_secs(15);
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
+fn check(name: String, (state, text): Outcome) -> Check {
     Check { name, state, text }
 }
 
@@ -112,21 +131,24 @@ async fn custom(run: &str) -> Outcome {
     let Some((program, args)) = words.split_first() else {
         return (State::Fail, "empty command".into());
     };
-    let status = Command::new(program)
+    let Ok(output) = CmdLineRunner::new(program)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await;
-    match status {
-        Ok(status) => match status.code() {
-            Some(0) => (State::Ok, "passed".into()),
-            Some(1) => (State::Warn, "exited with status 1".into()),
-            _ => (State::Fail, status.to_string()),
-        },
-        Err(err) => (State::Fail, format!("could not run check: {}", err.kind())),
+        .with_timeout(DEADLINE)
+        .capture_isolated(MAX_OUTPUT)
+        .await
+    else {
+        return (State::Fail, "could not start check".into());
+    };
+    let Ok(status) = output.status else {
+        return (
+            State::Warn,
+            "check timed out or could not finish within the output limit".into(),
+        );
+    };
+    match status.code() {
+        Some(0) => (State::Ok, "passed".into()),
+        Some(1) => (State::Warn, "exited with status 1".into()),
+        _ => (State::Fail, status.to_string()),
     }
 }
 
@@ -142,16 +164,18 @@ async fn updates() -> Outcome {
         ),
         _ => return (State::Warn, "OS updates require macOS or APT".into()),
     };
-    let output = Command::new(program)
+    let output = CmdLineRunner::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
+        .with_timeout(DEADLINE)
+        .output_isolated(MAX_OUTPUT)
         .await;
     let Ok(output) = output else {
-        return (State::Warn, format!("could not start {program}"));
+        return (
+            State::Warn,
+            format!("could not query {program} within the check limits"),
+        );
     };
     if !output.status.success() {
         return (State::Warn, format!("{program} failed ({})", output.status));
@@ -174,8 +198,18 @@ async fn updates() -> Outcome {
 }
 
 fn apt(text: &str) -> Option<usize> {
-    text.lines()
-        .find_map(|line| line.split_once(" upgraded, ")?.0.parse().ok())
+    text.lines().find_map(|line| {
+        let (upgraded, rest) = line.split_once(" upgraded, ")?;
+        let kept = rest
+            .split_once(" not upgraded")?
+            .0
+            .split_whitespace()
+            .last()?;
+        upgraded
+            .parse::<usize>()
+            .ok()?
+            .checked_add(kept.parse().ok()?)
+    })
 }
 
 fn mac(text: &str, errors: &str) -> Option<usize> {
@@ -204,12 +238,17 @@ mod tests {
     fn update_lists_must_give_a_known_answer() {
         assert_eq!(
             apt("Reading lists...\n3 upgraded, 0 newly installed, 0 to remove and 1 not upgraded."),
-            Some(3)
+            Some(4)
         );
         assert_eq!(
             apt("0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."),
             Some(0)
         );
+        assert_eq!(
+            apt("0 upgraded, 0 newly installed, 0 to remove and 1 not upgraded."),
+            Some(1)
+        );
+        assert_eq!(apt("0 upgraded, incomplete summary"), None);
         assert_eq!(apt("Reading lists..."), None);
         assert_eq!(mac("* Label: one\n  - Label: two", ""), Some(2));
         assert_eq!(mac("", "No new software available.\n"), Some(0));
