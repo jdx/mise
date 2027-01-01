@@ -405,14 +405,15 @@ async fn test_table_syntax_registry_defaults_follow_the_version_range() {
             .iter()
             .find(|(ba, _)| ba.short == "hk")
             .expect("hk should be in tool request set");
-        requests[0]
-            .options()
-            .opts
-            .get("workflow")
-            .and_then(toml::Value::as_str)
-            .map(str::to_string)
+        requests[0].options().opts.get("workflow").cloned()
     };
-    assert_eq!(workflow("1.58.1").as_deref(), Some("release.yml"));
+    assert_eq!(
+        workflow("1.58.1"),
+        Some(toml::Value::Array(vec![
+            "release.yml".into(),
+            "release.yml@refs/heads/main".into(),
+        ]))
+    );
     assert_eq!(workflow("1.57.0"), None);
 }
 
