@@ -781,10 +781,28 @@ Linux in parallel tranches, and checks Clippy, dependencies, and the minimum
 Rust version. A change under `registry/` also runs
 `mise test-tool` for the entries it adds or changes.
 
-mise versions are CalVer (`YYYY.M.PATCH`) and releases are automated. The
-release-plz workflow opens a release PR on every push to `main` and once a day,
-and publishes the release when that PR merges. Do not run
-`mise run release-plz` locally.
+mise versions are CalVer (`YYYY.M.PATCH`) and releases are automated. Every night
+at midnight Central, `start-release.yml` takes the newest commit on `main` that has
+passed its tests, and makes the branch `release/<version>` from it with one release
+commit and a pull request. It does nothing if there was no fix or feature since the
+last release. Merges to `main` don't change that branch.
+
+`release-plz.yml` then waits for the checks of that commit. Meanwhile Claude writes
+the release notes and looks for obvious malware in what changed. @jdx confirms the
+release, and only then are the crates published and the tag pushed. The tag starts
+`release.yml`, which builds, signs and publishes the files. At the end, the release
+is merged back into `main` with a merge commit.
+
+- **Release sooner:** run `start-release.yml` by hand.
+- **A check failed:** merge the fix into `main`. The next start replaces the release.
+- **Replace a release whose checks passed:** run `start-release.yml` with `replace`,
+  before it is confirmed.
+- **A published release conflicts with `main`:** merge `main` into the release branch,
+  resolve the conflicts and push. Then run `release-plz.yml` for that branch. Don't
+  rebase: the tagged commit has to stay in the history.
+
+Don't merge a release pull request by hand, and don't run `mise run release-plz`
+locally.
 
 ## Packaging and self-update instructions {#packaging-and-self-update-instructions}
 

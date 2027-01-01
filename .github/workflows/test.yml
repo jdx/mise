@@ -3,7 +3,7 @@ name: test
 on:
   push:
     tags: ["v*"]
-    branches: ["main", "mise", "release"]
+    branches: ["main", "mise", "release/**"]
   pull_request:
     # Stacked PRs need the same platform checks before their base reaches main.
     branches: ["main", "codex/**"]
@@ -34,8 +34,8 @@ jobs:
       trusted: true
     # Ordinary pull requests use the read-only job token.
     secrets:
-      FORGEJO_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.FORGEJO_TOKEN || '' }}
-      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
+      FORGEJO_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.FORGEJO_TOKEN || '' }}
+      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
 
   untrusted:
     if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}

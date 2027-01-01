@@ -1,64 +1,229 @@
+# Publishes the commit of a release branch, once its checks have passed and the
+# maintainer has confirmed it on the release site, and merges it back into main.
+# start-release.yml makes the branch and starts this. The checks run on the release
+# pull request, where release.yml also builds and tests every tarball.
+#
+# This publishes the crates, saves the notes in a draft and pushes the tag. The tag
+# starts release.yml, which builds and signs the files and publishes the draft.
+#
+# crates.io trusts this file by its name, so it keeps the name of a tool that it
+# doesn't use any more.
+#
+# If a run stops halfway, repeat its failed jobs: what is out already isn't
+# published twice. To change a release that isn't out, merge the fix into main and
+# run start-release.yml with `replace`. If a published release conflicts with main,
+# merge main into the release branch and start a new run: once the tag exists, it
+# only merges the release back.
 name: release-plz
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-  schedule:
-    - cron: "0 0 * * *"
+    inputs:
+      branch:
+        description: Release branch, such as release/2026.12.25
+        required: true
+        type: string
 
+permissions: {}
+
+# A run that waits for its confirmation holds this. Reject it there to let a
+# newer one through.
 concurrency:
-  group: release-plz
+  group: publish-release
+  cancel-in-progress: false
+  queue: max
 
 env:
-  MBX_DISABLE: "1"
-  MISE_EXPERIMENTAL: 1
-  NPM_CONFIG_FUND: false
-  RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
-  # The all-features debug build gets SIGKILLed (out of memory) on this runner.
-  # These builds only run tasks and are never debugged, so skip debuginfo.
-  CARGO_PROFILE_DEV_DEBUG: 0
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  MBX_DISABLE: "1"
+  RELEASE_SITE: https://releases.jdx.dev
 
 jobs:
-  release-plz:
-    if: github.repository == 'jdx/mise'
-    timeout-minutes: 80
-    # Release builds must never restore or save persistent caches.
-    runs-on: namespace-profile-endev-linux-amd64
+  # Tells the release site which commit this run publishes. All later jobs use it.
+  plan:
+    if: github.repository == 'jdx/mise' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      pull-requests: write
-      contents: write
-      id-token: write
+      contents: read
+      id-token: write # signs in to the release site
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: jdx/communique/release-commit@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: release
+        with:
+          branch: ${{ inputs.branch }}
+          site: ${{ env.RELEASE_SITE }}
+
+  # The checks take 2 to 2½ hours.
+  checks:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      checks: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - run: scripts/release-wait.sh checks "$COMMIT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+
+  notes:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: jdx/communique/release-notes@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          commit: ${{ needs.plan.outputs.commit }}
+          package: mise
+          site: ${{ env.RELEASE_SITE }}
+          footer: .github/release-footer.md
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+
+  # Only informs. A review that fails doesn't stop the release.
+  review:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+    steps:
+      - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
+          max-cost: "15"
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+
+  # The confirmation covers everything after it too, because the rest starts from
+  # the tag and the published release.
+  publish:
+    needs: [plan, checks, notes]
+    environment: release
+    # Shared with start-release, so that this release isn't replaced meanwhile.
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
           fetch-depth: 0
           token: ${{ secrets.MISE_GH_TOKEN }}
+      # start-release may have replaced the release while this waited.
+      - name: Check that the branch still has this commit
+        run: |
+          set -o pipefail
+          head="$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
+          if [[ $head != "$COMMIT" ]]; then
+            echo "::error::$BRANCH is at ${head:-no commit}, not at the confirmed $COMMIT. Nothing was published. Confirm the run of the newer release instead"
+            exit 1
+          fi
+        env:
+          BRANCH: ${{ inputs.branch }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
       - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
           git_commit_gpgsign: true
           git_tag_gpgsign: true
-      - run: mkdir -p "$HOME/bin" && echo "$HOME/bin" >> "$GITHUB_PATH"
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - run: cargo build --all-features --ignore-rust-version && cp target/debug/mise "$HOME"/bin
-      - uses: $/.github/actions/mise-tools
+      - run: rustup update stable --no-self-update && rustup default stable
+      # Only for the message of the tag. The crates are packed without compiling
+      # them, so no build script runs next to the credentials.
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
+          install_args: git-cliff
           cache: false
-      - run: mise x -- aube install
+          github_token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+      # Before the tag, because release.yml adds its files to this draft.
+      - name: Save the notes in a draft
+        run: |
+          set -o pipefail
+          args=(--title "$(cat "$NOTES/title.txt")" --notes-file "$NOTES/notes.md")
+          release="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)][0] // empty')"
+          if [[ -z $release ]]; then
+            gh release create "$TAG" --draft --target "$COMMIT" "${args[@]}"
+          elif jq -e .draft <<<"$release" >/dev/null; then
+            gh release edit "$TAG" --draft --target "$COMMIT" "${args[@]}"
+          else
+            echo "$TAG is published already"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
+          NOTES: ${{ runner.temp }}/notes
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io-auth
-      - run: mise run release-plz
+      - run: xtasks/release-plz publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-          # render tasks rebuild mise after bumping its version. Allow that nested
-          # build to use dependencies whose rust-version metadata exceeds our MSRV.
-          MISE_CARGO_BUILD_COMMAND: cargo build
-          MISE_CARGO_BUILD_EXTRA_ARGS: --ignore-rust-version
-          # The full-feature build above already covers compilation. Avoid HK's
-          # redundant cargo-check, which enforces dependency rust-version metadata.
-          HK_SKIP_STEPS: cargo-check
+          GITHUB_TOKEN: ${{ github.token }}
+
+  finish:
+    name: Merge back
+    needs: [plan, checks, publish]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && needs.plan.outputs.publish == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # release.yml builds everything again and may wait for SignPath.
+      - run: scripts/release-wait.sh published "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      # Only the tested commit is merged. With the built-in token, the merge would
+      # start no checks on main, and the next release couldn't start from it.
+      - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.MISE_GH_TOKEN }}
+          release: ${{ needs.plan.outputs.tag }}
+          tested-commit: ${{ needs.plan.outputs.commit }}
+          wait: true
