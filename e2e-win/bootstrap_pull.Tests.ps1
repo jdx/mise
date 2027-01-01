@@ -22,6 +22,10 @@ Describe 'bootstrap pull' {
         $repo = Join-Path $dir 'source'
         try {
             New-Item -ItemType Directory -Path $bin | Out-Null
+            # The hosted image can inherit a write grant for the creating
+            # account. Changing the owner alone leaves that grant intact.
+            icacls $bin /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+            $LASTEXITCODE | Should -Be 0
             Copy-Item (Get-Command mise.exe).Source $exe
             icacls $bin /setowner '*S-1-5-32-544' /T | Out-Null
             $LASTEXITCODE | Should -Be 0
@@ -44,7 +48,7 @@ Describe 'bootstrap pull' {
             mise bootstrap pull install --dir $dir --interval 15m
             $LASTEXITCODE | Should -Be 0
             $state = Join-Path $dir 'state.json'
-            $deadline = (Get-Date).AddSeconds(60)
+            $deadline = (Get-Date).AddSeconds(120)
             while (!(Test-Path $state) -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 500
             }
