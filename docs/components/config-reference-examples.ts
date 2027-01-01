@@ -2433,6 +2433,11 @@ port = 22
 protocol = "tcp"
 source = "192.168.0.0/24"
 `,
+  "bootstrap.windows.environment": toml`
+[bootstrap.windows.environment]
+variables = { JAVA_HOME = 'C:\\Java\\jdk-21' }
+path = ['%JAVA_HOME%\\bin']
+`,
   "bootstrap.windows.firewall": toml`
 [[bootstrap.windows.firewall.rules]]
 name = "ssh-lan"

@@ -411,6 +411,10 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.windows.firewall.rules[].destination` (`string`): destination IPv4 or IPv6 CIDR network.
 - `bootstrap.windows.firewall.rules[].program` (`string`): absolute path of the program that receives or sends the traffic; any when unset.
 - `bootstrap.windows.firewall.rules[].profiles` (`("domain" | "private" | "public")[]`): network profiles that the rule is for; all when unset.
+- `bootstrap.windows.environment` (`table`): environment variables and Path entries of the whole machine, which every account gets; mise sets them before it starts services.
+- `bootstrap.windows.environment.variables` (`table`): variables to set, such as CARGO_HOME = "C:\\cargo"; false removes one. Every account can read them, so they are no place for secrets. Names do not depend on the case.
+- `bootstrap.windows.environment.variables.<key>` (`boolean | integer | string`): The value of a variable: text, where Windows replaces names such as %ProgramFiles%; a number; true; or false to remove the variable. Text is a Tera template.
+- `bootstrap.windows.environment.path` (`string[]`): directories to add to the end of the Path of the machine when they are not in it yet; other entries stay as they are.
 - `bootstrap.user` (`table`): current-user bootstrap settings.
 - `bootstrap.user.login_shell` (`string`): current user's desired login shell, applied with `chsh -s`, or in Termux by linking `~/.termux/shell` to it; an absolute path or a bare shell name resolved after packages are installed; may be a template.
 - `bootstrap.apt` (`table`): apt-specific bootstrap package config.
@@ -1237,6 +1241,14 @@ protocol = "tcp"
 name = "app"
 program = "C:/tools/app.exe"
 profiles = ["domain", "private"]
+```
+
+### `bootstrap.windows.environment`
+
+```toml
+[bootstrap.windows.environment]
+variables = { JAVA_HOME = 'C:\Java\jdk-21' }
+path = ['%JAVA_HOME%\bin']
 ```
 
 ### `bootstrap.user`
