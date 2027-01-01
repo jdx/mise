@@ -387,23 +387,21 @@ async fn run_packages(
     Ok(())
 }
 
-/// Warns about each package that WinGet installed and still does not list as
+/// Warns when WinGet installed a package and still does not list it as
 /// requested: the next apply would install it again, without saying why.
-async fn warn_about_repeated_installs(
-    pkgs: &[PackageRequest],
+async fn warn_about_repeated_install(
+    pkg: &PackageRequest,
     manager_options: &ManagerPackageOptions,
 ) {
-    for pkg in pkgs {
-        let options = winget_options(manager_options, &pkg.name);
-        match query_package(pkg, options).await {
-            Ok(status) => {
-                if let Some(message) = repeated_install(&status, options) {
-                    warn!("{message}");
-                }
+    let options = winget_options(manager_options, &pkg.name);
+    match query_package(pkg, options).await {
+        Ok(status) => {
+            if let Some(message) = repeated_install(&status, options) {
+                warn!("{message}");
             }
-            // The install itself worked, so this must not fail the run.
-            Err(err) => debug!("winget: could not check '{}' again: {err}", pkg.name),
         }
+        // The install itself worked, so this must not fail the run.
+        Err(err) => debug!("winget: could not check '{}' again: {err}", pkg.name),
     }
 }
 
@@ -500,9 +498,13 @@ impl SystemPackageManager for WingetManager {
         if opts.update && !pkgs.is_empty() {
             self.refresh(opts.dry_run).await?;
         }
-        run_packages("install", pkgs, opts.dry_run, manager_options, &[]).await?;
-        if !opts.dry_run {
-            warn_about_repeated_installs(pkgs, manager_options).await;
+        for pkg in pkgs {
+            let one = std::slice::from_ref(pkg);
+            run_packages("install", one, opts.dry_run, manager_options, &[]).await?;
+            // Right after each install: a later one can fail and end the run.
+            if !opts.dry_run {
+                warn_about_repeated_install(pkg, manager_options).await;
+            }
         }
         Ok(())
     }
