@@ -53,8 +53,15 @@ reservation. A one-number window limits a trial to one dispatch.
 
 For a pilot, compare one to three ordinary trusted PR builds to similar
 Namespace builds. Record queue delay, cold compile time, artifact availability,
-downstream results and dashboard cost. Check memory and tool availability
-before expanding. Clear the window to disable. Already queued jobs cannot
+downstream results and dashboard cost. Check rustup setup, the mbx action,
+local object storage, target/debug output, the built mise version and
+artifact upload separately. Downstream tests run elsewhere. For other tools,
+use a separate approved smoke test on the same image. Compare failures
+against Namespace at the same revision and record tool versions, runner
+image, memory and disk pressure. Check for existing issues before filing
+reproducible tool failures with sanitized logs and a run link.
+
+Clear the window to disable. Already queued jobs cannot
 move. Refusal, runner outages and build failures may block or fail CI.
 After disabling, rerun failed builds on the usual route.
 

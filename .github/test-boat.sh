@@ -19,8 +19,8 @@ gh() {
 		printf 'a\t10\t%s\nb\t20\tfalse\n' "$release"
 		;;
 	*/10/jobs*)
-		printf '{"total_count":%d,"jobs":[{"status":"queued","labels":["%s"],"created_at":"%s","run_id":10,"name":"lint"}]}\n' \
-			"$total" "$label" "$(date -u -d "@$((${now:?} - age))" +%FT%TZ)"
+		printf '{"total_count":%d,"jobs":[{"status":"queued","labels":["%s"],"created_at":"%s","run_id":10,"name":"lint"},{"status":"%s","labels":["ubuntu-latest"],"run_id":10,"name":"trusted / classify-changes"}]}\n' \
+			"$total" "$label" "$(date -u -d "@$((${now:?} - age))" +%FT%TZ)" "$classifier"
 		;;
 	*/20/jobs*)
 		if [[ $extra == error ]]; then return 1; fi
@@ -36,7 +36,7 @@ check() (
 	expected=$1
 	shift
 	export BOAT_WINDOW=$window BOAT_WAIT=15 FAVOR_RELEASE=false BAMBOO=false
-	export release=false total=1 label=$namespace age=900 extra=ubuntu-latest
+	export release=false total=2 classifier=completed label=$namespace age=900 extra=ubuntu-latest
 	for setting in "$@"; do export "${setting?}"; done
 	: >"$GITHUB_OUTPUT"
 	bash -e -c "$scan" >/dev/null
@@ -58,6 +58,8 @@ check '' age=10 release=true
 check boat=true age=10 release=true FAVOR_RELEASE=true
 check '' age=10 FAVOR_RELEASE=true
 check '' label=namespace-profile-endev-macos-arm64
+check '' classifier=in_progress
+check boat=true classifier=completed
 check '' extra=boat-large
 check '' extra=error
 check '' total=101
