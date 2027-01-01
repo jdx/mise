@@ -6,7 +6,7 @@ use super::matching::strip_extension;
 use super::{Task, TaskLoadContext};
 use crate::args::{BackendArg, ToolArg};
 use crate::config::config_file::{self, trust_check};
-use crate::config::{Config, ConfigMap};
+use crate::config::{Config, ConfigMap, is_global_config};
 use crate::dirs;
 use crate::file::{self, display_path};
 use crate::tera::contains_template_syntax;
@@ -41,13 +41,19 @@ pub enum Place {
     },
 }
 
-impl TaskTool {
-    /// The file that declares the tool.
-    pub fn file(&self) -> &Path {
-        match &self.place {
+impl Place {
+    fn file(&self) -> &Path {
+        match self {
             Place::Declared(declaration) => &declaration.file,
             Place::Fixed { file, .. } => file,
         }
+    }
+}
+
+impl TaskTool {
+    /// The file that declares the tool.
+    pub fn file(&self) -> &Path {
+        self.place.file()
     }
 
     /// What commands show as the source of the tool.
@@ -100,20 +106,21 @@ pub fn trusted_request(
         })
 }
 
-/// The tools of the tasks in `scope`, in the order of the tasks' names.
+/// The tools of the tasks in `scope`, in the order of the tasks' names. A project's task can get
+/// its tools from a global template, and those are in no scope but all.
 pub async fn task_tools(config: &Arc<Config>, scope: ConfigScope) -> Result<Vec<TaskTool>> {
     let tasks = tasks_with_tools(config, false).await?;
     let config_paths = config.config_files.keys().cloned().collect_vec();
     let mut files = Files::default();
     let mut tools = vec![];
     for task in tasks.values() {
-        let in_scope = match scope {
+        let in_scope = |global: bool| match scope {
             ConfigScope::All => true,
-            ConfigScope::LocalOnly => !task.global,
-            ConfigScope::GlobalOnly => task.global,
+            ConfigScope::LocalOnly => !global,
+            ConfigScope::GlobalOnly => global,
             ConfigScope::SystemOnly => false,
         };
-        if !in_scope || task.tools.is_empty() {
+        if !in_scope(task.global) || task.tools.is_empty() {
             continue;
         }
         let config_path = task
@@ -131,10 +138,15 @@ pub async fn task_tools(config: &Arc<Config>, scope: ConfigScope) -> Result<Vec<
                 super::TaskToolValue::String(version) => version,
                 super::TaskToolValue::Map(map) => &map.version,
             };
+            let place = find(task, key, version, &config.config_files, &mut files);
+            let file = place.file();
+            if !in_scope(is_global_config(file) || task.global && file == task.config_source) {
+                continue;
+            }
             tools.push(TaskTool {
                 task: task.name.clone(),
                 request: trusted_request(task, &tool, request, &config_path)?,
-                place: find(task, key, version, &config.config_files, &mut files),
+                place,
             });
         }
     }

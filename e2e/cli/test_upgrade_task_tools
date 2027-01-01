@@ -216,6 +216,10 @@ tools.dummy = "{{ vars.dummy }}"
 [tasks.pinned]
 run = "dummy"
 tools.dummy = "latest"
+
+[tasks.elsewhere]
+run = "dummy"
+tools.dummy = { version = "1", os = ["windows"] }
 TOML
 rm -rf mise.lock tasks.toml .mise
 mise install dummy@1.0.0
@@ -228,6 +232,24 @@ assert "cat mise.toml" "$before"
 mise upgrade --include-task-tools --bump --pin
 assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
 assert_contains "cat mise.toml" 'tools.dummy = "{{ vars.dummy }}"'
+assert_contains "cat mise.toml" 'tools.dummy = { version = "1", os = ["windows"] }'
+
+# What a project's task gets from a global template belongs to the global config.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[task_templates.shared]
+tools.dummy = "1.0.0"
+TOML
+cat >mise.toml <<'TOML'
+[tasks.project]
+extends = "shared"
+run = "dummy"
+TOML
+assert "mise outdated --include-task-tools --no-global --bump --json" "{}"
+mise upgrade --include-task-tools --no-global --bump
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" 'tools.dummy = "1.0.0"'
+mise upgrade --include-task-tools --bump
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" 'tools.dummy = "2.0.0"'
+rm "$MISE_CONFIG_DIR/config.toml"
 
 # With lockfile_mode = "generate", the lockfile also follows the tasks.
 export MISE_LOCKFILE_MODE=generate

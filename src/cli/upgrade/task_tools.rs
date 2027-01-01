@@ -215,8 +215,10 @@ impl Upgrade {
             let ToolRequest::Version { version, .. } = &tool.request else {
                 continue;
             };
-            // A request without a version, such as `nightly`, is a moving target.
-            if version != "latest" && !version.chars().any(|c| c.is_ascii_digit())
+            // A request without a version, such as `nightly`, is a moving target. What another OS
+            // uses is not known here.
+            if !tool.request.is_os_supported()
+                || version != "latest" && !version.chars().any(|c| c.is_ascii_digit())
                 || self.tool.is_empty() && !tool.request.options().bump_enabled()
             {
                 continue;
@@ -338,15 +340,21 @@ impl Upgrade {
                 .await;
         MultiProgressReport::get().finish_progress();
         Self::print_summary(&outdated, &installed)?;
-        // An install that failed for another reason has to be reported.
-        let only_lost = errors.is_empty() || !lost_builds.is_empty();
-        if only_lost
-            && let Some(LostPlatforms(lost)) =
-                recorded.as_ref().err().and_then(|e| e.downcast_ref())
-        {
-            lost_builds.extend(lost.iter().cloned());
-        }
-        if !lost_builds.is_empty() {
+        // Any other error is reported with them, as in the upgrade of `[tools]`.
+        let only_lost_installs = errors.is_empty() || !lost_builds.is_empty();
+        let only_lost_builds = match &recorded {
+            Ok(()) => !lost_builds.is_empty(),
+            Err(err) => match err.downcast_ref() {
+                Some(LostPlatforms(lost)) => {
+                    lost_builds.extend(lost.iter().cloned());
+                    only_lost_installs
+                }
+                None => {
+                    !lost_builds.is_empty() && err.chain().any(|e| e.is::<LockfilesPreserved>())
+                }
+            },
+        };
+        if only_lost_builds {
             return Err(LostTaskPlatforms(LostPlatforms(lost_builds)).into());
         }
         both_results(errors.into_iter().map(Err).chain([recorded]).collect())
