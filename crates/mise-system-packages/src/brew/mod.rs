@@ -737,7 +737,7 @@ impl SystemPackageManager for BrewManager {
                         }
                         formula => formula?,
                     };
-                formula_update(&formula, pour::keg_installed)
+                formula_update(&formula, &status.state, pour::keg_installed)
             }))
             .buffered(jobs)
             .map(|update: Result<_>| {
@@ -810,10 +810,16 @@ impl SystemPackageManager for BrewManager {
 /// What the formula's current definition means for the installed keg.
 fn formula_update(
     formula: &mise_brew_metadata::Formula,
+    installed: &PackageState,
     keg_installed: impl Fn(&str, &str) -> bool,
 ) -> Result<PackageUpdate> {
     let version = formula.pkg_version()?;
-    let state = if keg_installed(&formula.name, &version) {
+    // a keg whose links need a repair does not count as installed, but is no
+    // older for that
+    let needs_repair = PackageState::NeedsRepair {
+        installed: version.clone(),
+    };
+    let state = if *installed == needs_repair || keg_installed(&formula.name, &version) {
         UpdateState::Current
     } else {
         UpdateState::Outdated
@@ -955,8 +961,23 @@ mod tests {
         }))
         .unwrap();
         let update = |keg: &str| {
-            super::formula_update(&formula, |name, version| name == "jq" && version == keg).unwrap()
+            let state = PackageState::Installed {
+                version: keg.to_string(),
+            };
+            super::formula_update(&formula, &state, |name, version| {
+                name == "jq" && version == keg
+            })
+            .unwrap()
         };
+        let repair = |keg: &str| {
+            let state = PackageState::NeedsRepair {
+                installed: keg.to_string(),
+            };
+            let update = super::formula_update(&formula, &state, |_, _| false);
+            update.unwrap().state
+        };
+        assert_eq!(repair("1.7"), UpdateState::Outdated);
+        assert_eq!(repair("1.8.1_1"), UpdateState::Current);
         assert_eq!(update("1.7"), PackageUpdate::outdated("1.8.1_1"));
         assert_eq!(
             update("1.8.1_1"),
