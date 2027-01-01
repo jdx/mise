@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock as Lazy};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jdx_err::{Result, WrapErr};
@@ -209,10 +209,10 @@ impl Backend for DotnetPlugin {
     }
 
     async fn _list_remote_versions(&self, _config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        let index: ReleasesIndex = release_index().await?;
+        let mirror = mirror_url()?;
+        let index = release_index(mirror.as_deref()).await?;
 
         // Fetch all channel release data in parallel
-        let mirror = mirror_url()?;
         let urls: Vec<String> = index
             .releases_index
             .iter()
@@ -231,29 +231,28 @@ impl Backend for DotnetPlugin {
             "sts" => "sts",
             _ => return Ok(None),
         };
-        static CHANNELS: Lazy<CacheManager<Vec<Channel>>> = Lazy::new(|| {
-            let mut builder =
-                CacheManagerBuilder::new(dirs::CACHE.join("dotnet").join("channels.msgpack.z"));
-            if let Some(url) = &Settings::get().dotnet.mirror_url {
-                builder = builder.with_cache_key(url.clone());
-            }
-            builder
-                .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
-                .build()
-        });
+        let mirror = mirror_url()?;
+        let mut builder =
+            CacheManagerBuilder::new(dirs::CACHE.join("dotnet").join("channels.msgpack.z"));
+        if let Some(url) = &mirror {
+            builder = builder.with_cache_key(url.clone());
+        }
+        let cache: CacheManager<Vec<Channel>> = builder
+            .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
+            .build();
         // Offline, an expired cache still answers: the channel list changes a few times
         // a year, and refusing here would break `latest --installed dotnet@lts`. Without a
         // cache there is nothing to answer from, and the fetch is not tried.
         let stale;
         let channels = if Settings::get().offline() {
-            stale = CHANNELS.get_cached().map_err(|_| {
+            stale = cache.get_cached().map_err(|_| {
                 jdx_err::err!("offline mode is enabled and no .NET channel list is cached")
             })?;
             &stale
         } else {
-            CHANNELS
+            cache
                 .get_or_try_init_async(async || {
-                    let index: ReleasesIndex = release_index().await?;
+                    let index = release_index(mirror.as_deref()).await?;
                     Ok(index
                         .releases_index
                         .into_iter()
@@ -756,11 +755,8 @@ fn mirror_url() -> Result<Option<String>> {
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
-async fn release_index() -> Result<ReleasesIndex> {
-    let mirror = mirror_url()?;
-    let base = mirror
-        .as_deref()
-        .unwrap_or("https://builds.dotnet.microsoft.com/dotnet");
+async fn release_index(mirror: Option<&str>) -> Result<ReleasesIndex> {
+    let base = mirror.unwrap_or("https://builds.dotnet.microsoft.com/dotnet");
     HTTP_FETCH
         .json(&format!("{base}/release-metadata/releases-index.json"))
         .await
@@ -909,6 +905,38 @@ mod tests {
     use super::*;
     use crate::duration::parse_into_timestamp;
     use crate::toolset::ToolSource;
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_installer_receives_both_mirror_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(INSTALL_SCRIPT_NAME);
+        let root = dir.path().join("install root");
+        std::fs::write(
+            &script,
+            r#"
+param([string]$InstallDir, [string]$Version, [switch]$NoPath,
+      [string]$Runtime, [string]$AzureFeed, [string]$UncachedFeed)
+$ErrorActionPreference = 'Stop'
+if ($args.Count -or !$NoPath -or $Runtime -ne 'dotnet') { throw 'unexpected arguments' }
+if ($AzureFeed -ne 'https://mirror.example/dotnet' -or $UncachedFeed -ne $AzureFeed) {
+    throw 'wrong mirror feeds'
+}
+New-Item -ItemType Directory -Force "$InstallDir/shared/Microsoft.NETCore.App/$Version" | Out-Null
+"#,
+        )
+        .unwrap();
+        install_cmd(
+            &script,
+            &root,
+            "9.0.1",
+            Some("dotnet"),
+            Some("https://mirror.example/dotnet"),
+        )
+        .execute()
+        .unwrap();
+        assert!(root.join("shared/Microsoft.NETCore.App/9.0.1").is_dir());
+    }
 
     fn opts_with_runtime(runtime: &str) -> ToolVersionOptions {
         let mut opts = ToolVersionOptions::default();
