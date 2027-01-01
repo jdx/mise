@@ -384,33 +384,50 @@ impl DnfManager {
     }
 }
 
-/// The packages that `dnf versionlock list` names. dnf 4 prints the lock as
-/// `name-epoch:version-release.arch`, with `!` before a version it only leaves
-/// out, and that comes back too; dnf 5 prints `Package name: name`.
-fn parse_locks(locks: &str) -> Vec<(&str, Option<&str>)> {
+/// A line of `dnf versionlock list`.
+#[derive(Debug, PartialEq, Eq)]
+enum Lock<'a> {
+    /// dnf 4: only what this pattern matches may be installed
+    Only(&'a str),
+    /// dnf 4: everything but what this pattern matches may be installed
+    Not(&'a str),
+    /// dnf 5, which applies its locks to queries by itself
+    Applied,
+}
+
+/// The locked packages. dnf 4 prints `name-epoch:version-release.arch`, with
+/// `!` before a version it leaves out; dnf 5 prints `Package name: name`.
+fn parse_locks(locks: &str) -> Vec<(&str, Lock<'_>)> {
     locks
         .lines()
         .filter_map(|line| {
             if let Some(name) = line.strip_prefix("Package name:") {
-                return Some((name.trim(), None));
+                return Some((name.trim(), Lock::Applied));
             }
-            let lock = line.trim();
-            let (name, epoch) = lock.split_once(':')?.0.rsplit_once('-')?;
-            let is_lock = !name.starts_with('!') && epoch.chars().all(|c| c.is_ascii_digit());
-            is_lock.then_some((name, Some(lock)))
+            let line = line.trim();
+            let pattern = line.strip_prefix('!').unwrap_or(line);
+            let (name, epoch) = pattern.split_once(':')?.0.rsplit_once('-')?;
+            let lock = if pattern == line {
+                Lock::Only(pattern)
+            } else {
+                Lock::Not(pattern)
+            };
+            let is_epoch = epoch.chars().all(|c| c.is_ascii_digit());
+            is_epoch.then_some((name, lock))
         })
         .collect()
 }
 
-/// Apply the locks of `names` to the rows of a dnf 4 query, which ignores them:
-/// only what the locks allow stays.
-fn apply_locks(rows: &str, names: &[&str], allowed: &str) -> String {
-    let kept = rows.lines().filter(|row| {
-        let name = row.trim().split_once(' ').map(|(name, _)| name);
-        name.is_none_or(|name| !names.contains(&name))
-            || allowed.lines().any(|allowed| allowed.trim() == row.trim())
-    });
-    kept.map(|row| format!("{row}\n")).collect()
+/// The `name version-release` rows of `newer` that are not in `allowed`, as the
+/// operands that name them.
+fn ruled_out(newer: &str, allowed: &str) -> Vec<String> {
+    let allowed = query_rows(allowed);
+    query_rows(newer)
+        .into_iter()
+        .flat_map(|(name, versions)| versions.into_iter().map(move |version| (name, version)))
+        .filter(|(name, version)| !allowed.get(name).is_some_and(|all| all.contains(version)))
+        .map(|(name, version)| format!("{name}-{version}"))
+        .collect()
 }
 
 /// The `name version-release` rows of `dnf repoquery`. A name can have several,
@@ -620,22 +637,11 @@ impl SystemPackageManager for DnfManager {
         }
         // As a normal user, dnf keeps metadata in a cache of that user's own.
         // dnf 5 prints `\t` as it is, so the columns are separated by a space.
-        let query = [
-            "-q",
-            "repoquery",
-            "--latest-limit=1",
-            "--qf",
-            "%{name} %{version}-%{release}\\n",
-        ];
-        let offered = [&query[..], &names].concat();
-        // dnf knows what it would upgrade to, by epoch and architecture too
-        let query = [&query[..], &["--upgrades"]].concat();
-        let upgrades = [&query[..], &names].concat();
-        // one after the other, so the second finds the metadata of the first
-        let mut upgrades = updates::query_stdout("dnf", &upgrades).await?;
+        let format = ["--qf", "%{name} %{version}-%{release}\\n"];
+        let query = [&["-q", "repoquery"][..], &format].concat();
+        let offered = [&query[..], &["--latest-limit=1"], &names].concat();
         let offered = updates::query_stdout("dnf", &offered).await?;
-        // dnf 4 lists a locked package's update and dnf 5 leaves it out. dnf 4
-        // fails here when its versionlock plugin is not installed.
+        // dnf 4 fails here when its versionlock plugin is not installed
         let locks = updates::query("dnf", &["-q", "versionlock", "list"]).await?;
         let locks = if locks.status.success() {
             String::from_utf8_lossy(&locks.stdout).into_owned()
@@ -646,25 +652,44 @@ impl SystemPackageManager for DnfManager {
             );
             String::new()
         };
-        // a lock only keeps an update back if there is one
-        let locks = parse_locks(&locks);
-        let locks = locks.iter().filter(|(name, _)| names.contains(name));
-        let locked = locks.clone().map(|(name, _)| *name).collect::<Vec<_>>();
-        let unlocked = if locked.is_empty() {
+        let mut locks = parse_locks(&locks);
+        locks.retain(|(name, _)| names.contains(name));
+
+        // dnf knows what it would upgrade to, by epoch and architecture too
+        let query = [&query[..], &["--upgrades"]].concat();
+        let latest = [&query[..], &["--latest-limit=1"]].concat();
+        // what there is without the locks
+        let unlocked = if locks.is_empty() {
             String::new()
         } else {
-            let unlocked = [&query[..], &["--setopt=disable_excludes=*"], &locked].concat();
+            let locked = locks.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let unlocked = [&latest[..], &["--setopt=disable_excludes=*"], &locked].concat();
             updates::query_stdout("dnf", &unlocked).await?
         };
-        // dnf 4 can look up what its locks match
-        let locks = locks.filter_map(|(_, lock)| *lock).collect::<Vec<_>>();
-        let allowed = if locks.is_empty() {
-            None
-        } else {
-            let allowed = updates::query_stdout("dnf", &[&query[..], &locks].concat()).await?;
-            upgrades = apply_locks(&upgrades, &locked, "") + &allowed;
-            Some(allowed)
-        };
+        // dnf 4 ignores its locks in queries, so what they rule out is excluded
+        let mut excludes = vec![];
+        let (mut only, mut patterns) = (vec![], vec![]);
+        for (name, lock) in &locks {
+            match lock {
+                Lock::Only(pattern) => {
+                    only.push(*name);
+                    patterns.push(*pattern);
+                }
+                Lock::Not(pattern) => excludes.push(pattern.to_string()),
+                Lock::Applied => {}
+            }
+        }
+        if !only.is_empty() {
+            let newer = updates::query_stdout("dnf", &[&query[..], &only].concat()).await?;
+            let allowed = updates::query_stdout("dnf", &[&query[..], &patterns].concat()).await?;
+            excludes.extend(ruled_out(&newer, &allowed));
+        }
+        let excludes = excludes.iter().map(|spec| format!("--exclude={spec}"));
+        let excludes = excludes.collect::<Vec<_>>();
+        let excludes = excludes.iter().map(String::as_str).collect::<Vec<_>>();
+        let latest = [&latest[..], &excludes].concat();
+
+        let upgrades = updates::query_stdout("dnf", &[&latest[..], &names].concat()).await?;
         // the same operands as for `upgrade`
         let pinned = installed
             .iter()
@@ -676,11 +701,7 @@ impl SystemPackageManager for DnfManager {
             String::new()
         } else {
             let pinned = pinned.iter().map(String::as_str).collect::<Vec<_>>();
-            let pinned = updates::query_stdout("dnf", &[&query[..], &pinned].concat()).await?;
-            match &allowed {
-                Some(allowed) => apply_locks(&pinned, &locked, allowed),
-                None => pinned,
-            }
+            updates::query_stdout("dnf", &[&latest[..], &pinned].concat()).await?
         };
         Ok(parse_dnf_updates(
             &upgrades, &offered, &unlocked, &pinned, installed,
@@ -1052,14 +1073,17 @@ mod tests {
         // dnf 4
         assert_eq!(
             parse_locks("bash-0:5.1.8-6.el9_1.*\n!curl-0:8.9.1-3.fc41.*\n"),
-            [("bash", Some("bash-0:5.1.8-6.el9_1.*"))]
+            [
+                ("bash", Lock::Only("bash-0:5.1.8-6.el9_1.*")),
+                ("curl", Lock::Not("curl-0:8.9.1-3.fc41.*")),
+            ]
         );
         // dnf 5
         let locked = parse_locks(
             "# Added by 'versionlock add' command on 2026-12-31 21:53:14\n\
              Package name: curl\nevr = 8.9.1-2.fc41\n",
         );
-        assert_eq!(locked, [("curl", None)]);
+        assert_eq!(locked, [("curl", Lock::Applied)]);
         // which leaves the update out
         let offered = "bash 5.1.8-9.el9\ncurl 8.9.1-4.fc41\n";
         let unlocked = "curl 8.9.1-4.fc41\n";
@@ -1070,10 +1094,10 @@ mod tests {
                 PackageUpdate::held("dnf versionlock locks it", "8.9.1-4.fc41"),
             ]
         );
-        // dnf 4 ignores locks here, and a lock can allow a newer version
-        let rows = "bash 5.3-1\ncurl 8.9.1-4.fc41\n";
-        assert_eq!(apply_locks(rows, &["bash"], ""), "curl 8.9.1-4.fc41\n");
-        assert_eq!(apply_locks(rows, &["bash"], "bash 5.3-1\n"), rows);
+        // a lock can allow some of the newer versions
+        let newer = "bash 5.3-1\nbash 5.2-1\n";
+        assert_eq!(ruled_out(newer, "bash 5.2-1\n"), ["bash-5.3-1"]);
+        assert_eq!(ruled_out(newer, ""), ["bash-5.3-1", "bash-5.2-1"]);
         let allowed = &parse_dnf_updates("bash 5.2-1\n", offered, "bash 5.3-1\n", "", &packages)[0];
         assert_eq!(*allowed, PackageUpdate::outdated("5.2-1"));
         // a lock on the newest version, or a newer one, keeps nothing back

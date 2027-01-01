@@ -816,10 +816,9 @@ fn formula_update(
     let version = formula.pkg_version()?;
     // a keg whose links need a repair does not count as installed, but is no
     // older for that
-    let needs_repair = PackageState::NeedsRepair {
-        installed: version.clone(),
-    };
-    let state = if *installed == needs_repair || keg_installed(&formula.name, &version) {
+    let state = if installed.installed_version() == Some(version.as_str())
+        || keg_installed(&formula.name, &version)
+    {
         UpdateState::Current
     } else {
         UpdateState::Outdated
@@ -969,15 +968,19 @@ mod tests {
             })
             .unwrap()
         };
-        let repair = |keg: &str| {
-            let state = PackageState::NeedsRepair {
-                installed: keg.to_string(),
-            };
-            let update = super::formula_update(&formula, &state, |_, _| false);
+        // the links of these need a repair, whatever else is wrong with them
+        let repair = |state: fn(String) -> PackageState, keg: &str| {
+            let update = super::formula_update(&formula, &state(keg.to_string()), |_, _| false);
             update.unwrap().state
         };
-        assert_eq!(repair("1.7"), UpdateState::Outdated);
-        assert_eq!(repair("1.8.1_1"), UpdateState::Current);
+        for state in [
+            |installed| PackageState::NeedsRepair { installed },
+            |installed| PackageState::OptionsMismatch { installed },
+            |installed| PackageState::VersionMismatch { installed },
+        ] {
+            assert_eq!(repair(state, "1.7"), UpdateState::Outdated);
+            assert_eq!(repair(state, "1.8.1_1"), UpdateState::Current);
+        }
         assert_eq!(update("1.7"), PackageUpdate::outdated("1.8.1_1"));
         assert_eq!(
             update("1.8.1_1"),
