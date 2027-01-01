@@ -142,8 +142,9 @@ fn decompress_archive(archive: &Path, destination: &Path) -> mlua::Result<()> {
             mlua::Error::runtime(format!("invalid archive path: {}", archive.display()))
         })?;
     if filename.ends_with(".zip") {
-        // `ZipArchive::extract` refuses entry names that leave the destination
-        // (`../x`, `/x`) and links that point out of it.
+        // `extract_zip` refuses entry names that leave the destination (`../x`,
+        // `/x`) and links that lead out of it, and leaves out links to absolute
+        // paths.
         let unzip = || -> zip::result::ZipResult<()> {
             let limit = extract_limit(archive)?;
             let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
