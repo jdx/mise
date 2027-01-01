@@ -90,6 +90,7 @@ because mise links a project to managed entries for its `project_dir`,
 | `"running"` (default) | `compose up --detach` | Every selected service runs, is healthy if it has a health check, and matches the Compose model |
 | `"stopped"`           | `compose stop`        | No selected container is running; containers and data are kept                                  |
 | `"absent"`            | `compose down`        | No container of the project remains                                                             |
+| `"unchanged"`         | None                  | Always; mise does not look at the project                                                       |
 
 For a running project, mise compares Compose's config hash for each service
 with the `com.docker.compose.config-hash` label on its containers. Editing a
@@ -104,6 +105,21 @@ With `remove_orphans = true`, the default, mise also removes containers for
 services that are no longer in the Compose model: `up` and `down` pass
 `--remove-orphans`, and a stopped project removes them with the container
 engine.
+
+### Leave a project to something else {#unchanged}
+
+Set `state = "unchanged"` for a project that something else starts and stops,
+such as one that [Sablier](https://sablierapp.dev/) wakes on demand:
+
+```toml
+[bootstrap.compose.recipes]
+project_dir = "/srv/recipes"
+state = "unchanged"
+```
+
+mise then neither starts, stops, nor removes it, and does not inspect it or read
+its secrets for `status`, `plan`, or `apply`. The declaration is there for
+[`mise bootstrap compose run`](#run).
 
 ## Select files, profiles, and services {#project-selection}
 
@@ -335,6 +351,39 @@ mise bootstrap --only packages,files,services,compose --dry-run
 Compose file or Docker installation created in the same run is picked up. A dry
 run cannot show whether an image starts or passes its health check.
 
+## Run other Compose commands {#run}
+
+[`mise bootstrap compose run`](/cli/bootstrap/compose/run.html) runs any Compose
+command for one project, with the settings it is declared with. Everything after
+`--` goes to Compose:
+
+```sh
+mise bootstrap compose run household -- logs -f syncthing
+mise bootstrap compose run household -- exec -it grocy sh
+mise bootstrap compose run household -- up -d --no-deps grocy
+```
+
+It uses the project's `project_dir`, `project_name`, `files`, `env_files`,
+`profiles`, `command`, `sudo`, and secrets, and exits with Compose's status.
+`services` does not limit it. A missing secret stops it before Compose starts;
+add `--prompt-secrets` before `--` to be asked for values that do not come from fnox.
+
+`run` does the same whatever the project's `state` is. It does not change the
+declaration, so the next `mise bootstrap compose apply` brings a running,
+stopped, or absent project back to its declared state, and leaves an
+[`"unchanged"`](#unchanged) one alone.
+
+The command gets your terminal, so prompts, colors, and `exec -it` work. mise
+cannot redact secrets there: a command such as `config` shows their values. Where
+standard output or standard error goes to a file or a pipe, mise replaces the
+values of the project's secrets in it with `[redacted]`. That also applies to a
+database dump that you redirect to a file. Everything else in it stays as it is.
+
+With `sudo = true`, a project with secrets needs a sudoers rule that lets you
+keep variables (`SETENV`), which `ALL` includes: mise names the variables with
+`--preserve-env` and keeps their values off the command line. `run0` works too,
+but `doas` has no such option, so there `run` needs a project without secrets.
+
 ## Reference
 
 | Key                       | Values                                                                                                                         | Default                                  |
@@ -350,7 +399,7 @@ run cannot show whether an image starts or passes its health check.
 | `services`                | Services to manage                                                                                                             | Every enabled service                    |
 | `oneshot`                 | Services that may stay exited after code 0; must also be in `services` when it is set                                          | `[]`                                     |
 | `depends_on`              | Bootstrap resources to apply first, as `<kind>:<name>` with kind `package`, `file`, `directory`, `service`, `user`, or `group` | `[]`                                     |
-| `state`                   | `"running"`, `"stopped"`, `"absent"`                                                                                           | `"running"`                              |
+| `state`                   | `"running"`, `"stopped"`, `"absent"`, `"unchanged"`                                                                            | `"running"`                              |
 | `pull`                    | `"missing"`, `"always"`, `"never"`                                                                                             | `"missing"`                              |
 | `build`                   | `"auto"`, `"always"` (`--build`), `"never"` (`--no-build`)                                                                     | `"auto"`                                 |
 | `recreate`                | `"auto"`, `"always"` (`--force-recreate`), `"never"` (`--no-recreate`)                                                         | `"auto"`                                 |

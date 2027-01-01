@@ -7,8 +7,8 @@
 //! suspends the progress display while it owns the terminal, and can be
 //! disabled entirely with `system_packages.sudo = false`.
 
-use std::io::{BufRead, Write};
-use std::process::{Child, Command, Output, Stdio};
+use std::io::{BufRead, IsTerminal, Write};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 use jdx_err::bail;
 
@@ -719,6 +719,108 @@ pub fn run_with_private_env(
     Ok(())
 }
 
+/// The argv that runs `program args...` elevated with the variables `names` of the
+/// elevator's own environment, so the values are on no command line and stdin stays
+/// free for the program.
+fn argv_keeping_env(elevator: &str, mut argv: Vec<String>, names: &[&str]) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(argv);
+    }
+    let options = if is_sudo(elevator) {
+        vec![format!("--preserve-env={}", names.join(","))]
+    } else if noninteractive_flag(elevator) == Some("--no-ask-password") {
+        names
+            .iter()
+            .map(|name| format!("--setenv={name}"))
+            .collect()
+    } else {
+        bail!(
+            "{elevator} cannot pass secrets to a command on a terminal. Set system_packages.elevate_with to sudo or run0, or re-run this mise command as root"
+        );
+    };
+    argv.splice(1..1, options);
+    Ok(argv)
+}
+
+/// Run `program args...`, elevated if `elevate` is set, with the terminal and stdin
+/// of this process, and return its status. `secrets` are variables whose values must
+/// be registered for redaction: they are redacted in stdout and stderr where those
+/// are not a terminal. On a terminal the program has it to itself, so nothing can be.
+///
+/// On Unix the program replaces this process when there is nothing to redact.
+pub fn run_on_terminal(
+    program: &str,
+    args: &[String],
+    secrets: &[(String, String)],
+    elevate: bool,
+) -> Result<ExitStatus> {
+    let argv = if elevate && !runs_unelevated() {
+        const HINT: &str = "Re-run this mise command as root.";
+        let elevator = elevator();
+        check_elevation(&elevator, HINT, HINT, true)?;
+        let names = secrets
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        argv_keeping_env(&elevator, argv(program, args), &names)?
+    } else {
+        std::iter::once(program.to_string())
+            .chain(args.iter().cloned())
+            .collect()
+    };
+    log::debug!("$ {}", argv.join(" "));
+    let _progress_pause = pause_progress_for_child();
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .envs(secrets.iter().map(|(key, value)| (key, value)));
+    let redact_stdout = !secrets.is_empty() && !std::io::stdout().is_terminal();
+    let redact_stderr = !secrets.is_empty() && !std::io::stderr().is_terminal();
+    #[cfg(unix)]
+    if !redact_stdout && !redact_stderr {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        bail!("failed to run {}: {error}", argv[0]);
+    }
+    // Ctrl-C reaches the program too: wait for how it ends
+    crate::ctrlc::exit_on_ctrl_c(false);
+    if redact_stdout {
+        command.stdout(Stdio::piped());
+    }
+    if redact_stderr {
+        command.stderr(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    std::thread::scope(|scope| {
+        if let Some(stdout) = stdout {
+            scope.spawn(|| copy_redacted_bytes(stdout, std::io::stdout()));
+        }
+        if let Some(stderr) = stderr {
+            scope.spawn(|| copy_redacted_bytes(stderr, std::io::stderr()));
+        }
+    });
+    Ok(child.wait()?)
+}
+
+/// Copy `from` to `to` line by line with registered secrets redacted and every other
+/// byte as it is, such as a database dump. Stops when nothing takes the output, so
+/// the program sees a closed pipe as it would without mise.
+fn copy_redacted_bytes(from: impl std::io::Read, mut to: impl Write) {
+    let mut from = std::io::BufReader::new(from);
+    let mut line = vec![];
+    while from.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let redacted = mise_util::redactions::GLOBAL_REDACTOR
+            .lock()
+            .unwrap()
+            .redact_bytes(&line);
+        if to.write_all(&redacted).and_then(|()| to.flush()).is_err() {
+            return;
+        }
+        line.clear();
+    }
+}
+
 /// Like [`output`], for `envs` that hold secrets. See [`run_with_private_env`].
 pub fn output_with_private_env(
     program: &str,
@@ -1117,6 +1219,25 @@ mod tests {
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
         );
+    }
+
+    #[test]
+    fn secrets_are_named_and_not_written_on_the_elevated_command_line() {
+        let argv = |elevator: &str, names: &[&str]| {
+            let command = ["-n", "docker", "compose"].map(str::to_string);
+            let argv = std::iter::once(elevator.to_string()).chain(command);
+            argv_keeping_env(elevator, argv.collect(), names).map(|argv| argv.join(" "))
+        };
+        assert_eq!(
+            argv("/usr/bin/sudo", &["ONE", "TWO"]).unwrap(),
+            "/usr/bin/sudo --preserve-env=ONE,TWO -n docker compose"
+        );
+        assert_eq!(
+            argv("run0", &["ONE", "TWO"]).unwrap(),
+            "run0 --setenv=ONE --setenv=TWO -n docker compose"
+        );
+        assert!(argv("doas", &["ONE"]).is_err());
+        assert_eq!(argv("doas", &[]).unwrap(), "doas -n docker compose");
     }
 
     #[cfg(unix)]

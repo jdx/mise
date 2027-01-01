@@ -13,6 +13,7 @@ pub enum ComposeState {
     Running,
     Stopped,
     Absent,
+    Unchanged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
@@ -95,7 +96,7 @@ pub struct ComposeTomlConfig {
     /// services that run once and count as converged after exiting with code 0; when services is set, they must be listed there too
     #[serde(default)]
     pub oneshot: Vec<String>,
-    /// running (compose up), stopped (compose stop, keeping containers and data), or absent (compose down)
+    /// running (compose up), stopped (compose stop, keeping containers and data), absent (compose down), or unchanged, with which mise bootstrap leaves the project alone and only mise bootstrap compose run uses it
     #[serde(default)]
     pub state: ComposeState,
     /// image pull policy passed to compose up as --pull

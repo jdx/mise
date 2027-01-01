@@ -10838,8 +10838,8 @@
               },
               "state": {
                 "type": "string",
-                "description": "running (compose up), stopped (compose stop, keeping containers and data), or absent (compose down)",
-                "enum": ["running", "stopped", "absent"],
+                "description": "running (compose up), stopped (compose stop, keeping containers and data), absent (compose down), or unchanged, with which mise bootstrap leaves the project alone and only mise bootstrap compose run uses it",
+                "enum": ["running", "stopped", "absent", "unchanged"],
                 "default": "running"
               },
               "pull": {

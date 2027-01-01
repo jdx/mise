@@ -816,6 +816,23 @@ impl Redactor {
         replace_spans(input, self.match_spans(input.as_bytes()))
     }
 
+    /// [`Self::redact`] for output that need not be UTF-8. Every other byte is kept.
+    pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
+        let mut spans = self.match_spans(input);
+        spans.sort_unstable();
+        let mut out = Vec::with_capacity(input.len());
+        let mut pos = 0;
+        for (start, end) in spans {
+            if start >= pos {
+                out.extend_from_slice(&input[pos..start]);
+                out.extend_from_slice(b"[redacted]");
+            }
+            pos = pos.max(end);
+        }
+        out.extend_from_slice(&input[pos..]);
+        out
+    }
+
     /// Every occurrence of every pattern in `haystack`, overlapping ones included, as
     /// `(start, end)` byte offsets: exactly the matches [`Self::redact`] replaces. In valid
     /// UTF-8 every offset is a character boundary, since every pattern is a string.
@@ -892,6 +909,16 @@ fn replace_spans(input: &str, mut spans: Vec<(usize, usize)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_bytes_keeps_everything_but_the_secrets() {
+        let redactor = Redactor::new(["secret".to_string(), "secret-long".to_string()]);
+        assert_eq!(
+            redactor.redact_bytes(b"\xff\0secret-long\xfe secret\r\n"),
+            b"\xff\0[redacted]\xfe [redacted]\r\n"
+        );
+        assert_eq!(redactor.redact_bytes(b"\xff plain"), b"\xff plain");
+    }
 
     /// A stripped URL is used as a name (install directory, cache key), so it
     /// must name the host the request goes to. The `url` crate, which sends the

@@ -505,6 +505,7 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ("direnv exec", "runs an arbitrary command"),
     ("doctor project", "runs project-defined diagnostic commands"),
     ("en", "starts an interactive shell"),
+    ("bootstrap compose run", "runs an arbitrary Compose command"),
     ("exec", "runs an arbitrary command"),
     (
         "nix eval",

@@ -31,9 +31,16 @@ Show what would change
 mise bootstrap compose apply --dry-run
 ```
 
+Run a Compose command for one project
+
+```
+mise bootstrap compose run app -- logs -f
+```
+
 ## Subcommands
 
 - [`mise bootstrap compose apply [FLAGS]`](/cli/bootstrap/compose/apply.html)
+- [`mise bootstrap compose run [--prompt-secrets] <PROJECT> <-- ARGS>…`](/cli/bootstrap/compose/run.html)
 - [`mise bootstrap compose status [FLAGS]`](/cli/bootstrap/compose/status.html)
 
 <!-- generated reference navigation -->
