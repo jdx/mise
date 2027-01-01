@@ -1296,9 +1296,8 @@ impl Bootstrap {
                 services.clear();
             }
             system::services::inspect_requests(services);
-            let activity = if services.is_empty() {
+            if services.is_empty() {
                 debug!("bootstrap: no [bootstrap.services] configured");
-                None
             } else {
                 if in_user_part {
                     info!("bootstrap: existing user units");
@@ -1311,9 +1310,13 @@ impl Bootstrap {
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?;
-                activity
-            };
+                )?
+                .on_complete(move |success| {
+                    if let Some(activity) = activity {
+                        activity.finish(success);
+                    }
+                });
+            }
             let early = user_services
                 .iter()
                 .filter(|request| !request.requires_tools)
@@ -1337,9 +1340,6 @@ impl Bootstrap {
                 apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await
             };
             gated_services.wait_after(user)?;
-            if let Some(activity) = activity {
-                activity.finish(true);
-            }
         } else {
             debug!("bootstrap: services skipped");
         }

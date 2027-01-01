@@ -62,6 +62,22 @@ pub struct GatedServices {
 }
 
 impl GatedServices {
+    /// Report only the system services' outcome, before `wait_after` combines
+    /// it with the user services' result. With no pending restart, the
+    /// system work is already complete.
+    pub fn on_complete(mut self, report: impl FnOnce(bool) + Send + 'static) -> Self {
+        if let Some(wait) = self.wait.take() {
+            self.wait = Some(Box::new(move || {
+                let result = wait();
+                report(result.is_ok());
+                result
+            }));
+        } else {
+            report(true);
+        }
+        self
+    }
+
     /// Wait for each gated service's check and apply it once its check
     /// passes. Fails after the others when a check with `on_timeout = "fail"`
     /// times out.
@@ -275,6 +291,38 @@ pub fn validate_notifications(
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+
+    #[test]
+    fn system_completion_is_independent_of_user_service_errors() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let immediate = GatedServices::default().on_complete(move |ok| tx.send(ok).unwrap());
+        assert!(rx.try_recv().unwrap());
+        assert!(
+            immediate
+                .wait_after::<()>(Err(jdx_err::err!("user")))
+                .is_err()
+        );
+
+        for success in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let gated = GatedServices {
+                wait: Some(Box::new(move || {
+                    if !success {
+                        bail!("system");
+                    }
+                    Ok(())
+                })),
+            }
+            .on_complete(move |ok| tx.send(ok).unwrap());
+            assert!(rx.try_recv().is_err());
+            let err = gated
+                .wait_after::<()>(Err(jdx_err::err!("user")))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "user");
+            assert_eq!(rx.try_recv().unwrap(), success);
+        }
+    }
 
     #[test]
     fn merges_notifications_from_both_file_phases() {
