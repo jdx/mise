@@ -108,6 +108,11 @@ impl SingleReport for OrderedTransfer {
         }
     }
     fn abandon(&self) {
-        self.activity.lock().unwrap().take();
+        if let Some(activity) = self.activity.lock().unwrap().take() {
+            // CLX/1 has two outcomes. As with ProgressIcon::Skipped, close
+            // the row without blaming it for another formula's failure.
+            activity.message("cancelled".into());
+            activity.finish(true);
+        }
     }
 }

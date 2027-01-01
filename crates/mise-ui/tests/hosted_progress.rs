@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-use mise_ui::progress_report::{ProgressReport, SingleReport};
+use clx::execution::{State, protocol::Session};
+use mise_ui::progress_report::{ProgressIcon, ProgressReport, SingleReport};
 use std::process::Command;
 
 #[test]
@@ -27,6 +28,10 @@ fn publish_phases_but_keep_build_output_local() {
         first.finish();
         second.resume();
         second.finish();
+        let failed = mpr.add_ordered_transfer("brew:failed");
+        let cancelled = mpr.add_ordered_transfer("brew:cancelled");
+        failed.finish_with_icon("failed".into(), ProgressIcon::Error);
+        cancelled.abandon();
         return;
     }
     let output = Command::new("sh")
@@ -43,6 +48,20 @@ fn publish_phases_but_keep_build_output_local() {
     let events = String::from_utf8(output.stdout).unwrap();
     assert!(events.contains("building formula"), "{events}");
     assert!(!events.contains("private"), "{events}");
+    let mut session = Session::new("bootstrap".into());
+    session.feed(0, events.as_bytes(), |_| {});
+    assert_eq!(session.rejected, 0, "{events}");
+    let row = |label: &str| {
+        session
+            .run
+            .activities
+            .values()
+            .find(|a| a.label == label)
+            .unwrap()
+    };
+    assert_eq!(row("brew:failed").state, State::Failed);
+    assert_eq!(row("brew:cancelled").state, State::Done);
+    assert_eq!(row("brew:cancelled").detail, "cancelled");
     for field in [
         r#""event":"waiting""#,
         r#""event":"resume""#,
