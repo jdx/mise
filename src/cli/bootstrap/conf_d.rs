@@ -59,40 +59,18 @@ struct Manifest {
 }
 
 impl Manifest {
-    // A later layer overrides earlier choices even when its values are
-    // dynamic. Keep the key with an empty list so an older, wider set
-    // cannot authorize a transfer. Never render on the controller.
+    // Only comments are safe to process on the controller. Expressions
+    // can construct keys as well as values, and control flow can hide
+    // entire assignments. Leave either to the target and require the
+    // controller to name roles explicitly in that case.
     fn remote_choices(text: &str) -> Option<Self> {
-        let dynamic = crate::tera::contains_template_syntax;
-        // Control flow and multiline tags can hide whole assignments.
-        if text.contains("{%") {
+        if text.contains("{{") || text.contains("{%") {
             return None;
         }
-        let mut plain = String::new();
-        for line in text.lines() {
-            if let Some(comment) = line.trim().strip_prefix("{#")
-                && comment
-                    .split_once("#}")
-                    .is_some_and(|(_, tail)| tail.is_empty())
-            {
-                continue;
-            }
-            if line.split("{#").skip(1).any(|tag| !tag.contains("#}"))
-                || line.split("{{").skip(1).any(|tag| !tag.contains("}}"))
-            {
-                return None;
-            }
-            plain.push_str(line);
-            plain.push('\n');
-        }
-        let mut file: Self = toml::from_str(&plain).ok()?;
-        if file.env_sets.keys().any(|name| dynamic(name)) {
-            return None;
-        }
-        for choices in file.env.iter_mut().chain(file.env_sets.values_mut()) {
-            choices.retain(|name| !dynamic(name));
-        }
-        Some(file)
+        // With expressions and statements excluded, Tera only removes
+        // comments, including inline ones and whitespace-trimming tags.
+        let plain = ::tera::Tera::one_off(text, &::tera::Context::new(), false).ok()?;
+        toml::from_str(&plain).ok()
     }
 }
 

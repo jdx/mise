@@ -140,7 +140,11 @@ These rules decide each host's final settings:
   The target reports its active environments, including platform names.
   Its global environment sets take precedence over project sets. If this
   would add a role the controller did not select, name the role explicitly
-  in `mise_env` or `--remote-env` before sending its folders. The controller
+  in `mise_env` or `--remote-env` before sending its folders. Tera comments
+  are fine in files that select environments. If a file uses expressions
+  or control flow, the controller cannot determine which selections it
+  overrides. Name the roles directly instead of using a set from that file
+  or an earlier one. Keep Git declarations in plain TOML. The controller
   sends the selected files and revisions without the Git checkout or its
   credentials. Repeat runs reuse matching snapshots on the target without
   fetching them again. Pass `--update` to refresh selected folders.

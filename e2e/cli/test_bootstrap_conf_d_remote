@@ -87,13 +87,13 @@ auto_env = true' >source/.miserc.local.toml
 assert_succeed "$run --dry-run"
 # Tera in a TOML comment leaves the controller's environment choices
 # readable. Exercise both the default and an explicit alias on a fresh host.
-echo 'env = ["work"] # {# use the work folders #}
-[env_sets]
+echo '{# default #} env = ["work"] # {# use the work folders #}
+{# role aliases #} [env_sets]
 office = ["work"]' >source/.miserc.local.toml
 assert_succeed "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run"
 assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
-# A quoted override masks the earlier laptop set. The operator can
-# explicitly authorize work. An unrelated literal set still works.
+# A template can generate keys as well as values. Require explicit
+# roles when the controller cannot know which assignments take effect.
 cat >source/.miserc.local.toml <<'EOF'
 [env_sets]
 laptop = ["{{ 'work' }}"]
@@ -101,7 +101,7 @@ office = ["work"]
 EOF
 assert_fail_contains "$run --dry-run" "outside the controller's selection"
 assert_succeed "mise bootstrap remote --host test --source source --remote-env work --remote-mise '$binary' --only dotfiles --yes --dry-run"
-assert_succeed "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run"
+assert_fail_contains "mise bootstrap remote --host test --source source --remote-env office --remote-mise '$binary' --only dotfiles --yes --dry-run" "outside the controller's selection"
 cat >source/.miserc.local.toml <<'EOF'
 # {% if true %}
 env = ["work"]
@@ -150,6 +150,11 @@ printf '[env_sets]\nlaptop = ["work", "unix"]\n' >remote/.config/mise/miserc.tom
 cat >source/.miserc.local.toml <<'EOF'
 [env_sets]
 laptop = ["{{ 'personal' }}"]
+EOF
+assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
+cat >source/.miserc.local.toml <<'EOF'
+["{{ 'env_sets' }}"]
+laptop = ["personal"]
 EOF
 assert_fail_contains "$run --update --dry-run" "outside the controller's selection"
 cat >source/.miserc.local.toml <<'EOF'
