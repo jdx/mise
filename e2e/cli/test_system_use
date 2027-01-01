@@ -46,3 +46,6 @@ assert_contains "mise bootstrap packages use --dry-run windows_capability:OpenSS
 assert_succeed "mise bootstrap packages use --no-install windows_capability:OpenSSH.Server"
 assert_contains "cat mise.toml" '"windows-capability:OpenSSH.Server" = { state = "present", version = "latest" }'
 assert_not_contains "cat mise.toml" "windows_capability"
+# also when one command has both
+rm mise.toml
+assert "mise bootstrap packages use --dry-run flatpak_user:org.gnome.Maps@1 flatpak-user:org.gnome.Maps 2>/dev/null | grep -c 'org.gnome.Maps\" ='" "1"

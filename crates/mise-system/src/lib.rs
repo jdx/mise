@@ -3517,12 +3517,17 @@ fn canonical_manager_name(mgr: String, known: &[String]) -> String {
         .unwrap_or(mgr)
 }
 
+/// Whether two names are spellings of one manager, as `brew_cask` and `brew-cask` are.
+pub fn is_same_manager(a: &str, b: &str) -> bool {
+    a.replace('_', "-") == b.replace('_', "-")
+}
+
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
 /// `brew-cask:firefox` do.
 pub fn is_same_package(a: &str, b: &str) -> bool {
     match (a.split_once(':'), b.split_once(':')) {
         (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            a_name == b_name && a_mgr.replace('_', "-") == b_mgr.replace('_', "-")
+            a_name == b_name && is_same_manager(a_mgr, b_mgr)
         }
         _ => a == b,
     }

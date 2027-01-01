@@ -99,14 +99,17 @@ impl SystemUse {
         let mut entries: Vec<(String, String)> = vec![];
         for spec in &self.packages {
             let (mgr, request) = system::parse_use_spec(spec)?;
+            // `brew_cask:` and `brew-cask:` in one command are the same manager
+            let mgr = by_mgr
+                .keys()
+                .find(|known| system::is_same_manager(known, &mgr))
+                .cloned()
+                .unwrap_or(mgr);
             let key = format!("{mgr}:{}", request.name);
             let version = request.version.clone().unwrap_or_else(|| "latest".into());
             // the same package twice: the last version wins, in the config
             // entry and the install request alike
-            match entries
-                .iter_mut()
-                .find(|(k, _)| system::is_same_package(k, &key))
-            {
+            match entries.iter_mut().find(|(k, _)| k == &key) {
                 Some(entry) => entry.1 = version,
                 None => entries.push((key, version)),
             }
