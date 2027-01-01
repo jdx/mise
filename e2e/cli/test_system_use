@@ -48,4 +48,5 @@ assert_contains "cat mise.toml" '"windows-capability:OpenSSH.Server" = { state =
 assert_not_contains "cat mise.toml" "windows_capability"
 # also when one command has both
 rm mise.toml
-assert "mise bootstrap packages use --dry-run flatpak_user:org.gnome.Maps@1 flatpak-user:org.gnome.Maps 2>/dev/null | grep -c 'org.gnome.Maps\" ='" "1"
+assert_succeed "mise bootstrap packages use --no-install flatpak_user:org.gnome.Maps@1 flatpak-user:org.gnome.Maps@2"
+assert "grep org.gnome.Maps mise.toml" '"flatpak_user:org.gnome.Maps" = "2"'
