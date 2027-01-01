@@ -77,6 +77,63 @@ exit /b 0
         }
     }
 
+    It 'runs a command wrapper ahead of the tool it wraps' {
+        $testDir = Join-Path $TestDrive ([System.Guid]::NewGuid().ToString())
+        $binDir = Join-Path $testDir 'bin'
+        New-Item -ItemType Directory -Path $binDir | Out-Null
+        $originalEnvPath = $env:PATH
+        $originalDataDir = [Environment]::GetEnvironmentVariable('MISE_DATA_DIR', 'Process')
+        $originalShimMode = [Environment]::GetEnvironmentVariable('MISE_WINDOWS_SHIM_MODE', 'Process')
+
+        try {
+            Set-Location $testDir
+            $env:MISE_TRUSTED_CONFIG_PATHS = $testDir
+            $env:MISE_DATA_DIR = Join-Path $testDir 'data'
+            $env:MISE_WINDOWS_SHIM_MODE = 'exe'
+            @'
+[deps.yarn]
+
+[wrappers.yarn]
+command = "wrapcmd"
+'@ | Out-File -FilePath 'mise.toml' -Encoding utf8NoBOM
+            '{}' | Out-File -FilePath 'package.json' -Encoding utf8NoBOM
+            New-Item -ItemType File -Path 'yarn.lock' | Out-Null
+            foreach ($name in @('yarn', 'wrapcmd')) {
+                "@echo off`r`n> `"%~dp0$name.txt`" echo %*`r`nexit /b 0`r`n" |
+                    Out-File -FilePath (Join-Path $binDir "$name.cmd") -Encoding ascii -NoNewline
+            }
+
+            $env:PATH = "$binDir;$originalEnvPath"
+            mise reshim --force
+            $LASTEXITCODE | Should -Be 0
+            Join-Path $env:MISE_DATA_DIR 'command-wrappers\bin\yarn.exe' | Should -Exist
+
+            $output = mise deps yarn 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $output
+
+            Join-Path $binDir 'yarn.txt' | Should -Not -Exist
+            $marker = Join-Path $binDir 'wrapcmd.txt'
+            $marker | Should -Exist
+            (Get-Content -Path $marker -Raw).Trim() | Should -Be 'install'
+        } finally {
+            $env:PATH = $originalEnvPath
+            foreach ($saved in @(
+                @{ Name = 'MISE_DATA_DIR'; Value = $originalDataDir },
+                @{ Name = 'MISE_WINDOWS_SHIM_MODE'; Value = $originalShimMode }
+            )) {
+                if ($null -eq $saved.Value) {
+                    Remove-Item -Path "Env:\$($saved.Name)" -ErrorAction SilentlyContinue
+                } else {
+                    [Environment]::SetEnvironmentVariable($saved.Name, $saved.Value, 'Process')
+                }
+            }
+            Set-Location $script:originalPath
+            . "$PSScriptRoot\fixture-executables.ps1"
+            Wait-MiseFixtureExecutables -Directory $testDir
+            Remove-Item -Path $testDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # Note: Provider detection tests are skipped on Windows due to config discovery
     # complexities. The deps functionality is fully tested on Linux e2e tests.
     # See e2e/cli/test_deps for comprehensive coverage.

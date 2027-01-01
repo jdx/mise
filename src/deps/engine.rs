@@ -1456,9 +1456,10 @@ impl DepsEngine {
         // An inline command's program is the configured shell, not a provider's tool.
         if cfg!(windows) && !cmd.inline && is_bare_name {
             let path = runtimes::command_path(cmd, toolset_env);
-            if let Some(program) =
-                crate::backend::which_in_path_value_no_shims_spawnable(&cmd.program, &path)
-            {
+            let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+            // Keep mise's own directories: a `[wrappers]` command leads this PATH and has
+            // to win here as it does when the OS looks the name up.
+            if let Some(program) = crate::file::which_spawnable_in(&cmd.program, &dirs) {
                 return program.into_os_string();
             }
         }
@@ -1643,6 +1644,30 @@ mod tests {
         )]);
         let cmd = install_with_tool(tmp.path());
         assert_eq!(DepsEngine::spawn_program(&cmd, &env), TOOL);
+    }
+
+    /// An empty PATH entry, such as a trailing `;`, is not the project directory on
+    /// Windows, so a file in the project cannot stand in for the tool.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_program_ignores_an_empty_path_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(tmp.path().join(format!("{TOOL}.cmd")), "").unwrap();
+        let env = BTreeMap::from([(
+            crate::env::PATH_KEY.to_string(),
+            format!(";{};", bin.display()),
+        )]);
+        let cmd = install_with_tool(tmp.path());
+        assert_eq!(DepsEngine::spawn_program(&cmd, &env), TOOL);
+
+        let tool = bin.join(format!("{TOOL}.cmd"));
+        std::fs::write(&tool, "").unwrap();
+        assert!(crate::file::paths_eq(
+            Path::new(&DepsEngine::spawn_program(&cmd, &env)),
+            &tool
+        ));
     }
 
     fn ruby(path: &str) -> BTreeMap<String, String> {

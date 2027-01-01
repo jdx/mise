@@ -90,13 +90,16 @@ fn path_value(env: &BTreeMap<String, String>) -> Option<&str> {
 /// Resolve relative PATH entries (including an empty one, which means the
 /// current directory) against `cwd`, where the command runs.
 fn absolute_path_value(path: &OsString, cwd: &Path) -> OsString {
-    let dirs = std::env::split_paths(path).map(|dir| {
-        if dir.is_absolute() {
-            dir
-        } else {
-            cwd.join(dir)
-        }
-    });
+    let dirs = std::env::split_paths(path)
+        // Unix reads an empty entry as the working directory; Windows skips it.
+        .filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+        .map(|dir| {
+            if dir.is_absolute() {
+                dir
+            } else {
+                cwd.join(dir)
+            }
+        });
     std::env::join_paths(dirs.collect::<Vec<PathBuf>>()).unwrap_or_else(|_| path.clone())
 }
 
