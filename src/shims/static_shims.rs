@@ -975,7 +975,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
 /// Explicit trust can precede the first invocation of a static shim. Inspect declarations
 /// without loading the config, rendering templates or resolving any versions. The ordinary
 /// shim still checks trust when the command actually runs.
-pub async fn register_trusted_configs(paths: impl FnOnce() -> Vec<PathBuf>) {
+pub async fn register_trusted_configs(include_cwd: bool, paths: impl FnOnce() -> Vec<PathBuf>) {
     if cfg!(windows) || Settings::no_config() {
         return;
     }
@@ -1006,10 +1006,15 @@ pub async fn register_trusted_configs(paths: impl FnOnce() -> Vec<PathBuf>) {
             project
         })
         .collect();
+    if include_cwd {
+        // The selected environment can change below the nearest config.
+        add_miserc_projects(&mut projects, BTreeSet::new());
+    } else {
+        add_miserc_projects_for_dirs(&mut projects, BTreeSet::new());
+    }
     if projects.is_empty() {
         return;
     }
-    add_miserc_projects_for_dirs(&mut projects, BTreeSet::new());
     if let Err(err) = update_projects(&shims_dir, index.shims, &projects).await {
         debug!("updating static shims after trust: {err:#}");
     }

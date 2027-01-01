@@ -163,13 +163,15 @@ impl Trust {
                 }
             }
         }
-        crate::shims::register_trusted_configs(|| {
+        crate::shims::register_trusted_configs(self.config_file.is_none(), || {
             if let Some(dir) = self.named_dir() {
                 return config_files_in_dir(dir).into_iter().collect();
             }
             if let Some(path) = &self.config_file {
                 // A named file can also be an env file or a task script.
-                return if config::has_own_config_filename(path) {
+                return if config::has_own_config_filename(path)
+                    || config_file::is_enabled_registry_version_file(path)
+                {
                     Self::configs_in_root(path)
                 } else {
                     vec![]

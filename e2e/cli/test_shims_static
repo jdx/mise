@@ -87,6 +87,17 @@ mise -C batch trust --all
 runs batch/child 3.0.0
 rm -r batch
 
+# A named env file does not register a project. An enabled version file does.
+mkdir idiomatic
+echo 'A=1' >idiomatic/.env
+echo 22 >idiomatic/.nvmrc
+MISE_PARANOID=1 mise trust idiomatic/.env
+assert_fail "grep -q /idiomatic/ '$shim_dir/which-one'"
+MISE_PARANOID=1 MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise trust idiomatic/.nvmrc
+# Paranoid mode delegates every command to mise without reading declarations.
+assert_succeed "grep -q /idiomatic/ '$shim_dir/which-one'"
+rm -r idiomatic
+
 mkdir existing
 touch existing/mise.toml
 mise -C existing trust
@@ -223,12 +234,12 @@ MISE_ENV=ci mise reshim
 assert_succeed "$is_static"
 runs . 2.0.0
 # a project can select an environment without the variable
-mkdir selects-trust
-touch selects-trust/mise.toml
-echo 'env = ["ci"]' >selects-trust/.miserc.toml
-mise -C selects-trust trust
-runs selects-trust 3.0.0
-rm -r selects-trust
+mkdir -p parent/selects-trust
+touch parent/mise.toml
+echo 'env = ["ci"]' >parent/selects-trust/.miserc.toml
+mise -C parent/selects-trust trust
+runs parent/selects-trust 3.0.0
+rm -r parent
 mkdir -p selects/sub
 echo 'env = ["ci"]' >selects/.miserc.toml
 runs selects 2.0.0
