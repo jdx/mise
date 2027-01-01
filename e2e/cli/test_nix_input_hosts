@@ -199,6 +199,11 @@ cat >../large/flake.nix <<NIX
 }
 NIX
 inputs="$MISE_CACHE_DIR/nix-inputs"
+# A refused download is not a failure to create temporary files.
+assert_fail "MISE_OFFLINE=1 MISE_TRUSTED_CONFIG_PATHS=$PWD/../large mise nix lock path:../large >../offline.log"
+assert_contains "cat ../offline.log" "offline mode"
+assert_fail "grep -F 'files could not be used' ../offline.log"
+assert_empty "$requests"
 for state in "mkdir -m 700" "mkdir -m 500" "mkdir -m 755" "ln -s $PWD/../elsewhere"; do
   forget
   rm -f ../large/flake.lock
@@ -227,15 +232,22 @@ for free in 0 1000000000000000000; do
   rm -f ../large/flake.lock
   : >../proxy/requests
   assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD/../large mise nix lock path:../large"
-  [ "$free" = 0 ] && lock=$(cat ../large/flake.lock)
+  if [ "$free" = 0 ]; then
+    lock=$(cat ../large/flake.lock) || fail "could not read the first lock"
+    [[ -n $lock ]] || fail "the first lock is empty"
+  fi
   assert "cat ../large/flake.lock" "$lock"
   assert_empty "ls -A $inputs/"
-  drv=$(MISE_TRUSTED_CONFIG_PATHS="$PWD/../large" mise nix eval path:../large)
-  [ "$free" = 0 ] && expected=$drv
-  assert "echo '$drv'" "$expected"
-  assert "ls -A $inputs/ | grep -c ." "1"
+  assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD/../large mise nix eval path:../large >../large.drv"
+  assert_not_empty "cat ../large.drv"
+  if [ "$free" = 0 ]; then
+    cp ../large.drv ../expected.drv
+  else
+    assert_succeed "cmp ../expected.drv ../large.drv"
+  fi
+  assert "ls -A $inputs/ | awk 'END {print NR}'" "1"
   # Once for each of the two, and again in memory.
-  assert "$requests | grep -c large.tar.gz" "$([ "$free" = 0 ] && echo 2 || echo 4)"
+  assert "grep -Fc large.tar.gz ../proxy/requests" "$([ "$free" = 0 ] && echo 2 || echo 4)"
 done
 unset MISE_NIX_TEST_KEEP_FREE
 
