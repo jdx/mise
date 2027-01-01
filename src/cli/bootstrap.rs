@@ -787,6 +787,7 @@ impl Bootstrap {
             // may have cached config whose vars never had the chance to prompt.
             Config::reset().await?;
         }
+        let restart_result = restart_report::claim()?;
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
         let mut result = self.run_phases(pending_on_change).await;
         if !system::bootstrap_user::running_as_user() {
@@ -843,7 +844,7 @@ impl Bootstrap {
             system::history::sync::run::bootstrap_completed();
         }
         result?;
-        restart_report::finish()
+        restart_report::finish(restart_result)
     }
 
     /// Every bootstrap part in order. Returns what ran for the generation
@@ -1644,7 +1645,7 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
-                let identities = units
+                let identities = system::systemd::resolve_absent(&units)
                     .iter()
                     .map(|req| format!("systemd: {req}"))
                     .collect::<Vec<_>>();

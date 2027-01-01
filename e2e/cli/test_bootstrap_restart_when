@@ -158,6 +158,14 @@ assert_succeed "grep -q 'sleep 2' $UNITS/dev.mise.agent.service"
 if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
   rm -f "$IDLE"
   services 9
+  # An absent unit is declared by name, but its installed timer is what
+  # the gate holds while the matching service is active.
+  touch "$UNITS/dev.mise.worker.timer" "$STATE/active/dev.mise.worker.service"
+  cat <<TOML >>mise.toml
+[bootstrap.linux.systemd.units.worker]
+state = "absent"
+restart_when = { run = "test -e $IDLE", timeout = "1s", interval = "100ms", on_timeout = "skip" }
+TOML
   git init -q -b main fleet
   cp mise.toml fleet/
   ssh-keygen -q -t ed25519 -N '' -f "$PWD/key"
@@ -169,7 +177,7 @@ if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
   status="mise bootstrap pull status --dir '$PWD/pull'"
   assert_succeed "mise bootstrap pull install --repo '$PWD/fleet' --allowed-signers '$PWD/allowed_signers' --dir '$PWD/pull' --no-service"
   assert_succeed "$run"
-  assert_contains "$status" "pending restarts: 1"
+  assert_contains "$status" "pending restarts: 2"
   assert_not_contains "$status --json" "$IDLE"
   assert_contains "$run 2>&1" "warning: a service restart is still pending"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
@@ -177,7 +185,7 @@ if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
   # No user manager is not evidence of a restart.
   mv runtime/systemd runtime/away
   assert_succeed "DBUS_SESSION_BUS_ADDRESS='' $run"
-  assert_contains "$status" "pending restarts: 1"
+  assert_contains "$status" "pending restarts: 2"
   mv runtime/away runtime/systemd
 
   # Exercise the same account subprocess protocol root uses, without
@@ -189,7 +197,14 @@ if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
   touch "$IDLE"
   assert_succeed "$run"
   assert_succeed "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
+  assert_fail "test -e $UNITS/dev.mise.worker.timer"
   assert_not_contains "$status" "pending restarts"
   assert_contains "$run 2>&1" "up to date"
   assert_succeed "$part"
+
+  # A bootstrap started by a hook inherits the outer pull's environment.
+  mkdir outer
+  echo reserved >outer/restarts.json
+  assert_succeed "__MISE_BOOTSTRAP_RESTART_DIR='$PWD/outer' __MISE_BOOTSTRAP_RUN_ID=outer mise bootstrap --only files --yes"
+  assert "cat outer/restarts.json" "reserved"
 fi

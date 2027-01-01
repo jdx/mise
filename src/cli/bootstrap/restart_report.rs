@@ -31,7 +31,25 @@ pub(super) fn unchecked(identity: &str) {
     REPORT.lock().unwrap().unchecked.insert(id(identity));
 }
 
-pub(super) fn finish() -> Result<()> {
+/// Reserve the result before any hook or task can start another bootstrap
+/// with the same environment. Self-update hands off before this point.
+pub(super) fn claim() -> Result<Option<File>> {
+    let Some(dir) = std::env::var_os(DIR) else {
+        return Ok(None);
+    };
+    if crate::system::bootstrap_user::running_as_user()
+        || crate::system::last_applied::run_id_from_env().is_none()
+    {
+        return Ok(None);
+    }
+    match File::create_new(Path::new(&dir).join(FILE)) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn finish(result: Option<File>) -> Result<()> {
     let report = std::mem::take(&mut *REPORT.lock().unwrap());
     if crate::system::bootstrap_user::running_as_user() {
         // Only a status crosses from an account to root, never a file.
@@ -41,10 +59,8 @@ pub(super) fn finish() -> Result<()> {
         if !report.unchecked.is_empty() {
             return Err(crate::request_exit(super::as_user::RESTART_UNCHECKED));
         }
-    } else if let Some(dir) = std::env::var_os(DIR)
-        && crate::system::last_applied::run_id_from_env().is_some()
-    {
-        serde_json::to_writer(File::create_new(Path::new(&dir).join(FILE))?, &report)?;
+    } else if let Some(file) = result {
+        serde_json::to_writer(file, &report)?;
     }
     Ok(())
 }
