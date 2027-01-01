@@ -16,9 +16,11 @@ use crate::system::pull::{
     RunRecord, SelfUpdateCheck, State,
 };
 
+const DISABLED: &str = "Commit signature verification disabled";
+
 /// Keep this host converged with a configuration repository, as root
 ///
-/// `install` pins a repository URL, a ref, and the SSH keys allowed to sign
+/// By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 /// its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 /// (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 /// fetches the ref from the pinned URL and applies its commit with
@@ -26,6 +28,7 @@ use crate::system::pull::{
 /// the pinned signers and it fast-forwards the last commit that applied.
 /// Unsigned commits, other signers, rewound or rewritten history, and a
 /// checkout whose origin changed are refused and reported by `status`.
+/// `install --skip-signature-verification` disables only the signature check.
 ///
 /// See https://mise.jdx.dev/bootstrap/pull.html.
 #[derive(Debug, usage_rs::Args)]
@@ -95,9 +98,17 @@ struct BootstrapPullInstall {
     ///
     /// The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y
     /// verify`: one `principal [options] key-type key` per line. Required the
-    /// first time; installing again keeps the pinned copy.
+    /// first time unless skipping signature verification. Reinstalling keeps the policy.
     #[usage(long, value_name = "FILE")]
     allowed_signers: Option<PathBuf>,
+
+    /// Apply commits without checking their signatures
+    ///
+    /// Anyone who can advance the pinned ref can run code as root, even with
+    /// --user. Switching from signed mode requires confirmation at a terminal.
+    /// Restore verification by installing with --allowed-signers.
+    #[usage(long, conflicts = "allowed_signers")]
+    skip_signature_verification: bool,
 
     /// Config environments for the bootstrap, as `MISE_ENV`
     ///
@@ -189,7 +200,7 @@ struct BootstrapPullInstall {
 /// Fetch, verify and apply the pinned repository once
 ///
 /// What the service runs. Fetches the pinned ref from the pinned URL and
-/// applies its commit only if it is signed by an allowed signer and
+/// applies its commit only if it meets the installed signature policy and
 /// fast-forwards the last good commit. The bootstrap runs non-interactively,
 /// from the checkout, with its output appended to `pull.log`.
 ///
@@ -313,29 +324,64 @@ impl BootstrapPullInstall {
             &paths,
             self.repo.is_some() && self.allowed_signers.is_some(),
         )?;
+        if let Some(pin) = &previous
+            && pin.skip_signature_verification
+            && self.allowed_signers.is_none()
+        {
+            pin.validate()?;
+        }
+        let skip = self.skip_signature_verification
+            || (self.allowed_signers.is_none()
+                && previous
+                    .as_ref()
+                    .is_some_and(|p| p.skip_signature_verification));
+        if skip {
+            warn!(
+                "{DISABLED}. Anyone who can advance the pinned ref can execute code as root, even with --user."
+            );
+            if !self.dry_run
+                && previous
+                    .as_ref()
+                    .is_some_and(|p| !p.skip_signature_verification)
+                && !crate::ui::prompt::confirm_on_terminal(
+                    "Disable signature verification for this signed installation?",
+                    false,
+                )?
+                .is_yes()
+            {
+                bail!("disabling signature verification requires confirmation at a terminal");
+            }
+        }
         // the signers to pin: the given file, or the copy the previous pin
         // names, checked against its digest
-        let (signers, signers_source) = match (&self.allowed_signers, &previous) {
-            (Some(file), _) => (
-                std::fs::read_to_string(file)
-                    .wrap_err_with(|| format!("reading {}", file.display()))?,
-                file.clone(),
-            ),
-            (None, Some(previous)) => {
-                let content = pull::check_signers_root_owned(&paths, previous)
-                    .and_then(|()| pull::load_allowed_signers(&paths, previous))
-                    .wrap_err("cannot keep the pinned allowed signers; pass --allowed-signers")?;
-                (content, paths.allowed_signers(previous))
-            }
-            (None, None) => bail!(
-                "pull mode is not set up in {}: pass --repo and --allowed-signers",
-                paths.dir.display()
-            ),
+        let signers = if skip {
+            None
+        } else {
+            let (content, path) = match (&self.allowed_signers, &previous) {
+                (Some(file), _) => (
+                    std::fs::read_to_string(file)
+                        .wrap_err_with(|| format!("reading {}", file.display()))?,
+                    file.clone(),
+                ),
+                (None, Some(previous)) => {
+                    let content = pull::check_signers_root_owned(&paths, previous)
+                        .and_then(|()| pull::load_allowed_signers(&paths, previous))
+                        .wrap_err(
+                            "cannot keep the pinned allowed signers; pass --allowed-signers",
+                        )?;
+                    (content, paths.allowed_signers(previous))
+                }
+                (None, None) => bail!(
+                    "pull mode is not set up in {}: pass --repo and --allowed-signers",
+                    paths.dir.display()
+                ),
+            };
+            let entries = pull::validate_allowed_signers(&content)
+                .wrap_err_with(|| format!("checking {}", path.display()))?;
+            Some((content, path, entries))
         };
-        let entries = pull::validate_allowed_signers(&signers)
-            .wrap_err_with(|| format!("checking {}", signers_source.display()))?;
         let pin = self
-            .update(&signers)?
+            .update(signers.as_ref().map(|(s, _, _)| s.as_str()))?
             .apply(previous.as_ref(), || Ok(std::env::current_exe()?))?;
         pin.validate()?;
         // a run cannot act for an account this host does not have
@@ -359,7 +405,18 @@ impl BootstrapPullInstall {
             check_executable_is_root_owned(&pin.mise_bin)?;
         }
         if pin.self_update_interval_secs.is_some() {
-            check_reads_self_update_interval(&pin.mise_bin)?;
+            check_install_flag(
+                &pin.mise_bin,
+                "--self-update-interval",
+                "a self-update interval",
+            )?;
+        }
+        if skip {
+            check_install_flag(
+                &pin.mise_bin,
+                "--skip-signature-verification",
+                "a pin without signers",
+            )?;
         }
 
         let pin_toml = toml::to_string(&pin)?;
@@ -372,17 +429,21 @@ impl BootstrapPullInstall {
                 replaces_repository(&paths, &pin, previous.as_ref()).unwrap_or(false);
             miseprintln!("would write {}:", paths.pin().display());
             miseprintln!("{pin_toml}");
-            if self.allowed_signers.is_some() {
-                miseprintln!(
-                    "would copy {} ({entries} signer(s)) to {}",
-                    signers_source.display(),
-                    paths.allowed_signers(&pin).display()
-                );
+            if let Some((_, signers_source, entries)) = &signers {
+                if self.allowed_signers.is_some() {
+                    miseprintln!(
+                        "would copy {} ({entries} signer(s)) to {}",
+                        signers_source.display(),
+                        paths.allowed_signers(&pin).display()
+                    );
+                } else {
+                    miseprintln!(
+                        "would keep the pinned {} ({entries} signer(s))",
+                        signers_source.display()
+                    );
+                }
             } else {
-                miseprintln!(
-                    "would keep the pinned {} ({entries} signer(s))",
-                    signers_source.display()
-                );
+                miseprintln!("{DISABLED}");
             }
             for change in changes.iter().flatten() {
                 miseprintln!("would change {change}");
@@ -414,7 +475,9 @@ impl BootstrapPullInstall {
         let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
         // the signers file is named by its digest and written first, so
         // replacing the pin switches the repository and its signers at once
-        pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
+        if let Some((content, _, _)) = &signers {
+            pull::write_file(&paths.allowed_signers(&pin), content, 0o644)?;
+        }
         pull::write_file(
             &paths.pin(),
             format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
@@ -454,8 +517,12 @@ impl BootstrapPullInstall {
             }
             None => {}
         }
+        let policy = signers
+            .as_ref()
+            .map(|(_, _, entries)| format!("with {entries} allowed signer(s)"))
+            .unwrap_or_else(|| DISABLED.to_string());
         info!(
-            "bootstrap pull: pinned {} ({}) with {entries} allowed signer(s) in {}",
+            "bootstrap pull: pinned {} ({}) {policy} in {}",
             pin.repository,
             pin.git_ref,
             paths.dir.display()
@@ -479,7 +546,7 @@ impl BootstrapPullInstall {
 impl BootstrapPullInstall {
     /// What this install changes in the pin, with each flag resolved as the
     /// pin stores it.
-    fn update(&self, signers: &str) -> Result<PinUpdate> {
+    fn update(&self, signers: Option<&str>) -> Result<PinUpdate> {
         let interval_secs = match &self.interval {
             Some(interval) => Some(
                 mise_util::duration::parse_duration(interval)
@@ -530,7 +597,8 @@ impl BootstrapPullInstall {
             user,
             self_update,
             self_update_interval_secs,
-            allowed_signers_sha256: pull::signers_digest(signers),
+            allowed_signers_sha256: signers.map(pull::signers_digest).unwrap_or_default(),
+            skip_signature_verification: signers.is_none(),
         })
     }
 }
@@ -575,7 +643,8 @@ struct PinUpdate {
     user: Option<Option<String>>,
     self_update: Option<bool>,
     self_update_interval_secs: Option<u64>,
-    /// Always set: the signers are the given file or the pinned copy.
+    skip_signature_verification: bool,
+    /// Empty only when verification is explicitly disabled.
     allowed_signers_sha256: String,
 }
 
@@ -614,6 +683,7 @@ impl PinUpdate {
                     self_update: false,
                     self_update_interval_secs: None,
                     allowed_signers_sha256: self.allowed_signers_sha256.clone(),
+                    skip_signature_verification: self.skip_signature_verification,
                 }
             }
         };
@@ -650,6 +720,7 @@ impl PinUpdate {
         }
         .filter(|secs| *secs != pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs());
         pin.allowed_signers_sha256 = self.allowed_signers_sha256;
+        pin.skip_signature_verification = self.skip_signature_verification;
         Ok(pin)
     }
 }
@@ -658,7 +729,7 @@ impl PinUpdate {
 /// to read it: the pin refuses keys it does not know, so every run of that
 /// mise would fail. Asks the pinned mise whether `install` takes
 /// `--self-update-interval` rather than comparing versions.
-fn check_reads_self_update_interval(mise_bin: &Path) -> Result<()> {
+fn check_install_flag(mise_bin: &Path, flag: &str, feature: &str) -> Result<()> {
     let this = std::env::current_exe().and_then(dunce::canonicalize).ok();
     if this.is_some() && dunce::canonicalize(mise_bin).ok() == this {
         return Ok(());
@@ -669,11 +740,9 @@ fn check_reads_self_update_interval(mise_bin: &Path) -> Result<()> {
         .stderr(Stdio::null())
         .output()
         .wrap_err_with(|| format!("running {}", mise_bin.display()))?;
-    if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout).contains("--self-update-interval")
-    {
+    if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains(flag) {
         bail!(
-            "{} is a mise too old to read a self-update interval; update it first, or leave the interval at its default",
+            "{} is a mise too old to read {feature}; update it first",
             mise_bin.display()
         );
     }
@@ -710,6 +779,11 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
             "self_update_interval",
             self_update_interval(old),
             self_update_interval(new),
+        ),
+        (
+            "skip_signature_verification",
+            old.skip_signature_verification.to_string(),
+            new.skip_signature_verification.to_string(),
         ),
         (
             "allowed_signers_sha256",
@@ -1264,11 +1338,16 @@ impl BootstrapPullRun {
         };
         let pin = Pin::load(&paths)?;
         pin.validate()?;
-        pull::check_signers_root_owned(&paths, &pin)?;
-        pull::load_allowed_signers(&paths, &pin)?;
+        if !pin.skip_signature_verification {
+            pull::check_signers_root_owned(&paths, &pin)?;
+            pull::load_allowed_signers(&paths, &pin)?;
+        }
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
         };
+        if pin.skip_signature_verification {
+            log.line(DISABLED);
+        }
         let mut state = State::load(&paths)?;
         let started = pull::now_secs();
         log.line(&format!(
@@ -1348,7 +1427,11 @@ impl BootstrapPullRun {
             commit: Some(commit.clone()),
             error,
         };
-        let signature = pull::verify(paths, pin, &commit).map_err(rejected)?;
+        let signature = if pin.skip_signature_verification {
+            pull::Signature::Skipped
+        } else {
+            pull::verify(paths, pin, &commit).map_err(rejected)?
+        };
         let relation =
             pull::relation(paths, state.good_commit.as_deref(), &commit).map_err(rejected)?;
         // a slow fetch must not stretch a backoff that ran out meanwhile
@@ -1370,10 +1453,11 @@ impl BootstrapPullRun {
         // `install` changed the environments since this commit applied: the
         // commit applies again with them, unless that already failed and its
         // retry is not due
-        let env_changed = state
-            .good_record
-            .as_ref()
-            .is_some_and(|record| record.env != pin.env || record.user != pin.user);
+        let env_changed = state.good_record.as_ref().is_some_and(|record| {
+            record.env != pin.env
+                || record.user != pin.user
+                || (!pin.skip_signature_verification && record.signer.is_none())
+        });
         if matches!(decision, Decision::UpToDate) && env_changed {
             decision = match state.retry_after {
                 Some(until)
@@ -1477,7 +1561,10 @@ impl BootstrapPullRun {
             Decision::Reject(reason) => return Err(rejected(err!("{commit}: {reason}"))),
             Decision::Apply { principal } => principal,
         };
-        log.line(&format!("applying {commit}, signed by {principal}"));
+        match &principal {
+            Some(name) => log.line(&format!("applying {commit}, signed by {name}")),
+            None => log.line(&format!("applying {commit}, signature not checked")),
+        }
         let failed = |error: jdx_err::Report| RunFailure {
             outcome: Outcome::Failed,
             commit: Some(commit.clone()),
@@ -1563,7 +1650,7 @@ impl BootstrapPullRun {
 fn last_applied(
     pin: &Pin,
     commit: &str,
-    signer: String,
+    signer: Option<String>,
     applied_at: String,
     mise_version: Option<String>,
 ) -> LastApplied {
@@ -1916,6 +2003,7 @@ impl BootstrapPullStatus {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
         let pin = Pin::load(&paths)?;
+        pin.validate()?;
         let state = State::load(&paths)?;
         let last_applied = std::fs::read_to_string(paths.last_applied())
             .ok()
@@ -1927,6 +2015,7 @@ impl BootstrapPullStatus {
                 serde_json::to_string_pretty(&json!({
                     "dir": paths.dir,
                     "pin": pin,
+                    "signature_verification": !pin.skip_signature_verification,
                     "state": state,
                     "last_applied": last_applied,
                     "service": service,
@@ -1936,6 +2025,14 @@ impl BootstrapPullStatus {
         }
         let none = || "none".to_string();
         miseprintln!("repository:  {} ({})", pin.repository, pin.full_ref());
+        miseprintln!(
+            "{}",
+            if pin.skip_signature_verification {
+                DISABLED
+            } else {
+                "Commit signature verification required"
+            }
+        );
         if let Some(env) = &pin.env {
             miseprintln!("environment: {}", env.join(","));
         }
@@ -1983,7 +2080,11 @@ impl BootstrapPullStatus {
                     last_applied
                         .as_ref()
                         .filter(|r| &r.commit == commit)
-                        .map(|r| format!(", signed by {}", r.signer))
+                        .map(|r| r
+                            .signer
+                            .as_ref()
+                            .map(|s| format!(", signed by {s}"))
+                            .unwrap_or_else(|| ", signature not checked".to_string()))
                         .unwrap_or_default()
                 ),
                 (Some(commit), None) => commit.clone(),
@@ -2046,6 +2147,7 @@ mod tests {
             user: Some("admin".to_string()),
             self_update: false,
             self_update_interval_secs: None,
+            skip_signature_verification: false,
             allowed_signers_sha256: "a".repeat(64),
         }
     }
