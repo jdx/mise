@@ -928,9 +928,6 @@ impl TaskExecutor {
             (!raw && output == TaskOutput::Interleave && mise_ui::terminal_host::enabled())
                 .then(mise_ui::terminal_host::direct_output);
         #[cfg(unix)]
-        let _pause = terminal_owner
-            .then(|| mise_ui::multi_progress_report::MultiProgressReport::get().pause_progress());
-        #[cfg(unix)]
         let activity = {
             use clx::execution::protocol;
             // A task may only check the protocol version before writing to

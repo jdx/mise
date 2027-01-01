@@ -2,6 +2,9 @@
 
 # A native progress display must not replace any of the child's tty streams.
 cat >mise.toml <<'TOML'
+[bootstrap.hooks.final]
+run = 'echo hook-start; sleep 0.35; echo hook-warning >&2; sleep 0.35; echo hook-end'
+
 [tasks.build]
 run = "python3 child.py"
 
@@ -43,7 +46,8 @@ def run(task, output_style="interleave", **overrides):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 64, 0, 0))
     output = b""
-    with subprocess.Popen(["mise", "run", "--output", output_style, task], env=env, stdin=slave, stdout=slave, stderr=slave) as p:
+    cmd = ["mise", "bootstrap", "--yes", "--only", "final-hook"] if task == "bootstrap" else ["mise", "run", "--output", output_style, task]
+    with subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave) as p:
         try:
             os.write(master, b"answer\n")
             deadline = time.monotonic()+15
@@ -60,6 +64,9 @@ def run(task, output_style="interleave", **overrides):
             os.close(master)
     return output
 
+hook = run("bootstrap", MISE_NO_HOOKS="0")
+# No repaint or cursor movement while a raw hook owns the terminal.
+assert b"hook-start\nhook-warning\nhook-end\n" in hook.replace(b"\r", b""), hook
 frame = run("build")
 assert b"Nested checks" in frame and b"child finished" in frame, frame
 assert b"\x1b]9;4;" in frame and b"\x1b]9;4;0;" in frame, frame

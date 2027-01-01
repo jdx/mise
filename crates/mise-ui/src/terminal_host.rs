@@ -97,6 +97,9 @@ impl Host {
             return Err(io::Error::other("cannot attach progress reader"));
         }
         SCREEN.get_or_init(Default::default);
+        mise_util::cmd::set_terminal_pause(|| {
+            Box::new(super::multi_progress_report::MultiProgressReport::get().pause_progress())
+        });
         Ok(Self {
             _writer: writer,
             stop,
