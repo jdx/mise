@@ -1,5 +1,8 @@
 backends = [
-  { full = "packslip:github.com/jdx/usage", min_version = "6.7.1", options = { workflow = "publish-cli.yml" } },
+  { full = "packslip:github.com/jdx/usage", min_version = "6.7.1", options = { workflow = [
+    "publish-cli.yml",
+    "publish-cli.yml@refs/heads/main",
+  ] } },
   "aqua:jdx/usage",
   "cargo:usage-cli",
 ]
