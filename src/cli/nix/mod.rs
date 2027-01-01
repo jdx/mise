@@ -112,12 +112,11 @@ struct Source {
     #[usage(long, hide = true)]
     large_eval: bool,
 
-    /// Allow one generated input during evaluation. Review the generator
-    /// first. If the cache returns 404, mise downloads an input with a pinned
-    /// hash from the hosts that the flake names. On Linux, the builder of any
-    /// other input can run in Bubblewrap. Repeat for each
-    /// /nix/store/...drv^output and supply the same approvals for offline
-    /// reuse.
+    /// Allow one generated input during evaluation on Linux. Review the
+    /// generator first. If the cache returns 404, mise can download a
+    /// hash-pinned source from the hosts the flake names or run a builder in
+    /// Bubblewrap. Repeat for each /nix/store/...drv^output and supply the
+    /// same approvals for offline reuse.
     #[usage(long, value_name = "DRV^OUTPUT")]
     build_import: Vec<String>,
 }

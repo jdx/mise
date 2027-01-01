@@ -138,6 +138,7 @@ requested none
 assert_fail_contains "$eval""project" "404"
 requested "GET /narinfo" "GET /x?private"
 if [[ $MISE_PLATFORM == macos-* ]]; then
+  assert_fail_contains "mise nix eval --build-import /nix/store/00000000000000000000000000000000-folder.drv^out path:.#folder" "--build-import requires Linux"
   refused="mise can't build it during evaluation on macOS"
 else
   refused="--build-import '/nix/store/"

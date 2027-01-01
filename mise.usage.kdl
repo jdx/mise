@@ -6627,7 +6627,7 @@ Before cleanup runs again, repeat those builds with --out-link using this
 version, or set MISE_NIX_AUTO_GC=0.
 """#
         flag --large-eval help="Has no effect. mise always evaluates a trusted flake with the limits that this option used to set." hide=#true
-        flag --build-import help="Allow one generated input during evaluation. Review the generator first. If the cache returns 404, mise downloads an input with a pinned hash from the hosts that the flake names. On Linux, the builder of any other input can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404, mise can download a hash-pinned source from the hosts the flake names or run a builder in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
         flag --output help="Select one output instead of the package’s default output" {
@@ -6724,7 +6724,7 @@ children have stopped. Remove only the directory printed for that run.
 If you cannot identify it, leave it in place.
 """#
         flag --large-eval help="Has no effect. mise always evaluates a trusted flake with the limits that this option used to set." hide=#true
-        flag --build-import help="Allow one generated input during evaluation. Review the generator first. If the cache returns 404, mise downloads an input with a pinned hash from the hosts that the flake names. On Linux, the builder of any other input can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404, mise can download a hash-pinned source from the hosts the flake names or run a builder in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
         flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"
@@ -6765,7 +6765,7 @@ always run again.
 Neither flake.lock nor mise.lock is written.
 """#
         flag --large-eval help="Has no effect. mise always evaluates a trusted flake with the limits that this option used to set." hide=#true
-        flag --build-import help="Allow one generated input during evaluation. Review the generator first. If the cache returns 404, mise downloads an input with a pinned hash from the hosts that the flake names. On Linux, the builder of any other input can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404, mise can download a hash-pinned source from the hosts the flake names or run a builder in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
         flag --dev-shell help="Select a development shell using the nix develop search order"
@@ -6829,7 +6829,7 @@ including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 """#
         flag --large-eval help="Has no effect. mise always evaluates a trusted flake with the limits that this option used to set." hide=#true
-        flag --build-import help="Allow one generated input during evaluation. Review the generator first. If the cache returns 404, mise downloads an input with a pinned hash from the hosts that the flake names. On Linux, the builder of any other input can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404, mise can download a hash-pinned source from the hosts the flake names or run a builder in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
         flag --no-build help="Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses"

@@ -1232,8 +1232,8 @@ other outputs that a flake reads need the option below, also unpacked archives s
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:
 
-- `--build-import <DRV^OUTPUT>` allows downloading one generated import during evaluation,
-  or building it on Linux, for this command only. `[flake]` and `--flake` can't use a
+- On Linux, `--build-import <DRV^OUTPUT>` allows downloading or building one generated import
+  during evaluation for this command only. `[flake]` and `--flake` can't use a
   flake that needs one yet. Use `mise nix dev` with this option instead.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.
