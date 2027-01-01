@@ -6,10 +6,13 @@
 use mise_config::packages::{PackageDesiredStateTomlConfig, PackageTomlConfig};
 use mise_system_packages::PackageDesiredState;
 use mise_system_packages::snap::SnapOptions;
+use mise_system_packages::winget::WingetOptions;
 
 pub(crate) trait PackageTomlConfigExt {
     /// The `channel` and `classic` options on this entry, if it sets either.
     fn snap_options(&self) -> Option<SnapOptions>;
+    /// The `scope`, `installer_type` and `override` options on this entry, if it sets any.
+    fn winget_options(&self) -> Option<WingetOptions>;
     fn desired(&self) -> PackageDesiredState;
     /// Whether the entry's `os` selectors include this host. An entry without them applies
     /// everywhere.
@@ -27,6 +30,18 @@ impl PackageTomlConfigExt for PackageTomlConfig {
             }
             _ => None,
         }
+    }
+
+    fn winget_options(&self) -> Option<WingetOptions> {
+        let Self::Options(options) = self else {
+            return None;
+        };
+        let winget = WingetOptions {
+            scope: options.scope.clone(),
+            installer_type: options.installer_type.clone(),
+            override_args: options.override_args.clone(),
+        };
+        (winget != WingetOptions::default()).then_some(winget)
     }
 
     fn desired(&self) -> PackageDesiredState {

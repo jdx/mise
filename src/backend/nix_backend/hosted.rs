@@ -5,11 +5,14 @@ use crate::dirs;
 use crate::file::display_path;
 use jdix_index::{
     Shard,
-    feed::{Client, ClientError},
+    feed::{Client, ClientError, DamagedFile},
 };
 use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
-use std::io;
+use std::io::{
+    self,
+    ErrorKind::{PermissionDenied, ReadOnlyFilesystem},
+};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,16 +53,27 @@ fn private_empty_file(meta: &fs::Metadata) -> bool {
 fn lock_index(path: &Path, create: bool) -> Result<File> {
     // DATA may be STATE. An installer already holds a shared lock on DATA
     // while rechecking its pin, so never take an exclusive lock on STATE.
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
+    let open = |write: bool| {
+        File::options()
+            .read(true)
+            .write(write)
+            .create(write && create)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+    };
+    // The lock doesn't need write access, so a state folder that can only be read works.
+    let lock = match open(true) {
+        Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
+            open(false).map_err(|_| e)
+        }
+        lock => lock,
+    }
+    .wrap_err_with(|| format!("opening {}", display_path(path)))?;
     let meta = lock.metadata()?;
     ensure!(private_empty_file(&meta), "invalid Nix index lock file");
-    lock.lock()?;
+    lock.lock()
+        .wrap_err_with(|| format!("locking {}", display_path(path)))?;
     let current = path.symlink_metadata()?;
     ensure!(
         (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
@@ -221,6 +235,17 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     Ok(client)
 }
 
+/// The saved file of the index that `error` is about. With a network, jdix downloads such a file
+/// again.
+fn damaged(error: &io::Error) -> Option<&Path> {
+    Some(error.get_ref()?.downcast_ref::<DamagedFile>()?.path())
+}
+
+/// Which saved file of the index is damaged, and what to do.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Damaged(String);
+
 // Only a tool's own verified bucket can establish the absence of a target. A
 // missing object on disk or a network failure must remain a lookup error.
 #[derive(Debug, thiserror::Error)]
@@ -229,6 +254,16 @@ pub(super) struct Absent;
 
 fn lookup_error(tool: &str, system: &str, error: ClientError) -> jdx_err::Report {
     match error {
+        ClientError::Io(ref io) if let Some(file) = damaged(io) => {
+            let file = display_path(file);
+            let host = ORIGIN.trim_start_matches("https://");
+            debug!("{error}");
+            Damaged(format!(
+                "{file} is damaged. mise replaces it when it can reach {host}, but not in offline \
+                 mode"
+            ))
+            .into()
+        }
         ClientError::Index(jdix_index::Error::Missing) => {
             super::catalog::unsupported(tool, system).wrap_err(Absent)
         }

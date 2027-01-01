@@ -154,6 +154,23 @@ fn index_lock_must_not_alias_another_file() {
     assert!(!state.join(MARKER).exists());
 }
 
+// The lock inside the index is jdix's.
+#[test]
+fn the_index_lock_needs_no_write_access() {
+    let tmp = state();
+    let state = tmp.path();
+    open(state, true).unwrap();
+    let set = |mode| {
+        for path in [state.join(LOCK), state.to_path_buf()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o500);
+    let results = [false, true].map(|initialize| open(state, initialize).is_ok());
+    set(0o700);
+    assert_eq!(results, [true, true]);
+}
+
 #[test]
 fn fallback_is_reserved_for_authenticated_absence() {
     let absent = |e| {

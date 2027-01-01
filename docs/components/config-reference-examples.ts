@@ -1694,6 +1694,10 @@ names = { apt = "libssl-dev" }
 [bootstrap.packages]
 "brew:acme/tools/widget" = { options = ["with-extras"] }
 `,
+  "bootstrap.packages.<key>.override": toml`
+[bootstrap.packages."winget:Microsoft.VisualStudio.2022.BuildTools"]
+override = "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools"
+`,
   "bootstrap.packages.<key>.names": toml`
 [bootstrap.packages.openssl]
 names = { apt = "libssl-dev", dnf = "openssl-devel" }

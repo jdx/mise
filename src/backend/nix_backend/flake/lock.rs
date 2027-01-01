@@ -2,13 +2,19 @@
 //! `mise nix update` come here: every other flake command reads the lock and
 //! leaves the checkout alone. `mise.lock` plays no part.
 
-use super::super::status;
-use super::{advice, ensure_enabled, fetches, open_project, project::Project, quoted};
+use super::super::{roots, status};
+use super::{
+    advice, cache::keep_free, ensure_enabled, fetches, inputs::no_files, open_project,
+    project::Project, quoted,
+};
 use crate::config::{Config, Settings, SettingsExt};
+use crate::dirs;
 use crate::file::display_path;
 use jdix_nix_build::{
-    ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
+    BuildError, ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget,
+    printable_text,
 };
+use jdix_store::source::Spool;
 use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -107,7 +113,7 @@ pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> 
         let source = project.snapshot(ClosureProfile::Nixpkgs)?;
         let declared = flake_nix(&project, &source)?;
         let locker = FlakeLocker::new(&declared, Some(&before)).update_inputs(&inputs);
-        let outcome = resolve(&locker, &source, LockMode::Preview)
+        let outcome = resolve(&locker, spool(&project)?, &source, LockMode::Preview)
             .wrap_err_with(|| cannot_lock(&dir))?
             .ok_or_else(|| err!(outdated(&project, &dir, true)))?;
         for warning in outcome.warnings() {
@@ -157,6 +163,14 @@ fn cannot_lock(dir: &Path) -> String {
     )
 }
 
+/// Where large inputs are unpacked instead of in memory. Nowhere if mise's cache is in the
+/// project, whose files must not change while its inputs are locked.
+fn spool(project: &Project) -> Result<Option<Spool>> {
+    let dir = dirs::CACHE.join("nix-inputs");
+    let outside = roots::outside_project(&project.root, &dir)?;
+    Ok(outside.then(|| keep_free(Spool::made_on_use(dir))))
+}
+
 fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
@@ -176,8 +190,8 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     if let Some(inputs) = &request.update {
         locker = locker.update_inputs(inputs);
     }
-    let Some(outcome) =
-        resolve(&locker, &source, request.mode).wrap_err_with(|| cannot_lock(&dir))?
+    let Some(outcome) = resolve(&locker, spool(project)?, &source, request.mode)
+        .wrap_err_with(|| cannot_lock(&dir))?
     else {
         bail!(outdated(project, &dir, old.is_some()));
     };
@@ -232,9 +246,11 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
 }
 
 /// Compute the new lock. `None` if [LockMode::Check] found that this needs a
-/// download, which an up-to-date lock never does.
+/// download, which an up-to-date lock never does. Large inputs go through files in
+/// `spool`, or through memory if that fails.
 fn resolve(
     locker: &FlakeLocker,
+    spool: Option<Spool>,
     source: &LocalFlake,
     mode: LockMode,
 ) -> Result<Option<LockOutcome>> {
@@ -242,18 +258,31 @@ fn resolve(
     let refused = Cell::new(false);
     let mut send = fetches::unlocked();
     let resolving = status::phase("looking up flake inputs");
-    let result = locker.resolve_with_source(source, |request| {
-        if mode == LockMode::Check {
-            refused.set(true);
-            return Err(io::Error::other("--check downloads nothing"));
+    let mut run = |locker: &FlakeLocker| {
+        locker.resolve_with_source(source, |request| {
+            if mode == LockMode::Check {
+                refused.set(true);
+                return Err(io::Error::other("--check downloads nothing"));
+            }
+            if offline {
+                return Err(io::Error::other(
+                    "this input is not locked yet, and offline mode prevents its download",
+                ));
+            }
+            send(request)
+        })
+    };
+    let mut in_memory = None;
+    let in_files = spool.map(|spool| run(&locker.clone().with_spool(spool)));
+    let result = match in_files {
+        Some(Err(BuildError::Io(err))) if !refused.get() => {
+            debug!("resolving flake inputs again in memory: {err}");
+            in_memory = Some(no_files(&err));
+            run(locker)
         }
-        if offline {
-            return Err(io::Error::other(
-                "this input is not locked yet, and offline mode prevents its download",
-            ));
-        }
-        send(request)
-    });
+        Some(result) => result,
+        None => run(locker),
+    };
     resolving.finish();
     match result {
         Err(_) if refused.get() => Ok(None),
@@ -261,7 +290,12 @@ fn resolve(
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", jdx_err::Report::from(error));
             let short = advice::unlockable(&text);
-            Err(err!(short.unwrap_or_else(|| shown(reason(&text)))))
+            let err = err!(short.unwrap_or_else(|| shown(reason(&text))));
+            // Nothing is in the cache now that wasn't before, so a repeat is no help.
+            Err(match in_memory {
+                Some(why) => err.wrap_err(why),
+                None => err,
+            })
         }
         Ok(outcome) => Ok(Some(outcome)),
     }

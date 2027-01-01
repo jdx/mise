@@ -140,9 +140,9 @@ impl SystemUse {
             read_only: self.dry_run,
         })?;
         // Read the file being written, loaded or not (`--path`, `--env`):
-        // its own entry is what keeps snap options.
+        // its own entry is what keeps snap and winget options.
         let declared = system::declared_packages_in_file(&path)?;
-        system::attach_snap_options(&declared, &mut mgrs)?;
+        system::attach_entry_options(&declared, &mut mgrs)?;
         // update an entry of the file under the spelling that it has there
         for (key, _) in &mut entries {
             if !declared.contains_key(key)
