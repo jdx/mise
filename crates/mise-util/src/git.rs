@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use duct::Expression;
@@ -1594,27 +1594,34 @@ pub fn worktree_slot(root: &Path) -> u16 {
     hashed_worktree_slot(&root)
 }
 
-/// `path` as [`Path::canonicalize`] would give it if all of it existed. What
-/// does not exist yet is kept below the nearest directory that does, so
-/// creating it changes neither the checkout found for it nor its spelling.
+/// `path` as [`Path::canonicalize`] would give it if all of it existed, so
+/// creating what is missing changes neither the checkout found for it nor its
+/// spelling.
 fn resolve_checkout_path(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
     }
-    // Not `absolutize`, which drops a `..` together with the name before it:
-    // after a symlink, `..` is the parent of the directory the link names.
     let Ok(path) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
-    path.ancestors()
-        .skip(1)
-        .find_map(|existing| {
-            let missing = path.strip_prefix(existing).ok()?;
-            let resolved = existing.canonicalize().ok()?.join(missing);
-            // No links are left, so a `..` can go by its spelling now.
-            Some(resolved.absolutize().ok()?.to_path_buf())
-        })
-        .unwrap_or(path)
+    // One name at a time, because a `..` goes to the parent of the directory a
+    // link names, and a link can follow a `..` out of a missing directory.
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(real) = resolved.canonicalize() {
+                    resolved = real;
+                }
+            }
+            root => resolved.push(root),
+        }
+    }
+    resolved
 }
 
 /// The slot a canonical root hashes to, in `1..WORKTREE_SLOTS`. Two roots can

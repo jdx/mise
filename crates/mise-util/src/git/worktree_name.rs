@@ -310,5 +310,9 @@ mod tests {
         // and after a missing directory it is the one holding that
         assert_eq!(name(&alias.join("gone/../../gone")), hashed);
         assert_eq!(name(&alias.join("gone/../../../gone")), "main");
+        // a link is followed after one too
+        assert_eq!(name(&repo.base.join("gone/../link/gone")), hashed);
+        std::fs::create_dir(repo.base.join("gone")).unwrap();
+        assert_eq!(name(&repo.base.join("gone/../link/gone")), hashed);
     }
 }
