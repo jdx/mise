@@ -1269,10 +1269,14 @@ fn package_requests_collecting(
                 let app_cask = package.app_cask();
                 if mgr != "macos-app" {
                     if mgr == "dnf" && !is_bare {
-                        // Prune only needs the name. An invalid download must
-                        // never remove a declared package from its keep-list.
+                        // Protect present names during prune, including skips.
+                        // An invalid absent entry must still yield to a bare
+                        // package that apply would install.
+                        let protect = matches!(skipped, Skipped::Keep(_))
+                            && package.desired()
+                                == mise_system_packages::PackageDesiredState::Present;
                         match rpm_download(&name, &package) {
-                            Err(_) if matches!(skipped, Skipped::Keep(_)) => {}
+                            Err(_) if protect => {}
                             Ok(Some(download)) => {
                                 rpms.insert(name.clone(), download);
                             }
@@ -5199,6 +5203,25 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         assert_eq!(casks.requests.len(), 1);
         assert_eq!(casks.requests[0].name, "firefox");
         assert_eq!(casks.options.brew_cask_appdir("firefox"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_prune_does_not_let_an_invalid_absent_rpm_hide_a_bare_name() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:tool" = { state = "absent", url = "https://example.org/tool.rpm" }
+                tool = "latest"
+            "#,
+        )])?;
+        TEST_AVAILABLE_MANAGERS.set(Some(vec!["dnf".to_string()]));
+        let result = prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"]);
+        TEST_AVAILABLE_MANAGERS.set(None);
+        let mut prune = result?;
+        assert!(prune.declares("dnf"));
+        assert_eq!(prune.take("dnf")[0].name, "tool");
         Ok(())
     }
 
