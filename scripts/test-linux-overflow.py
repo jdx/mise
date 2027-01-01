@@ -1,0 +1,95 @@
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+
+from linux_overflow import route
+
+
+class Overflow(unittest.TestCase):
+    def setUp(self):
+        self.job = dict(
+            id=2,
+            run_id=1,
+            run_attempt=1,
+            status="queued",
+            name="trusted / lint",
+            labels=[
+                "namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache"
+            ],
+            created_at="1970-01-01T00:00:01Z",
+        )
+        self.run_info = dict(id=1, run_number=1, run_attempt=1, status="queued")
+        self.jobs = dict(jobs=[self.job], total_count=1)
+        self.pages = {
+            "workflows/test.yml/runs?event=pull_request&status=in_progress&per_page=100": dict(
+                workflow_runs=[], total_count=0
+            ),
+            "workflows/test.yml/runs?event=pull_request&status=queued&per_page=100": dict(
+                workflow_runs=[self.run_info], total_count=1
+            ),
+            "runs/1/jobs?filter=latest&per_page=100": self.jobs,
+            "runs/1": self.run_info.copy(),
+            "jobs/2": self.job.copy(),
+        }
+
+    def choose(self, number=10, now=601):
+        with redirect_stdout(StringIO()):
+            return route(number, now, self.pages.__getitem__)
+
+    def test_boundary_and_recovery(self):
+        self.assertEqual(self.choose(now=600), {})
+        self.assertEqual(self.choose(), {"lint": 0, "e2e": 5})
+        self.job["status"] = "in_progress"
+        self.assertEqual(self.choose(), {})
+
+    def test_concurrent_snapshots(self):
+        # Same snapshot before any of the other decisions become visible.
+        groups = [g for n in range(100) for g in self.choose(n).values()]
+        self.assertEqual(set(groups), set(range(10)))
+        self.assertEqual(len(set(groups[:10])), 10)
+
+    def test_busy_across_checks(self):
+        self.jobs.update(
+            total_count=2,
+            jobs=[
+                self.job,
+                dict(
+                    self.job,
+                    id=3,
+                    name="trusted / e2e",
+                    labels=["ubuntu-latest"],
+                    status="in_progress",
+                ),
+            ],
+        )
+        self.assertEqual(self.choose(6), {"e2e": 1})
+
+    def test_unrelated(self):
+        for name in ("untrusted / lint", "trusted / windows-lint", "trusted / unit"):
+            self.job["name"] = name
+            self.assertEqual(self.choose(), {})
+
+    def test_stale(self):
+        self.pages["jobs/2"]["status"] = "completed"
+        self.assertEqual(self.choose(), {})
+        self.pages["jobs/2"] = self.job
+        self.pages["runs/1"]["run_attempt"] = 2
+        self.assertEqual(self.choose(), {})
+
+    def test_incomplete(self):
+        self.jobs["total_count"] = 101
+        with self.assertRaises(ValueError):
+            self.choose()
+        self.jobs["total_count"] = 1
+        self.job["labels"] = []
+        with self.assertRaises(ValueError):
+            self.choose()
+
+    def test_api_failure_after_threshold(self):
+        del self.pages["jobs/2"]
+        with self.assertRaises(KeyError):
+            self.choose()
+
+
+if __name__ == "__main__":
+    unittest.main()
