@@ -25,8 +25,9 @@ use super::{
 };
 use crate::args::{BackendArg, ProjectTools};
 use crate::backend::ABackend;
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::config_root::project_by_name;
+use crate::config::config_file::{self, ConfigFile};
+use crate::config::settings::{IdiomaticVersionFileSettings, SettingsLoadPolicy};
 use crate::config::{
     AliasMap, Config, Settings, SettingsExt, config_path_is_ignored, global_config_files_for_task,
     is_global_config, is_global_config_for_any_env, load_command_wrappers,
@@ -972,10 +973,56 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
     update_projects(shims_dir, index, &projects).await
 }
 
+/// Find the declarations a command in this directory will see. Read settings afresh
+/// because the caller can be outside the project or have just granted it trust.
+fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<ProjectUse>) {
+    let settings = IdiomaticVersionFileSettings::resolve_from_foreign_root(
+        dir,
+        SettingsLoadPolicy::TRUSTED_HIERARCHY,
+    )
+    .unwrap_or_else(|_| IdiomaticVersionFileSettings::current());
+    let versions = config_file::enabled_registry_files(&settings);
+    let is_version = |path: &Path| versions.iter().any(|name| path.ends_with(name));
+    // Explicit trust also accepts env files and task scripts.
+    if let Some(path) = named
+        && !crate::config::has_own_config_filename(path)
+        && !is_version(path)
+    {
+        return;
+    }
+    let mut filenames = crate::config::DEFAULT_CONFIG_FILENAMES.clone();
+    filenames.extend(versions.iter().map(|name| name.to_string()));
+    let mut paths = crate::config::load_config_paths_from(dir, &filenames, false);
+    if let Some(path) = named
+        && !paths.iter().any(|p| p == path)
+    {
+        paths.push(path.to_path_buf());
+    }
+    for path in paths {
+        if is_global(&path) || config_path_is_ignored(&path, false) || !path.is_file() {
+            continue;
+        }
+        if is_version(&path) {
+            // Outside paranoid mode these files need no trust. Never read them or
+            // start a backend here. Let the ordinary shim interpret the file.
+            if !config_file::is_skipped_version_file_link(&path, &versions)
+                && (!Settings::get().paranoid.config() || config_file::is_path_trusted(&path))
+            {
+                projects.push(ProjectUse {
+                    any: true,
+                    ..ProjectUse::at(&path)
+                });
+            }
+        } else if config_file::is_path_trusted(&path) {
+            projects.push(unread_project(&path, &AliasMap::default()));
+        }
+    }
+}
+
 /// Explicit trust can precede the first invocation of a static shim. Inspect declarations
-/// without loading the config, rendering templates or resolving any versions. The ordinary
-/// shim still checks trust when the command actually runs.
-pub async fn register_trusted_configs(dir: Option<&Path>, paths: impl FnOnce() -> Vec<PathBuf>) {
+/// without rendering templates or resolving versions. The ordinary shim still checks trust
+/// when the command actually runs.
+pub async fn register_trusted_configs(target: Option<&Path>, descendants: &[PathBuf]) {
     if cfg!(windows) || Settings::no_config() {
         return;
     }
@@ -989,30 +1036,37 @@ pub async fn register_trusted_configs(dir: Option<&Path>, paths: impl FnOnce() -
     if index.shims.is_empty() || global.place != GlobalConfig::place() {
         return;
     }
-    let mut projects: Vec<_> = paths()
-        .into_iter()
-        .filter_map(|path| std::path::absolute(path).ok())
-        .filter(|path| !is_global(path) && !config_path_is_ignored(path, false))
-        .filter(|path| path.is_file() && crate::config::config_file::is_path_trusted(path))
-        .map(|path| {
-            let mut project = unread_project(&path, &AliasMap::default());
-            // Resolving a backend alias would require loading global config. Delegate to
-            // mise for this project instead, as for other ambiguous declarations.
-            project.any |= !project.tools.is_empty()
-                && global
-                    .backend_aliases
-                    .as_ref()
-                    .is_none_or(|names| !names.is_disjoint(&project.commands));
-            project
-        })
-        .collect();
-    // The command can select an environment below the nearest config or in a
-    // directory with no other config. A named file does not imply the caller's cwd.
-    let listed = dir
-        .into_iter()
-        .filter_map(|dir| std::path::absolute(dir).ok())
-        .collect();
-    add_miserc_projects_for_dirs(&mut projects, listed);
+    let mut projects = Vec::new();
+    let mut dirs = BTreeSet::new();
+    match target {
+        Some(path) => {
+            let Ok(path) = std::path::absolute(path) else {
+                return;
+            };
+            if path.is_dir() {
+                dirs.insert(path);
+            } else {
+                trusted_project_files(&project_by_name(&path), Some(&path), &mut projects);
+            }
+        }
+        None => {
+            dirs.extend(dirs::CWD.iter().cloned());
+            dirs.extend(descendants.iter().map(|path| project_by_name(path)));
+        }
+    }
+    for dir in &dirs {
+        trusted_project_files(dir, None, &mut projects);
+    }
+    for project in &mut projects {
+        // Resolving a backend alias would require loading global config. Delegate to
+        // mise for this project instead, as for other ambiguous declarations.
+        project.any |= !project.tools.is_empty()
+            && global
+                .backend_aliases
+                .as_ref()
+                .is_none_or(|names| !names.is_disjoint(&project.commands));
+    }
+    add_miserc_projects_for_dirs(&mut projects, dirs);
     if projects.is_empty() {
         return;
     }

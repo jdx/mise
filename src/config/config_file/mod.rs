@@ -3737,14 +3737,7 @@ fn path_is_disabled_registry_idiomatic(
 }
 
 /// Version files to consider for shim registration without starting plugin backends.
-pub fn enabled_registry_version_files() -> Vec<String> {
-    enabled_registry_files(&IdiomaticVersionFileSettings::current())
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn enabled_registry_files(settings: &IdiomaticVersionFileSettings) -> Vec<&'static str> {
+pub(crate) fn enabled_registry_files(settings: &IdiomaticVersionFileSettings) -> Vec<&'static str> {
     REGISTRY
         .values()
         .filter(|rt| settings.enable_tools.contains(rt.short))

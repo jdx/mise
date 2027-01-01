@@ -163,57 +163,7 @@ impl Trust {
                 }
             }
         }
-        let dir = match self.config_file.as_deref() {
-            Some(_) => self.named_dir(),
-            None => dirs::CWD.as_deref(),
-        };
-        crate::shims::register_trusted_configs(dir, || {
-            let versions = config_file::enabled_registry_version_files();
-            let files_in = |dir: &Path| {
-                let mut files = config_files_in_dir(dir);
-                files.extend(config::config_paths_in_dir_with_filenames(dir, &versions));
-                files
-            };
-            let in_root = |path: &Path| {
-                let Ok(path) = std::path::absolute(path) else {
-                    return vec![];
-                };
-                let root = config_trust_root(&path);
-                let mut files = files_in(&config_file::config_root::project_by_name(&path));
-                files.insert(path);
-                files
-                    .into_iter()
-                    .filter(|file| config_trust_root(file) == root)
-                    .collect()
-            };
-            if let Some(dir) = self.named_dir() {
-                return files_in(dir).into_iter().collect();
-            }
-            if let Some(path) = &self.config_file {
-                // A named file can also be an env file or a task script.
-                return if config::has_own_config_filename(path)
-                    || versions.iter().any(|name| path.ends_with(name))
-                {
-                    in_root(path)
-                } else {
-                    vec![]
-                };
-            }
-            let filenames = self
-                .config_filenames
-                .iter()
-                .chain(&versions)
-                .unique()
-                .cloned()
-                .collect_vec();
-            let mut paths = config::load_config_paths(&filenames, false);
-            // The descendant scan keeps just one representative per trust root.
-            for path in descendants {
-                paths.extend(in_root(&path));
-            }
-            paths
-        })
-        .await;
+        crate::shims::register_trusted_configs(self.config_file.as_deref(), &descendants).await;
         Ok(())
     }
 
