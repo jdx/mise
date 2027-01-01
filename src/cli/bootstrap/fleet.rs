@@ -1,5 +1,6 @@
 //! A read-only query. Unlike remote status, this never uploads a source,
 //! installs mise, renders templates on the host, or asks for credentials.
+#[cfg(unix)]
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
@@ -215,7 +216,9 @@ pub(super) async fn run(tags: &[String], watch: bool, json: bool) -> Result<()> 
         }
         hosts
     };
+    #[cfg(unix)]
     let mut screen = clx::execution::render::Screen::default();
+    #[cfg(unix)]
     let terminal = watch
         && !json
         && std::io::stdout().is_terminal()
@@ -248,34 +251,58 @@ pub(super) async fn run(tags: &[String], watch: bool, json: bool) -> Result<()> 
                 .collect()
                 .await;
         }
-        if json {
-            miseprintln!("{}", serde_json::to_string(&rows)?);
-        } else if terminal {
-            let size = console::Term::stdout().size();
-            let width = usize::from(size.1.saturating_sub(1)).max(1);
-            let cap = usize::from(size.0.saturating_sub(2)).max(1);
-            let mut lines: Vec<_> = rows.iter().take(cap).map(|row| row.line(width)).collect();
-            if rows.len() > cap {
-                lines.push(
-                    console::truncate_str(
-                        &format!("+ {} more hosts", rows.len() - cap),
-                        width,
-                        "…",
-                    )
-                    .into_owned(),
-                );
+        match json {
+            true => {
+                miseprintln!("{}", serde_json::to_string(&rows)?);
             }
-            let mut out = std::io::stdout().lock();
-            write!(out, "{}\r", screen.redraw(lines, size))?;
-            out.flush()?;
-        } else {
-            for row in &rows {
-                miseprintln!("{}", row.line(usize::MAX));
+            #[cfg(unix)]
+            false if terminal => {
+                let size = console::Term::stdout().size();
+                let width = usize::from(size.1.saturating_sub(1)).max(1);
+                let cap = usize::from(size.0.saturating_sub(2)).max(1);
+                let mut lines: Vec<_> = rows.iter().take(cap).map(|row| row.line(width)).collect();
+                if rows.len() > cap {
+                    lines.push(
+                        console::truncate_str(
+                            &format!("+ {} more hosts", rows.len() - cap),
+                            width,
+                            "…",
+                        )
+                        .into_owned(),
+                    );
+                }
+                let mut out = std::io::stdout().lock();
+                // Leave the cursor on a fresh line between polls, including
+                // when Ctrl-C stops the watch during an SSH request.
+                let previous = if screen.is_empty() { "" } else { "\x1b[1A" };
+                writeln!(out, "{previous}{}", screen.redraw(lines, size))?;
+                out.flush()?;
+            }
+            false => {
+                for row in &rows {
+                    miseprintln!("{}", row.line(usize::MAX));
+                }
             }
         }
         if !watch {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_snapshot_keeps_failure_and_ignores_remote_advice() {
+        let failure: Snapshot =
+            serde_json::from_str(r#"{"status":"failed","action":"private"}"#).unwrap();
+        let row = Row::new("mini", failure);
+        assert_eq!(row.snapshot.status, Status::Failed);
+        assert!(row.action.unwrap().contains("pull.log"));
+        assert!(!row.line(48).contains("private"));
+        assert!(row.snapshot.progress.is_none());
     }
 }

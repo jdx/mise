@@ -4,6 +4,7 @@
 mkdir fakebin
 cat >fakebin/ssh <<'EOF'
 #!/bin/sh
+echo probe >>count
 echo "$*" >>probes
 case "$*" in
 *runner.test*--live*--json*)
@@ -23,7 +24,7 @@ for name in runner failed missing broken excluded; do
 [bootstrap.remote.hosts.$name]
 host = "$name.test"
 tags = ["$tag"]
-remote_mise = "/bin/mise"
+remote_mise = "~/.local/bin/mise"
 EOF
 done
 mise bootstrap status --tag mac-ci --json >snapshot
@@ -39,6 +40,8 @@ assert "transfer" in rows["runner"]["action"]
 assert rows["missing"]["status"] == rows["broken"]["status"] == "unavailable"
 assert "pull.log" in rows["failed"]["action"]
 PY
+# Even a home-relative binary needs just one SSH connection per host.
+assert "grep -c probe count" "4"
 assert_not_contains "cat probes" "excluded"
 assert_not_contains "cat probes" "mktemp"
 assert_contains "mise bootstrap status --tag mac-ci" "1 stalled"

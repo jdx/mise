@@ -677,28 +677,29 @@ pub async fn live_status(host: &RemoteHost) -> Result<String> {
         prefix: None,
         batch_mode: true,
     };
-    let mise = if let Some(path) = host.remote_mise.as_deref() {
-        if path.contains('/') && !path.starts_with('/') && !path.starts_with("~/") {
+    // Resolve and execute in one login shell. A second connection would
+    // spend another connect timeout on every poll, especially for ~/ paths.
+    let lookup = if let Some(path) = host.remote_mise.as_deref().or(host.install_mise.as_deref()) {
+        validate_remote_executable(path)?;
+        if let Some(suffix) = path.strip_prefix("~/") {
+            format!(r#"mise_path="$HOME"/{}"#, shell_quote(suffix))
+        } else if path.starts_with('/') {
+            format!("mise_path={}", shell_quote(path))
+        } else if path.contains('/') {
             bail!("a relative remote_mise needs a staged project");
+        } else {
+            format!("mise_path=$(command -v {} 2>/dev/null)", shell_quote(path))
         }
-        resolve_configured_remote_mise(&session, path, "/").await?
-    } else if let Some(path) = host.install_mise.as_deref() {
-        resolve_remote_install_path(&session, path).await?
     } else {
-        resolve_remote_mise(&session).await?
+        remote_mise_find_script().to_string()
     };
+    let script = format!(
+        r#"{lookup}
+case "$mise_path" in /*) ;; *) exit 127 ;; esac
+exec "$mise_path" --no-config bootstrap status --live --json"#
+    );
     session
-        .output_limited_async(
-            &[
-                &mise,
-                "--no-config",
-                "bootstrap",
-                "status",
-                "--live",
-                "--json",
-            ],
-            16384,
-        )
+        .output_limited_async(&["sh", "-lc", &script], 16384)
         .await
 }
 
