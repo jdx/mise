@@ -481,7 +481,82 @@ pub fn redact_output_by_line(text: &str) -> String {
     redact_output_by_line_with(&GLOBAL_REDACTOR.lock().unwrap(), text)
 }
 
+/// The output of another program as plain text that cannot control a terminal, redacted as
+/// [`redact_output_by_line`] does. Colors and other control characters are removed, and every
+/// line break is a `\n`.
+///
+/// Secrets are found in the text as written, since one can have characters that are removed,
+/// and in the plain text, since removing them can join the parts of one. Both are replaced
+/// together, so that a secret within another one does not hide the rest of it.
+///
+/// With `finished` false, the text may stop within a secret, because the program was stopped
+/// while it wrote. An end that is the start of a registered secret is redacted then too, and
+/// so is the host of a URL that ends the text: it can be the start of a user or token.
+pub fn redact_plain_output(text: &str, finished: bool) -> String {
+    redact_plain_output_with(&GLOBAL_REDACTOR.lock().unwrap(), text, finished)
+}
+
+fn redact_plain_output_with(redactor: &Redactor, text: &str, finished: bool) -> String {
+    let find = if finished {
+        output_spans_by_line
+    } else {
+        unfinished_output_spans
+    };
+    let (plain, sources) = plain_text(text);
+    let mut spans = find(redactor, &plain);
+    let in_plain = |offset| sources.partition_point(|&source| source < offset);
+    spans.extend(
+        (find(redactor, text).into_iter())
+            .map(|(start, end)| (in_plain(start), in_plain(end)))
+            .filter(|(start, end)| start < end),
+    );
+    replace_spans(&plain, spans)
+}
+
+/// `text` without escape sequences and control characters, except tabs and line breaks, which
+/// all become `\n`. Also where in `text` the character of each byte of it starts.
+fn plain_text(text: &str) -> (String, Vec<usize>) {
+    let mut plain = String::with_capacity(text.len());
+    let mut sources = Vec::with_capacity(text.len());
+    let mut offset = 0;
+    for (part, is_escape) in console::AnsiCodeIterator::new(text) {
+        for (i, c) in part.char_indices().filter(|_| !is_escape) {
+            let c = match c {
+                '\r' if text[offset + i + 1..].starts_with('\n') => continue,
+                '\r' => '\n',
+                '\n' | '\t' => c,
+                c if c.is_control() => continue,
+                c => c,
+            };
+            plain.push(c);
+            sources.resize(plain.len(), offset + i);
+        }
+        offset += part.len();
+    }
+    (plain, sources)
+}
+
+/// [`output_spans_by_line`] for a text that may stop within a secret.
+fn unfinished_output_spans(redactor: &Redactor, text: &str) -> Vec<(usize, usize)> {
+    // The `@` makes the start of `user:password@` a credential.
+    let mut spans = output_spans_by_line(redactor, &format!("{text}@"));
+    spans.extend(
+        redactor
+            .unfinished_match(text)
+            .map(|start| (start, text.len())),
+    );
+    spans.retain_mut(|(start, end)| {
+        *end = text.len().min(*end);
+        start < end
+    });
+    spans
+}
+
 fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
+    replace_spans(text, output_spans_by_line(redactor, text))
+}
+
+fn output_spans_by_line(redactor: &Redactor, text: &str) -> Vec<(usize, usize)> {
     let mut spans = redactor.match_spans(text.as_bytes());
     // A delimiter inside a registered secret does not end the URL credential
     // around it. The mask keeps the length, so offsets stay the same. The text
@@ -510,7 +585,7 @@ fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
             offset += line.len() + 1;
         }
     }
-    replace_spans(text, spans)
+    spans
 }
 
 fn redact_output_with(redactor: &Redactor, text: &str, whitespace_ends_url: bool) -> String {
@@ -753,6 +828,18 @@ impl Redactor {
             // Fallback if the automaton failed to build
             None => naive_spans(haystack, &self.patterns),
         }
+    }
+
+    /// Where the longest end of `text` starts that is the start of a pattern, but not all of it.
+    fn unfinished_match(&self, text: &str) -> Option<usize> {
+        (self.patterns.iter())
+            .filter_map(|pattern| {
+                (1..pattern.len())
+                    .rev()
+                    .find(|&len| pattern.is_char_boundary(len) && text.ends_with(&pattern[..len]))
+            })
+            .max()
+            .map(|len| text.len() - len)
     }
 
     /// The length in bytes of the longest pattern, 0 when there is none.
@@ -1166,6 +1253,73 @@ mod tests {
         // In bytes of the text as it was.
         let kept = redact_cut_output_with(&redactor, "ab secret-value 0123456789ab", 0).1;
         assert_eq!(kept, "ab secret-value ".len());
+    }
+
+    #[test]
+    fn test_redact_plain_output_hides_the_start_of_a_secret() {
+        let redactor = Redactor::new(["sécret-value".to_string(), "value-2".to_string()]);
+        let redact = |text: &str| redact_plain_output_with(&redactor, text, false);
+        for (left, _) in "sécret-value".char_indices().skip(1) {
+            let text = format!("got {}", &"sécret-value"[..left]);
+            assert_eq!(redact(&text), "got [redacted]", "{text}");
+        }
+        // Only at the end, and also within another secret.
+        assert_eq!(redact("séc sécret-value séc\n"), "séc [redacted] séc\n");
+        assert_eq!(redact("sécret-value-"), "[redacted]");
+        assert_eq!(
+            redact("waiting for the database"),
+            "waiting for the database"
+        );
+        // A URL whose `@` is missing.
+        assert_eq!(redact("get https://me:hunt"), "get https://[redacted]");
+        assert_eq!(
+            redact("get https://me:hunter2@host/a"),
+            "get https://[redacted]@host/a"
+        );
+        assert_eq!(redact("get https://host/a"), "get https://host/a");
+        assert_eq!(redact(""), "");
+        assert_eq!(
+            redact_plain_output_with(&Redactor::default(), "a", false),
+            "a"
+        );
+    }
+
+    #[test]
+    fn test_redact_plain_output_finds_secrets_before_and_after_cleaning() {
+        let secrets = [
+            "alpha",
+            "alpha-bravo",
+            "charlie",
+            "x-charlie",
+            "de\u{7}lta",
+            "31",
+        ];
+        let redactor = Redactor::new(secrets.map(String::from));
+        for finished in [true, false] {
+            let redact = |text: &str| redact_plain_output_with(&redactor, text, finished);
+            // A secret within the one that a color splits.
+            assert_eq!(redact("alpha\x1b[0m-bravo\n"), "[redacted]\n");
+            assert_eq!(redact("é x\x1b[0m-charlie é\n"), "é [redacted] é\n");
+            // One with a control character of its own.
+            assert_eq!(redact("a de\u{7}lta\n"), "a [redacted]\n");
+            // One that is only in a color.
+            assert_eq!(redact("\x1b[31mred\x1b[0m\n"), "red\n");
+            assert_eq!(
+                redact("https\u{7}://u:p@host/a\r\nb\n"),
+                "https://[redacted]@host/a\nb\n"
+            );
+        }
+        let redact = |text: &str| redact_plain_output_with(&redactor, text, false);
+        assert_eq!(redact("got alpha\x1b[0m-br"), "got [redacted]");
+    }
+
+    #[test]
+    fn test_plain_text() {
+        let text = |text: &str| plain_text(text).0;
+        assert_eq!(text("a\r\nb\rc\td"), "a\nb\nc\td");
+        assert_eq!(text("\x1b[31mred\x1b[0m\x1b[2K\x07\0!"), "red!");
+        assert_eq!(text("\x1b]0;title\x07name"), "name");
+        assert_eq!(plain_text("é\x07b"), ("éb".into(), vec![0, 0, 3]));
     }
 
     #[test]

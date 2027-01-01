@@ -69,12 +69,22 @@ fn raise_nofile_limit() {
 }
 
 /// The supervisor owns signals and redraws. Start it before creating the
-/// runtime, only for explicit invocations and only at the top of a tree.
+/// runtime, only at the top of a tree. Never pipe a terminal implicitly.
 #[cfg(unix)]
 fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
     use clx::execution::{Format, Host, protocol};
+    use std::io::IsTerminal;
+    let automatic = std::env::var_os("MISE_CLX").is_none();
     if protocol::attach()
-        || std::env::var_os("MISE_CLX").is_none()
+        || std::env::var_os("__MISE_CLX_SSH").is_some()
+        || (automatic
+            && (std::io::stdin().is_terminal()
+                || std::io::stdout().is_terminal()
+                || std::io::stderr().is_terminal()
+                || std::env::var_os("CLX_PROGRESS_FD").is_some()
+                || env::var_is_true("MISE_RAW")
+                || env::var_is_true("CLX_NO_PROGRESS")
+                || !(env::var_is_true("CI") || *env::AI_AGENT)))
         || !args
             .first()
             .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
@@ -86,7 +96,7 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
         return Ok(None);
     };
     let format = match std::env::var("MISE_CLX").as_deref() {
-        Ok("auto" | "1") => Format::detect(),
+        Err(std::env::VarError::NotPresent) | Ok("auto" | "1") => Format::detect(),
         Ok("agent") => Format::Agent,
         Ok("terminal") => Format::Terminal,
         Ok("ci") => Format::Ci,
@@ -104,7 +114,8 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
     }
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.args(std::env::args_os().skip(1))
-        .env_remove("MISE_CLX")
+        // Do not re-host if a worker deliberately drops its progress pipe.
+        .env("MISE_CLX", "off")
         .env_remove("MISE_CLX_EVENTS");
     host.run(cmd).map(Some)
 }
@@ -178,6 +189,16 @@ fn main() -> ExitCode {
     if cli::Cli::replay_agent_env(&early_args) {
         return ExitCode::SUCCESS;
     }
+    // A remote apply connects only after single-threaded startup has
+    // finished normalizing the environment. Older controllers omit this.
+    #[cfg(unix)]
+    let _remote_progress = std::env::var_os("__MISE_CLX_SSH")
+        .filter(|_| cli::progress_label(&early_args) == Some("mise bootstrap"))
+        .and_then(|socket| {
+            env::remove_var("__MISE_CLX_SSH");
+            let sender = mise_ui::remote_progress::Sender::connect(socket.as_ref()).ok()?;
+            clx::execution::protocol::attach().then_some(sender)
+        });
     let nprocs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or_default();

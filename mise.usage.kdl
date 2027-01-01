@@ -749,7 +749,7 @@ mise clones the repository, then shows it, its commit, who signed the commit acc
         long_help #"""
 Show what would change without changing anything
 
-Hooks and the `bootstrap` task are printed instead of run.
+Hooks and the `bootstrap` task are printed instead of run. Before a subcommand, it is the same as that subcommand's own `--dry-run`; a subcommand that makes changes and cannot preview them fails.
 """#
     }
     flag "-y --yes" help="Skip confirmation prompts"
@@ -1495,7 +1495,7 @@ Resolve every remaining conflict by keeping this machine's version
 Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
 """#
             }
-            flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+            flag --json help="With `--dry-run`, print the plan as JSON" {
                 long_help #"""
 With `--dry-run`, print the plan as JSON
 
@@ -4564,7 +4564,7 @@ Resolve every remaining conflict by keeping this machine's version
 Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
 """#
         }
-        flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+        flag --json help="With `--dry-run`, print the plan as JSON" {
             long_help #"""
 With `--dry-run`, print the plan as JSON
 
@@ -4851,8 +4851,9 @@ Run the project's diagnostic checks
 
 Checks are declared in `[doctor.checks.<name>]` tables in mise.toml. Each command
 runs with the project's installed tools and environment. Checks should inspect
-state; mise does not sandbox them or run their suggested remedies. Exits with
-status 1 when a check fails. See
+state; mise does not sandbox them or run their suggested remedies. The report
+shows the output of a failed check only if the check sets `show_output = true`.
+Exits with status 1 when a check fails. See
 https://mise.jdx.dev/configuration/project-diagnostics.html.
 """#
         flag "-J --json" help="Output the complete report as JSON"

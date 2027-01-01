@@ -60,7 +60,7 @@ pub(crate) struct DotfilesApply {
 
     /// Print the actions that would run without writing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Skip the confirmation prompt
     #[usage(long, short)]

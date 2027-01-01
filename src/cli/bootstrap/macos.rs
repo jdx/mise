@@ -343,6 +343,17 @@ pub(super) struct BootstrapLaunchdDaemonsStatus {
 }
 
 impl BootstrapMacos {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapMacosCommands::CommandLineTools(cmd) => cmd.inherit_dry_run()?,
+            BootstrapMacosCommands::Defaults(cmd) => cmd.inherit_dry_run()?,
+            BootstrapMacosCommands::LaunchdAgents(cmd) => cmd.inherit_dry_run()?,
+            BootstrapMacosCommands::LaunchdDaemons(cmd) => cmd.inherit_dry_run()?,
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapMacosCommands::CommandLineTools(cmd) => cmd.run().await,
@@ -354,6 +365,15 @@ impl BootstrapMacos {
 }
 
 impl BootstrapCommandLineTools {
+    /// `mise bootstrap --dry-run` before this command
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapCommandLineToolsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapCommandLineToolsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         match self.command {
             BootstrapCommandLineToolsCommands::Apply(cmd) => cmd.run().await,
@@ -405,6 +425,15 @@ impl BootstrapCommandLineToolsStatus {
 }
 
 impl BootstrapMacosDefaults {
+    /// `mise bootstrap --dry-run` before this command
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapMacosDefaultsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapMacosDefaultsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         match self.command {
             BootstrapMacosDefaultsCommands::Apply(cmd) => cmd.run().await,
@@ -414,6 +443,15 @@ impl BootstrapMacosDefaults {
 }
 
 impl BootstrapMacosDefaultsCompat {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapMacosDefaultsCompatCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapMacosDefaultsCompatCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapMacosDefaultsCompatCommands::Apply(cmd) => cmd.run().await,
@@ -423,6 +461,15 @@ impl BootstrapMacosDefaultsCompat {
 }
 
 impl BootstrapLaunchd {
+    /// `mise bootstrap --dry-run` before this command
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapLaunchdCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapLaunchdCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         match self.command {
             BootstrapLaunchdCommands::Apply(cmd) => cmd.run().await,
@@ -432,6 +479,15 @@ impl BootstrapLaunchd {
 }
 
 impl BootstrapLaunchdCompat {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapLaunchdCompatCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapLaunchdCompatCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapLaunchdCompatCommands::Apply(cmd) => cmd.run().await,
@@ -546,6 +602,15 @@ impl BootstrapLaunchdStatus {
 }
 
 impl BootstrapLaunchdDaemons {
+    /// `mise bootstrap --dry-run` before this command
+    fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapLaunchdDaemonsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapLaunchdDaemonsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         match self.command {
             BootstrapLaunchdDaemonsCommands::Apply(cmd) => cmd.run().await,

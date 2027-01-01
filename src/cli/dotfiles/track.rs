@@ -104,7 +104,7 @@ pub(crate) struct DotfilesTrack {
 
     /// Show what each path expands to (files, size, what is left out) without tracking it
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 /// How many omitted or nested paths a dry run lists before it counts the

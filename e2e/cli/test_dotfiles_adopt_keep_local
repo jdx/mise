@@ -112,4 +112,6 @@ assert_succeed "machine $c dot save"
 assert_succeed "machine $c dot sync"
 assert_succeed "mise dot sync"
 assert "mise dot pull --dry-run --json | jq -r '.paths[] | select(.conflict != null) | [.path, .action, .reason, .conflict] | join(\",\")'" "$HOME/.input,held,unresolved conflict,same-hunk"
-assert_fail "mise dot pull --json"
+# the flag of `mise bootstrap` counts as the dry run `--json` needs
+assert "mise bootstrap --dry-run dotfiles pull --json | jq -r '.paths[] | select(.conflict != null) | .conflict'" "same-hunk"
+assert_fail "mise dot pull --json" "--json requires --dry-run"

@@ -95,7 +95,7 @@ pub(super) struct BootstrapAsUser {
 
     /// Show what would change without changing anything
     #[usage(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Refresh package metadata and update repositories first
     #[usage(long)]
@@ -134,7 +134,7 @@ pub(super) struct BootstrapRunHook {
 
     /// Print the command instead of running it
     #[usage(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 impl BootstrapRunHook {

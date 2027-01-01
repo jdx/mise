@@ -336,6 +336,17 @@ impl MultiProgressReport {
         lookup.await
     }
 
+    pub fn add_ordered_transfer(&self, prefix: &str) -> Box<dyn SingleReport> {
+        #[cfg(unix)]
+        if self.use_progress_ui
+            && !self.quiet
+            && let Some(report) = crate::ordered_transfer::OrderedTransfer::new(prefix)
+        {
+            return Box::new(report);
+        }
+        self.add(prefix)
+    }
+
     pub fn add(&self, prefix: &str) -> Box<dyn SingleReport> {
         self.add_with_options(prefix, false)
     }

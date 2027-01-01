@@ -1,5 +1,6 @@
 use jdx_err::{Result, bail};
 
+use crate::cli::bootstrap::no_dry_run;
 use crate::system::history::sync::SyncMode;
 use crate::system::history::sync::origin;
 
@@ -105,6 +106,16 @@ pub(crate) struct DotfilesOriginSet {
 }
 
 impl DotfilesOrigin {
+    /// `mise bootstrap --dry-run` before this command
+    pub(crate) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &self.command {
+            Some(DotfilesOriginCommands::Set(_)) => no_dry_run("dotfiles origin set")?,
+            None if self.remove => no_dry_run("dotfiles origin --remove")?,
+            None => {}
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run(self) -> Result<()> {
         match self.command {
             Some(DotfilesOriginCommands::Set(cmd)) => cmd.run().await,

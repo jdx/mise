@@ -2225,9 +2225,9 @@ dependencies = [
 
 [[package]]
 name = "clx"
-version = "4.0.0"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b62acf91fae654323c68e17f2fb3b8410d7ee796f928dc95e6912ca2e87c4d17"
+checksum = "68dbefdf295e1c3c419c35e6b451e28436704a17246f89fcef82bb8209471f37"
 dependencies = [
  "console",
  "ctrlc",
@@ -7304,7 +7304,7 @@ dependencies = [
  "bytesize",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "clx 4.0.0",
+ "clx 4.1.0",
  "color-print",
  "comfy-table",
  "confique",
@@ -7846,7 +7846,7 @@ dependencies = [
 name = "mise-ui"
 version = "2026.9.0"
 dependencies = [
- "clx 4.0.0",
+ "clx 4.1.0",
  "comfy-table",
  "console",
  "demand",

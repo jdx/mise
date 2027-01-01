@@ -118,6 +118,24 @@ pub(super) enum BootstrapPackagesCommands {
 }
 
 impl BootstrapPackages {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapPackagesCommands::Apply(cmd) => cmd.dry_run = true,
+            #[cfg(unix)]
+            BootstrapPackagesCommands::Brew(cmd) => cmd.inherit_dry_run()?,
+            BootstrapPackagesCommands::Import(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Prune(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Upgrade(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Use(cmd) => cmd.dry_run = true,
+            BootstrapPackagesCommands::Export(_)
+            | BootstrapPackagesCommands::Outdated(_)
+            | BootstrapPackagesCommands::Status(_)
+            | BootstrapPackagesCommands::Where(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapPackagesCommands::Apply(cmd) => cmd.run().await,
@@ -136,6 +154,15 @@ impl BootstrapPackages {
 }
 
 impl BootstrapPlugins {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapPluginsCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapPluginsCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapPluginsCommands::Apply(cmd) => cmd.run().await,

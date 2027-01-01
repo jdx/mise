@@ -47,6 +47,14 @@ starts. With prefixed output or no terminal, mise reports elapsed time once
 a minute while each remote bootstrap command runs. The time printed when
 the command succeeds excludes setup and health checks.
 
+With [shared progress](/tasks/running-tasks.html#shared-progress-on-unix),
+you can follow each host's Brew transfers, service phases, hooks and health
+check under its name. Use `MISE_CLX=auto mise bootstrap remote --tag canary`
+to opt in from a terminal. While the bootstrap runs, mise asks SSH to forward
+a private Unix socket for progress records. The host sends progress separately
+from command output. If the server refuses forwarding or the remote mise is
+too old to send records, the apply continues with host-level progress.
+
 With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
 connections never ask for a key passphrase or a new host key on your terminal
 at once: use `ssh-agent`, and connect to each host once beforehand (a run

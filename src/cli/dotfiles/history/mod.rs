@@ -3,6 +3,8 @@
 
 use jdx_err::Result;
 
+use crate::cli::bootstrap::no_dry_run;
+
 pub(crate) use crate::system::history::{open, resolve, short};
 
 mod describe;
@@ -53,6 +55,18 @@ enum HistoryCommands {
 }
 
 impl DotfilesHistory {
+    /// `mise bootstrap --dry-run` before this command
+    pub(crate) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            Some(HistoryCommands::Purge(cmd)) => cmd.dry_run = true,
+            Some(HistoryCommands::Describe(_)) => no_dry_run("dotfiles history describe")?,
+            None
+            | Some(HistoryCommands::Diff(_) | HistoryCommands::Ls(_) | HistoryCommands::Show(_)) => {
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run(self) -> Result<()> {
         match self.command {
             Some(HistoryCommands::Describe(cmd)) => cmd.run().await,

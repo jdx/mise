@@ -410,9 +410,13 @@ checks under `lint`. The same option works with `mise bootstrap`, including
 rolling remote applies. No separate clx executable is required.
 
 `auto` chooses a live terminal display, plain CI updates or a compact agent
-summary. You can also select `terminal`, `ci` or `agent` explicitly. This is
-opt-in because the live display pipes the child's output so it can redraw
-around it. Leave it off for commands that need direct terminal access.
+summary. You can also select `terminal`, `ci` or `agent` explicitly.
+
+In CI and detected coding agents, mise starts a shared display automatically
+when stdin, stdout and stderr are all noninteractive. Set `MISE_CLX=off` to
+disable automatic hosting. A command with a terminal on any of those streams
+keeps direct terminal access by default. The live display is opt-in because
+it pipes the child's terminal output so it can redraw around it.
 
 Set `MISE_CLX_EVENTS` to a **new** file to record progress separately from
 command output. For example, `MISE_CLX=jsonl MISE_CLX_EVENTS=run.jsonl mise run lint`
