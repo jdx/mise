@@ -358,6 +358,12 @@ fn path_plans(
                 .collect();
             if added.contains(&true) {
                 check_length("Path", &path.value)?;
+                // or each run would add it again
+                if let Some(entry) = entries.iter().find(|entry| !path.lists(entry, &expand)) {
+                    bail!(
+                        "{entry} would not be found in Path, which gets too long or has an open quote once Windows replaces the names in it"
+                    );
+                }
             }
             Ok(added)
         });
@@ -411,7 +417,7 @@ fn expand_with(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         expanded.push_str(before);
         let value = after.split_once('%').and_then(|(name, after)| {
             let value = lookup(name)?;
-            budget = budget.checked_sub(value.len())?;
+            budget = budget.checked_sub(value.encode_utf16().count())?;
             Some((value, after))
         });
         rest = if let Some((value, after)) = value {
@@ -500,7 +506,7 @@ fn expand(environment: &Environment, text: &str) -> String {
             },
             None => {
                 if let Ok(Stored::Text { value, expands }) = registry::read(name) {
-                    return (!expands).then_some(value);
+                    return (!expands || !has_reference(&value)).then_some(value);
                 }
             }
         }
@@ -804,6 +810,8 @@ mod tests {
                 "LITERAL" => r"%ProgramFiles%\sdk".to_string(),
                 "SEVERAL" => r"C:\one;C:\two".to_string(),
                 "LONG" => "x".repeat(1000),
+                "WIDE" => format!(r"C:\{}", "工具".repeat(90)),
+                "QUOTE" => "\"C:\\q".to_string(),
                 _ => return None,
             })
         };
@@ -869,6 +877,20 @@ mod tests {
         let stored = |value| MachinePath::from_stored(text(value, true).unwrap());
         assert!(stored("\"C:\\a").is_err());
         assert!(stored("\"C:\\a;b\";C:\\c").is_ok());
+    }
+
+    #[test]
+    fn plans_only_entries_that_are_found_afterwards() {
+        let action = |stored: &str, entry: &str| {
+            let stored = text(stored, true).map_err(Into::into);
+            path_plans(&[entry.to_string()], stored, expand)[0].action
+        };
+        // too long in bytes, but not in the units that Windows counts
+        let wide = r"%WIDE%\d;".repeat(100);
+        assert_eq!(action(&wide, r"%WIDE%\sdk"), ResourceAction::Create);
+        let long = "%LONG%;".repeat(100);
+        assert_eq!(action(&long, r"%LONG%\sdk"), ResourceAction::Unknown);
+        assert_eq!(action("%QUOTE%", r"C:\a"), ResourceAction::Unknown);
     }
 
     #[test]
