@@ -212,3 +212,29 @@ EOT
   assert "since ~/.secret" "differs,unchanged"
   assert "since ~/.secret-template" "differs,unchanged"
 fi
+
+# A file seen through a link that an apply replaces is not the target, so it is
+# no edit of it, and the apply leaves it alone.
+echo 'v={{ "one" }}' >deep-tmpl
+mkdir -p linktree "$HOME/outside"
+ln -s "$HOME/outside" linktree/sub
+write_deep_template() {
+  cat <<EOT >mise.toml
+[dotfiles]
+"~/dest/sub/file" = { source = "deep-tmpl", mode = "template" }
+EOT
+}
+write_deep_template
+assert_succeed "mise dot apply --yes"
+rm -r "$HOME/dest"
+cat <<EOT >mise.toml
+[dotfiles]
+"~/dest" = { source = "linktree", mode = "copy" }
+EOT
+assert_succeed "mise dot apply --yes"
+echo unrelated >"$HOME/outside/file"
+write_deep_template
+assert "since ~/dest/sub/file" "differs,unknown"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+assert "cat $HOME/outside/file" "unrelated"
+assert "since ~/dest/sub/file" "applied,unchanged"

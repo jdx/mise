@@ -5350,6 +5350,10 @@ fn last_write(req: &FileRequest, rendered: Option<&str>) -> Option<LastWrite> {
 /// How a template's target compares with what mise last wrote there. One that
 /// already holds what it renders now has no edit an apply would lose.
 fn template_last_write(req: &FileRequest, rendered: Option<&str>) -> LastWrite {
+    // what is seen through a link that apply replaces is not the target
+    if outgrown_links(req).is_ok_and(|links| is_beneath(&req.target, &links)) {
+        return LastWrite::Unknown;
+    }
     let recorded = load_target_state(req).and_then(|state| state.content_digest);
     match LastWrite::of(&req.target, recorded.as_deref()) {
         LastWrite::Edited
