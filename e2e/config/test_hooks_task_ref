@@ -82,5 +82,5 @@ cd ~ || exit 1
 eval "$(mise hook-env)"
 cd ~/workdir || exit 1
 output=$(mise hook-env 2>&1)
-assert_contains "echo '$output'" "MIXED-SCRIPT-RAN"
-assert_contains "echo '$output'" "MIXED-TASK-RAN"
+assert_contains_text "$output" "MIXED-SCRIPT-RAN"
+assert_contains_text "$output" "MIXED-TASK-RAN"

@@ -60,7 +60,7 @@ cat >mise.local.toml <<'EOF'
 LOCAL_VAR = "yes"
 EOF
 output=$(mise hook-env -s bash 2>/dev/null)
-assert_contains "echo '$output'" "LOCAL_VAR"
+assert_contains_text "$output" "LOCAL_VAR"
 
 # A new lockfile beside an unchanged config is still noticed.
 eval "$(mise hook-env -s bash 2>/dev/null)"

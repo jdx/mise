@@ -21,8 +21,8 @@ cd project
 
 stdout="$(mise hook-env -s bash 2>stderr.txt)"
 assert_contains "cat stderr.txt" "not trusted"
-assert_contains "echo '$stdout'" "GLOBAL_FOO"
-assert_not_contains "echo '$stdout'" "LOCAL_FOO"
+assert_contains_text "$stdout" "GLOBAL_FOO"
+assert_not_contains_text "$stdout" "LOCAL_FOO"
 eval "$stdout"
 assert "printenv GLOBAL_FOO" "global"
 
