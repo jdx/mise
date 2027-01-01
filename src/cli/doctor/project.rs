@@ -8,21 +8,22 @@ use jdx_err::{Result, WrapErr, bail};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use crate::cmd::CmdLineRunner;
+use crate::cmd::{CmdLineRunner, IsolatedCapture};
 use crate::config::config_file::ConfigFile;
 use crate::config::doctor::DoctorCheck;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
 use crate::ui::style;
-use mise_util::redactions::redact_output;
+use mise_util::redactions::{redact_output, redact_output_by_line, redact_unfinished_output};
 
 /// Run the project's diagnostic checks
 ///
 /// Checks are declared in `[doctor.checks.<name>]` tables in mise.toml. Each command
 /// runs with the project's installed tools and environment. Checks should inspect
-/// state; mise does not sandbox them or run their suggested remedies. Exits with
-/// status 1 when a check fails. See
+/// state; mise does not sandbox them or run their suggested remedies. The report
+/// shows the output of a failed check only if the check sets `show_output = true`.
+/// Exits with status 1 when a check fails. See
 /// https://mise.jdx.dev/configuration/project-diagnostics.html.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -56,8 +57,22 @@ struct CheckResult {
     source: Option<PathBuf>,
     status: Status,
     message: Option<String>,
+    /// Only for a failed check with `show_output` that wrote something.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    output: Option<ShownOutput>,
     hint: Option<String>,
 }
+
+/// What a failed check wrote: stdout, then stderr.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct ShownOutput {
+    output: String,
+    /// Whether `output` is only the end of it.
+    output_truncated: bool,
+}
+
+/// How much of a failed check's output the report shows, in bytes.
+const SHOWN_OUTPUT: usize = 8 * 1024;
 
 #[derive(Debug, Default, Serialize)]
 struct Report {
@@ -122,6 +137,17 @@ impl Project {
                 ))?;
                 if let Some(message) = &check.message {
                     print(format!("  {}", style::ndim(message)))?;
+                }
+                if let Some(shown) = &check.output {
+                    let label = if shown.output_truncated {
+                        "output (only the end):"
+                    } else {
+                        "output:"
+                    };
+                    print(format!("  {}", style::nyellow(label)))?;
+                    for line in shown.output.lines() {
+                        print(format!("    {line}"))?;
+                    }
                 }
                 if matches!(check.status, Status::Fail | Status::Error)
                     && let Some(hint) = &check.hint
@@ -271,6 +297,7 @@ impl Project {
                         source: Some(source),
                         status: Status::Pass,
                         message: None,
+                        output: None,
                         hint: check.hint.clone(),
                     };
                     // A check excluded by `os` is skipped without waiting on anything.
@@ -316,9 +343,10 @@ impl Project {
                             }
                             .await
                             {
-                                Ok((status, message)) => {
+                                Ok((status, message, output)) => {
                                     result.status = status;
                                     result.message = message;
+                                    result.output = output;
                                 }
                                 Err(err) => {
                                     result.status = Status::Error;
@@ -402,13 +430,15 @@ fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>
 ///
 /// Each command is rendered only when it is due: a template can run commands of its own, and
 /// the `run` of a skipped check may use a value that is missing where the check does not apply.
+///
+/// The output is there only when `run` failed and the check has `show_output`.
 async fn run_check(
     check: &DoctorCheck,
     config_file: &Arc<dyn ConfigFile>,
     renderer: &Renderer,
     root: &Path,
     environment: &EnvMap,
-) -> Result<(Status, Option<String>)> {
+) -> Result<(Status, Option<String>, Option<ShownOutput>)> {
     if let Some(skip_if) = &check.skip_if {
         let skip_if = renderer.render(config_file, skip_if).await?;
         if skip_if.trim().is_empty() {
@@ -416,10 +446,11 @@ async fn run_check(
         }
         let status = run_command(check, &skip_if, root, environment)
             .await
-            .wrap_err("skip_if failed")?
-            .status;
+            .and_then(|capture| capture.status)
+            .wrap_err("skip_if failed")?;
         if status.success() {
-            return Ok((Status::Skipped, Some("skip_if condition met".into())));
+            let message = "skip_if condition met".into();
+            return Ok((Status::Skipped, Some(message), None));
         }
         // Like a task's `skip_if`: any exit status is an answer, but a command ended by a
         // signal gave none.
@@ -431,12 +462,77 @@ async fn run_check(
     if run.trim().is_empty() {
         bail!("Check command must not be empty");
     }
-    let status = run_command(check, &run, root, environment).await?.status;
-    if status.success() {
-        Ok((Status::Pass, None))
-    } else {
-        Ok((Status::Fail, Some(format!("Command exited with {status}"))))
+    let capture = run_command(check, &run, root, environment).await?;
+    let (status, message) = match &capture.status {
+        Ok(status) if status.success() => return Ok((Status::Pass, None, None)),
+        Ok(status) => (Status::Fail, format!("Command exited with {status}")),
+        // The command started, but mise had to stop it.
+        Err(err) => (Status::Error, format!("{err:#}")),
+    };
+    let output = check.show_output.then(|| shown_output(&capture)).flatten();
+    Ok((status, Some(message), output))
+}
+
+/// The output of a failed check as the report shows it, or None when it wrote no text.
+fn shown_output(capture: &IsolatedCapture) -> Option<ShownOutput> {
+    // A command that was stopped can have been in the middle of a secret.
+    let finished = matches!(&capture.status, Ok(status) if status.code().is_some());
+    // Each on its own, so that a secret at the end of stdout is not hidden by stderr.
+    let text = [&capture.stdout, &capture.stderr]
+        .map(|stream| printable_output(stream, finished))
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return None;
     }
+    // Cut only once it is redacted, so that no part of a secret is left.
+    let (output, output_truncated) = last_lines(&text, SHOWN_OUTPUT);
+    Some(ShownOutput {
+        output: output.to_string(),
+        output_truncated,
+    })
+}
+
+/// The text of one stream without secrets and without anything that controls a terminal.
+/// Every line break is a `\n`, and there are no blank lines around it.
+fn printable_output(stream: &[u8], finished: bool) -> String {
+    let text = String::from_utf8_lossy(stream);
+    let (text, redact): (&str, fn(&str) -> String) = if finished {
+        (&text, redact_output_by_line)
+    } else {
+        // A character that was cut in half would hide the start of a secret before it.
+        let text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
+        (text, redact_unfinished_output)
+    };
+    // As written, since a secret can have characters that are removed here, and again after,
+    // since removing them can join the parts of one.
+    let text = redact(text);
+    let text = console::strip_ansi_codes(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "");
+    let text = redact(&text);
+    let text = text.trim_end();
+    // Keep the indentation of the first line.
+    let blank = text.len() - text.trim_start().len();
+    let start = text[..blank].rfind('\n').map_or(0, |i| i + 1);
+    text[start..].to_string()
+}
+
+/// The last lines of `text` that fit into `max` bytes, or the end of the last line if not even
+/// that one does, and whether something is missing.
+fn last_lines(text: &str, max: usize) -> (&str, bool) {
+    let Some(cut) = text.len().checked_sub(max).filter(|&cut| cut > 0) else {
+        return (text, false);
+    };
+    let cut = text.ceil_char_boundary(cut);
+    let end = &text[cut..];
+    if text[..cut].ends_with('\n') {
+        return (end, true);
+    }
+    (end.split_once('\n').map_or(end, |(_, whole)| whole), true)
 }
 
 /// Renders checks' commands off the async thread, since a template's `exec` blocks and would
@@ -488,7 +584,7 @@ async fn run_command(
     command: &str,
     root: &Path,
     environment: &EnvMap,
-) -> Result<std::process::Output> {
+) -> Result<IsolatedCapture> {
     let timeout = check
         .timeout
         .as_deref()
@@ -521,7 +617,7 @@ async fn run_command(
         .env_clear()
         .envs(environment)
         .with_timeout(timeout)
-        .output_isolated(64 * 1024)
+        .capture_isolated(64 * 1024)
         .await
 }
 
@@ -549,5 +645,33 @@ async fn recv_or_pending(signal: &mut Option<tokio::signal::unix::Signal>) {
             signal.recv().await;
         }
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_output_has_only_text() {
+        let text = |stream: &[u8]| printable_output(stream, true);
+        assert_eq!(text(b"\n  a\n\tb\n\n"), "  a\n\tb");
+        assert_eq!(text(b"a\r\nb\rc"), "a\nb\nc");
+        assert_eq!(text(b"\x1b[31mred\x1b[0m\x1b[2K\x07\x00!"), "red!");
+        assert_eq!(text(b"\x1b]0;title\x07name"), "name");
+        assert_eq!(text(b"caf\xe9 \xff"), "caf\u{fffd} \u{fffd}");
+        assert_eq!(text(b" \n\0\n"), "");
+        // Half a character at the end of a command that was stopped.
+        assert_eq!(printable_output(b"caf\xc3", false), "caf");
+    }
+
+    #[test]
+    fn last_lines_keeps_whole_lines_of_the_end() {
+        assert_eq!(last_lines("one\ntwo", 7), ("one\ntwo", false));
+        assert_eq!(last_lines("one\ntwo", 6), ("two", true));
+        assert_eq!(last_lines("one\ntwo", 3), ("two", true));
+        assert_eq!(last_lines("one\ntwo", 2), ("wo", true));
+        assert_eq!(last_lines("ééé", 3), ("é", true));
+        assert_eq!(last_lines("", 3), ("", false));
     }
 }

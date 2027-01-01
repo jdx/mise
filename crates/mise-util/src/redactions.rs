@@ -481,7 +481,33 @@ pub fn redact_output_by_line(text: &str) -> String {
     redact_output_by_line_with(&GLOBAL_REDACTOR.lock().unwrap(), text)
 }
 
+/// [`redact_output_by_line`] for a text that may stop within a secret, because the program
+/// was stopped while it wrote. An end that is the start of a registered secret, or of a
+/// URL's credentials, is redacted too.
+pub fn redact_unfinished_output(text: &str) -> String {
+    redact_unfinished_output_with(&GLOBAL_REDACTOR.lock().unwrap(), text)
+}
+
+fn redact_unfinished_output_with(redactor: &Redactor, text: &str) -> String {
+    // The `@` makes the start of `user:password@` a credential.
+    let mut spans = output_spans_by_line(redactor, &format!("{text}@"));
+    spans.extend(
+        redactor
+            .unfinished_match(text)
+            .map(|start| (start, text.len())),
+    );
+    spans.retain_mut(|(start, end)| {
+        *end = text.len().min(*end);
+        start < end
+    });
+    replace_spans(text, spans)
+}
+
 fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
+    replace_spans(text, output_spans_by_line(redactor, text))
+}
+
+fn output_spans_by_line(redactor: &Redactor, text: &str) -> Vec<(usize, usize)> {
     let mut spans = redactor.match_spans(text.as_bytes());
     // A delimiter inside a registered secret does not end the URL credential
     // around it. The mask keeps the length, so offsets stay the same. The text
@@ -510,7 +536,7 @@ fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
             offset += line.len() + 1;
         }
     }
-    replace_spans(text, spans)
+    spans
 }
 
 fn redact_output_with(redactor: &Redactor, text: &str, whitespace_ends_url: bool) -> String {
@@ -753,6 +779,18 @@ impl Redactor {
             // Fallback if the automaton failed to build
             None => naive_spans(haystack, &self.patterns),
         }
+    }
+
+    /// Where the longest end of `text` starts that is the start of a pattern, but not all of it.
+    fn unfinished_match(&self, text: &str) -> Option<usize> {
+        (self.patterns.iter())
+            .filter_map(|pattern| {
+                (1..pattern.len())
+                    .rev()
+                    .find(|&len| pattern.is_char_boundary(len) && text.ends_with(&pattern[..len]))
+            })
+            .max()
+            .map(|len| text.len() - len)
     }
 
     /// The length in bytes of the longest pattern, 0 when there is none.
@@ -1166,6 +1204,35 @@ mod tests {
         // In bytes of the text as it was.
         let kept = redact_cut_output_with(&redactor, "ab secret-value 0123456789ab", 0).1;
         assert_eq!(kept, "ab secret-value ".len());
+    }
+
+    #[test]
+    fn test_redact_unfinished_output_hides_the_start_of_a_secret() {
+        let redactor = Redactor::new(["sécret-value".to_string(), "value-2".to_string()]);
+        let redact = |text: &str| redact_unfinished_output_with(&redactor, text);
+        for (left, _) in "sécret-value".char_indices().skip(1) {
+            let text = format!("got {}", &"sécret-value"[..left]);
+            assert_eq!(redact(&text), "got [redacted]", "{text}");
+        }
+        // Only at the end, and also within another secret.
+        assert_eq!(redact("séc sécret-value séc\n"), "séc [redacted] séc\n");
+        assert_eq!(redact("sécret-value-"), "[redacted]");
+        assert_eq!(
+            redact("waiting for the database"),
+            "waiting for the database"
+        );
+        // A URL whose `@` is missing.
+        assert_eq!(redact("get https://me:hunt"), "get https://[redacted]");
+        assert_eq!(
+            redact("get https://me:hunter2@host/a"),
+            "get https://[redacted]@host/a"
+        );
+        assert_eq!(redact("get https://host/a"), "get https://host/a");
+        assert_eq!(redact(""), "");
+        assert_eq!(
+            redact_unfinished_output_with(&Redactor::default(), "a"),
+            "a"
+        );
     }
 
     #[test]

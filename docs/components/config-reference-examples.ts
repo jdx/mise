@@ -1424,6 +1424,7 @@ os = ["linux", "macos"]
 description = "Database migrations are applied"
 depends = ["database"]
 run = "bin/migrate --check"
+show_output = true    # list the missing migrations in the report
 `,
 
   // ---------------------------------------------------------------- machine setup

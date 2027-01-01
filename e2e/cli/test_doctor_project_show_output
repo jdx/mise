@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+
+# show_output shows what a failed check wrote: stdout, then stderr, without secrets and
+# without anything that controls the terminal.
+cat >mise.toml <<'TOML'
+[env]
+DOCTOR_SECRET = { value = "hunter2-secret", redact = true }
+
+[doctor.checks.a_fail]
+description = "The repositories are cloned"
+run = '''
+echo "details" >&2
+echo "missing: repos/app"
+printf '\033[31mmissing: repos/\377api\033[0m\n'
+echo "token $DOCTOR_SECRET"
+printf 'hunter2\033[0m-secret\n'
+echo "https://ci:url-password@example.com/x"
+exit 1
+'''
+show_output = true
+hint = "Run setup"
+
+[doctor.checks.b_default]
+run = "echo private-probe-output; exit 1"
+
+[doctor.checks.c_off]
+run = "echo private-probe-output; exit 1"
+show_output = false
+
+[doctor.checks.d_pass]
+run = "echo private-probe-output"
+show_output = true
+
+[doctor.checks.e_skipped]
+skip_if = "echo private-probe-output"
+run = "exit 1"
+show_output = true
+
+[doctor.checks.f_silent]
+run = "exit 1"
+show_output = true
+
+[doctor.checks.g_bad_skip_if]
+skip_if = "echo private-probe-output; kill -9 $$"
+run = "exit 1"
+show_output = true
+TOML
+assert "mise doctor project || true" "FAIL a_fail: The repositories are cloned
+  Command exited with exit status: 1
+  output:
+    missing: repos/app
+    missing: repos/�api
+    token [redacted]
+    [redacted]
+    https://[redacted]@example.com/x
+    details
+  hint: Run setup
+FAIL b_default: b_default
+  Command exited with exit status: 1
+FAIL c_off: c_off
+  Command exited with exit status: 1
+PASS d_pass: d_pass
+SKIP e_skipped: e_skipped
+  skip_if condition met
+FAIL f_silent: f_silent
+  Command exited with exit status: 1
+ERROR g_bad_skip_if: g_bad_skip_if
+  skip_if failed: command ended with signal: 9 (SIGKILL)
+
+1 passed, 5 failed, 1 skipped"
+assert_fail "mise doctor project --json > report.json"
+assert "jq -c '[.checks[] | select(has(\"output\") or has(\"output_truncated\")) | .name]' report.json" '["a_fail"]'
+assert "jq -r '.checks[0].output' report.json" "missing: repos/app
+missing: repos/�api
+token [redacted]
+[redacted]
+https://[redacted]@example.com/x
+details"
+assert "jq -c '.checks[0].output_truncated' report.json" "false"
+assert_not_contains "cat report.json" "private-probe-output"
+
+# Of long output, the last lines are shown. A command that mise stops shows what it wrote
+# until then, also when it stopped in the middle of a secret.
+cat >mise.toml <<'TOML'
+[env]
+DOCTOR_SECRET = { value = "hunter2-secret", redact = true }
+
+[doctor.checks.a_long]
+run = "seq 1 5000; exit 1"
+show_output = true
+
+[doctor.checks.b_too_much]
+run = "echo details >&2; sleep 1; seq 1 1000000"
+show_output = true
+
+[doctor.checks.c_timeout]
+run = "echo started; printf 'token hunter2-'; sleep 60"
+timeout = "2s"
+show_output = true
+TOML
+assert_fail "mise doctor project --json > report.json"
+assert "jq -c '[.checks[].status]' report.json" '["fail","error","error"]'
+assert "jq -c '[.checks[].output_truncated]' report.json" '[true,true,false]'
+assert "jq '.checks[0].output | length <= 8192 and endswith(\"\\n4999\\n5000\") and test(\"^[0-9]{4}\\n\")' report.json" "true"
+assert "jq '.checks[1].output | length <= 8192 and endswith(\"\\ndetails\")' report.json" "true"
+assert_contains "jq -r '.checks[1].message' report.json" "exceeded"
+assert "jq -r '.checks[2].output' report.json" "started
+token [redacted]"
+assert_contains "jq -r '.checks[2].message' report.json" "timed out"
+assert_contains "mise doctor project || true" "  output (only the end):"
