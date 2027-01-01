@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# `create = true` in [monorepo.task_defaults.<name>] adds the task to every config root that
+# does not declare it, as an empty [tasks.<name>] there would.
+# https://github.com/jdx/mise/discussions/18104
+
+export MISE_EXPERIMENTAL=1
+
+root=$PWD
+mkdir -p stacks/{web,own,script,alias,.hidden} stacks/media/{video,tv}/conf other
+
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["stacks/*/", "stacks/media/*/"]
+
+[monorepo.task_defaults.compose]
+run = 'echo "compose in ${PWD##*/} ($STACK)"'
+raw = true
+raw_args = true
+
+[env]
+STACK = "root"
+TOML
+
+# A config root with a config that declares another task.
+cat >stacks/web/mise.toml <<'TOML'
+[env]
+STACK = "web"
+
+[tasks.policy]
+run = "echo policy"
+TOML
+
+cat >stacks/own/mise.toml <<'TOML'
+[tasks.compose]
+run = "echo own compose"
+TOML
+
+mkdir stacks/script/mise-tasks
+cat >stacks/script/mise-tasks/compose.sh <<'SH'
+#!/usr/bin/env bash
+echo script compose
+SH
+chmod +x stacks/script/mise-tasks/compose.sh
+
+cat >stacks/alias/mise.toml <<'TOML'
+[tasks.dc]
+alias = "compose"
+run = "echo aliased compose"
+TOML
+
+# Without the setting, only the config roots that declare the task have it.
+assert "mise tasks ls --all --name-only | grep compose" "//stacks/own:compose
+//stacks/script:compose"
+assert_fail_contains "mise run //stacks/media/video:compose" "no task //stacks/media/video:compose found"
+
+sed -i.bak 's/^raw = true/create = true\nraw = true/' mise.toml
+
+# Every config root has it, except `stacks/media`, which only groups config roots, and the hidden
+# directory. The monorepo root is not one of `config_roots`.
+assert "mise tasks ls --all --name-only | grep compose" "//stacks/media/tv:compose
+//stacks/media/video:compose
+//stacks/own:compose
+//stacks/script:compose
+//stacks/web:compose"
+
+# It runs in its config root, with the env of that root, from anywhere.
+assert "mise run //stacks/media/video:compose" "compose in video (root)"
+assert "mise run //stacks/web:compose" "compose in web (web)"
+(
+  cd stacks/media/video/conf || exit 1
+  assert "mise run compose" "compose in video (root)"
+  assert "mise run :compose" "compose in video (root)"
+  assert "mise run //stacks/web:compose" "compose in web (web)"
+)
+(
+  cd stacks/web || exit 1
+  assert "mise run compose" "compose in web (web)"
+  assert "mise run //stacks/media/tv:compose" "compose in tv (root)"
+  assert "mise tasks ls --name-only" "//stacks/web:compose
+//stacks/web:policy"
+)
+
+# What a config root declares wins: a task, a script, or an alias.
+assert "mise run //stacks/own:compose" "own compose"
+assert "mise run //stacks/script:compose" "script compose"
+assert "cd stacks/alias && mise run compose" "aliased compose"
+
+# Wildcards find the created tasks, and raw_args passes flags through.
+assert "mise run '//stacks/media/...:compose' | sort" "compose in tv (root)
+compose in video (root)"
+sed -i.bak 's/^run = .*/run = "echo docker compose"/' mise.toml
+assert "mise run //stacks/web:compose --help" "docker compose --help"
+
+# `info` names both files, and the completions of `mise run` list the task.
+assert "mise tasks info //stacks/web:compose --json | jq -r '.dir, .config_sources[]'" "$root/stacks/web
+$root/stacks/web/mise.toml
+$root/mise.toml"
+assert_contains "mise tasks info //stacks/media/video:compose" "$(basename "$root")/mise.toml"
+assert_contains "mise tasks ls --all --complete" '//stacks/media/video\:compose'
+assert_succeed "mise tasks validate"
+
+# It is exactly the task of an empty table.
+created=$(mise tasks info //stacks/web:compose --json)
+echo '[tasks.compose]' >>stacks/web/mise.toml
+assert "mise tasks info //stacks/web:compose --json" "$created"
+
+# A config root that is listed by path needs no config either, and a folder of config roots gets
+# the task when it is listed. `.` adds the monorepo root.
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = [".", "other", "stacks/media", "stacks/media/*"]
+
+[monorepo.task_defaults.where]
+create = true
+run = 'echo "${PWD##*/}"'
+TOML
+output=$(mise tasks ls --all --name-only 2>&1)
+assert "echo '$output'" "//:where
+//other:where
+//stacks/media/tv:where
+//stacks/media/video:where
+//stacks/media:where"
+
+# A default that holds no command creates nothing, and says so.
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["other"]
+
+[monorepo.task_defaults.build]
+create = true
+sources = ["src/**"]
+
+[monorepo.task_defaults.all]
+create = true
+depends = [":one"]
+
+[monorepo.task_defaults.one]
+create = true
+run = "echo one"
+TOML
+assert_contains "mise tasks ls --all 2>&1" '[monorepo.task_defaults.build] has `create = true` but nothing to run'
+assert_not_contains "mise tasks ls --all --name-only 2>/dev/null" "build"
+assert "mise run //other:all 2>/dev/null" "one"
+
+# Only a root task default takes the key.
+printf '[task_templates.x]\ncreate = true\nrun = "true"\n' >>mise.toml
+assert_contains "mise tasks ls 2>&1" "task_templates.x.create"
+
+# A config root whose config does not load, such as one that paranoid mode does not trust, has
+# none of its tasks, and so no created one either.
+assert_contains "mise tasks ls --all --name-only 2>/dev/null" "//other:one"
+echo '[tasks' >other/mise.toml
+assert_not_contains "mise tasks ls --all --name-only 2>/dev/null" "//other:one"

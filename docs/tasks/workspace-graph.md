@@ -557,6 +557,55 @@ raw_args = true
 
 A project whose task should not use the terminal sets `raw = false`.
 
+### Add a task to every config root {#create-task-in-every-config-root}
+
+A default only changes tasks that exist, so each project still has to declare an
+empty `[tasks.compose]` to use the one above. With `create = true`, mise adds the
+task to every directory in
+[`[monorepo].config_roots`](/tasks/monorepo.html#explicit-config-roots) that does
+not declare it:
+
+```toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["stacks/*/", "stacks/media/*/"]
+
+[monorepo.task_defaults.compose]
+create = true
+run = "docker compose"
+raw = true
+raw_args = true
+```
+
+```sh
+mise //stacks/media/video:compose up -d
+cd stacks/media/video && mise run compose logs -f
+```
+
+The task is the same as the one an empty `[tasks.compose]` in that config root
+would give: it has the config root's name, runs in its directory, and uses its
+`[env]` and tools. `^compose` dependencies and wildcards such as `//...:compose`
+find it.
+
+- **A config root needs no `mise.toml`.** The task then uses the configs of the
+  directories above it. A directory that a glob matches gets no task if it has no
+  mise config or tasks of its own and is hidden or only contains other config
+  roots, such as `stacks/media` here. To add the task there too, list the
+  directory by its path.
+- **A config root that has the task keeps its own**, whether it is a TOML task, a
+  script, or an alias of another task. That is also how one config root opts out:
+  it declares `[tasks.compose]` with its own `run`. Or leave the directory out of
+  `config_roots`.
+- **An imported package script of the same name is replaced**, as it is by any
+  explicit task.
+- **The monorepo root gets the task** only if `config_roots` contains `"."`.
+- **The default needs something to run**: `run`, `run_windows`, `file`, `depends`,
+  or `depends_post`. Without one, mise prints a warning and creates nothing.
+
+Projects that only a workspace provider or `[monorepo.projects]` adds are not
+config roots, so they get no created task.
+
 ### Task definition precedence
 
 mise resolves a task definition in two stages. First, an explicit project task

@@ -110,11 +110,13 @@ fn derived_defs(generator: &mut SchemaGenerator) -> Vec<(&'static str, Value)> {
         object.remove("additionalProperties");
     }
     let task_template = crate::task::template_schema(&task_props);
+    let task_default = crate::task::default_schema(&task_template);
     let mut watch_files = fragment::<Vec<WatchFile>>(generator);
     watch_files["description"] = "files to watch for changes".into();
     let mut defs = vec![
         ("task_props", task_props),
         ("task_template", task_template),
+        ("task_default", task_default),
         ("task_config", fragment::<TaskConfig>(generator)),
         ("tool_config", fragment::<ToolConfig>(generator)),
         ("monorepo", fragment::<MonorepoConfig>(generator)),

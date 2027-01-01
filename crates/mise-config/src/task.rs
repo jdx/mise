@@ -24,7 +24,9 @@ pub use decls::{TaskDecls, TaskTemplateDecls};
 pub use dep::TaskDep;
 pub use lock::{NamedLock, TaskLock};
 pub use outputs::TaskOutputs;
-pub(crate) use schema::{defs as schema_defs, task_template as template_schema};
+pub(crate) use schema::{
+    defs as schema_defs, task_default as default_schema, task_template as template_schema,
+};
 pub use secrets::{G7_TEXT, TaskSecrets};
 
 // A `{ version = "..." }`-style tool table, shared by `[tools]` and a task's `tools`: exactly one

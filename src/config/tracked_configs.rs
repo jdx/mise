@@ -457,6 +457,7 @@ pub(crate) fn task_tool_requests(
         .into_iter()
         .map(|task| (task.clone(), cf.get_path().to_path_buf()))
         .chain(included)
+        .chain(created_task_tools(cf))
         .collect::<Vec<_>>();
     // `[monorepo.task_defaults]` of a monorepo root above this project fill in what its tasks
     // leave unset, tools included.
@@ -558,6 +559,25 @@ pub(crate) fn task_tool_requests(
         }
     }
     (requests, templated)
+}
+
+/// The tools of the tasks that `cf` adds to config roots with `create = true` in
+/// `[monorepo.task_defaults]`. They count for `cf` itself, since a config root that gets such a
+/// task may have no config to track.
+fn created_task_tools(cf: &Arc<dyn ConfigFile>) -> Vec<(Task, PathBuf)> {
+    cf.monorepo()
+        .into_iter()
+        .flat_map(|monorepo| &monorepo.task_defaults)
+        .filter(|(_, default)| default.create)
+        .map(|(name, default)| {
+            let task = Task {
+                name: name.clone(),
+                tools: default.template.tools.clone(),
+                ..Default::default()
+            };
+            (task, cf.get_path().to_path_buf())
+        })
+        .collect()
 }
 
 /// The request for the tool `tool` at `version`, routed to the `full` backend that a

@@ -8,13 +8,14 @@ use crate::tera::{contains_template_syntax, render_str};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jdx_err::{Result, bail, err};
-use std::collections::BTreeSet;
+use mise_config::monorepo::TaskDefault;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::config::config_roots::expand_config_root_dirs;
+use crate::config::config_roots::{config_roots_that_take_created_tasks, expand_config_root_dirs};
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_config;
 use crate::config::{Config, ConfigMap, configs_at_root, desymlink_project_root};
@@ -67,6 +68,39 @@ pub(crate) struct SourcedTaskTemplate {
 pub(crate) struct WorkspaceTaskDefaults {
     pub(crate) project_roots: BTreeSet<PathBuf>,
     tasks: IndexMap<String, SourcedTaskTemplate>,
+    /// Shared, since the loader copies the definitions for every config root.
+    created: Option<Arc<CreatedTasks>>,
+}
+
+/// The tasks that root task defaults with `create = true` add to config roots.
+#[derive(Debug)]
+struct CreatedTasks {
+    /// Names of the defaults, which are in [`WorkspaceTaskDefaults::tasks`].
+    names: Vec<String>,
+    /// The config roots that get them, with links followed.
+    roots: HashSet<PathBuf>,
+}
+
+impl WorkspaceTaskDefaults {
+    /// Whether any root task default creates its task.
+    pub(super) fn creates_tasks(&self) -> bool {
+        self.created.is_some()
+    }
+
+    /// Whether `dir` is a config root that gets the created tasks.
+    pub(super) fn creates_tasks_in(&self, dir: &Path) -> bool {
+        self.created
+            .as_ref()
+            .is_some_and(|created| created.roots.contains(&file::desymlink_path(dir)))
+    }
+
+    /// Every default that creates its task, by name.
+    pub(crate) fn created_tasks(&self) -> impl Iterator<Item = (&str, &SourcedTaskTemplate)> {
+        self.created
+            .iter()
+            .flat_map(|created| &created.names)
+            .filter_map(|name| Some((name.as_str(), self.tasks.get(name)?)))
+    }
 }
 
 /// Collect all task templates from the config file hierarchy and task-name defaults from the
@@ -76,6 +110,13 @@ pub(super) fn collect_task_definitions(
     config_files: &ConfigMap,
     workspace_graph: Option<&crate::task::workspace::WorkspaceProjectGraph>,
 ) -> TaskDefinitions {
+    let mut definitions = collect_task_templates(config_files);
+    definitions.workspace_defaults = workspace_task_defaults(config_files, workspace_graph);
+    definitions
+}
+
+/// [`collect_task_definitions`] without the task-name defaults, which expand every config root.
+pub(super) fn collect_task_templates(config_files: &ConfigMap) -> TaskDefinitions {
     let mut definitions = TaskDefinitions::default();
 
     // Iterate in reverse order (global -> local) so child directories override parent configs
@@ -95,8 +136,6 @@ pub(super) fn collect_task_definitions(
             );
         }
     }
-
-    definitions.workspace_defaults = workspace_task_defaults(config_files, workspace_graph);
     definitions
 }
 
@@ -109,15 +148,15 @@ pub(crate) fn workspace_task_defaults(
     let root = config.root;
     let monorepo = config.monorepo;
     let tasks = config.task_defaults;
-    let mut project_roots = expand_config_root_dirs(
-        &root,
-        monorepo.config_roots.as_deref().unwrap_or_default(),
-        None,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .map(|project_root| file::desymlink_path(&project_root))
-    .collect::<BTreeSet<_>>();
+    let patterns = monorepo.config_roots.as_deref().unwrap_or_default();
+    let config_roots = expand_config_root_dirs(&root, patterns, None).unwrap_or_default();
+    let created = created_tasks(&monorepo.task_defaults, || {
+        config_roots_that_take_created_tasks(&root, patterns, &config_roots)
+    });
+    let mut project_roots = config_roots
+        .iter()
+        .map(|project_root| file::desymlink_path(project_root))
+        .collect::<BTreeSet<_>>();
     project_roots.extend(
         monorepo
             .projects
@@ -136,6 +175,42 @@ pub(crate) fn workspace_task_defaults(
     (!tasks.is_empty()).then_some(WorkspaceTaskDefaults {
         project_roots,
         tasks,
+        created,
+    })
+}
+
+/// The tasks that the `defaults` with `create = true` add to the config roots that `roots` names,
+/// which is only asked when there are any.
+fn created_tasks(
+    defaults: &IndexMap<String, TaskDefault>,
+    roots: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<Arc<CreatedTasks>> {
+    let names = defaults
+        .iter()
+        .filter(|(_, default)| default.create)
+        .filter(|(name, TaskDefault { template, .. })| {
+            let runs = !template.run.is_empty()
+                || template.run_windows.as_ref().is_some_and(|run| !run.is_empty())
+                || template.file.is_some()
+                || !template.depends.is_empty()
+                || !template.depends_post.is_empty();
+            if !runs {
+                warn_once!(
+                    "[monorepo.task_defaults.{name}] has `create = true` but nothing to run, so it creates no task. Add `run`, `file` or `depends`."
+                );
+            }
+            runs
+        })
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| {
+        Arc::new(CreatedTasks {
+            names,
+            roots: roots()
+                .iter()
+                .map(|root| file::desymlink_path(root))
+                .collect(),
+        })
     })
 }
 

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::config_roots::discover_monorepo_subdirs;
+use super::config_roots::{discover_monorepo_subdirs, expand_config_root_dirs, has_mise_config};
 use super::discovery::{
     all_dirs, all_dirs_from, config_path_is_ignored, config_paths_in_dir, is_conf_d_folder_file,
 };
@@ -32,7 +32,8 @@ use definitions::{
     CascadedTaskConfig, ResolvedTaskConfig, ResolvedTaskEnvironment, ResolvedTaskInputs,
     TaskConfigEntries, TaskDefinitions, apply_task_config_cache_default, apply_task_config_inputs,
     apply_task_config_rust_cache_default, cascade_through_root, cascaded_task_config_for_dir,
-    collect_task_definitions, first_task_config_list, resolve_task_template, task_has_command,
+    collect_task_definitions, collect_task_templates, first_task_config_list,
+    resolve_task_template, task_has_command,
 };
 use include_glob::expand_bounded_task_include;
 use includes::{
@@ -83,6 +84,7 @@ impl Config {
             // A conf.d folder has its own root for templates and defaults,
             // but its tasks compete with the enclosing project's commands.
             let project = config_file::config_root::project_by_name(file.get_path());
+            roots.entry(project.clone()).or_default();
             for task in file.tasks() {
                 let mut task = task.clone();
                 task.config_root.get_or_insert_with(|| root.clone());
@@ -92,10 +94,27 @@ impl Config {
                 roots.entry(project.clone()).or_default().push(task);
             }
         }
+        // A root task default can create a task that no writer declares. Its tools are in the
+        // lockfile of the config root, or of a config above one that has no config.
+        let created = definitions
+            .workspace_defaults
+            .iter()
+            .flat_map(|defaults| {
+                defaults.created_tasks().filter(|(name, default)| {
+                    writers.contains(&default.source)
+                        || roots.iter().any(|(root, tasks)| {
+                            defaults.creates_tasks_in(root)
+                                && !tasks.iter().any(|task| task.name == *name)
+                        })
+                })
+            })
+            .flat_map(|(_, default)| default.template.tools.clone())
+            .collect_vec();
         roots
             .into_values()
             .flat_map(|tasks| merge_file_and_config_tasks(Vec::new(), tasks))
             .flat_map(|task| task.tools)
+            .chain(created)
             .collect()
     }
 
@@ -717,10 +736,23 @@ async fn inferred_workspace_tasks(
 /// gets that hierarchy's `[env]` and tools wherever it runs from. `None` when no such config
 /// exists, or when it belongs to the current project, whose hierarchy the task then uses
 /// like any other task.
+async fn inferred_project_config(
+    config: &Config,
+    monorepo_root: &Path,
+    project_root: &Path,
+    definitions: &TaskDefinitions,
+) -> Option<Arc<dyn ConfigFile>> {
+    nearest_project_config(config, monorepo_root, project_root, definitions)
+        .await
+        .filter(|cf| cf.project_root() != config.project_root)
+}
+
+/// The highest-precedence config of `project_root` or, when it has none, of the nearest
+/// directory above it inside the monorepo.
 ///
 /// A config that does not parse is left out quietly: loading that project's own tasks
 /// warns about it, while this runs on every task load, whichever task runs.
-async fn inferred_project_config(
+async fn nearest_project_config(
     config: &Config,
     monorepo_root: &Path,
     project_root: &Path,
@@ -740,7 +772,7 @@ async fn inferred_project_config(
             Ok(cf) => cf,
             Err(err) => {
                 debug!(
-                    "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
+                    "Failed to parse config file {}: {err:#}. Tasks of {} run without it.",
                     display_path(&path),
                     display_path(project_root)
                 );
@@ -748,7 +780,7 @@ async fn inferred_project_config(
             }
         },
     };
-    (cf.project_root() != config.project_root).then_some(cf)
+    Some(cf)
 }
 
 async fn load_local_tasks_with_context(
@@ -823,7 +855,20 @@ async fn load_local_tasks_with_context(
         let config_roots = monorepo_config
             .as_ref()
             .and_then(|config| config.monorepo.config_roots.as_ref());
-        let subdirs = discover_monorepo_subdirs(monorepo_root, config_roots, ctx)?;
+        // A root task default can create tasks in config roots that have no config or tasks of
+        // their own, which discovery leaves out.
+        let creating = templates
+            .workspace_defaults
+            .as_ref()
+            .filter(|defaults| defaults.creates_tasks());
+        let subdirs = match (creating, config_roots) {
+            (Some(defaults), Some(patterns)) => {
+                let mut dirs = expand_config_root_dirs(monorepo_root, patterns, ctx)?;
+                dirs.retain(|dir| defaults.creates_tasks_in(dir) || has_mise_config(dir));
+                dirs
+            }
+            _ => discover_monorepo_subdirs(monorepo_root, config_roots, ctx)?,
+        };
 
         // Load tasks from subdirectories in parallel
         let subdir_tasks_futures: Vec<_> = subdirs
@@ -958,7 +1003,7 @@ fn with_project_templates(
     project_configs: &ConfigMap,
     loaded_configs: &ConfigMap,
 ) -> TaskDefinitions {
-    // Highest precedence first, as `collect_task_definitions` expects: the project's own
+    // Highest precedence first, as `collect_task_templates` expects: the project's own
     // directory, then each ancestor up to the monorepo root.
     let mut ordered = ConfigMap::new();
     for dir in project_dir.ancestors() {
@@ -969,14 +1014,14 @@ fn with_project_templates(
         }
     }
     let mut definitions = base.clone();
-    definitions.extend_templates(collect_task_definitions(&ordered, None));
+    definitions.extend_templates(collect_task_templates(&ordered));
     // Global override files outrank all project config, so they keep the final say.
     let overrides = loaded_configs
         .iter()
         .filter(|(path, _)| is_override_config(path))
         .map(|(path, cf)| (path.clone(), cf.clone()))
         .collect::<ConfigMap>();
-    definitions.extend_templates(collect_task_definitions(&overrides, None));
+    definitions.extend_templates(collect_task_templates(&overrides));
     definitions
 }
 
@@ -1106,12 +1151,9 @@ async fn load_config_tasks(
     task_config: &ResolvedTaskConfig,
 ) -> Result<Vec<Task>> {
     let is_global = is_global_config(cf.get_path());
-    let config_root = Arc::new(config_root.to_path_buf());
     let overlay_task_config = task_config.for_overlay();
     let mut tasks = vec![];
     for t in cf.tasks().into_iter() {
-        let config_root = config_root.clone();
-        let config = config.clone();
         let mut t = t.clone();
         if is_global {
             t.global = true;
@@ -1132,34 +1174,116 @@ async fn load_config_tasks(
         } else {
             &overlay_task_config
         };
-        if t.dir.is_none() {
-            t.dir = task_config.dir.clone();
-        }
-        if t.shell.is_none() {
-            t.shell = task_config.shell.clone();
-        }
-        match t.render(&config, &config_root).await {
-            Ok(()) => {
-                apply_task_config_inputs(&mut t, &config, &task_config.inputs).await?;
-                apply_task_config_cache_default(&mut t, &task_config.cache);
-                apply_task_config_rust_cache_default(&mut t, &task_config.rust_cache);
-                task_config.environment.apply(&mut t)?;
-                tasks.push(t);
-            }
-            Err(e) => {
-                if monorepo_cf.is_some() {
-                    warn!(
-                        "Failed to render task {} in {}: {e:#}. Task will not be available.",
-                        t.name,
-                        display_path(cf.get_path())
-                    );
-                } else {
-                    return Err(e);
-                }
-            }
-        }
+        let skip_broken = monorepo_cf.is_some();
+        tasks.extend(finish_inline_task(config, t, config_root, task_config, skip_broken).await?);
     }
     Ok(tasks)
+}
+
+/// Apply `task_config` to an inline task whose templates are resolved, and render it. With
+/// `skip_broken`, as for another project's task, one that fails to render is left out with a
+/// warning.
+async fn finish_inline_task(
+    config: &Arc<Config>,
+    mut task: Task,
+    config_root: &Path,
+    task_config: &ResolvedTaskConfig,
+    skip_broken: bool,
+) -> Result<Option<Task>> {
+    if task.dir.is_none() {
+        task.dir = task_config.dir.clone();
+    }
+    if task.shell.is_none() {
+        task.shell = task_config.shell.clone();
+    }
+    match task.render(config, config_root).await {
+        Ok(()) => {
+            apply_task_config_inputs(&mut task, config, &task_config.inputs).await?;
+            apply_task_config_cache_default(&mut task, &task_config.cache);
+            apply_task_config_rust_cache_default(&mut task, &task_config.rust_cache);
+            task_config.environment.apply(&mut task)?;
+            Ok(Some(task))
+        }
+        Err(e) if skip_broken => {
+            warn!(
+                "Failed to render task {} in {}: {e:#}. Task will not be available.",
+                task.name,
+                display_path(&task.config_source)
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The tasks that root task defaults with `create = true` add to the config root `dir`, whose
+/// `configs` and `tasks` are given. Each is what an empty `[tasks.<name>]` in the root's own
+/// config would be. A root that has a task of that name, or with that alias, keeps its own.
+async fn created_tasks(
+    config: &Arc<Config>,
+    dir: &Path,
+    configs: &[Arc<dyn ConfigFile>],
+    tasks: &[Task],
+    templates: &TaskDefinitions,
+    task_config: &ResolvedTaskConfig,
+    monorepo_context: bool,
+) -> Result<Vec<Task>> {
+    let Some(defaults) = templates
+        .workspace_defaults
+        .as_ref()
+        .filter(|defaults| defaults.creates_tasks_in(dir))
+    else {
+        return Ok(vec![]);
+    };
+    // A task that failed to load is declared too, and has been warned about.
+    let declares = |name: &str| {
+        let own = configs.iter().flat_map(|cf| cf.tasks());
+        own.chain(tasks)
+            .any(|task| task.answers_to(name) || task.aliases.iter().any(|alias| alias == name))
+    };
+    let missing = defaults
+        .created_tasks()
+        .filter(|(name, _)| !declares(name))
+        .collect_vec();
+    if missing.is_empty() {
+        return Ok(vec![]);
+    }
+    // A glob such as `stacks/*/` leaves a trailing slash.
+    let dir = dir.components().collect::<PathBuf>();
+    // The config that would hold the empty table: one the whole team has, not an overlay.
+    let owner = configs.iter().find(|cf| {
+        let path = cf.get_path();
+        cf.source().is_mise_toml()
+            && !is_conf_d_folder_file(path)
+            && !crate::lockfile::is_local_config(path)
+            && crate::lockfile::extract_env_from_config_path(path).is_none()
+    });
+    // Without one, the task runs with the config hierarchy from `dir` up, as an imported
+    // package script does, and comes from the config that has the default.
+    let hierarchy_cf = match (owner, config.monorepo_root()) {
+        (None, Some(root)) => nearest_project_config(config, &root, &dir, templates).await,
+        _ => None,
+    };
+    let mut created = vec![];
+    for (name, default) in missing {
+        let mut task = Task {
+            name: name.to_string(),
+            config_root: Some(dir.clone()),
+            ..Default::default()
+        };
+        if let Some(owner) = owner {
+            task.config_source = owner.get_path().to_path_buf();
+            task.cf = monorepo_context.then(|| owner.clone());
+        } else {
+            task.config_source = default.source.clone();
+            task.cf = hierarchy_cf.clone();
+            task.package_root = Some(dir.clone());
+        }
+        resolve_task_template(&mut task, templates)?;
+        created
+            .extend(finish_inline_task(config, task, &dir, task_config, monorepo_context).await?);
+    }
+    Ok(created)
 }
 
 pub async fn load_tasks_in_dir(
@@ -1295,6 +1419,7 @@ async fn load_tasks_from_configs(
         TaskSourceOptions {
             monorepo_context,
             cascaded_task_config,
+            create_tasks: true,
             ..Default::default()
         },
     )
@@ -1314,6 +1439,8 @@ struct TaskSourceOptions<'a> {
     /// [`load_tasks_from_configs_and_folders`], this applies to `dir` and not
     /// to its conf.d folders.
     default_includes: Option<Vec<String>>,
+    /// Whether root task defaults can create tasks here, which the global scopes do not allow.
+    create_tasks: bool,
 }
 
 /// The configs of one task root, with each config's precedence among all the
@@ -1352,7 +1479,14 @@ async fn load_tasks_from_configs_and_folders(
         cascaded_task_config,
         mut rendered_file_tasks,
         mut default_includes,
+        create_tasks,
     } = options;
+    let own_configs = (create_tasks
+        && templates
+            .workspace_defaults
+            .as_ref()
+            .is_some_and(|defaults| defaults.creates_tasks()))
+    .then(|| configs.iter().map(|cf| (*cf).clone()).collect_vec());
     let mut roots: IndexMap<PathBuf, TaskRootConfigs> = IndexMap::new();
     roots.insert(dir.to_path_buf(), TaskRootConfigs::default());
     for (precedence, cf) in configs.into_iter().enumerate() {
@@ -1423,6 +1557,7 @@ async fn load_tasks_from_configs_and_folders(
                 rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
                 // `dir` is the first root, so only it takes these.
                 default_includes: default_includes.take(),
+                create_tasks: false,
             },
         ))
         .await?;
@@ -1465,6 +1600,20 @@ async fn load_tasks_from_configs_and_folders(
                 .apply_to_standalone(task, config)
                 .await?;
         }
+    }
+    if let Some(configs) = own_configs {
+        // boxed: a task run's future is close to what a worker's stack holds
+        let created = Box::pin(created_tasks(
+            config,
+            dir,
+            &configs,
+            &tasks,
+            templates,
+            &root_task_configs[0],
+            monorepo_context,
+        ))
+        .await?;
+        tasks.extend(created);
     }
     Ok(sort_and_name_tasks(tasks))
 }
@@ -1606,6 +1755,7 @@ async fn load_task_sources_from_configs(
         cascaded_task_config,
         mut rendered_file_tasks,
         default_includes,
+        create_tasks: _,
     } = options;
     let cascaded_task_config = root_cascaded_task_config(&configs, cascaded_task_config);
     let TaskIncludePlan {

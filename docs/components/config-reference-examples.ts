@@ -1201,6 +1201,25 @@ monorepo_root = true
 [monorepo]
 affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
 `,
+  "monorepo.task_defaults": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["stacks/*"]
+
+# every stack's compose task runs this, and create adds the task to
+# the stacks that don't declare it
+[monorepo.task_defaults.compose]
+create = true
+run = "docker compose"
+raw = true
+raw_args = true
+`,
+  "monorepo.task_defaults.<key>": toml`
+[monorepo.task_defaults.build]
+sources = ["src/**/*.ts"]
+outputs = ["dist/**"]
+`,
   "monorepo.path_aliases": toml`
 monorepo_root = true
 
@@ -2463,6 +2482,14 @@ const taskSections = { tasks: "build", task_templates: "ci" } as const;
 // `[tasks.build.tools]` where `tools.python` shows `[tools]`.
 export function exampleFor(path: string): string | undefined {
   if (path in examples) return examples[path];
+  // a root task default takes the keys of a task template
+  const taskDefault = path.match(/^monorepo\.task_defaults\.<key>\.(.+)$/);
+  if (taskDefault) {
+    return exampleFor(`task_templates.<name>.${taskDefault[1]}`)?.replace(
+      /^(\[\[?)task_templates\./gm,
+      "$1monorepo.task_defaults.",
+    );
+  }
   // a task template takes the keys of a task
   const template = path.match(/^task_templates\.<name>\.(.+)$/);
   if (template && `tasks.<name>.${template[1]}` in examples) {
