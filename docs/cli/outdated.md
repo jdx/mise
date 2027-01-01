@@ -34,7 +34,7 @@ Without a tool argument, the skills `[skills]` declares that
   By default, `mise outdated` checks only tools that come from the current config.
 - **`--include-task-tools`** — Also check the tools that tasks declare in their `tools`
 
-  Each task gets a row of its own, also when `[tools]` or another task has the same tool in another version. The source is the file that declares the tool, with the task's name. With --json, the key is `task:<task>:<tool>`. Tools can be named only without a version.
+  Each task gets a row of its own, also when `[tools]` or another task has the same tool in another version. The source is the file that declares the tool, with the task's name. With --json, the key is `<tool> (task <task>)`. Tools can be named only without a version.
 - **`-g --global`** — Only check tools defined in the global config
 
   Reports the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool: what `mise upgrade --global` would install.

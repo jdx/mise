@@ -86,21 +86,25 @@ assert_not_contains "mise upgrade --dry-run" "dummy"
 
 # Each task has an entry of its own, which says where its tool is declared.
 mise outdated --include-task-tools --json >outdated.json
-assert "jq -r 'keys | join(\" \")' outdated.json" "task:inline:tiny task:latest:dummy task:templated:tiny tiny"
+assert "jq -r 'keys[]' outdated.json" "dummy (task latest)
+tiny
+tiny (task inline)
+tiny (task templated)"
 assert "jq -r '.tiny | .current + \" \" + .latest + \" \" + .source.type' outdated.json" "3.0.0 3.0.1 mise.toml"
-assert "jq -r '.[\"task:inline:tiny\"] | [.name, .requested, .current, .latest, .source.type, .source.task] | join(\" \")' outdated.json" \
+assert "jq -r '.[\"tiny (task inline)\"] | [.name, .requested, .current, .latest, .source.type, .source.task] | join(\" \")' outdated.json" \
   "tiny 1 1.0.0 1.0.1 task inline"
-assert "jq -r '.[\"task:latest:dummy\"] | [.requested, .current, .latest] | join(\" \")' outdated.json" "latest 1.0.0 2.0.0"
+assert "jq -r '.[\"dummy (task latest)\"] | [.requested, .current, .latest] | join(\" \")' outdated.json" "latest 1.0.0 2.0.0"
 rm outdated.json
 assert_contains "mise outdated --include-task-tools" "mise.toml (task templated)"
 assert_contains "mise outdated --include-task-tools --bump" ".mise/tasks/script (task script)"
 assert_contains "mise outdated --include-task-tools --bump" "tasks.toml (task included)"
 
 # Named tools can be ones that only tasks have.
-assert "mise outdated --include-task-tools dummy --json | jq -r 'keys | join(\" \")'" "task:latest:dummy"
+assert "mise outdated --include-task-tools dummy --json | jq -r 'keys | join(\" \")'" "dummy (task latest)"
 assert_fail_contains "mise upgrade --include-task-tools dummy@2.0.0" "name the tool without one"
-assert "mise upgrade --include-task-tools --dry-run dummy" "Would schedule dummy@1.0.0 for pruning after 24h
-Would install dummy@2.0.0"
+assert "mise upgrade --include-task-tools --dry-run dummy" "Would install dummy@2.0.0"
+assert_contains "mise upgrade --include-task-tools --dry-run tiny" "Would schedule tiny@3.0.0 for pruning"
+assert_not_contains "mise upgrade --include-task-tools --dry-run tiny" "Would schedule tiny@2.0.0"
 assert_fail "mise upgrade --include-task-tools --dry-run-code dummy"
 assert_not_contains "mise upgrade --include-task-tools --dry-run --exclude dummy" "dummy"
 
@@ -139,6 +143,35 @@ for version in 1.0.0 1.0.1 2.0.0 2.0.1 3.0.1; do
 done
 assert_fail "installed dummy 1.0.0"
 assert_contains "mise run script" "3.1.0"
+
+# A table about a script can take its tools from a template, which wins over the script. A lazy
+# tool without a version is missing, as one in [tools] is.
+cat >mise.toml <<'TOML'
+[task_config]
+includes = [".mise/tasks"]
+
+[task_templates.base]
+tools.dummy = "1.1.0"
+
+[tasks.covered]
+extends = "base"
+
+[tasks.lazy]
+run = "rtx-tiny"
+tools.tiny = { version = "1", lazy = true }
+TOML
+cat >.mise/tasks/covered <<'SH'
+#!/usr/bin/env bash
+#MISE tools.dummy="1.1.0"
+dummy
+SH
+chmod +x .mise/tasks/covered
+rm -f .mise/tasks/script mise.lock
+mise install dummy@1.1.0
+assert_contains "mise outdated --include-task-tools tiny" "lazy"
+mise upgrade --include-task-tools --bump dummy
+assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "cat .mise/tasks/covered" '#MISE tools.dummy="1.1.0"'
 
 # A version mise can't write is left alone, and mise says so.
 cat >mise.toml <<'TOML'

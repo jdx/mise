@@ -9,7 +9,9 @@ use crate::skills::{OutdatedSkill, SkillsScope};
 use crate::task::declared_tools;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::drop_replaced_inactive;
-use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
+use crate::toolset::{
+    ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, Toolset, ToolsetBuilder,
+};
 use crate::ui::table;
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -98,7 +100,7 @@ pub(crate) struct Outdated {
     ///
     /// Each task gets a row of its own, also when `[tools]` or another task has the
     /// same tool in another version. The source is the file that declares the tool,
-    /// with the task's name. With --json, the key is `task:<task>:<tool>`.
+    /// with the task's name. With --json, the key is `<tool> (task <task>)`.
     /// Tools can be named only without a version.
     #[usage(long, conflicts = ["inactive", "monorepo"])]
     pub include_task_tools: bool,
@@ -198,7 +200,12 @@ impl Outdated {
             all_named_configured = named.all_matched();
             self.tool = named.tools;
         }
-        let mut ts = builder().with_args(&self.tool).build(&config).await?;
+        // Nothing of `[tools]` is looked up when only the tools of tasks are named.
+        let mut ts = if named.only_tasks() {
+            Toolset::default()
+        } else {
+            builder().with_args(&self.tool).build(&config).await?
+        };
         let tool_set = self
             .tool
             .iter()
@@ -206,9 +213,6 @@ impl Outdated {
             .collect::<HashSet<_>>();
         ts.versions
             .retain(|_, tvl| tool_set.is_empty() || tool_set.contains(&tvl.backend));
-        if named.only_tasks() {
-            ts.versions.clear();
-        }
         let task_tools = named.tasks;
         // Naming a tool asks for it, even one that sets `bump = false`.
         let named = (!self.tool.is_empty()).then_some(self.tool.as_slice());
@@ -240,6 +244,7 @@ impl Outdated {
                     },
                     named: &task_tools,
                     show_progress: false,
+                    missing_lazy: true,
                 },
             )
             .await;
@@ -276,6 +281,7 @@ impl Outdated {
                             opts: &ResolveOptions::default(),
                             named: &task_tools,
                             show_progress: false,
+                            missing_lazy: true,
                         },
                     )
                     .await;
@@ -410,7 +416,8 @@ impl Outdated {
             map.insert(o.name.to_string(), serde_json::to_value(o)?);
         }
         for TaskUpdate { tool, info } in task_updates {
-            let key = format!("task:{}:{}", tool.task, info.name);
+            // No tool has a space in its name, so no two rows share a key.
+            let key = format!("{} (task {})", info.name, tool.task);
             map.insert(key, serde_json::to_value(info)?);
         }
         for skill in skills {

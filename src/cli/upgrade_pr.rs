@@ -25,7 +25,7 @@ use jdx_err::{Result, WrapErr, bail, err};
 use crate::backend::ABackend;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::task::declared_tools;
+use crate::task::declared_tools::{self, TaskTool};
 use crate::toolset::{ConfigScope, ResolveOptions, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
@@ -306,6 +306,24 @@ struct Snapshot {
     task_tools: BTreeSet<String>,
 }
 
+/// Keeps the tools of tasks that files in the repository at `root` declare, which are the only
+/// ones a pull request can change. `warn` says which are left out.
+pub(super) fn keep_in_repository(tools: &mut Vec<TaskTool>, root: &Path, warn: bool) {
+    let root = canonical(root);
+    tools.retain(|tool| {
+        let inside = canonical(tool.file()).starts_with(&root);
+        if !inside && warn {
+            warn!(
+                "leaving {} of task {} as it is: {} is outside the repository",
+                tool.ba().short,
+                tool.task,
+                display_path(tool.file())
+            );
+        }
+        inside
+    });
+}
+
 impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
@@ -339,7 +357,7 @@ impl Snapshot {
         };
         if opts.task_tools {
             let mut tools = declared_tools::task_tools(config, opts.scope()).await?;
-            tools.retain(|tool| in_root(tool.file()));
+            keep_in_repository(&mut tools, &root, false);
             let defer_lazy = ResolveOptions {
                 defer_missing_lazy_tools: opts.defer_lazy,
                 defer_missing_lazy_online: opts.defer_lazy,

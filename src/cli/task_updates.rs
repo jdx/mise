@@ -37,10 +37,11 @@ pub(super) struct TaskCheck {
 pub(super) struct TaskLookup<'a> {
     pub bump: bool,
     pub opts: &'a ResolveOptions,
-    /// The tools named on the command line, if any. Without, `bump = false` counts, and a lazy
-    /// tool with nothing installed is left for its first run.
+    /// The tools named on the command line, if any. Without, `bump = false` counts.
     pub named: &'a [ToolArg],
     pub show_progress: bool,
+    /// Whether a lazy tool with nothing installed counts without being named.
+    pub missing_lazy: bool,
 }
 
 impl TaskCheck {
@@ -106,7 +107,7 @@ impl TaskCheck {
                         exclude_tools: None,
                         named_tools: named,
                         show_progress: lookup.show_progress,
-                        select: &|tv| named.is_some() || !tv.is_unrun_lazy(),
+                        select: &|tv| named.is_some() || lookup.missing_lazy || !tv.is_unrun_lazy(),
                     },
                 )
                 .await;

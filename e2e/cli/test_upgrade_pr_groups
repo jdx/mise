@@ -1375,6 +1375,32 @@ assert "git -C \"$REMOTE\" log -1 --format=%s $tools_branch" "chore(deps): upgra
 assert_contains "cat .mise/tasks/script" 'dummy="1.1.0"'
 assert_empty "git status --porcelain"
 
+# A group takes the tools of tasks also when another has the same tool of [tools], and leaves
+# a task file outside the repository alone.
+cat >../shared.toml <<'TOML'
+[outside]
+run = "dummy"
+tools.dummy = "1.0.0"
+TOML
+cp ../shared.toml ../shared.before
+cp mise.toml ../mise.toml.before
+cat >>mise.toml <<'TOML'
+
+[task_config]
+includes = [".mise/tasks", "../shared.toml"]
+TOML
+sed 's/^\[upgrade_prs.groups.tasks\]$/[upgrade_prs.groups.first]\ntools = ["*"]\nbump = true\n\n&/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "two groups"
+git push -q -f "$REMOTE" HEAD:main
+git push -q "$REMOTE" --delete "$tools_branch"
+assert "mise upgrade --pr --dry-run --json --group tasks | jq -c '.[] | [.tools, .task_tools]'" '[[],["dummy"]]'
+assert_contains "mise upgrade --pr --group tasks 2>&1" "shared.toml is outside the repository"
+assert_contains "git -C \"$REMOTE\" show $tools_branch:mise.toml" 'tools.dummy = "2.0.0"'
+assert "cat ../shared.toml" "$(cat ../shared.before)"
+cp ../mise.toml.before mise.toml
+git commit -qam "one group"
+
 # Without groups, the flag does it for the single pull request, which lists the files of
 # tasks with the others.
 sed '/upgrade_prs/,$d' mise.toml >mise.toml.new

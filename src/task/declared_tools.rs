@@ -14,7 +14,7 @@ use crate::toolset::{ConfigScope, ToolRequest, ToolSource};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use jdx_err::{Result, WrapErr, bail, err};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use toml_edit::{DocumentMut, Item, TableLike, Value};
@@ -187,7 +187,16 @@ fn find(
         file: file.to_path_buf(),
         reason: reason.to_string(),
     };
-    for (file, table) in candidates(task, config_files) {
+    let (candidates, templates) = candidates(task, config_files);
+    let mut candidates = VecDeque::from(candidates);
+    while let Some((file, table)) = candidates.pop_front() {
+        // What a table gets from its template counts as its own.
+        if let Some(template) = files.read(&file).and_then(|text| template_of(text, &table)) {
+            for file in templates.iter().rev() {
+                let table = Table::Config(vec!["task_templates".into(), template.clone()]);
+                candidates.push_front((file.clone(), table));
+            }
+        }
         let Some(written) = files
             .read(&file)
             .and_then(|text| written_version(text, &table, key))
@@ -217,8 +226,8 @@ fn find(
 
 /// The places that can declare a tool of `task`, the one that wins first: a `[tasks.<name>]`
 /// table about a script or an included task, the task itself, the template it extends, and the
-/// monorepo's defaults for tasks of its name.
-fn candidates(task: &Task, config_files: &ConfigMap) -> Vec<(PathBuf, Table)> {
+/// monorepo's defaults for tasks of its name. Also the configs that can have a template.
+fn candidates(task: &Task, config_files: &ConfigMap) -> (Vec<(PathBuf, Table)>, Vec<PathBuf>) {
     let name = task_name(&task.name);
     let names: IndexSet<&str> = [name, strip_extension(name)].into_iter().collect();
     let path = |keys: &[&str]| keys.iter().map(ToString::to_string).collect_vec();
@@ -261,7 +270,7 @@ fn candidates(task: &Task, config_files: &ConfigMap) -> Vec<(PathBuf, Table)> {
     }
     let defaults = (names.iter()).map(|name| path(&["monorepo", "task_defaults", name]));
     candidates.extend(in_configs(&configs, defaults.collect()));
-    candidates
+    (candidates, configs)
 }
 
 /// The name a project's own files give the task that a monorepo calls `//project:name`, or
@@ -279,6 +288,22 @@ fn task_name(name: &str) -> &str {
         Some((_, name)) => name,
         None => name,
     }
+}
+
+/// The template that the `[tasks.<name>]` table `table` extends.
+fn template_of(text: &str, table: &Table) -> Option<String> {
+    let Table::Config(path) = table else {
+        return None;
+    };
+    if path.first().is_none_or(|first| first != "tasks") {
+        return None;
+    }
+    let mut doc = text.parse::<DocumentMut>().ok()?;
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    for name in path {
+        table = table.get_mut(name)?.as_table_like_mut()?;
+    }
+    Some(table.get("extends")?.as_str()?.to_string())
 }
 
 /// The version `text` has for the tool `key` in `table`.
@@ -485,6 +510,10 @@ mod tests {
                 "#MISE tools.jq={\n#MISE   version=\"1.7\", # old\n#MISE }\n",
                 "#MISE tools.jq={\n#MISE   version=\"1.8\", # old\n#MISE }\n",
             ),
+            (
+                "\u{feff}//MISE tools.jq=\"1.7\"\nx\n",
+                "\u{feff}//MISE tools.jq=\"1.8\"\nx\n",
+            ),
             // The last one wins.
             (
                 "#MISE tools.jq=\"1.6\"\n#MISE tools.jq=\"1.7\"\n",
@@ -498,6 +527,16 @@ mod tests {
             );
             assert_eq!(bumped(before, &Table::Header, "jq", "1.8"), after);
         }
+    }
+
+    #[test]
+    fn a_table_about_a_script_names_its_template() {
+        let text = "[tasks.fmt]\nextends = \"base\"\n[tasks.lint]\n[task_templates.fmt]\n";
+        let extends = |path: &[&str]| template_of(text, &config(path));
+        assert_eq!(extends(&["tasks", "fmt"]).as_deref(), Some("base"));
+        assert_eq!(extends(&["tasks", "lint"]), None);
+        assert_eq!(extends(&["task_templates", "fmt"]), None);
+        assert_eq!(template_of(text, &Table::Header), None);
     }
 
     #[test]

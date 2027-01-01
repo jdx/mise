@@ -2,8 +2,9 @@
 //! `[tools]` and apart from them, since a task can ask for another version of the same tool.
 
 use super::*;
+use crate::cli::lock::LostTaskPlatforms;
 use crate::cli::task_updates::{NamedTools, TaskCheck, TaskLookup, TaskUpdate};
-use crate::cli::upgrade_groups;
+use crate::cli::{upgrade_groups, upgrade_pr};
 use crate::task::declared_tools::{self, Declaration, Place, TaskTool};
 use crate::toolset::needed_key;
 
@@ -57,10 +58,18 @@ impl Upgrade {
                 names.contains(&tool.ba().short) && upgrade_groups::is_declared_in(tool, &here)
             });
         }
+        if self.pr || self.task_tool_names.is_some() {
+            let root = crate::git::Git::get_root()?;
+            upgrade_pr::keep_in_repository(&mut tools, &root, self.pr);
+        }
         let effective = self.toolset_builder().build_unresolved(&config)?;
         let configured = effective.versions.keys().map(|ba| ba.as_ref());
         let named = NamedTools::split(&self.tool, configured, &tools)?;
-        named.select(&mut tools, &self.exclude);
+        // A group excludes what it does not take of `[tools]`, and says itself what it takes here.
+        match self.task_tool_names {
+            Some(_) => named.select(&mut tools, &[]),
+            None => named.select(&mut tools, &self.exclude),
+        }
         let only_tasks = named.only_tasks();
 
         // Names decide what `bump = false` and a lazy tool mean, so each part has its own.
@@ -126,6 +135,7 @@ impl Upgrade {
             opts: &opts,
             named: &self.tool,
             show_progress: self.show_update_check_progress(),
+            missing_lazy: false,
         };
         let (mut updates, unchecked) = self.wait_for_updates(check.updates(config, lookup)).await;
         let mut plan = Plan::default();
@@ -277,7 +287,11 @@ impl Upgrade {
             replaced_versions(&outdated)
         };
         if self.is_dry_run() {
-            self.preview_removal(&config, &replaced, prune_mode).await?;
+            let kept = self.versions_kept(&config, plan).await?;
+            let removed = (replaced.into_iter())
+                .filter(|(_, tv)| !kept.contains(&needed_key(tv)))
+                .collect_vec();
+            self.preview_removal(&config, &removed, prune_mode).await?;
             for (name, latest) in outdated.iter().map(|o| (&o.name, &o.latest)).unique() {
                 miseprintln!("Would install {name}@{latest}");
             }
@@ -298,6 +312,8 @@ impl Upgrade {
 
         let mut ts = self.toolset_builder().build(&config).await?;
         let opts = self.install_options(before_date);
+        // A project without `[tools]` has a toolset that came from nowhere.
+        ts.source.get_or_insert(ToolSource::Unknown);
         // With its own request in the toolset, a tool keeps the options of its task.
         for request in outdated.iter().map(recorded_request).unique() {
             ts.add_version(request);
@@ -323,9 +339,34 @@ impl Upgrade {
         MultiProgressReport::get().finish_progress();
         Self::print_summary(&outdated, &installed)?;
         if !lost_builds.is_empty() {
-            return Err(LostPlatforms(lost_builds).into());
+            return Err(LostTaskPlatforms(LostPlatforms(lost_builds)).into());
         }
         both_results(errors.into_iter().map(Err).chain([recorded]).collect())
+    }
+
+    /// The versions that `[tools]` and the tasks still use after the upgrade in `plan`.
+    async fn versions_kept(
+        &self,
+        config: &Arc<Config>,
+        plan: &Plan,
+    ) -> Result<HashSet<(String, String)>> {
+        let tools = declared_tools::task_tools(config, ConfigScope::All).await?;
+        let changes = |tool: &TaskTool| {
+            (plan.updates.iter())
+                .any(|update| update.tool.task == tool.task && update.tool.request == tool.request)
+        };
+        let left = tools.into_iter().filter(|tool| !changes(tool)).collect();
+        let defer_lazy = ResolveOptions {
+            defer_missing_lazy_tools: true,
+            defer_missing_lazy_online: true,
+            ..Default::default()
+        };
+        let check = TaskCheck::new(config, left, &defer_lazy).await?;
+        let ts = config.get_toolset_with_opts(&defer_lazy).await?;
+        Ok((check.layers.iter().chain([ts]))
+            .flat_map(Toolset::list_current_versions)
+            .map(|(_, tv)| needed_key(&tv))
+            .collect())
     }
 
     /// Writes what was installed to the files of the tasks and the lockfiles, and then removes
@@ -363,11 +404,32 @@ impl Upgrade {
                 )))),
             }
         }
-        // A file that still has the old version also still needs it.
-        both_results(errors)?;
-        if installed.is_empty() && !written {
-            return Ok(());
+        // What was written counts also if another file could not be. That one still has the old
+        // version, which the lockfile and the pruning go by.
+        if !installed.is_empty() || written {
+            let synced = self
+                .sync_task_tools(config, plan, outdated, replaced, installed)
+                .await;
+            errors.push(synced);
         }
+        both_results(errors)
+    }
+
+    /// Brings the lockfiles and links up to date with the files of the tasks, and removes the
+    /// versions nothing uses any more.
+    async fn sync_task_tools(
+        &self,
+        config: &mut Arc<Config>,
+        plan: &Plan,
+        outdated: &[OutdatedInfo],
+        replaced: Vec<(String, ToolVersion)>,
+        installed: &[ToolVersion],
+    ) -> Result<()> {
+        let was_installed = |ba: &BackendArg, version: &str| {
+            installed
+                .iter()
+                .any(|tv| tv.ba() == ba && tv.version == version)
+        };
         lockfile::reload_config_after_install(config, installed).await?;
         let defer_lazy = ResolveOptions {
             defer_missing_lazy_tools: true,
@@ -464,6 +526,7 @@ impl Upgrade {
             opts: &opts,
             named: &self.tool,
             show_progress: false,
+            missing_lazy: false,
         };
         let (bumps, _) = self
             .wait_for_updates(plan.check.updates(&config, lookup))

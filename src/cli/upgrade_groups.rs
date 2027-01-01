@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
-use super::lock::LostPlatforms;
+use super::lock::{LostPlatforms, LostTaskPlatforms};
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use super::upgrade_pr::{Comment, Outcome};
 use crate::args::ToolArg;
@@ -2076,10 +2076,11 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
         universe.tools = tools.into_iter().collect();
         all_tools = every.into_iter().collect();
         if groups.iter().any(|(_, group)| group.include_task_tools) {
-            let tools = declared_tools::task_tools(&config, ConfigScope::LocalOnly).await?;
+            let mut tools = declared_tools::task_tools(&config, ConfigScope::LocalOnly).await?;
+            tools.retain(|tool| tool.request.is_os_supported() && is_declared_in(tool, &cwd));
+            super::upgrade_pr::keep_in_repository(&mut tools, &crate::git::Git::get_root()?, true);
             universe.task_tools = tools
                 .iter()
-                .filter(|tool| tool.request.is_os_supported() && is_declared_in(tool, &cwd))
                 .map(|tool| tool.ba().short.clone())
                 .unique()
                 .collect();
@@ -2757,7 +2758,8 @@ async fn forget_upgrade() -> Result<()> {
 /// The tools among `tools`, by the names the config gives them, whose updates
 /// `err` says would drop a locked platform.
 fn losing_platforms(err: &jdx_err::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
-    let Some(LostPlatforms(lost)) = err.downcast_ref() else {
+    let in_tasks = || err.downcast_ref().map(|LostTaskPlatforms(lost)| lost);
+    let Some(LostPlatforms(lost)) = err.downcast_ref().or_else(in_tasks) else {
         return Ok(vec![]);
     };
     let mut held = vec![];
@@ -2912,8 +2914,12 @@ async fn publish_job(
         };
         // A release can come out before all of its builds. Its tool waits for
         // them at the version it has, and the group updates the others.
-        let names = take.iter().chain(&take_from_tasks).unique().cloned();
-        let held = losing_platforms(&err, &names.collect_vec())?;
+        // The same tool in the other place can move to another version.
+        let take = match err.is::<LostTaskPlatforms>() {
+            true => &mut take_from_tasks,
+            false => &mut take,
+        };
+        let held = losing_platforms(&err, take)?;
         if held.is_empty() {
             return Err(err);
         }
@@ -2927,9 +2933,7 @@ async fn publish_job(
             dashboard::note_missing_builds(&tool.short, &tool.version, tool.platforms.clone());
         }
         // Every round leaves out at least one more tool.
-        for take in [&mut take, &mut take_from_tasks] {
-            take.retain(|tool| !held.iter().any(|held| held.name == *tool));
-        }
+        take.retain(|tool| !held.iter().any(|held| held.name == *tool));
         // The checkout is back as it was.
         forget_upgrade().await?;
     }
@@ -3577,6 +3581,11 @@ mod tests {
         );
         assert_eq!(losing_platforms(&err, &tools[..1]).unwrap(), []);
         assert_eq!(losing_platforms(&err!("{err}"), &tools).unwrap(), []);
+        assert!(!err.is::<LostTaskPlatforms>());
+        let in_tasks = LostTaskPlatforms(LostPlatforms(vec![lost("jq", "linux-x64")]));
+        let err = jdx_err::Report::from(in_tasks).wrap_err("while locking");
+        assert!(err.is::<LostTaskPlatforms>());
+        assert_eq!(losing_platforms(&err, &tools).unwrap()[0].short, "jq");
     }
 
     #[test]

@@ -123,7 +123,7 @@ pub(super) struct HeaderLines(MiseHeaderEntry);
 
 impl HeaderLines {
     pub(super) fn scan(body: &str) -> Vec<Self> {
-        let entries = scan_mise_header_entries(body);
+        let entries = scan_mise_header_entries(file::strip_utf8_bom(body));
         entries.into_iter().map(Self).collect()
     }
 

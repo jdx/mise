@@ -1156,6 +1156,11 @@ pub(super) struct LostPlatform {
 #[error("{}", .0.iter().join("\n"))]
 pub(super) struct LostPlatforms(pub Vec<LostPlatform>);
 
+/// [`LostPlatforms`] of updates for the tools of tasks, which leave those of `[tools]` alone.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(super) struct LostTaskPlatforms(#[from] pub LostPlatforms);
+
 /// What the per-target phases accumulate for the final phases.
 #[derive(Default)]
 struct LockOutcome {
