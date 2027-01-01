@@ -15,7 +15,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
 use crate::ui::style;
-use mise_util::redactions::{redact_output, redact_output_by_line, redact_unfinished_output};
+use mise_util::redactions::{redact_output, redact_plain_output};
 
 /// Run the project's diagnostic checks
 ///
@@ -499,21 +499,13 @@ fn shown_output(capture: &IsolatedCapture) -> Option<ShownOutput> {
 /// Every line break is a `\n`, and there are no blank lines around it.
 fn printable_output(stream: &[u8], finished: bool) -> String {
     let text = String::from_utf8_lossy(stream);
-    let (text, redact): (&str, fn(&str) -> String) = if finished {
-        (&text, redact_output_by_line)
+    let text = if finished {
+        &text
     } else {
         // A character that was cut in half would hide the start of a secret before it.
-        let text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
-        (text, redact_unfinished_output)
+        text.trim_end_matches(char::REPLACEMENT_CHARACTER)
     };
-    // As written, since a secret can have characters that are removed here, and again after,
-    // since removing them can join the parts of one.
-    let text = redact(text);
-    let text = console::strip_ansi_codes(&text)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "");
-    let text = redact(&text);
+    let text = redact_plain_output(text, finished);
     let text = text.trim_end();
     // Keep the indentation of the first line.
     let blank = text.len() - text.trim_start().len();

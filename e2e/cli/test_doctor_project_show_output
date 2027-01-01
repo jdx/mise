@@ -5,6 +5,7 @@
 cat >mise.toml <<'TOML'
 [env]
 DOCTOR_SECRET = { value = "hunter2-secret", redact = true }
+DOCTOR_SHORT_SECRET = { value = "secret", redact = true }
 
 [doctor.checks.a_fail]
 description = "The repositories are cloned"
