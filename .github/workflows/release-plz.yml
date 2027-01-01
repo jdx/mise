@@ -188,7 +188,9 @@ jobs:
           COMMIT: ${{ needs.plan.outputs.commit }}
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io-auth
-      - run: xtasks/release-plz publish
+      # mise-action puts the Cargo wrapper of mise.toml first on PATH. It needs mbx,
+      # which this job doesn't install next to the credentials.
+      - run: PATH="$HOME/.cargo/bin:$PATH" xtasks/release-plz publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
