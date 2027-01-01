@@ -16,10 +16,14 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
     NERR_UserExists as USER_EXISTS, NERR_UserNotFound as USER_NOT_FOUND,
 };
 use windows_sys::Win32::Security::PSID;
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW, CreateMutexW,
+    CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW, ReleaseMutex,
+    WaitForSingleObject,
+};
 use zeroize::Zeroizing;
 
-use crate::windows_security::{Sid, text, wide};
+use crate::windows_security::{Descriptor, Sid, text, wide};
 
 pub(crate) struct User {
     pub(crate) sid: Sid,
@@ -30,35 +34,114 @@ pub(crate) struct User {
 const LOCK_TIMEOUT_MS: u32 = 60_000;
 
 /// Held by the one process of this computer that changes accounts.
-pub(crate) struct Lock(HANDLE);
+pub(crate) struct Lock {
+    // Closed in this order.
+    mutex: Mutex,
+    _namespace: Namespace,
+}
 
 impl Lock {
     pub(crate) fn take() -> io::Result<Self> {
-        let name = wide(OsStr::new("Global\\mise-accounts"))?;
-        // SAFETY: the name is NUL-terminated
-        let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-        if mutex.is_null() {
-            return Err(io::Error::last_os_error());
-        }
+        Self::take_within(LOCK_TIMEOUT_MS)
+    }
+
+    fn take_within(timeout_ms: u32) -> io::Result<Self> {
+        let lock = Self {
+            _namespace: Namespace::enter()?,
+            mutex: Mutex::open()?,
+        };
         // SAFETY: the handle is valid
-        let error = match unsafe { WaitForSingleObject(mutex, LOCK_TIMEOUT_MS) } {
+        match unsafe { WaitForSingleObject(lock.mutex.0, timeout_ms) } {
             // Abandoned is when the process that held it ended early.
-            WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(mutex)),
-            WAIT_TIMEOUT => io::Error::new(
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
+            WAIT_TIMEOUT => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "another run of mise is changing them",
-            ),
-            _ => io::Error::last_os_error(),
-        };
-        // SAFETY: opened above, and closed once
-        unsafe { CloseHandle(mutex) };
-        Err(error)
+            )),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 }
 
-impl Drop for Lock {
+/// Where the lock has its name. Only administrators can enter it, so that no other user can take
+/// the name first and keep mise from getting the lock.
+struct Namespace(HANDLE);
+
+const LOCK_NAMESPACE: &str = "mise-accounts";
+
+impl Namespace {
+    fn enter() -> io::Result<Self> {
+        let name = wide(OsStr::new(LOCK_NAMESPACE))?;
+        // SAFETY: the name is NUL-terminated
+        let mut boundary = unsafe { CreateBoundaryDescriptorW(name.as_ptr(), 0) };
+        if boundary.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let entered = Self::enter_within(&mut boundary, &name);
+        // SAFETY: created above, and deleted once
+        unsafe { DeleteBoundaryDescriptor(boundary) };
+        entered
+    }
+
+    fn enter_within(boundary: &mut HANDLE, name: &[u16]) -> io::Result<Self> {
+        Sid::administrators().with_raw(|administrators| {
+            // SAFETY: the boundary and the SID are valid
+            if unsafe { AddSIDToBoundaryDescriptor(boundary, administrators) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })?;
+        let descriptor = Descriptor::from_sddl(LOCK_ACCESS)?;
+        // Another process can create it, or as its last user close it, between the two calls.
+        for _ in 0..10 {
+            // SAFETY: the boundary, name and descriptor outlive the calls
+            let namespace = unsafe {
+                let created =
+                    CreatePrivateNamespaceW(&descriptor.attributes(), *boundary, name.as_ptr());
+                if created.is_null() {
+                    OpenPrivateNamespaceW(*boundary, name.as_ptr())
+                } else {
+                    created
+                }
+            };
+            if !namespace.is_null() {
+                return Ok(Self(namespace));
+            }
+        }
+        Err(io::Error::last_os_error())
+    }
+}
+
+impl Drop for Namespace {
     fn drop(&mut self) {
-        // SAFETY: this thread holds the mutex, since a raw handle keeps the lock on it
+        // SAFETY: opened by this process, and closed once
+        unsafe { ClosePrivateNamespace(self.0, 0) };
+    }
+}
+
+/// Full access to the lock for administrators and the system.
+const LOCK_ACCESS: &str = "D:P(A;;GA;;;BA)(A;;GA;;;SY)";
+
+struct Mutex(HANDLE);
+
+impl Mutex {
+    /// Needs the namespace to be entered.
+    fn open() -> io::Result<Self> {
+        let name = wide(OsStr::new(&format!("{LOCK_NAMESPACE}\\lock")))?;
+        let descriptor = Descriptor::from_sddl(LOCK_ACCESS)?;
+        // SAFETY: the name and the descriptor outlive the call
+        let mutex = unsafe { CreateMutexW(&descriptor.attributes(), 0, name.as_ptr()) };
+        if mutex.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(mutex))
+    }
+}
+
+impl Drop for Mutex {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid, and releasing a mutex that this thread does not hold only
+        // fails
         unsafe {
             ReleaseMutex(self.0);
             CloseHandle(self.0);
@@ -271,6 +354,41 @@ mod tests {
         );
         // A group is not a user.
         assert!(user(&administrators).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_one_process_holds_the_lock() {
+        // Set for the second process, which this test starts: whether it gets the lock.
+        const GETS_LOCK: &str = "MISE_TEST_GETS_ACCOUNTS_LOCK";
+        if let Ok(expected) = std::env::var(GETS_LOCK) {
+            let taken = Lock::take_within(0).map(drop).map_err(|error| error.kind());
+            if expected == "true" {
+                assert_eq!(taken, Ok(()));
+            } else {
+                assert_eq!(taken, Err(io::ErrorKind::TimedOut));
+            }
+            return;
+        }
+        // The lock itself changes nothing on the computer.
+        if !crate::windows_security::is_elevated() {
+            assert!(Lock::take_within(0).is_err());
+            return;
+        }
+        let second_process = |gets_lock: bool| {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "windows_accounts::tests::only_one_process_holds_the_lock",
+                ])
+                .env(GETS_LOCK, gets_lock.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let lock = Lock::take().unwrap();
+        second_process(false);
+        drop(lock);
+        second_process(true);
     }
 
     #[test]

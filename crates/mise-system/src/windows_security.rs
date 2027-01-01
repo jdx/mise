@@ -159,6 +159,10 @@ impl Sid {
         result
     }
 
+    pub(crate) fn administrators() -> Self {
+        Self(ADMINISTRATORS.to_string())
+    }
+
     /// Whether `text` reads as an identifier, and not as a name.
     pub(crate) fn is_written(text: &str) -> bool {
         text.get(..4)
@@ -966,10 +970,10 @@ fn descriptor_sddl(descriptor: PSECURITY_DESCRIPTOR, information: u32) -> io::Re
 }
 
 /// A security descriptor Windows allocated.
-struct Descriptor(*mut core::ffi::c_void);
+pub(crate) struct Descriptor(*mut core::ffi::c_void);
 
 impl Descriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let sddl = wide(OsStr::new(sddl))?;
         let mut descriptor = null_mut();
         // SAFETY: the string is NUL-terminated; Windows allocates the descriptor
@@ -984,7 +988,7 @@ impl Descriptor {
         Ok(Self(descriptor))
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0,

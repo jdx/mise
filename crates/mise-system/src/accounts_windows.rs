@@ -147,7 +147,10 @@ fn contains(names: &BTreeSet<String>, name: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Action {
     CreateGroup(String),
-    RemoveGroup(String),
+    RemoveGroup {
+        name: String,
+        sid: Sid,
+    },
     CreateUser {
         name: String,
         full_name: Option<String>,
@@ -368,7 +371,10 @@ impl GroupRequest {
     fn action(&self) -> Option<Action> {
         match self.plan().action {
             ResourceAction::Create => Some(Action::CreateGroup(self.name.clone())),
-            ResourceAction::Remove => Some(Action::RemoveGroup(self.name.clone())),
+            ResourceAction::Remove => Some(Action::RemoveGroup {
+                name: self.name.clone(),
+                sid: self.current.clone()?,
+            }),
             _ => None,
         }
     }
@@ -692,7 +698,7 @@ impl Action {
     fn description(&self) -> String {
         match self {
             Self::CreateGroup(name) => format!("create group {name}"),
-            Self::RemoveGroup(name) => format!("remove group {name}"),
+            Self::RemoveGroup { name, .. } => format!("remove group {name}"),
             Self::CreateUser { name, groups, .. } if groups.is_empty() => {
                 format!("create user {name}")
             }
@@ -719,7 +725,13 @@ impl Action {
     fn run(self) -> Result<()> {
         match self {
             Self::CreateGroup(name) => windows::add_group(&name)?,
-            Self::RemoveGroup(name) => windows::remove_group(&name)?,
+            Self::RemoveGroup { name, sid } => {
+                // Another run can have removed it since.
+                if windows::group(&name)?.is_some() {
+                    expect_same("group", Sid::lookup(&name)?.as_ref(), &sid)?;
+                    windows::remove_group(&name)?;
+                }
+            }
             Self::CreateUser {
                 name,
                 full_name,
@@ -740,7 +752,7 @@ impl Action {
                 let (Some(now), Some(planned)) = (now, &request.current) else {
                     bail!("it is gone; run mise again");
                 };
-                expect_same(&now.sid, &planned.sid)?;
+                expect_same("user", Some(&now.sid), &planned.sid)?;
                 let Some(change) = request.update(&now) else {
                     return Ok(());
                 };
@@ -756,7 +768,7 @@ impl Action {
             Self::RemoveUser { name, sid } => {
                 // Another run can have removed it since.
                 if let Some(now) = windows::user(&name)? {
-                    expect_same(&now.sid, &sid)?;
+                    expect_same("user", Some(&now.sid), &sid)?;
                     windows::remove_user(&name)?;
                 }
             }
@@ -783,10 +795,10 @@ fn join_groups(user: &Sid, groups: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Check that a name still stands for the user that was looked at.
-fn expect_same(now: &Sid, planned: &Sid) -> Result<()> {
-    if now != planned {
-        bail!("it is another user than mise looked at; run mise again");
+/// Check that a name still stands for the account that was looked at.
+fn expect_same(kind: &str, now: Option<&Sid>, planned: &Sid) -> Result<()> {
+    if now != Some(planned) {
+        bail!("it is another {kind} than mise looked at; run mise again");
     }
     Ok(())
 }
