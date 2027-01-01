@@ -36,6 +36,7 @@ mod pull;
 mod remote;
 mod repos;
 mod resources;
+mod review;
 mod settings;
 mod shell;
 mod source;
@@ -238,6 +239,21 @@ pub(crate) struct Bootstrap {
     /// https://mise.jdx.dev/bootstrap/from-repository.html#global-config-elsewhere.
     #[usage(long, value_name = "DIR", requires = "from")]
     config_dir: Option<PathBuf>,
+
+    /// Show the `--from` repository and what it would change, and ask before each step
+    ///
+    /// mise clones the repository, then shows it, its commit, who signed the
+    /// commit according to GitHub, and the role, and asks before it loads any
+    /// configuration from it or updates an existing checkout. It then shows what
+    /// would change and asks again, or stops there with `--dry-run`. A role is an
+    /// environment or a set from `[env_sets]`. Without `-E`, `MISE_ENV` or a
+    /// default in the repository or your global config, mise offers those the
+    /// repository has. One given with `-E` that neither it nor your own config
+    /// has is an error. `--yes` does not answer these questions, and without a
+    /// terminal nothing runs. See
+    /// https://mise.jdx.dev/bootstrap/from-repository.html#review.
+    #[usage(long, requires = "from")]
+    review: bool,
 
     /// Show what would change without changing anything
     ///
@@ -680,6 +696,10 @@ impl Bootstrap {
         }
         if self.save_env && self.command.is_some() {
             bail!("--save-env only applies to a full `mise bootstrap` run, not a subcommand");
+        }
+        // before an update of mise too: without a terminal nothing happens
+        if self.review {
+            review::require_terminal()?;
         }
         // The new mise runs everything, so this process updates it and hands
         // the whole command over. The binary is started by its path: this

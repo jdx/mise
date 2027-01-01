@@ -686,6 +686,21 @@ pub(super) fn global_write_candidates() -> IndexSet<PathBuf> {
         .collect()
 }
 
+/// Whether this machine's own config has a file for the environment `name`, which
+/// has to be active. `system_only` leaves out the global config.
+pub fn machine_has_environment_file(name: &str, system_only: bool) -> bool {
+    let name = [name.to_string()];
+    let global = if system_only {
+        IndexSet::new()
+    } else {
+        global_config_files()
+    };
+    global
+        .iter()
+        .chain(&system_config_files())
+        .any(|path| is_active_env_config_file(path, &name))
+}
+
 pub(super) fn is_active_env_config_file(path: &Path, envs: &[String]) -> bool {
     let Some(stem) = path
         .file_name()

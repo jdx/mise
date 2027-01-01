@@ -46,7 +46,8 @@ and `--adopt` cannot be combined.
 
 Either way, the bootstrap runs from the repository's configuration, and mise
 trusts that configuration for this run. Review the repository before you run
-the command. Add `--dry-run` to preview, and `-E <env>` to select a
+the command, or let [`--review`](#review) show a `--from` project and ask first.
+Add `--dry-run` to preview, and `-E <env>` to select a
 [config environment](/configuration/environments.html), such as `-E work` for
 `mise.work.toml` in a bootstrap project or `config.work.toml` in global config.
 
@@ -102,6 +103,62 @@ When the checkout already exists:
 
 `--dry-run` with no checkout yet prints the clone command and stops, because
 there is no configuration to preview until the checkout exists.
+
+### Review it first (`--review`) {#review}
+
+`--review` shows what you are about to run and asks before each step. Use it for
+a repository you don't know, or on a new machine where you can't look at it
+first:
+
+```sh
+mise bootstrap --from you/workstation --review
+```
+
+1. mise clones the repository into a temporary directory and shows the commit it
+   got:
+
+   ```text
+   This runs the setup of another repository on this machine, as you:
+
+     repository  https://github.com/you/workstation.git
+     commit      016ecdfd6b380fe49b955572b635fc96546a1f73
+                 feat: set up a Mac, by You on 2026-12-31
+     signature   verified by GitHub: a key of the account you
+     role        mac
+   ```
+
+   Up to here, nothing from the repository has run and none of its
+   configuration is loaded. mise asks before it goes on, because loading it can
+   already run code, such as a template that calls `exec()`.
+
+2. mise shows what would change, as `--dry-run` does, and asks again before it
+   changes anything.
+
+Only after a yes to the first question does mise create the checkout, or update
+the one from an earlier run. It moves only to the commit you reviewed: if the
+repository changed in between, mise stops. Without a ref, a checkout from an
+earlier run stays on the branch it is on. If it has local edits, mise says so
+after the first question, because the setup uses them too. With `--dry-run`, mise asks only the
+first question, shows the changes, and leaves no checkout behind.
+
+A role is a [config environment](/configuration/environments.html) of the
+repository, such as `mac` for `mise.mac.toml`, or a set from `[env_sets]` in its
+`.miserc.toml`. If you don't select one with `-E` or `MISE_ENV`, and neither the
+repository nor your own config has a default, mise offers a list. A name given
+with `-E` that neither of them has is an error, so a typo can't quietly leave
+out part of the setup. If `.miserc.toml` uses templates, mise
+can't read it before you approve, so it doesn't check the role and says so.
+
+The signature is what GitHub reports for the commit: whose key signed it, or
+that GitHub's own key did, as for commits made on the site or through its API.
+Anyone who can use the account's token can make those, so they say less about
+who wrote the commit. mise doesn't check it if `url_replacements` sends GitHub's
+API to another server. mise doesn't require a signature. To pin exactly
+what you run, name a full commit hash after `@`.
+
+`--yes` skips the prompts of the bootstrap itself, but not these two questions.
+Without a terminal, in CI, or under an AI agent, `--review` stops before it
+clones anything.
 
 ## Global configuration (`--adopt`) {#global-mise-configuration}
 
