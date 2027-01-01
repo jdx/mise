@@ -242,21 +242,25 @@ pub(super) async fn confirm(question: &str, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn disconnected_prompt_releases_terminal() -> Result<()> {
-    use nix::sys::termios::{LocalFlags, tcgetattr};
-    use std::{
-        process::{Command, Stdio},
-        time::Duration,
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Run the real blocking prompt in a child with its own terminal.
-    const CHILD: &str = "MISE_TEST_DISCONNECT_PROMPT";
-    if std::env::var_os(CHILD).is_some() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-        runtime.block_on(async {
+    #[test]
+    fn disconnected_prompt_releases_terminal() -> Result<()> {
+        use nix::sys::termios::{LocalFlags, tcgetattr};
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        // Run the real blocking prompt in a child with its own terminal.
+        const CHILD: &str = "MISE_TEST_DISCONNECT_PROMPT";
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            runtime.block_on(async {
             let deadline = Instant::now() + Duration::from_secs(60);
             tokio::select! {
                 result = ask("Invitation", deadline) => panic!("prompt ended early: {result:?}"),
@@ -267,73 +271,74 @@ fn disconnected_prompt_releases_terminal() -> Result<()> {
                 } => {} // Drop the future like a peer disconnect.
             }
         });
-        // Shutdown joins the blocking worker. The parent bounds the wait.
-        drop(runtime);
-        return Ok(());
-    }
+            // Shutdown joins the blocking worker. The parent bounds the wait.
+            drop(runtime);
+            return Ok(());
+        }
 
-    let name = concat!(module_path!(), "::disconnected_prompt_releases_terminal");
-    let (_, name) = name.split_once("::").unwrap();
-    let pty = nix::pty::openpty(None, None)?;
-    let before = tcgetattr(&pty.slave)?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", name, "--nocapture"])
-        .env_clear()
-        .env("TERM", "xterm")
-        // Keep the harness slot and its initialized fixtures. Resetting
-        // them here would unlink the parent test process's working directory.
-        .env("__MISE_TEST_FIXTURES_READY", "1")
-        .envs(
-            std::env::var_os("NEXTEST_TEST_GLOBAL_SLOT")
-                .map(|slot| ("NEXTEST_TEST_GLOBAL_SLOT", slot)),
-        )
-        .env(CHILD, "1")
-        .stdin(Stdio::from(pty.slave.try_clone()?))
-        .stderr(Stdio::from(pty.slave.try_clone()?))
-        .spawn()?;
-    nix::fcntl::fcntl(
-        &pty.master,
-        nix::fcntl::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
-    )?;
-    let limit = Instant::now() + Duration::from_secs(10);
-    let mut output = Vec::new();
-    loop {
-        let exited = child.try_wait()?;
-        let mut buf = [0; 4096];
-        while let Ok(n @ 1..) = nix::unistd::read(&pty.master, &mut buf) {
-            output.extend_from_slice(&buf[..n]);
-        }
-        if let Some(status) = exited {
-            assert!(status.success(), "{}", String::from_utf8_lossy(&output));
-            break;
-        }
-        if Instant::now() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("prompt worker did not stop");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(std::env::current_dir()?.is_dir());
-    assert!(String::from_utf8_lossy(&output).contains("Invitation"));
-    assert_eq!(tcgetattr(&pty.slave)?, before);
-    nix::fcntl::fcntl(
-        &pty.slave,
-        nix::fcntl::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
-    )?;
-    nix::unistd::write(&pty.master, b"next\n")?;
-    let mut line = [0; 5];
-    loop {
-        match nix::unistd::read(&pty.slave, &mut line) {
-            Err(nix::errno::Errno::EAGAIN) if Instant::now() < limit => {
-                std::thread::sleep(Duration::from_millis(10));
+        let name = concat!(module_path!(), "::disconnected_prompt_releases_terminal");
+        let (_, name) = name.split_once("::").unwrap();
+        let pty = nix::pty::openpty(None, None)?;
+        let before = tcgetattr(&pty.slave)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env("TERM", "xterm")
+            // Keep the harness slot and its initialized fixtures. Resetting
+            // them here would unlink the parent test process's working directory.
+            .env("__MISE_TEST_FIXTURES_READY", "1")
+            .envs(
+                std::env::var_os("NEXTEST_TEST_GLOBAL_SLOT")
+                    .map(|slot| ("NEXTEST_TEST_GLOBAL_SLOT", slot)),
+            )
+            .env(CHILD, "1")
+            .stdin(Stdio::from(pty.slave.try_clone()?))
+            .stderr(Stdio::from(pty.slave.try_clone()?))
+            .spawn()?;
+        nix::fcntl::fcntl(
+            &pty.master,
+            nix::fcntl::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )?;
+        let limit = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        loop {
+            let exited = child.try_wait()?;
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = nix::unistd::read(&pty.master, &mut buf) {
+                output.extend_from_slice(&buf[..n]);
             }
-            result => {
-                assert_eq!(result?, 5);
+            if let Some(status) = exited {
+                assert!(status.success(), "{}", String::from_utf8_lossy(&output));
                 break;
             }
+            if Instant::now() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("prompt worker did not stop");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(std::env::current_dir()?.is_dir());
+        assert!(String::from_utf8_lossy(&output).contains("Invitation"));
+        assert_eq!(tcgetattr(&pty.slave)?, before);
+        nix::fcntl::fcntl(
+            &pty.slave,
+            nix::fcntl::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )?;
+        nix::unistd::write(&pty.master, b"next\n")?;
+        let mut line = [0; 5];
+        loop {
+            match nix::unistd::read(&pty.slave, &mut line) {
+                Err(nix::errno::Errno::EAGAIN) if Instant::now() < limit => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => {
+                    assert_eq!(result?, 5);
+                    break;
+                }
+            }
+        }
+        assert_eq!(line, *b"next\n");
+        Ok(())
     }
-    assert_eq!(line, *b"next\n");
-    Ok(())
 }
