@@ -132,7 +132,7 @@ for output in http sha1 builder; do
   no_option "$eval$output"
   requested "GET /narinfo"
 done
-said=$($eval""lie 2>&1) && fail "it worked: $said"
+said=$(mise nix eval "path:.#lie" 2>&1) && fail "it worked: $said"
 [[ $said == *"cannot evaluate the flake"*evil.example* && $said != *"while mise evaluates it"* ]] || fail "it said: $said"
 requested none
 assert_fail_contains "$eval""project" "404"
