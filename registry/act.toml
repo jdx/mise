@@ -1,4 +1,4 @@
-backends = ["aqua:nektos/act"]
+backends = [{ full = "aqua:nektos/act", options = { symlink_bins = "true" } }]
 description = "Run your GitHub Actions locally"
 test = { cmd = "act --version", expected = "act version {{version}}" }
 version_order = "semver"

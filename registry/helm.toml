@@ -1,4 +1,4 @@
-backends = ["aqua:helm/helm"]
+backends = [{ full = "aqua:helm/helm", options = { symlink_bins = "true" } }]
 description = "The Kubernetes Package Manager"
 version_order = "semver"
 

@@ -1,4 +1,4 @@
-backends = ["aqua:derailed/k9s"]
+backends = [{ full = "aqua:derailed/k9s", options = { symlink_bins = "true" } }]
 description = "Kubernetes CLI To Manage Your Clusters In Style"
 version_order = "semver"
 

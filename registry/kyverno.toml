@@ -1,3 +1,5 @@
-backends = ["aqua:kyverno/kyverno"]
+backends = [
+  { full = "aqua:kyverno/kyverno", options = { symlink_bins = "true" } },
+]
 description = "Cloud Native Policy Management"
 version_order = "semver"
