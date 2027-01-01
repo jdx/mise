@@ -1240,6 +1240,8 @@ struct Context<'a> {
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
     /// The actions any group here excludes, which no group here updates.
     excluded_actions: Vec<String>,
+    /// Only groups in this directory share the provider's Cargo.lock.
+    paired_crates: BTreeSet<String>,
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
@@ -1375,6 +1377,15 @@ fn apply_conditions<'a>(
         }
     }
     (waiting, errors)
+}
+
+fn paired_crates(here: &[(&str, &UpgradePrGroup)]) -> BTreeSet<String> {
+    here.iter()
+        .filter(|(_, group)| group.same_version)
+        .filter_map(|(_, group)| group.providers.get("cargo"))
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// The actions and reusable workflows that a group taking github-actions
@@ -1687,6 +1698,7 @@ async fn run_groups(
         conflicting,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
+        paired_crates: paired_crates(&here),
         built_in,
         shared: shared.as_ref(),
         shared_verify: &shared_verify,
@@ -2855,6 +2867,14 @@ async fn publish_job(
         .conflicting
         .as_ref()
         .and_then(|branches| branches.get(&job.branch).copied());
+    let mut other_paired_crates = ctx.paired_crates.clone();
+    let same_version = group.same_version.then(|| {
+        let package = group.providers["cargo"][0].clone();
+        // The owning pair already verifies this crate against its tool,
+        // even when a later group also names it.
+        other_paired_crates.remove(&package);
+        (group.tools[0].clone(), package)
+    });
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -2869,20 +2889,8 @@ async fn publish_job(
         scope: Some(ConfigScope::LocalOnly),
         defer_lazy: true,
         tools,
-        same_version: if group.same_version {
-            Some((group.tools[0].clone(), group.providers["cargo"][0].clone()))
-        } else {
-            None
-        },
-        other_paired_crates: ctx
-            .config
-            .groups
-            .iter()
-            .filter(|(other, group)| group.same_version && other.as_str() != name)
-            .filter_map(|(_, group)| group.providers.get("cargo"))
-            .flatten()
-            .cloned()
-            .collect(),
+        same_version,
+        other_paired_crates,
         task_tools: !job.task_tools.is_empty() || (group.same_version && group.include_task_tools),
         upgrades: job.upgrades,
         unplanned: kind.unplanned,
@@ -3635,6 +3643,21 @@ mod tests {
         let err = jdx_err::Report::from(in_tasks).wrap_err("while locking");
         assert!(err.is::<LostTaskPlatforms>());
         assert_eq!(losing_platforms(&err, &tools).unwrap()[0].short, "jq");
+    }
+
+    #[test]
+    fn paired_crates_are_local_to_the_groups_here() {
+        let pair = group(
+            r#"tools = ["cli"]
+            cargo = ["lib"]
+            same_version = true"#,
+        );
+        let ordinary = group(r#"cargo = ["lib"]"#);
+        assert!(paired_crates(&[("root", &ordinary)]).is_empty());
+        assert_eq!(
+            paired_crates(&[("first", &pair), ("second", &pair)]),
+            BTreeSet::from(["lib".to_string()])
+        );
     }
 
     #[test]
