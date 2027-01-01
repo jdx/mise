@@ -276,7 +276,10 @@ pub(crate) async fn hand_over(
             .ok_or_else(|| err!("required command 'tar' not found"))?;
         upload_source(&session, &tar, &project).await?;
         let provisioned = provision_mise(&session, &path, &project, options.dry_run, artifacts).await?;
-        let env = bootstrap_env(&session, host, &path, &project, true, &[])?;
+        let mut env = bootstrap_env(&session, host, &path, &project, true, &[])?;
+        if let Some(folders) = options.conf_d.get(&host.name) {
+            crate::remote::stage_folders(&session, folders.as_ref(), &path, &project, &provisioned.path, &mut env).await?;
+        }
         // the initial account is left to the full run: a step that locked or
         // rekeyed it now would cut off the connection this part runs over
         for part in [

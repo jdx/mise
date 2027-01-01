@@ -86,7 +86,7 @@ use `mise bootstrap remote status`.
 Each poll uses noninteractive SSH and the mise already installed on each
 host. It never uploads the project or installs mise. Set up SSH access first.
 An inaccessible host or one with an older mise that lacks `--live` shows
-`unavailable`. Requests time out after ten seconds. Up to eight hosts are
+`unavailable`. A request that exceeds ten seconds shows `timeout`. Up to eight hosts are
 queried at once. The next poll starts two seconds after the last finishes.
 
 For a single snapshot, omit `--watch`. Add `--json` for one JSON array per

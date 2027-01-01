@@ -38,7 +38,10 @@ head. Different `--env` or `--user` values apply the current commit again.
   `main` the first time; installing again keeps the pinned one.
 - **`--allowed-signers <FILE>`** — File of SSH keys allowed to sign applied commits
 
-  The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time; installing again keeps the pinned copy.
+  The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time unless skipping signature verification. Reinstalling keeps the policy.
+- **`--skip-signature-verification`** — Apply commits without checking their signatures
+
+  Anyone who can advance the pinned ref can run code as root, even with --user. Switching from signed mode requires confirmation at a terminal. Restore verification by installing with --allowed-signers.
 - **`-E --env <ENV>`** — Config environments for the bootstrap, as `MISE_ENV`
 
   Repeat the flag or separate names with commas. Without it, the host's own miserc chooses. Installing again keeps the pinned ones.

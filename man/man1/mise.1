@@ -3571,7 +3571,7 @@ mise bootstrap plugins status \-\-missing
 .SH "MISE BOOTSTRAP PULL"
 Keep this host converged with a configuration repository, as root
 
-`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 fetches the ref from the pinned URL and applies its commit with
@@ -3579,6 +3579,7 @@ fetches the ref from the pinned URL and applies its commit with
 the pinned signers and it fast\-forwards the last commit that applied.
 Unsigned commits, other signers, rewound or rewritten history, and a
 checkout whose origin changed are refused and reported by `status`.
+`install \-\-skip\-signature\-verification` disables only the signature check.
 
 See https://mise.jdx.dev/bootstrap/pull.html.
 .PP
@@ -3628,7 +3629,12 @@ The branch to follow, or a full ref such as `refs/tags/live`
 \fB\-\-allowed\-signers\fR \fI<FILE>\fR
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line. Required the first time; installing again keeps the pinned copy.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line. Required the first time unless skipping signature verification. Reinstalling keeps the policy.
+.TP
+\fB\-\-skip\-signature\-verification\fR
+Apply commits without checking their signatures
+
+Anyone who can advance the pinned ref can run code as root, even with \-\-user. Switching from signed mode requires confirmation at a terminal. Restore verification by installing with \-\-allowed\-signers.
 .TP
 \fB\-E, \-\-env\fR \fI<ENV>\fR
 Config environments for the bootstrap, as `MISE_ENV`
@@ -3705,7 +3711,7 @@ sudo mise bootstrap pull install \-\-self\-update
 Fetch, verify and apply the pinned repository once
 
 What the service runs. Fetches the pinned ref from the pinned URL and
-applies its commit only if it is signed by an allowed signer and
+applies its commit only if it meets the installed signature policy and
 fast\-forwards the last good commit. The bootstrap runs non\-interactively,
 from the checkout, with its output appended to `pull.log`.
 
@@ -4898,7 +4904,7 @@ Read the local pull activity or last apply without checking for drift
 Read live status over SSH for inventory hosts matching any given tag
 .TP
 \fB\-\-watch\fR
-Refresh live status every two seconds. With \-\-json, print one array per poll
+Poll again two seconds after each live status check finishes. With \-\-json, print one array per poll
 .TP
 \fB\-J, \-\-json\fR
 Output in JSON format
@@ -13311,6 +13317,8 @@ Preview the transferred repository's installation without writing it
 \fB\-\-repository\-preview\-directory\fR \fI<REPOSITORY_PREVIEW_DIRECTORY>\fR
 .TP
 \fB\-\-global\-config\-directory\fR
+.TP
+\fB\-\-conf\-d\-state\fR
 .TP
 \fB\-\-sudo\-askpass\fR \fI<SOCKET>\fR
 Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket

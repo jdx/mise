@@ -65,7 +65,7 @@ pub(super) struct BootstrapStatus {
     #[usage(long, value_name = "TAG")]
     tag: Vec<String>,
 
-    /// Refresh live status every two seconds. With --json, print one array per poll
+    /// Poll again two seconds after each live status check finishes. With --json, print one array per poll
     #[usage(long)]
     watch: bool,
 

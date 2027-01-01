@@ -28,7 +28,7 @@ entry.
 ## Flags
 - **`--live`** — Read the local pull activity or last apply without checking for drift
 - **`--tag <TAG>`** — Read live status over SSH for inventory hosts matching any given tag
-- **`--watch`** — Refresh live status every two seconds. With --json, print one array per poll
+- **`--watch`** — Poll again two seconds after each live status check finishes. With --json, print one array per poll
 - **`-J --json`** — Output in JSON format
 - **`--last-applied`** — Show only the record of the last successful `mise bootstrap` apply
 

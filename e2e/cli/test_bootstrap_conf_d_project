@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+require_cmd git
+export MISE_EXPERIMENTAL=1
+mkdir -p project folder.git/tools
+git init -q -b main folder.git
+git -C folder.git config user.name Test
+git -C folder.git config user.email test@example.invalid
+echo hello >folder.git/tools/message
+cat >folder.git/tools/mise.toml <<'EOF'
+[tasks.greet]
+run = "cat message"
+
+[env]
+TOOLS_ROOT = "{{ config_root }}"
+EOF
+echo '[env]
+PROJECT_ROLE = "enabled"' >folder.git/tools/mise.dev.toml
+echo '[env]
+BRACKETED_ROLE = "enabled"' >'folder.git/tools/mise.qa[1].toml'
+git -C folder.git add .
+git -C folder.git commit -qm initial
+sha=$(git -C folder.git rev-parse HEAD)
+echo '[env]' >project/mise.toml
+cat >project/.miserc.toml <<EOF
+[conf.d]
+tools = "git::file://$PWD/folder.git//tools?ref=main"
+EOF
+run="mise --cd project bootstrap --yes --only packages"
+assert_fail "MISE_EXPERIMENTAL=0 $run" "experimental"
+assert_fail "MISE_TRUSTED_CONFIG_PATHS='' CI= GITHUB_ACTIONS= MISE_YES=0 mise --cd project bootstrap --only packages </dev/null"
+assert_fail "MISE_YES=0 mise --cd project bootstrap --only packages </dev/null" "not approved"
+assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
+assert_fail "MISE_SAFE=1 $run" "safe mode"
+assert_fail "MISE_PARANOID=1 $run" "full commit SHA"
+for dir in .mise mise .config/mise; do
+  mkdir -p "project/$dir/conf.d/tools"
+  echo '[env]' >"project/$dir/conf.d/tools/mise.toml"
+  assert_fail "$run" "conf.d folder conflicts"
+  rm -r "project/$dir/conf.d/tools"
+done
+# A plain project-root conf.d directory is not a mise folder root.
+mkdir -p project/conf.d/tools
+echo '[env]' >project/conf.d/tools/mise.toml
+assert_succeed "$run"
+assert "mise --cd project run --skip-tools greet" "hello"
+assert_contains "mise --cd project env -s bash" "/conf.d/tools"
+assert_not_contains "mise config ls" "/conf.d/tools"
+assert_contains "mise --cd project -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_not_contains "mise --cd project env -s bash" "PROJECT_ROLE=enabled"
+assert_contains "mise --cd project -E 'qa[1]' env -s bash" "BRACKETED_ROLE=enabled"
+mkdir -p project/child
+assert "mise --cd project/child run --skip-tools greet" "hello"
+echo "Tools = 'git::file://$PWD/folder.git//tools'" >>project/.miserc.toml
+assert_fail "$run" "duplicate"
+sed -i.bak '/^Tools/d' project/.miserc.toml
+
+# Keep a running bootstrap's view stable until the last hook finishes.
+cat >project/mise.toml <<'EOF'
+[bootstrap.hooks]
+post-packages = 'test -e "$HOME/nested" || mise bootstrap --yes --only packages > "$HOME/nested" 2>&1 || true'
+EOF
+assert_succeed "$run"
+assert_contains "cat ~/nested" "another bootstrap"
+echo '[env]' >project/mise.toml
+
+# A tree containing a link or broken configuration cannot replace the original.
+ln -s ../outside folder.git/tools/link
+git -C folder.git add .
+git -C folder.git commit -qm link
+assert_fail "$run --update" "regular files"
+git -C folder.git rm -q tools/link
+echo '[broken' >folder.git/tools/mise.toml
+git -C folder.git commit -qam invalid
+assert_fail "$run --update"
+assert "mise --cd project run --skip-tools greet" "hello"
+rm project/.miserc.toml
+assert_succeed "$run"
+assert_not_contains "mise --cd project config ls" "/conf.d/tools"
+
+# The source can use a different object format from git init's default.
+if git init -q -b main --object-format=sha256 sha256.git 2>/dev/null; then
+  mkdir sha256.git/tools
+  echo '[env]
+OTHER_FORMAT = "yes"' >sha256.git/tools/mise.toml
+  git -C sha256.git add .
+  git -C sha256.git -c user.email=test@example.invalid -c user.name=Test commit -qm first
+  echo "[conf.d]
+other = 'git::file://$PWD/sha256.git//tools?ref=main'" >project/.miserc.toml
+  assert_succeed "$run"
+  assert_contains "mise --cd project env -s bash" "OTHER_FORMAT=yes"
+fi
+
+# The alternate project miserc can hold its own content-bound approval.
+mkdir -p secure/.config
+echo '[env]' >secure/mise.toml
+cat >secure/.config/miserc.toml <<EOF
+[conf.d]
+pinned = "git::file://$PWD/folder.git//tools?ref=$sha"
+EOF
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_PARANOID=config
+assert_succeed 'mise trust secure/mise.toml'
+assert_fail "mise --cd secure bootstrap --yes --only packages" "approve the source list"
+assert_succeed 'mise trust secure/.config/miserc.toml'
+# Each snapshot config also requires an approval for its bytes.
+assert_fail "mise --cd secure bootstrap --yes --only packages" "not trusted"
+snapshot=$(find "$MISE_DATA_DIR/conf-d" -path '*/pinned/mise.toml' | head -1)
+assert_succeed "mise trust '$snapshot'"
+assert_succeed "mise --cd secure bootstrap --yes --only packages"
+assert_contains "mise --cd secure env -s bash" "conf.d/pinned"
+dev_snapshot=$(dirname "$snapshot")/mise.dev.toml
+assert_succeed "mise trust '$dev_snapshot'"
+assert_contains "mise --cd secure -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_succeed 'mise trust --ignore secure'
+assert_not_contains "mise --cd secure -E dev env -s bash" "PROJECT_ROLE=enabled"
+assert_not_contains "mise --cd secure env -s bash" "conf.d/pinned"
+assert_succeed 'mise trust --untrust secure'
+assert_succeed 'mise trust secure/mise.toml'
+assert_fail "mise --cd secure env -s bash" "not trusted"
+assert_succeed "mise trust '$snapshot'"
+assert_fail "mise --cd secure -E dev env -s bash" "not trusted"
+assert_succeed 'mise trust secure/.config/miserc.toml'
+echo '# changed' >>secure/.config/miserc.toml
+assert_fail "mise --cd secure bootstrap --yes --only packages" "approve the source list"

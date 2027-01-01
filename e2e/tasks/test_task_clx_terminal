@@ -21,7 +21,10 @@ if not os.environ.get("PREFIX"):
 assert os.environ["CLX_PROTOCOL_VERSION"] == "1"
 def send(**event):
     os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(dict(id="child", **event)) + "\n").encode())
-send(event="start", parent=os.environ["CLX_PARENT_ID"], label="Nested checks", total=5)
+secret = os.environ.get("CLX_TEST_SECRET", "")
+send(event="start", parent=os.environ["CLX_PARENT_ID"], label="Nested checks" + secret, total=5, unit=secret or "items")
+if secret:
+    send(event="message", message=secret)
 send(event="advance")
 time.sleep(.6)
 send(event="finish", outcome="success")
@@ -33,7 +36,7 @@ import fcntl, os, pty, select, struct, subprocess, termios, time
 
 def run(task, output_style="interleave", **overrides):
     env = {k:v for k,v in os.environ.items() if k.startswith(("MISE_", "XDG_")) or k in {"PATH", "HOME", "USER", "TMPDIR", "LANG"}}
-    for k in ("MISE_CLX", "MISE_QUIET", "MISE_SILENT", "MISE_RAW", "MISE_VERBOSE", "MISE_CI", "MISE_TASK_OUTPUT"):
+    for k in ("MISE_CLX", "MISE_QUIET", "MISE_SILENT", "MISE_RAW", "MISE_VERBOSE", "MISE_DEBUG", "MISE_TRACE", "MISE_LOG_LEVEL", "MISE_CI", "MISE_TASK_OUTPUT"):
         env.pop(k, None)
     env.update(TERM="xterm-256color", TERM_PROGRAM="ghostty", CLX_REX="1")
     env.update(overrides)
@@ -70,4 +73,8 @@ assert b"plain-ok" in run("plain", TERM="dumb")
 assert b"plain-ok" in run("plain", CI="true")
 assert b"plain-ok" in run("plain", AI_AGENT="1")
 assert b"\x1b]" not in run("build", MISE_TERMINAL_PROGRESS="0")
+with open("mise.toml", "a") as config:
+    config.write('\n[env]\nCLX_TEST_SECRET = { value = "private-key", redact = true }\n')
+masked = run("build", "prefix", PREFIX="1")
+assert b"private-key" not in masked and b"[redacted]" in masked, masked
 PY

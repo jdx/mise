@@ -53,6 +53,8 @@ experimental! {
     BOOTSTRAP_SETTINGS = "bootstrap settings plugins", revisit "2027.12.0";
     /// `version` on a `[bootstrap.plugins]` entry.
     PLUGIN_VERSIONS = "versioned bootstrap plugins", revisit "2027.12.0";
+    /// `[conf.d]` in miserc files.
+    GIT_CONF_D = "Git conf.d folders", revisit "2027.12.0";
     /// `[completions]`.
     COMPLETIONS = "declared completions", revisit "2027.12.0";
     /// `[daemons]`, `[daemon_providers]`, `[daemons_settings]`, `[daemon_groups]` and a task's

@@ -115,8 +115,28 @@ impl Drop for Host {
     }
 }
 
+// Workers include non-Rust programs that write CLX records themselves.
+// Redact parsed fields before truncation, styling or line wrapping can hide
+// part of a match. Keep the original counts and strings for protocol updates.
+fn redacted(run: &Run) -> Run {
+    use mise_util::redactions::redact_output;
+    let mut activities = run.activities.clone();
+    for a in activities.values_mut() {
+        a.label = redact_output(&a.label);
+        a.detail = redact_output(&a.detail);
+        if let Some(count) = &mut a.count {
+            count.unit = redact_output(&count.unit);
+        }
+    }
+    Run {
+        activities,
+        sequence: run.sequence,
+    }
+}
+
 fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
     let mut session = Session::new(label.into());
+    let mut visible = Run::default();
     let mut bytes = [0; 8192];
     let start = Instant::now();
     let mut next = start + Duration::from_millis(180);
@@ -143,6 +163,9 @@ fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
             }
         }
         if Instant::now() >= next && session.run.activities.len() > 1 {
+            if visible.sequence != session.run.sequence {
+                visible = redacted(&session.run);
+            }
             let settings = mise_settings::last_cached();
             if settings
                 .as_ref()
@@ -150,7 +173,7 @@ fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
                 && let Some(_guard) = super::multi_progress_report::try_render()
                 && let Some(screen) = SCREEN.get()
             {
-                let run = &session.run;
+                let run = &visible;
                 let active = run
                     .activities
                     .values()

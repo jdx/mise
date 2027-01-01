@@ -162,6 +162,7 @@ fn main() -> ExitCode {
     raise_nofile_limit();
     // First, while this is the only thread and before any command lookup has read it.
     env::default_missing_pathext();
+    crate::config::conf_d::take_review_dir();
     cli::register_frontend();
     register_util_hooks();
     // Same reason, different caller: `self-replace` spawns a copy of this binary under a generated

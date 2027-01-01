@@ -2435,7 +2435,7 @@ An installed git plugin whose URL, subdirectory, or ref no longer matches its en
         long_help #"""
 Keep this host converged with a configuration repository, as root
 
-`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
 its commits, then installs a LaunchDaemon (macOS) or a systemd timer
 (Linux) that runs `mise bootstrap pull run` on an interval. Each run
 fetches the ref from the pinned URL and applies its commit with
@@ -2443,6 +2443,7 @@ fetches the ref from the pinned URL and applies its commit with
 the pinned signers and it fast-forwards the last commit that applied.
 Unsigned commits, other signers, rewound or rewritten history, and a
 checkout whose origin changed are refused and reported by `status`.
+`install --skip-signature-verification` disables only the signature check.
 
 See https://mise.jdx.dev/bootstrap/pull.html.
 """#
@@ -2489,9 +2490,16 @@ The branch to follow, or a full ref such as `refs/tags/live`
                 long_help #"""
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time; installing again keeps the pinned copy.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time unless skipping signature verification. Reinstalling keeps the policy.
 """#
                 arg <FILE>
+            }
+            flag --skip-signature-verification help="Apply commits without checking their signatures" conflicts=--allowed-signers {
+                long_help #"""
+Apply commits without checking their signatures
+
+Anyone who can advance the pinned ref can run code as root, even with --user. Switching from signed mode requires confirmation at a terminal. Restore verification by installing with --allowed-signers.
+"""#
             }
             flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true conflicts=--no-env {
                 long_help #"""
@@ -2563,7 +2571,7 @@ Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pul
 Fetch, verify and apply the pinned repository once
 
 What the service runs. Fetches the pinned ref from the pinned URL and
-applies its commit only if it is signed by an allowed signer and
+applies its commit only if it meets the installed signature policy and
 fast-forwards the last good commit. The bootstrap runs non-interactively,
 from the checkout, with its output appended to `pull.log`.
 
@@ -3323,7 +3331,7 @@ entry.
         flag --tag help="Read live status over SSH for inventory hosts matching any given tag" var=#true {
             arg <TAG>
         }
-        flag --watch help="Refresh live status every two seconds. With --json, print one array per poll"
+        flag --watch help="Poll again two seconds after each live status check finishes. With --json, print one array per poll"
         flag "-J --json" help="Output in JSON format"
         flag --last-applied help="Show only the record of the last successful `mise bootstrap` apply" {
             long_help #"""
@@ -8938,6 +8946,7 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
         arg <REPOSITORY_PREVIEW_DIRECTORY>
     }
     flag --global-config-directory hide=#true
+    flag --conf-d-state hide=#true
     flag --sudo-askpass help="Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket" hide=#true {
         arg <SOCKET>
     }

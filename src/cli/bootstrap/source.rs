@@ -237,16 +237,18 @@ struct ChildRun<'a> {
     role: Option<&'a str>,
     /// Only show what would change.
     preview: bool,
+    folders: Option<&'a Path>,
 }
 
 impl<'a> ChildRun<'a> {
-    fn with_role(role: &'a review::Role) -> Self {
+    fn with_role(role: &'a review::Role, folders: &'a Path) -> Self {
         Self {
             role: match role {
                 review::Role::Picked(name) => Some(name),
                 _ => None,
             },
             preview: false,
+            folders: Some(folders),
         }
     }
 }
@@ -519,7 +521,8 @@ impl Bootstrap {
             }
             if self.dry_run {
                 allow_git_code(&copy)?;
-                return self.run_child_bootstrap(&copy, ChildRun::with_role(&role));
+                let folders = tempfile::tempdir()?;
+                return self.run_child_bootstrap(&copy, ChildRun::with_role(&role, folders.path()));
             }
             let commit = git_stdout(&copy, ["rev-parse", "HEAD"])
                 .ok_or_else(|| err!("could not read the reviewed commit"))?;
@@ -581,11 +584,12 @@ impl Bootstrap {
 
         if let Some((role, commit)) = reviewed {
             require_reviewed(&checkout, "HEAD", None, &commit)?;
+            let folders = tempfile::tempdir()?;
             self.run_child_bootstrap(
                 &checkout,
                 ChildRun {
                     preview: true,
-                    ..ChildRun::with_role(&role)
+                    ..ChildRun::with_role(&role, folders.path())
                 },
             )?;
             if !review::approve_changes()? {
@@ -593,7 +597,7 @@ impl Bootstrap {
             }
             // something else can have moved the checkout during the question
             require_reviewed(&checkout, "HEAD", None, &commit)?;
-            return self.run_child_bootstrap(&checkout, ChildRun::with_role(&role));
+            return self.run_child_bootstrap(&checkout, ChildRun::with_role(&role, folders.path()));
         }
         self.run_child_bootstrap(&checkout, ChildRun::default())
     }
@@ -683,6 +687,9 @@ impl Bootstrap {
             &checkout,
             &crate::env::ARGS.read().unwrap(),
         ));
+        if let Some(folders) = run.folders {
+            command.env(super::conf_d::REVIEW, folders);
+        }
         if let Some(role) = run.role {
             command.args(["--env", role]);
         }
