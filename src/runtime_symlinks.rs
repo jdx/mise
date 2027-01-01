@@ -136,7 +136,15 @@ fn run_all_rebuilds<T>(
 /// what this user sees in a dir they cannot write may differ from what its owner sees (an
 /// install linking into a home only the owner can read), which is no reason to elevate
 /// and rewrite it, or to fail the command.
+///
+/// One that is this user's own installs dir through a symlink was rebuilt as that.
 fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
+    if installs_dir
+        .parent()
+        .is_some_and(|root| file::storage_paths_eq(root, &dirs::INSTALLS))
+    {
+        return true;
+    }
     !(is_system_installs_dir(installs_dir) && writable_by_us(installs_dir))
         && !any_within(changed, installs_dir)
 }
@@ -174,15 +182,26 @@ pub fn changed_by_install<'a>(versions: impl IntoIterator<Item = &'a ToolVersion
         .collect()
 }
 
-/// Whether one of `paths` is in `dir`. The two may spell a configured root
-/// differently (`..` is cleaned from `--system` and `--shared` destinations).
+/// Whether one of `paths` is in the tool dir `dir`. The two may spell a configured root
+/// differently: `..` is cleaned from `--system` and `--shared` destinations, and one can
+/// lead through a symlink. Only the root is resolved, since a path may be gone by now, and
+/// a version can be a link to somewhere else.
 fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
     let clean = |p: &Path| {
         p.absolutize()
             .map_or_else(|_| p.to_path_buf(), |p| p.into_owned())
     };
     let dir = clean(dir);
-    paths.iter().any(|path| clean(path).starts_with(&dir))
+    paths.iter().map(|path| clean(path)).any(|path| {
+        path.starts_with(&dir)
+            || path.ancestors().any(|tool_dir| {
+                tool_dir.file_name() == dir.file_name()
+                    && tool_dir
+                        .parent()
+                        .zip(dir.parent())
+                        .is_some_and(|(a, b)| file::storage_paths_eq(a, b))
+            })
+    })
 }
 
 /// All install directories to consider for a backend: the backend's primary
@@ -1173,6 +1192,22 @@ mod tests {
             Path::new("/opt/other/../mise/installs/rust")
         ));
         assert!(!any_within(&paths, Path::new("/opt/mise/installs/ruby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_within_follows_a_root_that_is_a_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (real, link) = (temp.path().join("real"), temp.path().join("link"));
+        std::fs::create_dir_all(real.join("rust"))?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        for (root, other) in [(&real, &link), (&link, &real)] {
+            // The version is gone, as after an uninstall.
+            let paths = [root.join("rust").join("1.0.0")];
+            assert!(any_within(&paths, &other.join("rust")));
+            assert!(!any_within(&paths, &other.join("ruby")));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -99,6 +99,20 @@ assert_directory_not_exists "$SHARED/dummy/2.0.0"
 assert "readlink $SHARED/dummy/latest" "./1.0.0"
 assert_fail "test -L $SHARED/dummy/2"
 
+# It can name the folder by another path than the setting does.
+owner_mise install dummy@2.0.0
+rm "$SHARED/dummy/latest"
+ln -s "$SHARED" "$HOME/shared-link"
+MISE_SHARED_INSTALL_DIRS="$HOME/shared-link" mise install --shared "$SHARED" dummy@2.0.0
+assert "readlink $SHARED/dummy/latest" "./2.0.0"
+owner_mise uninstall dummy@2.0.0
+
+# The own installs folder keeps its links when a listed folder leads to it.
+ln -s "$MISE_DATA_DIR/installs" "$HOME/own-link"
+echo 'tools.tiny = "1.1.0"' >"$MISE_CONFIG_DIR/config.toml"
+MISE_SHARED_INSTALL_DIRS="$HOME/own-link" mise install --force tiny@1.1.0
+assert "readlink $MISE_DATA_DIR/installs/tiny/global" "./1.1.0"
+
 # A failed install that named the folder leaves no link that leads nowhere.
 owner_mise install dummy@1.1.0
 assert "readlink $SHARED/dummy/latest" "./1.1.0"
