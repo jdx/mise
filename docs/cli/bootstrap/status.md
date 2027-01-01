@@ -26,6 +26,9 @@ an `on_change` command of a file or directory is due; it still lists every
 entry.
 
 ## Flags
+- **`--live`** — Read the local pull activity or last apply without checking for drift
+- **`--tag <TAG>`** — Read live status over SSH for inventory hosts matching any given tag
+- **`--watch`** — Poll again two seconds after each live status check finishes. With --json, print one array per poll
 - **`-J --json`** — Output in JSON format
 - **`--last-applied`** — Show only the record of the last successful `mise bootstrap` apply
 

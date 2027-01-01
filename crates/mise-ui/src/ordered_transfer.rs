@@ -84,9 +84,7 @@ impl SingleReport for OrderedTransfer {
     }
     fn set_process_output(&self, _: String) {}
     fn println(&self, message: String) {
-        super::multi_progress_report::print_unless_paused(move || {
-            safe_eprintln!("{}", mise_util::redactions::redact_output(&message))
-        });
+        super::multi_progress_report::println_unless_paused(message);
     }
     fn set_length(&self, total: u64) {
         self.update(|b| {

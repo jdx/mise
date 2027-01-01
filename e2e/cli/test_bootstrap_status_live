@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+
+# All probes are read-only. Older hosts and broken replies stay visible.
+mkdir fakebin
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+echo probe >>count
+echo "$*" >>probes
+case "$*" in
+*runner.test*--live*--json*)
+  echo '[{"status":"running","progress":{"updated_at":1,"elapsed_s":45,"phase":"brew","active":2,"completed":4,"failed":0,"waiting":1,"stalled":1,"retries":1,"requires_human":false,"bytes":15,"total_bytes":20},"commit":"\u001b[2Jsecret","action":"secret"}]'
+  ;;
+*failed.test*) echo '[{"status":"failed","reason":"private"}]' ;;
+*broken.test*) echo invalid ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x fakebin/ssh
+export PATH="$PWD/fakebin:$PATH"
+for name in runner failed missing broken excluded; do
+  tag=mac-ci
+  [[ $name != excluded ]] || tag=other
+  cat >>mise.toml <<EOF
+[bootstrap.remote.hosts.$name]
+host = "$name.test"
+tags = ["$tag"]
+remote_mise = "~/.local/bin/mise"
+EOF
+done
+mise bootstrap status --tag mac-ci --json >snapshot
+python3 - <<'PY'
+import json
+with open("snapshot") as f:
+    text = f.read()
+assert "secret" not in text and "private" not in text
+rows = {row["host"]: row for row in json.loads(text)}
+assert set(rows) == {"runner", "failed", "broken", "missing"}, rows
+assert rows["runner"]["progress"]["stalled"] == 1 and rows["runner"]["commit"] is None
+assert "transfer" in rows["runner"]["action"]
+assert rows["missing"]["status"] == rows["broken"]["status"] == "unavailable"
+assert "pull.log" in rows["failed"]["action"]
+PY
+# Even a home-relative binary needs just one SSH connection per host.
+assert "grep -c probe count" "4"
+assert_not_contains "cat probes" "excluded"
+assert_not_contains "cat probes" "mktemp"
+assert_contains "mise bootstrap status --tag mac-ci" "1 stalled"
+assert_fail "mise bootstrap status --live --missing"
+
+# A watch publishes independent, compact snapshots, even through a pipe.
+python3 - <<'PY'
+import json, subprocess
+with subprocess.Popen(["mise","bootstrap","status","--watch","--json"], stdout=subprocess.PIPE) as p:
+    try:
+        for _ in range(2):
+            assert json.loads(p.stdout.readline())[0]["host"] == "localhost"
+    finally:
+        p.terminate()
+PY

@@ -121,8 +121,15 @@ static INSTANCE: Mutex<Option<Arc<MultiProgressReport>>> = Mutex::new(None);
 /// logger takes it for every line.
 static PAUSE_FLAG: Mutex<()> = Mutex::new(());
 
-fn lock_pause_flag() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_pause_flag() -> MutexGuard<'static, ()> {
     PAUSE_FLAG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Never block the progress reader while a writer is holding this lock.
+#[cfg(unix)]
+pub(crate) fn try_render() -> Option<MutexGuard<'static, ()>> {
+    let guard = PAUSE_FLAG.try_lock().ok()?;
+    (!progress::is_paused()).then_some(guard)
 }
 
 /// clx's pause flag is process-wide, so tests that change it take turns.
@@ -139,6 +146,8 @@ pub fn print_above_progress(print: impl FnOnce()) {
         print();
         return;
     }
+    #[cfg(unix)]
+    crate::terminal_host::clear();
     progress::pause();
     print();
     progress::resume();
@@ -151,6 +160,25 @@ pub(crate) fn print_unless_paused(print: impl FnOnce() + Send + 'static) {
         Some(report) => report.print_unless_paused(print),
         None => print(),
     }
+}
+
+/// Reporter writes bypass the logger. Clear the host frame at write time,
+/// including when a prompt deferred this line. Redact before taking the
+/// renderer lock so formatting never needs to reacquire it.
+pub(crate) fn print_report_line(job: Option<&progress::ProgressJob>, message: &str) {
+    let line = mise_util::redactions::redact_output(message);
+    let print = || match job {
+        Some(job) => job.println(&line),
+        None => safe_eprintln!("{line}"),
+    };
+    #[cfg(unix)]
+    crate::terminal_host::print(print);
+    #[cfg(not(unix))]
+    print();
+}
+
+pub(crate) fn println_unless_paused(message: String) {
+    print_unless_paused(move || print_report_line(None, &message));
 }
 
 impl MultiProgressReport {
@@ -238,6 +266,8 @@ impl MultiProgressReport {
             let _flag = self.use_progress_ui.then(lock_pause_flag);
             let renderer_is_paused = !self.use_progress_ui || progress::is_paused();
             if state.acquire(renderer_is_paused) {
+                #[cfg(unix)]
+                crate::terminal_host::clear();
                 progress::pause();
             }
         }

@@ -86,6 +86,25 @@ assert_fail "mise bootstrap pull install --dir '$dir' --no-service" "pass --allo
 cp "$keys/saved" "$dir"/allowed_signers.*
 assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     none"
 
+# A signed task reports its activity without publishing its output.
+commit ops watching 'echo private-token; touch ~/started; for i in $(seq 1 150); do test ! -f ~/done || exit 0; sleep 0.1; done; exit 1'
+mise bootstrap pull run --dir "$dir" >run.log 2>&1 &
+pid=$!
+for _ in {1..100}; do
+  if [[ -e ~/started ]] && grep -q '"active":[1-9]' "$dir/progress.json" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+mise bootstrap pull status --dir "$dir" --json >status.json
+MISE_BOOTSTRAP_PULL_DIR="$dir" mise bootstrap status --live --json >live.json
+touch ~/done
+wait "$pid"
+assert_contains "cat live.json" '"status":"running"'
+assert_not_contains "cat status.json live.json" "private-token"
+python3 -c 'import json; assert json.load(open("status.json"))["progress"]["active"] > 0'
+[[ ! -e $dir/progress.json ]]
+
 # a signed commit applies
 commit ops v1
 v1=$(git -C "$repo" rev-parse HEAD)
@@ -164,7 +183,9 @@ assert_contains "cat '$other/pull.log'" "Commit signature verification disabled"
 assert_contains "$status --json" '"signer": null'
 assert_contains "cat '$other/last-applied.json'" '"format": 2'
 assert_succeed "$run --force"
-assert_fail "$install --allowed-signers '$keys/allowed_signers' --mise-bin /bin/true" "too old to read a record without a signer"
+# The external true is in /usr/bin on macOS and may be in /bin on Linux.
+true_bin=$(type -P true)
+assert_fail "$install --allowed-signers '$keys/allowed_signers' --mise-bin '$true_bin'" "too old to read a record without a signer"
 assert_contains "$status --json" '"signature_verification": false'
 assert_contains "cat '$other/state.json'" '"signer": null'
 assert_succeed "$install --allowed-signers '$keys/allowed_signers'"

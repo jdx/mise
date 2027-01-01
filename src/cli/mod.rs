@@ -1203,6 +1203,12 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
                 "bootstrap" => label = Some("mise bootstrap"),
                 _ => return None,
             },
+            Event::Command(command)
+                if label == Some("mise bootstrap")
+                    && matches!(command.name, "status" | "pull" | "plan" | "ls") =>
+            {
+                return None;
+            }
             // With a separator, `mise TASK -- ARGS` binds the task on
             // the root command instead of inserting a run subcommand.
             Event::Arg { value, .. } if label.is_none() => {
