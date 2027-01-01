@@ -1495,7 +1495,7 @@ Resolve every remaining conflict by keeping this machine's version
 Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
 """#
             }
-            flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+            flag --json help="With `--dry-run`, print the plan as JSON" {
                 long_help #"""
 With `--dry-run`, print the plan as JSON
 
@@ -4562,7 +4562,7 @@ Resolve every remaining conflict by keeping this machine's version
 Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
 """#
         }
-        flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+        flag --json help="With `--dry-run`, print the plan as JSON" {
             long_help #"""
 With `--dry-run`, print the plan as JSON
 
