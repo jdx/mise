@@ -1458,7 +1458,7 @@ fn remote_schedule(
     })
 }
 
-fn select_remote_inventory(
+pub(super) fn select_remote_inventory(
     inventory: &indexmap::IndexMap<String, system::remote::RemoteHost>,
     targets: &[String],
     all: bool,

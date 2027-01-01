@@ -10,6 +10,84 @@ Use `--from` for a bootstrap project that lives apart from your global config,
 and `--adopt` to make a repository your global mise config or to restore a
 setup repository of tracked dotfiles.
 
+## Get a project from another computer
+
+On Linux and macOS you can set up a new computer without signing in to
+GitHub on it or enabling SSH. Open a terminal on each computer. Both need
+mise and you need to see both screens.
+
+1. On the new computer run `mise bootstrap setup`. Choose a GitHub repository
+   or a local project. For GitHub, enter `OWNER/REPO` and optionally a branch
+   or tag. Use `mise bootstrap setup --dry-run` to stop after the preview.
+2. On the computer that has access run `mise bootstrap offer`. It looks for
+   setup requests on the local network and shows a picker if it finds several.
+   Hostnames are only hints. Use `mise bootstrap setup --anonymous` to hide
+   the new computer's name in the list.
+3. **Compare the entire name on both screens** (for example,
+   `quiet-river-482103`). Cancel if they differ. Each computer derives this
+   name independently from the encrypted connection. Confirm on both screens.
+4. On the offering computer, approve the repository or choose a directory
+   and review the exact file list. On the new computer, review the source
+   before allowing mise to load it. Even a preview can run project code.
+   Review the changes and decide whether to apply them.
+
+A GitHub session uses the offering computer's [GitHub relay](/bootstrap/github-relay.html)
+to allow read-only Git access to **one repository**, including its history.
+The new computer makes a shallow clone. The token stays on the offering computer.
+Access ends with the clone, disconnect or the ten-minute session limit.
+Other private dependencies need their own credentials.
+
+A local transfer includes uncommitted changes and untracked files, including
+files ignored by Git. It skips Git metadata, `target`, `node_modules`, and
+some common credential files such as `.env`. Check the list for secrets.
+Use `mise bootstrap offer --exclude 'private*'` to omit additional files.
+Snapshots support only regular files. Each snapshot can contain up to 10,000 files and 10,000 directories, with a total size limit of 64 MiB.
+Compare the SHA-256 digest on both computers before loading it.
+
+Applying keeps the project under `$MISE_DATA_DIR/bootstrap-projects`.
+A declined source or dry run discards the temporary copy. Pairing installs
+no service and grants no future access.
+
+### Connect without discovery
+
+Pass `--direct` to both commands to skip multicast DNS and all relays.
+Paste one of setup's `ID@IP:PORT` invitations into offer. You can replace
+the IP address with a hostname. The UDP port must be reachable.
+
+### Across networks
+
+Internet mode supports GitHub repositories only. Run `mise bootstrap setup --internet`
+and `mise bootstrap offer --internet`. Paste the full invitation into offer.
+This contacts [iroh's public relays](https://docs.iroh.computer/add-a-relay)
+up front. They are intended for development and testing. To use your own
+iroh relay, replace `--internet` with `--relay https://relay.example.org` on both computers.
+
+For a short invitation such as `quiet-river-123456`, use a
+[rendezvous Worker](https://github.com/jdx/mise/tree/main/cloudflare/bootstrap-relay).
+This mode tries a direct connection before contacting an iroh relay.
+
+```sh
+# New computer
+mise bootstrap setup --rendezvous wss://pair.example.org --relay https://relay.example.org
+# Computer with GitHub access
+mise bootstrap offer --rendezvous wss://pair.example.org --relay https://relay.example.org
+```
+
+Enter the invitation at the offer prompt. Compare the **new** name on
+both screens. Anyone who knows the invitation can try to connect.
+Only approve the matching session.
+
+The Worker sees the invitation, endpoint IDs, addresses and connection results.
+Both computers use Cloudflare STUN to discover their public UDP ports and try
+to connect over IPv4. If that fails, they use the specified iroh relay or,
+if omitted, the Worker’s authenticated relay when configured or iroh’s public
+relays otherwise. A hosted relay requires a separate confirmation. The Worker
+can issue a short-lived grant for each computer and rate-limit fallback by IP.
+A relay can carry encrypted Git traffic
+and sees network addresses, timing and transfer sizes. The Worker handles
+only introductions. If a direct session established without a relay drops,
+start a new session.
+
 ## Choose `--from` or `--adopt`
 
 The two flags differ in what the repository becomes on this machine.

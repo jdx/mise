@@ -85,6 +85,19 @@ pub(crate) fn task_template(task_props: &Value) -> Value {
     })
 }
 
+/// `[monorepo.task_defaults.<name>]`: a template that can also create the task. Written out rather
+/// than referring to `task_template`, whose `unevaluatedProperties` would reject `create`.
+pub(crate) fn task_default(task_template: &Value) -> Value {
+    let mut schema = task_template.clone();
+    schema["description"] = "defaults for the task of this name in every workspace project".into();
+    schema["allOf"][1]["properties"]["create"] = serde_json::json!({
+        "description": "create this task in every config root that does not declare it; needs run, run_windows, file, depends or depends_post",
+        "type": "boolean",
+        "default": false
+    });
+    schema
+}
+
 /// Whether a `[task_templates.<name>]` table reads `key`. An unread key is reported as ignored;
 /// a read key with the wrong type fails instead, which is fine here.
 fn template_reads(key: &str) -> bool {

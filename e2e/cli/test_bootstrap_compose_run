@@ -30,7 +30,7 @@ for arg in "\$@"; do
     # longer than a test may take, so it never ends by itself
     exec sleep 1000
     ;;
-  tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY" ;;
+  tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY progress=\${CLX_PROGRESS_FD-none}" ;;
   ansi) echo "ansi \${COMPOSE_ANSI-unset}" ;;
   esac
 done
@@ -160,12 +160,16 @@ import os
 import pty
 import sys
 
+# what would keep mise from showing its own progress on a terminal
+for name in ("CI", "MISE_CI", "MISE_CLX", "MISE_RAW", "MISE_QUIET", "MISE_VERBOSE", "MISE_DEBUG", "MISE_TRACE", "MISE_LOG_LEVEL"):
+    os.environ.pop(name, None)
+os.environ["TERM"] = "xterm-256color"
 status = pty.spawn(
     ["mise", "bootstrap", "compose", "run", "household", "--", "tty"],
 )
 sys.exit(os.waitstatus_to_exitcode(status))
 PY
-assert_contains "cat tty.log" "terminal sensitive-value"
+assert_contains "cat tty.log" "terminal sensitive-value progress=none"
 
 # with sudo the values are named on its command line, and stdin stays the command's
 cat >bin/sudo <<EOF

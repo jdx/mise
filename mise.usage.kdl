@@ -2054,6 +2054,25 @@ afterward.
             example "mise bootstrap mise-shell-activate status --missing" help="Exit with status 1 if any activation differs"
         }
     }
+    cmd offer help="Help a computer running mise bootstrap setup fetch its project once" effect=write {
+        long_help #"""
+Help a computer running mise bootstrap setup fetch its project once
+
+On Linux and macOS. Approve a single read-only GitHub repository or select a local directory to send. The GitHub credential stays here.
+"""#
+        flag --internet help="Use iroh's public relays to connect across networks with a pasted invitation" conflicts=--direct
+        flag --direct help="Use a pasted ID@HOST:PORT with no discovery or relay"
+        flag --relay help="Use this iroh relay instead of the public relays (implies --internet)" conflicts=--direct {
+            arg <HTTPS_URL>
+        }
+        flag --rendezvous help="Use a short invitation and try direct via Cloudflare STUN before relaying" conflicts=--direct {
+            arg <WSS_URL>
+        }
+        flag --exclude help="Exclude an additional glob from a local project snapshot" var=#true {
+            arg <GLOB>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd packages subcommand_required=#true help="Manage packages from `[bootstrap.packages]`" effect=read {
         long_help #"""
 Manage packages from `[bootstrap.packages]`
@@ -3264,6 +3283,24 @@ It does not ask for confirmation.
             example "mise bootstrap settings status git --missing" help="Exit with status 1 if any git setting differs"
         }
     }
+    cmd setup help="Receive and review a project from a computer running mise bootstrap offer" effect=destructive {
+        long_help #"""
+Receive and review a project from a computer running mise bootstrap offer
+
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+"""#
+        flag --internet help="Use iroh's public relays to connect across networks with a pasted invitation" conflicts=--direct
+        flag --direct help="Use a pasted ID@HOST:PORT with no discovery or relay"
+        flag --relay help="Use this iroh relay instead of the public relays (implies --internet)" conflicts=--direct {
+            arg <HTTPS_URL>
+        }
+        flag --rendezvous help="Use a short invitation and try direct via Cloudflare STUN before relaying" conflicts=--direct {
+            arg <WSS_URL>
+        }
+        flag --anonymous help="Advertise a generic name on the local network"
+        flag --dry-run help="Stop after previewing changes"
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd ssh subcommand_required=#true help="Manage SSH trust from `[bootstrap.ssh]`" effect=read {
         long_help #"""
 Manage SSH trust from `[bootstrap.ssh]`
@@ -3346,6 +3383,11 @@ The rest of `[bootstrap.settings]` is not checked yet: use
 an `on_change` command of a file or directory is due; it still lists every
 entry.
 """#
+        flag --live help="Read the local pull activity or last apply without checking for drift"
+        flag --tag help="Read live status over SSH for inventory hosts matching any given tag" var=#true {
+            arg <TAG>
+        }
+        flag --watch help="Poll again two seconds after each live status check finishes. With --json, print one array per poll"
         flag "-J --json" help="Output in JSON format"
         flag --last-applied help="Show only the record of the last successful `mise bootstrap` apply" {
             long_help #"""

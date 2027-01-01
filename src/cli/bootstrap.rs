@@ -27,11 +27,14 @@ mod conf_d;
 pub(super) use conf_d::folder_state;
 mod config_roots;
 mod dotfiles;
+mod fleet;
 mod internal;
 mod last_applied_record;
 mod linux;
+mod live;
 mod macos;
 mod packages;
+mod pairing;
 mod parts;
 mod plan;
 mod pull;
@@ -619,6 +622,7 @@ enum Commands {
     MacosDefaults(BootstrapMacosDefaultsCompat),
     #[usage(name = "mise-shell-activate", alias = "shell")]
     MiseShellActivate(BootstrapShell),
+    Offer(pairing::Offer),
     Packages(BootstrapPackages),
     Plan(BootstrapPlan),
     Plugins(BootstrapPlugins),
@@ -628,6 +632,7 @@ enum Commands {
     Secrets(BootstrapSecrets),
     Services(BootstrapServices),
     Settings(BootstrapSettings),
+    Setup(pairing::Setup),
     Ssh(BootstrapSsh),
     Status(BootstrapStatus),
     #[usage(hide = true)]
@@ -2435,6 +2440,8 @@ impl Commands {
             Self::Ssh(cmd) => cmd.inherit_dry_run()?,
             Self::Systemd(cmd) => cmd.inherit_dry_run()?,
             Self::User(cmd) => cmd.inherit_dry_run()?,
+            Self::Setup(cmd) => cmd.dry_run = true,
+            Self::Offer(_) => bail!("--dry-run belongs on the computer running setup"),
             Self::AsUser(cmd) => cmd.dry_run = true,
             Self::RunHook(cmd) => cmd.dry_run = true,
             Self::Unapply(cmd) => cmd.dry_run = true,
@@ -2503,6 +2510,8 @@ impl Commands {
             Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Plan(cmd) => Box::pin(cmd.run()),
             Self::Plugins(cmd) => Box::pin(cmd.run()),
+            Self::Offer(cmd) => Box::pin(cmd.run()),
+            Self::Setup(cmd) => Box::pin(cmd.run()),
             Self::Pull(cmd) => Box::pin(cmd.run()),
             Self::Remote(cmd) => Box::pin(cmd.run()),
             Self::Repos(cmd) => Box::pin(cmd.run()),

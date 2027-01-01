@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Root task defaults with `create = true` next to a workspace provider: `^name` dependencies, and
+# imported package scripts of the same name.
+
+export MISE_EXPERIMENTAL=1
+
+mkdir -p packages/{app,lib,leaf}
+cat >package.json <<'JSON'
+{"name":"root","private":true,"workspaces":["packages/*"]}
+JSON
+cat >packages/app/package.json <<'JSON'
+{"name":"app","dependencies":{"lib":"workspace:*"},"scripts":{"build":"echo script build"}}
+JSON
+echo '{"name":"lib","dependencies":{"leaf":"workspace:*"}}' >packages/lib/package.json
+echo '{"name":"leaf"}' >packages/leaf/package.json
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[settings]
+task.auto_infer = ["node"]
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[monorepo.task_defaults.build]
+run = 'echo "build ${PWD##*/}"'
+depends = ["^build"]
+TOML
+
+assert_contains "mise tasks info //packages/app:build --json | jq -r .source" "packages/app/package.json"
+
+# `^build` reaches the created tasks of the packages it depends on. Like an explicit empty task,
+# the created one replaces the imported script, whose name runs it too.
+sed -i.bak 's/^depends = /create = true\ndepends = /' mise.toml
+assert "mise run //packages/app:build 2>/dev/null" "build leaf
+build lib
+build app"
+assert "mise run 'node:app#build' 2>/dev/null" "build leaf
+build lib
+build app"

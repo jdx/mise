@@ -120,7 +120,7 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
                     workspace
                         .task_defaults
                         .values()
-                        .any(|t| !t.packages.is_empty())
+                        .any(|d| !d.template.packages.is_empty())
                 });
             if !has_packages {
                 return None;

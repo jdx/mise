@@ -153,6 +153,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap mise-shell-activate", Read),
     ("bootstrap mise-shell-activate apply", Write),
     ("bootstrap mise-shell-activate status", Read),
+    // Grants one peer read access or sends a snapshot.
+    ("bootstrap offer", Write),
     ("bootstrap packages", Read),
     ("bootstrap packages apply", Destructive),
     ("bootstrap packages export", Read),
@@ -191,6 +193,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // Runs bootstrap settings plugins' SettingsWrite hooks.
     ("bootstrap settings apply", Write),
     ("bootstrap settings status", Read),
+    // Applies the received project with the same effects as bootstrap.
+    ("bootstrap setup", Destructive),
     ("bootstrap status", Read),
     ("bootstrap unapply", Destructive),
     // Changes the current user's login shell.

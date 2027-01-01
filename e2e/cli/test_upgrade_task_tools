@@ -251,6 +251,34 @@ mise upgrade --include-task-tools --bump
 assert_contains "cat $MISE_CONFIG_DIR/config.toml" 'tools.dummy = "2.0.0"'
 rm "$MISE_CONFIG_DIR/config.toml"
 
+# The version of a task that a root task default creates is written in that default, whether or
+# not its config root has a config.
+rm mise.toml
+mkdir -p mono/bare mono/configured
+printf '[env]\nX = "1"\n' >mono/configured/mise.toml
+for dir in bare configured; do
+  cat >mono/mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["bare", "configured"]
+
+[monorepo.task_defaults.check]
+create = true
+run = "dummy"
+tools.dummy = "1.0.0"
+TOML
+  (
+    export MISE_EXPERIMENTAL=1
+    cd "mono/$dir" || exit 1
+    assert "mise outdated --include-task-tools --bump --json | jq -r '.[].source | .path, .task'" "$(dirname "$PWD")/mise.toml
+//$dir:check"
+    mise upgrade --include-task-tools --bump
+    assert_contains "cat ../mise.toml" 'tools.dummy = "2.0.0"'
+    assert_contains "mise run check" "2.0.0"
+  )
+done
+
 # With lockfile_mode = "generate", the lockfile also follows the tasks.
 export MISE_LOCKFILE_MODE=generate
 cat >mise.toml <<'TOML'

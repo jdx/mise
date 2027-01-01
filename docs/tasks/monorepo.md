@@ -70,6 +70,8 @@ config_roots = [
   matches that have no mise config file, `.mise/tasks/` directory, or
   `mise-tasks/` directory.
 - A listed path that has no mise config prints a warning.
+- Both need no config for a task that a
+  [root task default creates](/tasks/workspace-graph.html#create-task-in-every-config-root).
 - Recursive `**` globs, absolute paths, and paths containing `..` are ignored
   with a warning.
 
@@ -417,6 +419,9 @@ Define a [task template](/tasks/templates.html#monorepo-usage) in the root confi
 and `extends` it in each project. To give every project's task of a given name
 the same defaults without touching the projects, use
 [`[monorepo.task_defaults]`](/tasks/workspace-graph.html#root-task-defaults).
+With `create = true` there, a project
+[does not have to declare the task](/tasks/workspace-graph.html#create-task-in-every-config-root)
+either.
 
 ## `[monorepo]` reference
 

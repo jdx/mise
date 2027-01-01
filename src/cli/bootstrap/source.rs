@@ -274,6 +274,10 @@ fn clone_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()>
         .arg(url)
         .arg(copy);
     run_unapproved_git(command).wrap_err("git clone failed")?;
+    checkout_unapproved(url, git_ref, copy)
+}
+
+pub(super) fn checkout_unapproved(url: &str, git_ref: Option<&str>, copy: &Path) -> Result<()> {
     // this file wins over every .gitattributes
     let info = copy.join(".git/info");
     std::fs::create_dir_all(&info)?;
@@ -314,7 +318,7 @@ fn run_unapproved_git(mut command: Command) -> Result<()> {
 
 /// Makes an approved [`clone_unapproved`] an ordinary clone, and writes its
 /// files again with the filters they need, such as Git LFS.
-fn allow_git_code(checkout: &Path) -> Result<()> {
+pub(super) fn allow_git_code(checkout: &Path) -> Result<()> {
     let git_dir = checkout.join(".git");
     std::fs::remove_file(git_dir.join("info/attributes"))?;
     run_bootstrap_git(checkout, ["config", "--local", "--unset", "core.hooksPath"])?;
@@ -337,7 +341,7 @@ fn followed_branch(checkout: &Path) -> Result<String> {
 
 /// Stops before the checkout moves to anything but the reviewed commit.
 /// `target` is where it would move, and `local` the branch that would move there.
-fn require_reviewed(
+pub(super) fn require_reviewed(
     checkout: &Path,
     target: &str,
     local: Option<&str>,

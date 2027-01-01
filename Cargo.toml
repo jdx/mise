@@ -330,6 +330,16 @@ zipsign-api = { version = "0.3", optional = true }
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tracing-core = "0.1"
+stunclient = "0.4"
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+iroh = { version = "1.7", default-features = false, features = [
+  "tls-aws-lc-rs",
+] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
+  "connect",
+  "rustls-tls-native-roots",
+] }
 jdix-index = { version = "1.13", optional = true }
 jdix-nix-build = { version = "1.13", optional = true, default-features = false }
 jdix-nix-eval = { version = "1.13", optional = true }
@@ -410,6 +420,7 @@ rustls = { version = "0.23", default-features = false, features = [
   "aws_lc_rs",
   "std",
 ] }
+
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2"

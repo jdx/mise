@@ -10,6 +10,16 @@ fn publish_phases_but_keep_build_output_local() {
     // the captured pipe above stderr and discard the test harness output.
     if std::env::var_os("MISE_TEST_PROGRESS_CHILD").is_some() {
         assert!(clx::progress::pipe::attach());
+        // The account child starts with an empty environment. Verify the
+        // inherited parent on a real write, including nested remote applies.
+        let mut account = Command::new("/bin/sh");
+        account.env_clear().args(["-c", r#"
+            test "$CLX_PROTOCOL_VERSION:$CLX_PROGRESS_FD:$CLX_PARENT_ID" = 1:9:root || exit 1
+            test -z "$MISE_CLX_EVENTS" || exit 1
+            printf '{"event":"start","id":"pkg","parent":"%s","label":"brew:account"}\n' "$CLX_PARENT_ID" >&9
+        "#]);
+        mise_ui::activity::inherit_progress(&mut account);
+        assert!(account.status().unwrap().success());
         let report = ProgressReport::new("brew:example".into());
         report.set_message("building formula".into());
         report.set_process_output("private build output".into());
@@ -23,6 +33,10 @@ fn publish_phases_but_keep_build_output_local() {
         first.inc(42);
         first.retrying();
         second.set_process_output("private build output".into());
+        let pause = mpr.pause_progress();
+        second.println("private source build".into());
+        std::io::Write::write_all(&mut std::io::stderr(), b"prompt finished\n").unwrap();
+        drop(pause);
         second.wait_for(&*first);
         first.inc(458);
         first.finish();
@@ -38,6 +52,7 @@ fn publish_phases_but_keep_build_output_local() {
         .args(["-c", r#"exec 9>&1; exec "$0" >/dev/null"#])
         .arg(std::env::current_exe().unwrap())
         .env("MISE_TEST_PROGRESS_CHILD", "1")
+        .env("MISE_CLX_EVENTS", "private")
         .env("CLX_PROGRESS_FD", "9")
         .env("CLX_PROTOCOL_VERSION", "1")
         .env("CLX_PARENT_ID", "root")
@@ -45,7 +60,13 @@ fn publish_phases_but_keep_build_output_local() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("prompt finished\nprivate source build\n"),
+        "{stderr}"
+    );
     let events = String::from_utf8(output.stdout).unwrap();
+    assert!(events.contains("brew:account"), "{events}");
     assert!(events.contains("building formula"), "{events}");
     assert!(!events.contains("private"), "{events}");
     let mut session = Session::new("bootstrap".into());

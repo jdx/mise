@@ -9,6 +9,23 @@ pub fn current_id() -> Option<String> {
     CURRENT.try_with(Clone::clone).ok()
 }
 
+/// Restore only a validated CLX write pipe after an account switch clears
+/// the environment. Never forward the controller's recording path.
+#[cfg(unix)]
+pub fn inherit_progress(command: &mut std::process::Command) {
+    if protocol::attached()
+        && let Some(fd) = protocol::descriptor()
+    {
+        command
+            .env("CLX_PROTOCOL_VERSION", protocol::VERSION)
+            .env("CLX_PROGRESS_FD", fd.to_string())
+            .env(
+                "CLX_PARENT_ID",
+                current_id().unwrap_or_else(protocol::parent),
+            );
+    }
+}
+
 #[derive(Debug)]
 pub struct Activity {
     id: String,
