@@ -16,7 +16,7 @@ Lists the `[dotfiles]` entries that need attention, and counts the rest; `--verb
 
 Files a dotfile group deployed that no active entry deploys now are listed as `orphaned`: the group was deselected or removed, or a new `exclude` or a deleted source dropped them. `mise dot apply --prune` removes them.
 
-Template entries are rendered to compare their output, so trusted template functions may run. `--json` prints `files`, `edits`, and `history`, with each entry's origin and a state of `applied`, `missing`, `differs`, `source_missing`, or `tracked`. Orphaned files appear in a separate `orphaned` array with the state `orphaned`, or `orphaned_changed` when the file was modified after it was deployed. See <https://mise.jdx.dev/dotfiles/reference.html#status-states> for every state.
+Template entries are rendered to compare their output, so trusted template functions may run. `--json` prints `files`, `edits`, and `history`, with each entry's origin and a state of `applied`, `missing`, `differs`, `source_missing`, or `tracked`. For `copy` and `template` entries, `since_last_write` is `edited` when the target was edited since mise last wrote it, `unchanged` when it was not or already matches the entry, and `unknown` when mise has no record of it or cannot compare it. Orphaned files appear in a separate `orphaned` array with the state `orphaned`, or `orphaned_changed` when the file was modified after it was deployed. See <https://mise.jdx.dev/dotfiles/reference.html#status-states> for every state.
 
 ## Arguments
 - **`[TARGET]…`** — Only show these targets, or the files a group or directory entry deploys at or below a path

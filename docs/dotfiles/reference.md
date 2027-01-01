@@ -280,6 +280,22 @@ any entry or edit is `missing`, `source missing`, `differs`, or
       "nested": 0
     },
     {
+      "target": "~/.config/app.conf",
+      "source": "~/.dotfiles/app.conf",
+      "mode": "copy",
+      "origin": {
+        "config": "/home/me/.config/mise/config.toml",
+        "config_root": "/home/me/.config/mise",
+        "environment": [],
+        "source": "/home/me/.dotfiles/app.conf"
+      },
+      "state": "differs",
+      "reason": "content differs",
+      "since_last_write": "edited",
+      "omitted": 0,
+      "nested": 0
+    },
+    {
       "target": "~/.ssh/config",
       "source": null,
       "mode": "permissions",
@@ -352,6 +368,46 @@ Field details:
   disk, ending in `; will be removed`), on `applied` permissions-only entries
   whose target is absent, and on `tracked` entries whose variants select no
   machine or tie.
+- `files[].since_last_write` appears on `copy` and `template` entries. It says
+  whether the [target was edited](#since-last-write) since mise last wrote it.
+
+#### Edited targets {#since-last-write}
+
+`state: "differs"` alone doesn't say whether the source or the target changed.
+`since_last_write` does:
+
+| Value       | Meaning                                                                                                                                              |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unchanged` | The target holds what mise last wrote, or already matches its entry. An apply loses no edit.                                                         |
+| `edited`    | The target's content changed since mise last wrote it. This is the check behind the [warning of `mise dot apply`](/dotfiles/managed.html#conflicts). |
+| `unknown`   | mise has no record of the target, such as a file that predates the entry, or no regular file it can read is there.                                   |
+
+It compares content only, not permissions. For a directory `copy` in a [dotfile
+group](/dotfiles/groups.html), it is `edited` when any of its files is, and
+`unchanged` only when every file in place is. Name a path beneath the directory
+to check only that part. A directory `copy` outside a group is always
+`unknown`, because mise keeps no record of its files, and so is one whose
+source directory is gone.
+
+An `edited` target can still be `applied`: a `create_if_missing` entry leaves
+it alone. To stop a script before it overwrites an edit, check both fields:
+
+```sh
+mise dot status --json |
+  jq -e '[.files[] | select(.state == "differs" and .since_last_write == "edited")] == []' &&
+  mise dot apply --yes
+```
+
+To also stop before mise replaces a file it has no record of:
+
+```sh
+mise dot status --json |
+  jq -e '[.files[] | select(.state == "differs" and
+    (.since_last_write == "edited" or .since_last_write == "unknown"))] == []'
+```
+
+The status covers the config and files as they are when it runs. A hook or an
+app that changes them before the apply is not checked.
 
 ## State files {#state-files}
 
@@ -373,12 +429,17 @@ what it wrote.
 | `~/.config/mise/config.local.toml`             | `[history.origin]`, written by `mise dot origin set`                                                                                                                                                                                     |
 | `~/.config/mise/conf.d/dotfiles-tracking.toml` | Tracking entries for files that another `[dotfiles]` entry already manages                                                                                                                                                               |
 
-mise records a digest for every template target, so turning on
-`remove_empty` later still allows a safe removal. An apply that finds a target
-already identical to the rendered output records it too: that file counts as
-written by mise, and any later edit to it makes a removal a conflict. Without
-these records, mise cannot remove links or directories it created earlier,
-cannot tell its own template output from your edits, and cannot find orphaned
+mise records a digest for every template target, so turning on `remove_empty`
+later still allows a safe removal. An apply that finds a target already
+identical to the rendered output records it too: that file counts as written by
+mise, and any later edit to it makes a removal a conflict.
+
+A single-file `copy` target is recorded the same way, which is how mise tells
+[an edit from a source update](#since-last-write). A target that a
+`create_if_missing` entry left alone is not recorded.
+
+Without these records, mise cannot remove links or directories it created
+earlier, cannot tell its own output from your edits, and cannot find orphaned
 group files.
 
 ## Checkpoint contents {#what-a-checkpoint-records}
