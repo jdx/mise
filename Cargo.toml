@@ -331,7 +331,7 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 tracing-core = "0.1"
-stunclient = "0.4.2"
+stunclient = "0.4"
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 iroh = { version = "1.7", default-features = false, features = [
   "tls-aws-lc-rs",
