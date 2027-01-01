@@ -43,8 +43,18 @@ struct Package {
 }
 
 impl Package {
-    fn identity(&self) -> (&str, &str, Option<&str>) {
-        (&self.name, &self.version, self.source.as_deref())
+    fn identity(&self) -> (&str, &str, Option<&str>, Option<&str>) {
+        let source = self.source.as_deref();
+        // Lockfile v4 encodes Git refs differently from metadata. The
+        // repository and resolved commit identify the code in either form.
+        if let Some(git) = source.filter(|s| s.starts_with("git+"))
+            && let Some((url, commit)) = git.rsplit_once('#')
+            && !commit.is_empty()
+        {
+            let repo = url.split_once('?').map_or(url, |(repo, _)| repo);
+            return (&self.name, &self.version, Some(repo), Some(commit));
+        }
+        (&self.name, &self.version, source, None)
     }
 }
 
@@ -152,6 +162,25 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn git_identity_uses_the_locked_commit_across_ref_encodings() {
+        let package = |source: &str| Package {
+            name: "lib".into(),
+            version: "1".into(),
+            source: Some(source.into()),
+            rust_version: None,
+        };
+        let locked = package("git+https://example.org/lib?branch=a%2Fb#123");
+        assert_eq!(
+            locked.identity(),
+            package("git+https://example.org/lib?branch=a/b#123").identity()
+        );
+        assert_ne!(
+            locked.identity(),
+            package("git+https://example.org/lib?branch=a/b#456").identity()
+        );
+    }
+
     #[test]
     fn checks_new_dependencies_and_leaves_existing_requirements_alone() {
         let before: Graph =
