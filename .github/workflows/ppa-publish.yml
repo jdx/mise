@@ -280,7 +280,7 @@ jobs:
           Source: https://github.com/jdx/mise
 
           Files: *
-          Copyright: 2023-2025 Jeff Dickey
+          Copyright: 2023-2027 Jeff Dickey
           License: MIT
 
           License: MIT
