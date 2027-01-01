@@ -59,8 +59,9 @@ as Hyper-V, which this manager does not handle.
 | Remove                | `dism /Online /Remove-Capability /CapabilityName:<name> /NoRestart` |
 
 mise never restarts the computer. When a change needs a restart (exit code
-3010), mise warns, and counts an added capability as installed and a removed one
-as gone.
+3010), mise warns once, in the run that makes the change. From then on it counts
+an added capability as installed and a removed one as gone, and a later `status`
+or `plan` does not mention the restart that is still needed.
 
 ## Start the OpenSSH server
 
