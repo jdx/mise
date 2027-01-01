@@ -75,6 +75,22 @@ jobs:
           echo "build=$RELEASE_RUN" >> "$GITHUB_OUTPUT"
           echo "finish-draft=false" >> "$GITHUB_OUTPUT"
           echo "release-run=$RELEASE_RUN"
+      # Every build and signing job needs this gate. Only tag builds stage
+      # assets in R2. PRs, branch dry runs and draft recovery skip staging.
+      - name: Verify R2 release access
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && steps.gate.outputs.build == 'true'
+        env:
+          AWS_REGION: auto
+          AWS_ENDPOINT_URL: https://6e243906ff257b965bcae8025c2fc344.r2.cloudflarestorage.com
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_SECRET_ACCESS_KEY }}
+        run: |
+          set -eu
+          aws s3api head-object --bucket mise --key VERSION >/dev/null
+          key="_checks/release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          touch "$RUNNER_TEMP/empty"
+          aws s3api put-object --bucket mise --key "$key" --body "$RUNNER_TEMP/empty" --if-none-match '*' >/dev/null
+          aws s3api delete-object --bucket mise --key "$key"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.gate.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
         with:
