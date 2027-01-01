@@ -195,11 +195,10 @@ impl FolderSource for HostFolders {
         let mut package = Package::new(temp.path().to_owned(), false)?;
         let mut fetches = self.fetches.lock().await;
         for (name, d) in &self.sources {
-            if !self.update
-                && state
-                    .installed
-                    .contains(&crate::config::conf_d::source_id(name, &d.source))
-            {
+            // Intersect the controller's allowed sources with the host's
+            // active checkout. Never accept a URL supplied by the host.
+            let id = crate::config::conf_d::source_id(name, &d.source);
+            if !state.selected.contains(&id) || (!self.update && state.installed.contains(&id)) {
                 continue;
             }
             // Global environment sets on the target take precedence over

@@ -165,3 +165,17 @@ assert_succeed "mise bootstrap remote --host test --adopt '$PWD/setup' --remote-
 assert "cat adopted/.profile-test" "hello"
 assert_contains "cat adopted/.local/share/mise/conf-d/installed.json" '"personal"'
 assert_fail "test -e adopted/fetched"
+
+# Without --update the adopted checkout still selects editor. Neither a
+# changed source under that name nor a new folder should cause a fetch.
+printf '[conf.d]\neditor = "git::https://example.invalid/shared.git//missing"\nnew = "git::https://example.invalid/shared.git//absent"\n' >setup/miserc.toml
+git -C setup add .
+git -C setup -c user.name=Test -c user.email=test@example.invalid commit -qm changed
+adopt="mise bootstrap remote --host test --adopt '$PWD/setup' --remote-mise '$binary' --only dotfiles --yes"
+previous=$(git -C adopted/.config/mise rev-parse HEAD)
+assert_succeed "$adopt --dry-run"
+assert_contains "$adopt --dry-run --update 2>&1" "previewing installed conf.d/editor"
+assert_succeed "$adopt"
+assert "git -C adopted/.config/mise rev-parse HEAD" "$previous"
+assert "cat adopted/.profile-test" "hello"
+assert_fail_contains "$adopt --update" "missing"

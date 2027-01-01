@@ -109,27 +109,7 @@ impl Ssh {
             return crate::system::remote_sudo::askpass(&socket).await;
         }
         if self.conf_d_state {
-            use crate::config::conf_d;
-            let cwd = std::env::current_dir()?;
-            let owner = if conf_d::is_global_dir(&cwd) {
-                crate::dirs::CONFIG.to_path_buf()
-            } else {
-                cwd.join(".mise")
-            };
-            let state = crate::system::remote::FolderState {
-                // AUTO_ENV_NAMES omits explicit selections such as "unix".
-                platforms: crate::env::platform_env_names()
-                    .into_iter()
-                    .filter(|name| crate::env::MISE_ENV_WITH_AUTO.contains(name))
-                    .collect(),
-                envs: crate::env::MISE_ENV.clone(),
-                installed: conf_d::read()?
-                    .get(&owner)
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, f)| conf_d::source_id(name, &f.source))
-                    .collect(),
-            };
+            let state = super::bootstrap::folder_state()?;
             miseprintln!("{}", serde_json::to_string(&state)?);
             return Ok(());
         }

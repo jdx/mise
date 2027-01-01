@@ -76,12 +76,13 @@ pub const CONF_D_PACKAGE: &str = "__MISE_CONF_D_PACKAGE";
 
 pub const CONF_D_PROJECT: &str = "__MISE_CONF_D_PROJECT";
 
-/// Only identifiers for the current project's installed folders are needed.
+/// Only identifiers for the current project's selected and installed folders are needed.
 /// Repository URLs and credentials never have to come back from the host.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct FolderState {
     pub platforms: Vec<String>,
     pub envs: Vec<String>,
+    pub selected: std::collections::BTreeSet<String>,
     pub installed: std::collections::BTreeSet<String>,
 }
 

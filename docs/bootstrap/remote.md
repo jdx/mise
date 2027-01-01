@@ -453,7 +453,8 @@ config directory, with the original credential-free origin, branch, and
 upstream. The checkout stays after the run. On the host:
 
 - An existing checkout with the same origin is reused, and `--update`
-  fast-forwards it.
+  fast-forwards it. Until then, mise reuses installed Git folders from the
+  retained checkout and skips new sources declared only in the latest bundle.
 - Uncommitted changes, a different origin, conflicting files, or repository
   files ending in `.local.toml` stop the run for you to fix.
 - A non-empty directory that is not a Git checkout can be adopted after you

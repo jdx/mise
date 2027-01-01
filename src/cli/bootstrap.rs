@@ -24,6 +24,7 @@ use crate::system::hooks::{self, BootstrapHookPhase};
 
 mod as_user;
 mod conf_d;
+pub(super) use conf_d::folder_state;
 mod config_roots;
 mod dotfiles;
 mod internal;

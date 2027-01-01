@@ -36,6 +36,17 @@ struct Declaration {
     #[serde(skip)]
     manifest: PathBuf,
 }
+
+impl Declaration {
+    fn selected(&self) -> bool {
+        self.env.is_empty()
+            || self
+                .env
+                .iter()
+                .any(|e| crate::env::MISE_ENV_WITH_AUTO.contains(e))
+    }
+}
+
 type Declarations = BTreeMap<String, Declaration>;
 
 #[derive(Default, Deserialize)]
@@ -328,6 +339,37 @@ impl Package {
     }
 }
 
+/// Probe the configuration the host will actually run. In particular,
+/// --adopt without --update can retain an older checkout than the bundle.
+pub(in crate::cli) fn folder_state() -> Result<crate::system::remote::FolderState> {
+    let cwd = std::env::current_dir()?;
+    let request = if conf_d::is_global_dir(&cwd) {
+        Request::read(&dirs::CONFIG, true)?
+    } else {
+        Request::read(&cwd, false)?
+    };
+    Ok(crate::system::remote::FolderState {
+        // AUTO_ENV_NAMES omits explicit selections such as "unix".
+        platforms: crate::env::platform_env_names()
+            .into_iter()
+            .filter(|name| crate::env::MISE_ENV_WITH_AUTO.contains(name))
+            .collect(),
+        envs: crate::env::MISE_ENV.clone(),
+        selected: request
+            .declarations
+            .iter()
+            .filter(|(_, d)| d.selected())
+            .map(|(name, d)| conf_d::source_id(name, &d.source))
+            .collect(),
+        installed: conf_d::read()?
+            .get(&request.owner)
+            .into_iter()
+            .flatten()
+            .map(|(name, f)| conf_d::source_id(name, &f.source))
+            .collect(),
+    })
+}
+
 struct Request {
     owner: PathBuf,
     declarations: Declarations,
@@ -405,10 +447,7 @@ impl Preparation {
         let mut next = Folders::new();
         for (name, d) in &request.declarations {
             let matches = old.get(name).filter(|f| f.source == d.source);
-            let selected = d.env.is_empty()
-                || d.env
-                    .iter()
-                    .any(|e| crate::env::MISE_ENV_WITH_AUTO.contains(e));
+            let selected = d.selected();
             let local_global = request.global
                 && (!self.in_global_dir || d.manifest.ends_with("miserc.local.toml"));
             let package = if local_global {
@@ -419,9 +458,23 @@ impl Preparation {
             // A first-run handover previews the received update without
             // publishing it in the initial account's own configuration.
             let supplied = package.supplied(name, &d.source);
-            if !selected || (!self.update && !self.review && !supplied && matches.is_some()) {
+            // A remote adoption dry run inspects the existing checkout.
+            // The proposed fast-forward can replace or remove this source,
+            // so the controller may have no matching update to send.
+            let preview_existing = self.dry_run && self.in_global_dir && package.sealed;
+            if !selected
+                || ((!self.update || preview_existing)
+                    && !self.review
+                    && !supplied
+                    && matches.is_some())
+            {
                 if let Some(prev) = matches {
                     if selected {
+                        if self.update {
+                            warn!(
+                                "previewing installed conf.d/{name} from the current checkout before fast-forward"
+                            );
+                        }
                         git::validate_commit(&git::parse(&d.source)?, &prev.commit)?;
                     }
                     next.insert(
