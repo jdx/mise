@@ -1,0 +1,13 @@
+{
+  "name": "mise-bootstrap-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "signer": "cargo build --locked --manifest-path signer/Cargo.toml --release --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg --out-name signer signer/target/wasm32-unknown-unknown/release/bootstrap_relay_signer.wasm"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.2.3",
+    "cf": "1.4.0",
+    "vite": "8.4.6"
+  }
+}

@@ -28,6 +28,8 @@ jdx-err = "0.1"
 flate2 = "1"
 fslock = "0.2"
 futures-util = "0.3"
+hyper = { version = "1", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 gix = { version = ">=0.91, <1", default-features = false, features = [
   "max-performance",
   # optional since 0.91: the legacy `working-tree-encoding` tables

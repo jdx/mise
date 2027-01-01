@@ -671,6 +671,11 @@ mod tests {
             "another account",
         ),
         // These start no mise.
+        (
+            "crates/mise-util/src/github_relay/unix/paired.rs",
+            1,
+            "an isolated Git clone without checkout, hooks or user config",
+        ),
         ("crates/mise-system-packages/src/brew/source.rs", 2, "Ruby"),
         (
             "crates/mise-util/src/cmd/foreground/darwin.rs",
