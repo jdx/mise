@@ -11089,6 +11089,35 @@
                     "type": "boolean",
                     "description": "snap only: install with classic confinement"
                   },
+                  "scope": {
+                    "type": "string",
+                    "description": "winget only: install for the current user or for the whole machine; a package installed only in the other scope counts as missing",
+                    "enum": ["user", "machine"]
+                  },
+                  "installer_type": {
+                    "type": "string",
+                    "description": "winget only: which of the package's installers to use, when it has several types",
+                    "enum": [
+                      "appx",
+                      "burn",
+                      "exe",
+                      "font",
+                      "inno",
+                      "msi",
+                      "msix",
+                      "msstore",
+                      "nullsoft",
+                      "portable",
+                      "wix",
+                      "zip"
+                    ]
+                  },
+                  "override": {
+                    "type": "string",
+                    "description": "winget only: arguments passed to the installer instead of the ones winget would pass, including those that make it silent",
+                    "minLength": 1,
+                    "pattern": ".*\\S.*"
+                  },
                   "options": {
                     "type": "array",
                     "description": "brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. [\"with-custom-kernel\"]; an entry with options is built from source",

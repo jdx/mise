@@ -37,7 +37,7 @@ pub(crate) mod scoop;
 pub mod snap;
 pub mod updates;
 pub mod windows_capability;
-pub(crate) mod winget;
+pub mod winget;
 pub(crate) mod zypper;
 
 /// A single package entry from `[bootstrap.packages]` — the part after the

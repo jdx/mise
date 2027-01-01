@@ -71,6 +71,18 @@ pub struct PackageOptionsTomlConfig {
     /// snap only: install with classic confinement
     #[serde(default)]
     pub classic: Option<bool>,
+    /// winget only: install for the current user or for the whole machine; a package installed only in the other scope counts as missing
+    #[serde(default)]
+    #[schemars(extend("enum" = ["user", "machine"]))]
+    pub scope: Option<String>,
+    /// winget only: which of the package's installers to use, when it has several types
+    #[serde(default)]
+    #[schemars(extend("enum" = ["appx", "burn", "exe", "font", "inno", "msi", "msix", "msstore", "nullsoft", "portable", "wix", "zip"]))]
+    pub installer_type: Option<String>,
+    /// winget only: arguments passed to the installer instead of the ones winget would pass, including those that make it silent
+    #[serde(default, rename = "override")]
+    #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+    pub override_args: Option<String>,
     /// brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source
     #[serde(default, deserialize_with = "deserialize_formula_options")]
     #[schemars(inner(regex(pattern = r"^[^-\s]\S*$")))]
@@ -131,6 +143,9 @@ impl PackageTomlConfig {
                     || options.cask.is_some()
                     || options.channel.is_some()
                     || options.classic.is_some()
+                    || options.scope.is_some()
+                    || options.installer_type.is_some()
+                    || options.override_args.is_some()
                     || !options.options.is_empty()
                     || self.has_app_download_fields()
             }

@@ -745,6 +745,28 @@ config_roots = ["service-root"]
         $out | Should -BeLike '*winget install --id Microsoft.AppInstaller --exact --version 0.0-preview --silent*'
     }
 
+    It 'passes the scope, installer type and installer arguments to WinGet' -Skip:(-not $script:WingetReady) {
+        @"
+[bootstrap.packages]
+"winget:Microsoft.AppInstaller" = { scope = "user" }
+"winget:Mise.Does.Not.Exist.0123456789" = { scope = "machine", installer_type = "exe", override = "--quiet --wait" }
+"winget:Mise.Bad.Scope" = { scope = "system" }
+appinstaller = { names = { winget = "microsoft.appinstaller" }, scope = "machine" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+        $out = mise bootstrap packages status 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -BeLike '*winget*Microsoft.AppInstaller*installed*'
+        $out | Should -BeLike "*winget:Mise.Bad.Scope: invalid scope 'system'*"
+        # a prefixed entry wins over an unprefixed one, also in another case
+        $out | Should -BeLike "*'appinstaller' resolves to 'winget:microsoft.appinstaller', which another entry already declares*"
+
+        $out = mise bootstrap packages apply --manager winget --dry-run --yes 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -BeLike "*winget install --id Mise.Does.Not.Exist.0123456789 --exact --scope machine --installer-type exe --override '--quiet --wait' --silent*"
+        $out | Should -Not -BeLike '*winget install --id Microsoft.AppInstaller*'
+    }
+
     It 'reports a Scoop app that is not installed' -Skip:(-not $script:ScoopReady) {
         @"
 [bootstrap.packages]
