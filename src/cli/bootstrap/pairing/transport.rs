@@ -51,6 +51,7 @@ pub(super) struct Network<'a> {
     direct: bool,
     mode: RelayMode,
     server: Option<&'a str>,
+    active: std::sync::OnceLock<Endpoint>,
 }
 
 impl<'a> Network<'a> {
@@ -85,7 +86,20 @@ impl<'a> Network<'a> {
             direct,
             mode,
             server,
+            active: std::sync::OnceLock::new(),
         })
+    }
+
+    // Keep the endpoint alive outside the timed exchange. Explicit close
+    // also wakes the peer on cancellation or a rejected comparison.
+    pub(super) fn track(&self, endpoint: Endpoint) {
+        let _ = self.active.set(endpoint);
+    }
+
+    pub(super) async fn close(&self) {
+        if let Some(active) = self.active.get() {
+            active.close().await;
+        }
     }
 
     pub(super) fn internet(&self) -> bool {
@@ -178,24 +192,24 @@ pub(super) async fn pair(
     network: &Network<'_>,
     setup: bool,
     anonymous: bool,
-) -> Result<(Endpoint, Connection, Stream)> {
-    let (endpoint, conn) = if let Some(server) = network.server {
+) -> Result<(Connection, Stream)> {
+    let conn = if let Some(server) = network.server {
         let invitation = if setup {
             name(rand::random())
         } else {
             ask("Invitation from setup")?
         };
-        relay::exchange(server, &invitation, setup, &network.mode).await?
+        relay::exchange(server, &invitation, setup, &network.mode, network).await?
     } else {
         let endpoint = endpoint(network.mode.clone(), None, iroh::SecretKey::generate()).await?;
-        let conn = if network.direct || network.internet() {
+        network.track(endpoint.clone());
+        if network.direct || network.internet() {
             manual(&endpoint, network, setup).await?
         } else if setup {
             listen(&endpoint, anonymous).await?
         } else {
             discover(&endpoint).await?
-        };
-        (endpoint, conn)
+        }
     };
     let mut key = [0; 5];
     conn.export_keying_material(&mut key, b"EXPORTER-mise-bootstrap-v1", b"")
@@ -224,7 +238,7 @@ pub(super) async fn pair(
     if stream.read_u8().await? != 1 {
         bail!("pairing declined");
     }
-    Ok((endpoint, conn, stream))
+    Ok((conn, stream))
 }
 
 fn direct(conn: &Connection) -> bool {

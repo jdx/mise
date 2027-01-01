@@ -23,7 +23,8 @@ pub(super) async fn exchange(
     invitation: &str,
     setup: bool,
     mode: &RelayMode,
-) -> Result<(Endpoint, Connection)> {
+    network: &transport::Network<'_>,
+) -> Result<Connection> {
     if invitation.len() > 40
         || invitation.is_empty()
         || !invitation
@@ -52,7 +53,7 @@ pub(super) async fn exchange(
     if setup {
         safe_eprintln!("Invitation for offer    {invitation}");
     }
-    if !matches!(ws.next().await,Some(Ok(Message::Text(s))) if s=="ready") {
+    if !matches!(next_data(&mut ws).await?,Message::Text(s) if s=="ready") {
         bail!("relay could not connect the two computers");
     }
     let key = iroh::SecretKey::generate();
@@ -82,7 +83,8 @@ pub(super) async fn exchange(
     if let Some(pair) = direct {
         if connected {
             safe_eprintln!("Connected directly without an iroh relay.");
-            return Ok(pair);
+            network.track(pair.0);
+            return Ok(pair.1);
         }
         pair.0.close().await;
     }
@@ -120,6 +122,7 @@ pub(super) async fn exchange(
         mode.clone()
     };
     let local = transport::endpoint(selected.clone(), None, key).await?;
+    network.track(local.clone());
     timeout(Duration::from_secs(30), local.online())
         .await
         .map_err(|_| jdx_err::err!("iroh relay unavailable"))?;
@@ -132,8 +135,7 @@ pub(super) async fn exchange(
     let relay: String = message(&mut ws, home.to_string()).await?;
     let peer = with_relay(EndpointAddr::new(id), &relay, &selected)?;
     drop(ws);
-    let conn = transport::connect(&local, setup, peer).await?;
-    Ok((local, conn))
+    transport::connect(&local, setup, peer).await
 }
 
 pub(super) fn with_relay(
@@ -148,15 +150,26 @@ pub(super) fn with_relay(
     Ok(peer.with_relay_url(relay))
 }
 
+async fn next_data(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Result<Message> {
+    while let Some(frame) = ws.next().await {
+        match frame? {
+            Message::Ping(_) => ws.flush().await?,
+            Message::Pong(_) => continue,
+            data => return Ok(data),
+        }
+    }
+    bail!("rendezvous closed")
+}
+
 async fn message<T: serde::de::DeserializeOwned>(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     value: impl serde::Serialize,
 ) -> Result<T> {
     ws.send(Message::binary(serde_json::to_vec(&value)?))
         .await?;
-    match ws.next().await {
-        Some(Ok(Message::Binary(bytes))) => Ok(serde_json::from_slice(&bytes)?),
-        Some(Ok(Message::Text(s))) if s == "limit" => {
+    match next_data(ws).await? {
+        Message::Binary(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Message::Text(s) if s == "limit" => {
             bail!("relay grant limit reached; try --direct or your own --relay")
         }
         _ => bail!("missing peer information"),

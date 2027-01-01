@@ -95,6 +95,7 @@ impl Setup {
 
         let received = timeout(WINDOW, self.receive(&network, &request, &checkout, git_ref)).await;
 
+        network.close().await;
         let digest = received.wrap_err("setup session expired")??;
         safe_eprintln!(
             "Received project in {}",
@@ -154,8 +155,7 @@ impl Setup {
         checkout: &Path,
         git_ref: Option<&str>,
     ) -> Result<Option<String>> {
-        let (endpoint, connection, mut tls) =
-            transport::pair(network, true, self.anonymous).await?;
+        let (connection, mut tls) = transport::pair(network, true, self.anonymous).await?;
         tls.write_u16(request.len().try_into()?).await?;
         tls.write_all(request.as_bytes()).await?;
         tls.flush().await?;
@@ -172,7 +172,7 @@ impl Setup {
             tls.shutdown().await?;
             let (_, send) = tls.into_inner();
             let _ = send.stopped().await;
-            endpoint.close().await;
+
             Ok(Some(snapshot::digest(&data)))
         } else {
             if tls.read_u8().await? != 1 {
@@ -181,7 +181,7 @@ impl Setup {
             clone_git(tls, request, checkout, git_ref).await?;
             // Give the offering peer time to observe the end of the HTTP/2 stream.
             let _ = timeout(Duration::from_secs(3), connection.closed()).await;
-            endpoint.close().await;
+
             Ok(None)
         }
     }
@@ -198,11 +198,12 @@ impl Offer {
         )?;
         let offered = timeout(WINDOW, self.offer(&network)).await;
 
+        network.close().await;
         offered.wrap_err("offer expired")?
     }
 
     async fn offer(&self, network: &transport::Network<'_>) -> Result<()> {
-        let (endpoint, _connection, mut tls) = transport::pair(network, false, false).await?;
+        let (_connection, mut tls) = transport::pair(network, false, false).await?;
         let size = tls.read_u16().await?;
         if size == 0 {
             if network.internet() {
@@ -234,7 +235,7 @@ impl Offer {
             tls.flush().await?;
             serve_git(tls, &repo).await?;
         }
-        endpoint.close().await;
+
         Ok(())
     }
 }

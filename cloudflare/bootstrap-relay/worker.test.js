@@ -50,10 +50,21 @@ test(
       [false, null],
     ]);
     const relay = "https://example.org:1234/";
-    assert.deepEqual(await exchange(a, b, encode(relay), encode(relay)), [
-      relay,
-      relay,
-    ]);
+    const replies = [once(a, "message"), once(b, "message")];
+    let released = false;
+    replies[1].then(() => {
+      released = true;
+    });
+    a.send(encode(relay));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(released, false);
+    b.send(encode("https://other.example.org/"));
+    assert.deepEqual(
+      (await Promise.all(replies)).map(([msg]) =>
+        JSON.parse(Buffer.from(msg.data)),
+      ),
+      ["https://other.example.org/", relay],
+    );
     const closed = once(b, "close");
     a.send(hello);
     await closed;

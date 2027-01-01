@@ -165,6 +165,18 @@ export class Room extends DurableObject {
         !origin.test(fields)
       ) {
         return this.close();
+      } else {
+        // Wait for both home relays. Otherwise one client can close its
+        // socket after reading the first announcement, before the other
+        // announcement reaches the Worker.
+        state.home = fields;
+        socket.serializeAttachment(state);
+        const other = peer.deserializeAttachment();
+        if (other.home) {
+          socket.send(encode(other.home));
+          peer.send(encode(state.home));
+        }
+        return;
       }
     } catch {
       return this.close();
