@@ -162,6 +162,7 @@ assert_succeed "$run"
 assert "cat ~/pull-out" "v2"
 assert_contains "cat '$other/pull.log'" "Commit signature verification disabled"
 assert_contains "$status --json" '"signer": null'
+assert_contains "cat '$other/last-applied.json'" '"format": 2'
 assert_succeed "$run --force"
 assert_succeed "$install --allowed-signers '$keys/allowed_signers'"
 assert_fail "$run" "is not signed"

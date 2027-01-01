@@ -1657,7 +1657,7 @@ fn last_applied(
     mise_version: Option<String>,
 ) -> LastApplied {
     LastApplied {
-        format: 1,
+        format: 2,
         source: "pull".into(),
         repository: pin.repository.clone(),
         git_ref: pin.full_ref(),

@@ -378,7 +378,7 @@ The pull directory holds:
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "source": "pull",
   "repository": "https://github.com/example/fleet.git",
   "ref": "refs/heads/main",
@@ -391,6 +391,9 @@ The pull directory holds:
   "hostname": "ci-mac-01"
 }
 ```
+
+Format 2 allows a null `signer` when the host skipped verification. Format 1
+always contained a signer string. mise reads both versions.
 
 ## Change or remove the setup
 
