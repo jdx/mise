@@ -473,6 +473,21 @@ impl BootstrapPullInstall {
             );
         }
         let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
+        // A skipped apply leaves a null signer in state.json even after
+        // restoring verification. Check under the run lock, before writing
+        // the signed pin, so an old executable cannot strand that state.
+        if !new_repository
+            && !skip
+            && State::load(&paths)?
+                .good_record
+                .is_some_and(|r| r.signer.is_none())
+        {
+            check_install_flag(
+                &pin.mise_bin,
+                "--skip-signature-verification",
+                "a record without a signer",
+            )?;
+        }
         // the signers file is named by its digest and written first, so
         // replacing the pin switches the repository and its signers at once
         if let Some((content, _, _)) = &signers {
