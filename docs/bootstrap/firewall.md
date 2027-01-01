@@ -568,12 +568,14 @@ changes anything:
 - changing or removing a mise rule that allows the connection, unless another
   rule for it remains
 
-A mise that was started over SSH but cannot tell through which connection
-refuses every such change that could affect SSH. Set `allow_lockout = true` in
+mise relies on another rule only when it is sure that the rule allows the
+connection. That leaves out a rule for `LocalSubnet`, which the OpenSSH server
+of Windows comes with. When mise cannot read the connection or find the SSH
+server's program, it refuses every change that could affect them. Set `allow_lockout = true` in
 `[bootstrap.windows.firewall]` only when you have another way into the computer.
 
-mise adds a changed rule before it removes the old one, so an allowed port stays
-open during the change.
+mise adds all new and changed rules before it removes an old one, so an allowed
+port stays open during the change.
 
 ## Other platforms
 

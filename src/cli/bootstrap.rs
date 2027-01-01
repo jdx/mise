@@ -789,6 +789,7 @@ impl Bootstrap {
                         command: BootstrapSshCommands::Agent(agent),
                     }) => agent.dry_run = true,
                     Commands::Files(files) => files.set_dry_run(),
+                    Commands::Firewall(firewall) => firewall.set_dry_run(),
                     _ => {}
                 }
             }

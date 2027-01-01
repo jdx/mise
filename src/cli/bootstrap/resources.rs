@@ -1129,6 +1129,13 @@ impl BootstrapServicesStatus {
 }
 
 impl BootstrapFirewall {
+    /// `mise bootstrap --dry-run firewall apply`
+    pub(super) fn set_dry_run(&mut self) {
+        if let BootstrapFirewallCommands::Apply(apply) = &mut self.command {
+            apply.dry_run = true;
+        }
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFirewallCommands::Apply(command) => command.run().await,

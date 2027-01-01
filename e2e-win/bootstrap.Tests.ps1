@@ -216,6 +216,9 @@ source = "192.0.2.0/24"
             $out = mise bootstrap --dry-run --only firewall 2>&1 | Out-String
             $LASTEXITCODE | Should -Be 0 -Because $out
             $out | Should -BeLike '*would add firewall rule test-plan: incoming allow tcp port 45871 from 192.0.2.0/24*'
+            $out = mise bootstrap --dry-run firewall apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*would add firewall rule test-plan*'
             Get-NetFirewallRule -DisplayName 'mise: test-plan' -ErrorAction Ignore | Should -BeNullOrEmpty
         }
 

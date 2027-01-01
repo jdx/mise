@@ -51,13 +51,28 @@ struct DeclaredRule {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Ssh {
     No,
-    Connection {
-        peer: IpAddr,
-        server: IpAddr,
-        server_port: u16,
+    /// Through SSH, or possibly so. What could not be found out is `None`.
+    Session {
+        connection: Option<SshConnection>,
+        /// The path of the SSH server's program, in lower case.
+        program: Option<String>,
     },
-    /// Through SSH, or possibly so, but not through which connection.
-    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SshConnection {
+    peer: IpAddr,
+    server: IpAddr,
+    server_port: u16,
+}
+
+/// Whether a rule matches the SSH connection. mise protects a rule that maybe does, but relies
+/// only on one that does.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Coverage {
+    No,
+    Maybe,
+    Yes,
 }
 
 /// What one declared rule needs.
@@ -388,19 +403,18 @@ impl WindowsRequest {
         if self.allow_lockout || self.ssh == Ssh::No {
             return Ok(());
         }
-        // Where a rule decides about incoming traffic.
-        let filtering = firewall
-            .profiles
-            .iter()
-            .filter(|profile| profile.enabled && !profile.allows_incoming)
-            .fold(0, |bits, profile| bits | profile.bit);
-        let filtered = firewall
-            .profiles
-            .iter()
-            .filter(|profile| profile.enabled)
-            .fold(0, |bits, profile| bits | profile.bit);
+        let active = |only_blocking: bool| {
+            firewall
+                .profiles
+                .iter()
+                .filter(|profile| profile.enabled && !(only_blocking && profile.allows_incoming))
+                .fold(0, |bits, profile| bits | profile.bit)
+        };
+        // Where a deny rule has an effect, and where traffic needs an allow rule.
+        let (filtered, blocking) = (active(false), active(true));
         let mut after = firewall.rules.clone();
         let mut lost = None;
+        let mut needed = 0;
         for declared in &self.rules {
             let replaced = match declared.change(firewall) {
                 Change::None | Change::Refused => continue,
@@ -408,20 +422,25 @@ impl WindowsRequest {
                 Change::Replace(names) | Change::Remove(names) => names,
             };
             after.retain(|rule| !is_one_of(rule, &replaced));
-            let covered = |rule: &&Rule| rule.allow && self.ssh.is_covered_by(rule);
-            if firewall
+            let profiles = firewall
                 .rules
                 .iter()
                 .filter(|rule| is_one_of(rule, &replaced))
-                .any(|rule| covered(&rule))
-            {
+                .filter(|rule| rule.allow && self.ssh.coverage(rule) != Coverage::No)
+                .fold(0, |bits, rule| bits | rule.profiles)
+                & blocking;
+            if profiles != 0 {
+                needed |= profiles;
                 lost.get_or_insert(declared);
             }
             if !declared.present {
                 continue;
             }
             let rule = &declared.rule;
-            if !rule.allow && rule.profiles & filtered != 0 && self.ssh.is_covered_by(rule) {
+            if !rule.allow
+                && rule.profiles & filtered != 0
+                && self.ssh.coverage(rule) != Coverage::No
+            {
                 bail!(
                     "firewall rule '{}' can block the SSH connection that mise runs in; narrow it, or set allow_lockout = true if you have another way in",
                     declared.name
@@ -429,63 +448,28 @@ impl WindowsRequest {
             }
             after.push(rule.clone());
         }
-        let Some(lost) = lost else {
-            return Ok(());
-        };
         let allowed = after
             .iter()
-            .filter(|rule| rule.allow && self.ssh.is_covered_by(rule))
+            .filter(|rule| rule.allow && self.ssh.coverage(rule) == Coverage::Yes)
             .fold(0, |bits, rule| bits | rule.profiles);
-        // Without the connection, no other rule is known to allow it.
-        if filtering & !allowed == 0 && self.ssh != Ssh::Unknown {
-            return Ok(());
+        match lost {
+            Some(lost) if needed & !allowed != 0 => bail!(
+                "changing firewall rule '{}' can block the SSH connection that mise runs in, which no other rule is known to allow; allow it with another rule, or set allow_lockout = true if you have another way in",
+                lost.name
+            ),
+            _ => Ok(()),
         }
-        bail!(
-            "changing firewall rule '{}' can block the SSH connection that mise runs in, which no other rule is known to allow; allow it with another rule, or set allow_lockout = true if you have another way in",
-            lost.name
-        )
     }
 
     fn apply(&self, policy: &windows::Policy) -> Result<()> {
         // Another run can have changed it since.
         let firewall = policy.read()?;
         self.check_lockout(&firewall)?;
-        let changes = self
-            .rules
-            .iter()
-            .map(|declared| (declared, declared.change(&firewall)))
-            .collect::<Vec<_>>();
-        // What allows traffic comes first, and what ends a rule last.
-        for (declared, change) in &changes {
-            if *change == Change::Create && declared.rule.allow {
-                policy.add(&declared.rule)?;
-            }
-        }
-        for (declared, change) in &changes {
-            match change {
-                Change::Create if !declared.rule.allow => policy.add(&declared.rule)?,
-                Change::Replace(names) => {
-                    // So that an allow rule is never missing in between.
-                    let mut new = declared.rule.clone();
-                    new.name = format!("{} (new {})", new.name, std::process::id());
-                    policy.add(&new)?;
-                    for name in names {
-                        policy.remove(name)?;
-                    }
-                    policy.rename(&new.name, &declared.rule.name)?;
-                }
-                Change::Refused => bail!(
-                    "a rule that mise did not make has the name '{}'",
-                    declared.rule.name
-                ),
-                _ => {}
-            }
-        }
-        for (_, change) in &changes {
-            if let Change::Remove(names) = change {
-                for name in names {
-                    policy.remove(name)?;
-                }
+        for step in self.steps(&firewall)? {
+            match step {
+                Step::Add(rule) => policy.add(&rule)?,
+                Step::Remove(name) => policy.remove(&name)?,
+                Step::Rename(name, new_name) => policy.rename(&name, &new_name)?,
             }
         }
         let firewall = policy.read()?;
@@ -501,6 +485,45 @@ impl WindowsRequest {
         }
         Ok(())
     }
+
+    /// What to do, in an order that first adds every new rule. So traffic that a rule allows
+    /// before and after stays allowed in between, also when it is another rule afterwards, and
+    /// when adding one fails.
+    fn steps(&self, firewall: &Firewall) -> Result<Vec<Step>> {
+        let (mut allows, mut denies, mut rest) = (vec![], vec![], vec![]);
+        for declared in &self.rules {
+            let mut new = declared.rule.clone();
+            let change = declared.change(firewall);
+            match &change {
+                Change::None => continue,
+                Change::Refused => {
+                    bail!("a rule that mise did not make has the name '{}'", new.name)
+                }
+                Change::Create => {}
+                Change::Replace(names) => {
+                    new.name = format!("{} (new {})", new.name, std::process::id());
+                    rest.extend(names.iter().cloned().map(Step::Remove));
+                    rest.push(Step::Rename(new.name.clone(), declared.rule.name.clone()));
+                }
+                Change::Remove(names) => {
+                    rest.extend(names.iter().cloned().map(Step::Remove));
+                    continue;
+                }
+            }
+            if new.allow { &mut allows } else { &mut denies }.push(Step::Add(new));
+        }
+        allows.append(&mut denies);
+        allows.append(&mut rest);
+        Ok(allows)
+    }
+}
+
+/// One change to the firewall.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Step {
+    Add(Rule),
+    Remove(String),
+    Rename(String, String),
 }
 
 fn describe_profiles(firewall: &Firewall) -> String {
@@ -775,15 +798,59 @@ fn network(entry: &str) -> Option<IpNet> {
 
 impl Ssh {
     fn detect() -> Self {
-        if let Ok(connection) = std::env::var("SSH_CONNECTION") {
-            return Self::parse(&connection).unwrap_or(Self::Unknown);
+        let connection = std::env::var("SSH_CONNECTION").ok();
+        let server = ssh_server();
+        if connection.is_none() && server == Some(None) {
+            return Self::No;
         }
-        match has_sshd_ancestor() {
-            Some(false) => Self::No,
-            _ => Self::Unknown,
+        Self::Session {
+            connection: connection.as_deref().and_then(SshConnection::parse),
+            program: server.flatten().and_then(program_of),
         }
     }
 
+    fn coverage(&self, rule: &Rule) -> Coverage {
+        let Self::Session {
+            connection,
+            program,
+        } = self
+        else {
+            return Coverage::No;
+        };
+        if !rule.enabled
+            || !rule.incoming
+            || ![windows::PROTOCOL_TCP, windows::PROTOCOL_ANY].contains(&rule.protocol)
+        {
+            return Coverage::No;
+        }
+        let connection = connection.as_ref();
+        [
+            program_coverage(&rule.program, program.as_deref()),
+            one_of(&rule.local_ports, |entry| {
+                port_coverage(entry, connection?.server_port)
+            }),
+            one_of(&rule.remote_addresses, |entry| {
+                address_coverage(entry, connection?.peer)
+            }),
+            one_of(&rule.local_addresses, |entry| {
+                address_coverage(entry, connection?.server)
+            }),
+            // mise does not look up these.
+            one_of(&rule.remote_ports, |_| None),
+            one_of(&rule.service, |_| None),
+            if rule.some_interfaces {
+                Coverage::Maybe
+            } else {
+                Coverage::Yes
+            },
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(Coverage::Maybe)
+    }
+}
+
+impl SshConnection {
     fn parse(connection: &str) -> Option<Self> {
         let fields = connection.split_ascii_whitespace().collect::<Vec<_>>();
         let [peer, _, server, server_port] = fields[..] else {
@@ -794,60 +861,69 @@ impl Ssh {
             let text = text.split('%').next().unwrap_or(text);
             text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
         };
-        Some(Self::Connection {
+        Some(Self {
             peer: address(peer)?,
             server: address(server)?,
             server_port: server_port.parse().ok()?,
         })
     }
+}
 
-    /// Whether the rule is known to match the connection, or, when that is unknown, any that SSH
-    /// can use.
-    fn is_covered_by(&self, rule: &Rule) -> bool {
-        let program = rule.program.to_lowercase();
-        let program = program.rsplit('\\').next().unwrap_or_default();
-        if !rule.enabled
-            || !rule.incoming
-            || rule.some_interfaces
-            || ![windows::PROTOCOL_TCP, windows::PROTOCOL_ANY].contains(&rule.protocol)
-            || !["", "sshd.exe"].contains(&program)
-            || !["", "*", "sshd"].contains(&rule.service.to_lowercase().as_str())
-        {
-            return false;
-        }
-        let Self::Connection {
-            peer,
-            server,
-            server_port,
-        } = self
-        else {
-            return *self == Self::Unknown;
-        };
-        let any = |text: &str| text.is_empty() || text == "*";
-        let has_address = |list: &str, address: &IpAddr| {
-            any(list)
-                || list
-                    .split(',')
-                    .filter_map(network)
-                    .any(|network| network.contains(address))
-        };
-        let has_port = any(&rule.local_ports)
-            || rule.local_ports.split(',').any(|ports| {
-                let (start, end) = ports.split_once('-').unwrap_or((ports, ports));
-                match (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
-                    (Ok(start), Ok(end)) => (start..=end).contains(server_port),
-                    _ => false,
-                }
-            });
-        has_port
-            && any(&rule.remote_ports)
-            && has_address(&rule.remote_addresses, peer)
-            && has_address(&rule.local_addresses, server)
+/// Whether a list in a rule has a matching entry. No list matches everything, and an entry that
+/// `matches` cannot tell about maybe does.
+fn one_of(list: &str, matches: impl Fn(&str) -> Option<bool>) -> Coverage {
+    if list.is_empty() || list == "*" {
+        return Coverage::Yes;
+    }
+    list.split(',')
+        .map(|entry| match matches(entry.trim()) {
+            Some(true) => Coverage::Yes,
+            Some(false) => Coverage::No,
+            None => Coverage::Maybe,
+        })
+        .max()
+        .unwrap_or(Coverage::Maybe)
+}
+
+fn port_coverage(entry: &str, port: u16) -> Option<bool> {
+    let (start, end) = entry.split_once('-').unwrap_or((entry, entry));
+    Some((start.trim().parse().ok()?..=end.trim().parse().ok()?).contains(&port))
+}
+
+fn address_coverage(entry: &str, address: IpAddr) -> Option<bool> {
+    if let Some(network) = network(entry) {
+        return Some(network.contains(&address));
+    }
+    let (start, end) = entry.split_once('-')?;
+    let (start, end) = (
+        start.trim().parse::<IpAddr>().ok()?,
+        end.trim().parse().ok()?,
+    );
+    Some((start..=end).contains(&address))
+}
+
+fn program_coverage(rule: &str, server: Option<&str>) -> Coverage {
+    if rule.is_empty() {
+        return Coverage::Yes;
+    }
+    let Some(server) = server else {
+        return Coverage::Maybe;
+    };
+    let rule = rule.to_lowercase();
+    let file = |path: &str| path.rsplit('\\').next().unwrap_or_default().to_string();
+    if rule == server {
+        Coverage::Yes
+    } else if file(&rule) == file(server) {
+        // The path can lead to the same file in another way, such as through a variable.
+        Coverage::Maybe
+    } else {
+        Coverage::No
     }
 }
 
-/// Whether an SSH server started this process, or `None` when that cannot be read.
-fn has_sshd_ancestor() -> Option<bool> {
+/// The process of the SSH server that started this one: `Some(None)` when none did, and `None`
+/// when that cannot be read.
+fn ssh_server() -> Option<Option<u32>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -874,6 +950,9 @@ fn has_sshd_ancestor() -> Option<bool> {
     }
     let mut id = std::process::id();
     processes.get(&id)?;
+    // The server starts a process for each connection, which can be another program. The first
+    // one of them listens, so the firewall rules are about that one.
+    let mut server = None;
     // The number of a parent that ended can be used again, also by a descendant.
     let mut seen = HashSet::new();
     while seen.insert(id) {
@@ -881,11 +960,33 @@ fn has_sshd_ancestor() -> Option<bool> {
             break;
         };
         if name.starts_with("sshd") {
-            return Some(true);
+            server = Some(id);
         }
         id = *parent;
     }
-    Some(false)
+    Some(server)
+}
+
+/// The path of a process's program, in lower case.
+fn program_of(process: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    // SAFETY: the handle is closed once, and the buffer has the given length
+    let found = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            return None;
+        }
+        let found = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        found
+    };
+    (found != 0).then(|| String::from_utf16_lossy(&path[..length as usize]).to_lowercase())
 }
 
 #[cfg(test)]
@@ -1032,7 +1133,16 @@ mod tests {
 
     #[test]
     fn keeps_the_ssh_connection() {
-        let ssh = Ssh::parse("192.168.0.7 50000 192.168.0.18 22").unwrap();
+        let server = "c:\\windows\\system32\\openssh\\sshd.exe";
+        let session = |program: Option<&str>| Ssh::Session {
+            connection: SshConnection::parse("192.168.0.7 50000 192.168.0.18 22"),
+            program: program.map(str::to_string),
+        };
+        let ssh = session(Some(server));
+        let unknown = Ssh::Session {
+            connection: None,
+            program: None,
+        };
         let check = |toml: &str, rules: &[&Rule], ssh: &Ssh| {
             let mut request = request(toml);
             request.ssh = ssh.clone();
@@ -1053,7 +1163,7 @@ mod tests {
         let deny = "[[rules]]\nname = \"all\"\naction = \"deny\"";
         assert!(!check(deny, &[&windows_own], &ssh));
         assert!(check(deny, &[&windows_own], &Ssh::No));
-        assert!(!check(deny, &[&windows_own], &Ssh::Unknown));
+        assert!(!check(deny, &[&windows_own], &unknown));
         assert!(check(&format!("allow_lockout = true\n{deny}"), &[], &ssh));
         for harmless in [
             "protocol = \"udp\"",
@@ -1073,27 +1183,101 @@ mod tests {
         assert!(!check(remove, &[&allow], &ssh));
         assert!(!check(remove, &[&allow, &on_private], &ssh));
         assert!(check(remove, &[&allow, &windows_own], &ssh));
-        assert!(!check(remove, &[&allow, &windows_own], &Ssh::Unknown));
+        assert!(!check(remove, &[&allow, &windows_own], &unknown));
         let replaced = "[[rules]]\nname = \"ssh-lan\"\nsource = \"192.168.0.0/16\"";
         assert!(check(&format!("{remove}\n{replaced}"), &[&allow], &ssh));
         let narrowed = "[[rules]]\nname = \"ssh\"\nsource = \"10.0.0.0/8\"";
         assert!(!check(narrowed, &[&allow], &ssh));
+        // Only the server itself counts, and what mise cannot tell counts for neither side.
+        let other_sshd = "[[rules]]\nname = \"ssh\"\nprogram = \"C:/other/sshd.exe\"";
+        assert!(!check(other_sshd, &[&allow], &ssh));
+        let this_sshd =
+            "[[rules]]\nname = \"ssh\"\nprogram = \"C:/Windows/System32/OpenSSH/sshd.exe\"";
+        assert!(check(this_sshd, &[&allow], &ssh));
+        assert!(!check(this_sshd, &[&allow], &session(None)));
+        for edited in [
+            Rule {
+                some_interfaces: true,
+                ..allow.clone()
+            },
+            Rule {
+                remote_addresses: "192.168.0.1-192.168.0.9".to_string(),
+                ..allow.clone()
+            },
+            Rule {
+                remote_addresses: "LocalSubnet".to_string(),
+                ..allow.clone()
+            },
+        ] {
+            assert!(!check(remove, &[&edited], &ssh), "{edited:?}");
+        }
+        let local_subnet = Rule {
+            remote_addresses: "LocalSubnet".to_string(),
+            ..windows_own.clone()
+        };
+        assert!(!check(remove, &[&allow, &local_subnet], &ssh));
+        let elsewhere = Rule {
+            remote_addresses: "192.168.0.100-192.168.0.200".to_string(),
+            ..allow.clone()
+        };
+        assert!(check(remove, &[&elsewhere], &ssh));
         let widened = "[[rules]]\nname = \"ssh\"\nprotocol = \"tcp\"\nport = 22";
         assert!(check(widened, &[&allow], &ssh));
     }
 
     #[test]
+    fn adds_every_rule_before_it_removes_one() {
+        // SSH moves from one rule to the other.
+        let rules = |a: u16, b: u16| {
+            request(&format!(
+                "[[rules]]\nname = \"a\"\nprotocol = \"tcp\"\nport = {a}\n[[rules]]\nname = \"b\"\nprotocol = \"tcp\"\nport = {b}\n[[rules]]\nname = \"c\"\naction = \"deny\"\nprotocol = \"udp\""
+            ))
+        };
+        let old = rules(22, 80);
+        let live = firewall(&[&old.rules[0].rule, &old.rules[1].rule]);
+        let steps = rules(443, 22).steps(&live).unwrap();
+        let (adds, rest) = steps.split_at(3);
+        assert!(
+            adds.iter().all(|step| matches!(step, Step::Add(_))),
+            "{steps:?}"
+        );
+        assert!(matches!(&adds[2], Step::Add(rule) if !rule.allow));
+        let old_name = |index: usize| old.rules[index].rule.name.clone();
+        let temporary = |index: usize| match &adds[index] {
+            Step::Add(rule) => rule.name.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            rest,
+            [
+                Step::Remove(old_name(0)),
+                Step::Rename(temporary(0), old_name(0)),
+                Step::Remove(old_name(1)),
+                Step::Rename(temporary(1), old_name(1)),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_the_ssh_connection() {
         assert_eq!(
-            Ssh::parse("fe80::1%12 50000 ::ffff:192.0.2.1 2222"),
-            Some(Ssh::Connection {
+            SshConnection::parse("fe80::1%12 50000 ::ffff:192.0.2.1 2222"),
+            Some(SshConnection {
                 peer: "fe80::1".parse().unwrap(),
                 server: "192.0.2.1".parse().unwrap(),
                 server_port: 2222,
             })
         );
-        assert_eq!(Ssh::parse("192.0.2.1 22"), None);
-        assert!(has_sshd_ancestor().is_some());
+        assert_eq!(SshConnection::parse("192.0.2.1 22"), None);
+        assert!(ssh_server().is_some());
+        // Windows gives the real path, which the build cache can link to.
+        let own = program_of(std::process::id()).unwrap();
+        let current = std::env::current_exe().unwrap();
+        let file = current.file_name().unwrap().to_string_lossy();
+        assert!(
+            own.ends_with(&format!("\\{}", file.to_lowercase())),
+            "{own}"
+        );
     }
 
     #[test]
