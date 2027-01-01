@@ -1309,13 +1309,18 @@ impl Bootstrap {
                 } else {
                     info!("bootstrap: system services");
                 }
-                let activity = mise_ui::activity::Activity::start("System services", None);
+                let mut activity = mise_ui::activity::Activity::start("System services", None);
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?
+                )
+                .inspect_err(|_| {
+                    if let Some(activity) = activity.take() {
+                        activity.finish(false);
+                    }
+                })?
                 .on_complete(move |success| {
                     if let Some(activity) = activity {
                         activity.finish(success);

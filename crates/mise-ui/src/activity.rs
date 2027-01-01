@@ -61,12 +61,12 @@ impl Activity {
     }
 
     #[cfg(not(unix))]
-    fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
+    pub fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
         None
     }
 
     #[cfg(unix)]
-    fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
+    pub fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         if !protocol::attached() {

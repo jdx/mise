@@ -92,23 +92,28 @@ impl Host {
             .flatten();
         if let Some(r) = &recorder {
             env::set_var("CLX_RUN_ID", r.id());
+        } else {
+            env::remove_var("CLX_RUN_ID");
         }
+        let clear_host = || {
+            for key in [
+                "CLX_PROGRESS_FD",
+                "CLX_PARENT_ID",
+                "CLX_PROTOCOL_VERSION",
+                "CLX_RUN_ID",
+            ] {
+                env::remove_var(key);
+            }
+        };
         let (stop, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("clx-terminal".into())
             .spawn(move || display(label, reader, rx, recorder))
-            .inspect_err(|_| {
-                // No reader was started. Do not leave a stale fd in the environment.
-                for key in [
-                    "CLX_PROGRESS_FD",
-                    "CLX_PARENT_ID",
-                    "CLX_PROTOCOL_VERSION",
-                    "CLX_RUN_ID",
-                ] {
-                    env::remove_var(key);
-                }
-            })?;
+            .inspect_err(|_| clear_host())?;
         if !protocol::attach() {
+            let _ = stop.send(1);
+            let _ = thread.join();
+            clear_host();
             return Err(io::Error::other("cannot attach progress reader"));
         }
         SCREEN.get_or_init(Default::default);
