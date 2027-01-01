@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use duct::Expression;
@@ -18,6 +18,9 @@ use crate::progress::SingleReport;
 use mise_settings::Settings;
 
 use std::ffi::OsString;
+
+mod worktree_name;
+pub use worktree_name::{WORKTREE_NAME_MAX_LENGTH, worktree_name};
 
 pub struct Git {
     pub dir: PathBuf,
@@ -1584,11 +1587,58 @@ pub const WORKTREE_SLOTS: u16 = 512;
 /// a stable value in `1..WORKTREE_SLOTS` derived from the canonical root path.
 /// Daemon `port = "auto"` and the `worktree_slot` template filter share it.
 pub fn worktree_slot(root: &Path) -> u16 {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = resolve_checkout_path(root);
     if !in_linked_worktree(&root) {
         return 0;
     }
     hashed_worktree_slot(&root)
+}
+
+/// `path` as [`Path::canonicalize`] would give it if all of it existed, so
+/// creating what is missing changes neither the checkout found for it nor its
+/// spelling.
+fn resolve_checkout_path(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let Ok(path) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    resolve_missing_path(&path, MAX_LINKS)
+}
+
+/// Most links followed for one missing path, as many as Linux follows.
+const MAX_LINKS: usize = 40;
+
+/// [`resolve_checkout_path`] for an absolute path that cannot be canonicalized.
+///
+/// It goes one name at a time, because a `..` goes to the parent of the
+/// directory a link names, a link can follow a `..` out of a missing directory,
+/// and a link can name something that is missing itself.
+fn resolve_missing_path(path: &Path, links: usize) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(real) = resolved.canonicalize() {
+                    resolved = real;
+                } else if links > 0
+                    && let Ok(target) = resolved.read_link()
+                {
+                    resolved.pop();
+                    let path = resolved.join(target).join(components.as_path());
+                    return resolve_missing_path(&path, links - 1);
+                }
+            }
+            root => resolved.push(root),
+        }
+    }
+    resolved
 }
 
 /// The slot a canonical root hashes to, in `1..WORKTREE_SLOTS`. Two roots can
@@ -1607,27 +1657,33 @@ pub fn hashed_worktree_slot(root: &Path) -> u16 {
 /// distinct checkouts, which is what matters to a caller allocating a resource
 /// per working copy rather than mapping a path.
 pub fn in_linked_worktree(path: &Path) -> bool {
+    linked_worktree_root(path).is_some()
+}
+
+/// The root of the linked worktree that `path` sits inside, if it is in one
+/// (see [`in_linked_worktree`]).
+fn linked_worktree_root(path: &Path) -> Option<&Path> {
     for wt_root in path.ancestors() {
         let dotgit = wt_root.join(".git");
         if is_git_dir(&dotgit) {
             // Main checkout or a nested independent repository; either way the
             // search stops rather than consulting an outer repository.
-            return false;
+            return None;
         }
         if dotgit.is_file() {
             if worktree_gitdir(&dotgit).is_some() {
-                return true;
+                return Some(wt_root);
             }
             // A submodule belongs to whatever checkout contains it, and the
             // same submodule in two worktrees is two working copies, so keep
             // walking. Any other `.git` file is an independent repository, so
             // stop exactly as a nested `.git` directory does.
             if !is_submodule_gitdir(&dotgit) {
-                return false;
+                return None;
             }
         }
     }
-    false
+    None
 }
 
 /// The private git dir of a linked worktree, or None when this `.git` file

@@ -586,7 +586,8 @@ These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
 
 - `exec()`, `read_file()`, `read_json()`, `read_yaml()`, `read_toml()` and
   `get_env()` in templates, `include` in dotfile templates, the `hash_file`,
-  `file_size`, `last_modified`, `canonicalize` and `worktree_slot` filters, and
+  `file_size`, `last_modified`, `canonicalize`, `worktree_slot` and
+  `worktree_name` filters, and
   the `dir`, `file` and `exists` tests, in any config.
 - Running tasks.
 - The tool options `postinstall` and `install_env`, and the `spm:` backend's

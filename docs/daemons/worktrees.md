@@ -166,8 +166,25 @@ still runs once per worktree.
 
 To keep each worktree's data apart on the shared server, name it after the
 checkout in your own setup, such as a database or key prefix. The
-[`postgres`, `cockroachdb` and `nats` providers](/daemons/sharing.html#shared-server-providers)
-do that for you.
+[`worktree_name` template filter](/templates.html#worktree-name) makes the name:
+
+```toml
+[env]
+PGDATABASE = "app_{{ config_root | worktree_name }}"
+DATABASE_URL = "postgresql://postgres@127.0.0.1:{{ env.PGPORT }}/{{ env.PGDATABASE }}"
+
+[tasks."db:create"]
+daemons = ["postgres"]
+run = 'psql -d postgres -c "CREATE DATABASE $PGDATABASE"'
+```
+
+The main checkout uses the database `app_main`, and a worktree in the directory
+`fix-login` uses `app_fix_login`. Run `mise run db:create` once in each checkout.
+mise does not create these databases, or drop them when you remove a worktree.
+
+The [`postgres`, `cockroachdb` and `nats` providers](/daemons/sharing.html#shared-server-providers)
+create a database or account for each worktree themselves, and `mise daemons prune`
+drops the databases of deleted ones. The names are hashes.
 
 With [`auto`](/daemons.html#automatic-start-and-stop), a shell in a linked
 worktree starts the daemon too. If every daemon the main checkout auto-starts is

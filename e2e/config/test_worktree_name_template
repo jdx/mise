@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# `worktree_name` names each checkout, for example for a database on a shared server.
+
+mkdir -p repo
+cd repo || exit 1
+git init -q .
+cat <<'TOML' >mise.toml
+[env]
+PGDATABASE = "app_{{ config_root | worktree_name }}"
+SHORT = "{{ config_root | worktree_name(max_length=16) }}"
+MISSING = "{{ 'missing' | worktree_name }}"
+TOML
+git add mise.toml
+git -c user.email=e2e@example.com -c user.name=e2e commit -qm init
+mise trust
+
+assert "mise env --json | jq -r .PGDATABASE" "app_main"
+
+git worktree add -q ../fix-login
+git worktree add -q ../fix_login
+git worktree add -q ../other/fix-login -b other
+git worktree add -q ../main -b main-worktree
+
+cd ../fix-login || exit 1
+assert "mise env --json | jq -r .PGDATABASE" "app_fix_login"
+assert "mise env --json | jq -r .MISSING" "fix_login"
+assert "MISE_TERA_V1=1 mise env --json | jq -r .PGDATABASE" "app_fix_login"
+
+cd ../fix_login || exit 1
+assert_matches "mise env --json | jq -r .PGDATABASE" "^app_fix_login_[0-9a-f]{8}$"
+assert_matches "mise env --json | jq -r .SHORT" "^fix_log_[0-9a-f]{8}$"
+
+cd ../other/fix-login || exit 1
+name="$(mise env --json | jq -r .PGDATABASE)"
+assert_matches "echo $name" "^app_fix_login_[0-9a-f]{8}$"
+
+# another worktree's removal does not change it
+git worktree remove ../../fix-login
+assert "mise env --json | jq -r .PGDATABASE" "$name"
+
+cd ../../main || exit 1
+assert_matches "mise env --json | jq -r .PGDATABASE" "^app_main_[0-9a-f]{8}$"
+
+cat <<'TOML' >mise.toml
+[env]
+PGDATABASE = "app_{{ config_root | worktree_name(max_length=8) }}"
+TOML
+assert_fail "mise env" "max_length must be at least 16"
