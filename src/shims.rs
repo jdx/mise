@@ -33,8 +33,8 @@ use tokio::task::JoinSet;
 
 mod static_shims;
 
-pub use static_shims::ensure_static_shims;
 use static_shims::{ProjectUse, Providers, StaticShims};
+pub use static_shims::{ensure_static_shims, register_trusted_configs};
 
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");

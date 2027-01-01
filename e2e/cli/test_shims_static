@@ -57,13 +57,44 @@ assert_not_contains "mise doctor 2>&1 || true" "shims are missing"
 assert "echo in | which-one -c 'cat; echo \"\$#:\$1\"' x 'a b'" $'in\n1:a b'
 assert "which-one -c 'exit 3'; echo \$?" "3"
 
+# Trust alone registers a new project, without evaluating templates or activating a shell.
+mkdir first
+cat >first/mise.toml <<'TOML'
+[tools]
+jq = "2.0.0"
+[env]
+CHECK = "{{ exec(command='touch rendered') }}"
+TOML
+mise -C first trust --show >/dev/null
+runs first 1.0.0
+mise -C first trust
+assert_fail "test -e first/rendered"
+runs first 2.0.0
+mise -C first trust --untrust
+assert_fail_contains "cd first && which-one -c true 2>&1" "not trusted"
+mv first named
+mise trust -q named/mise.toml
+runs named 2.0.0
+rm -r named
+
+mkdir existing
+touch existing/mise.toml
+mise -C existing trust
+echo '[tools]
+jq = "3.0.0"' >>existing/mise.toml
+runs existing 1.0.0
+mise -C existing trust -q
+runs existing 3.0.0
+rm -r existing
+
 # a project mise knows keeps its own version, below its directory too
 mkdir -p "proj ect/sub" "proj ect2"
+touch "proj ect/mise.toml"
+mise trust -q "proj ect/mise.toml"
 cat >"proj ect/mise.toml" <<'TOML'
 [tools]
 jq = "2.0.0"
 TOML
-mise trust -q "proj ect/mise.toml"
 # there is nothing to install, so no reshim follows, but the project is noticed
 mise -C "proj ect" install
 runs "proj ect" 2.0.0
@@ -89,13 +120,14 @@ runs . 1.0.0
 
 # previewing a task changes no shims, and running it does
 mkdir preview
+touch preview/mise.toml
+mise trust -q preview/mise.toml
 cat >preview/mise.toml <<'TOML'
 [tools]
 jq = "2.0.0"
 [tasks.which]
 run = "which-one -c 'echo $BASH'"
 TOML
-mise trust -q preview/mise.toml
 mise -C preview run --dry-run which
 assert_fail "grep -q preview '$shim_dir/which-one'"
 mise -C preview run --skip-tools which

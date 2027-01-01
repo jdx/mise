@@ -159,18 +159,22 @@ impl GlobalConfig {
             .chain(locks)
             .chain(included.iter().map(PathBuf::from))
             .collect();
+        Self {
+            // `MISE_USE_TOML=0` adds `~/.tool-versions`.
+            place: Self::place(),
+            included,
+            contents: hash_contents(&paths, loaded),
+        }
+    }
+
+    fn place() -> String {
         let place: [Option<&Path>; 4] = [
             Some(&dirs::CONFIG),
             Some(&dirs::SYSTEM_CONFIG),
             env::MISE_GLOBAL_CONFIG_FILE.as_deref(),
             env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
         ];
-        Self {
-            // `MISE_USE_TOML=0` adds `~/.tool-versions`.
-            place: hash::hash_to_str(&(place, *env::MISE_USE_TOML)),
-            included,
-            contents: hash_contents(&paths, loaded),
-        }
+        hash::hash_to_str(&(place, *env::MISE_USE_TOML))
     }
 }
 
@@ -950,10 +954,48 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
         );
     }
     add_miserc_projects(&mut projects, BTreeSet::new());
+    update_projects(shims_dir, index, &projects).await
+}
+
+/// Explicit trust can precede the first invocation of a static shim. Inspect declarations
+/// without loading the config, rendering templates or resolving any versions. The ordinary
+/// shim still checks trust when the command actually runs.
+pub async fn register_trusted_configs(paths: impl FnOnce() -> Vec<PathBuf>) {
+    if cfg!(windows) || Settings::no_config() {
+        return;
+    }
+    let shims_dir = dirs::shims();
+    let Some(index) = read_index(&shims_dir) else {
+        return;
+    };
+    if index.shims.is_empty()
+        || index
+            .config
+            .is_none_or(|config| config.place != GlobalConfig::place())
+    {
+        return;
+    }
+    let projects: Vec<_> = paths()
+        .into_iter()
+        .filter_map(|path| std::path::absolute(path).ok())
+        .filter(|path| !is_global(path) && !config_path_is_ignored(path, false))
+        .filter(|path| path.is_file() && crate::config::config_file::is_path_trusted(path))
+        .map(|path| unread_project(&path, &AliasMap::default()))
+        .collect();
+    if let Err(err) = update_projects(&shims_dir, index.shims, &projects).await {
+        debug!("updating static shims after trust: {err:#}");
+    }
+}
+
+async fn update_projects(
+    shims_dir: &Path,
+    index: BTreeMap<String, StaticShim>,
+    projects: &[ProjectUse],
+) -> Result<()> {
     let add = |index: &mut BTreeMap<String, StaticShim>| -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for (name, shim) in index {
-            for project in &projects {
+            for project in projects {
                 if project.needs_mise(name, shim) && !shim.covers(&project.dir) {
                     shim.projects.insert(project.dir.clone());
                     changed.insert(name.clone());

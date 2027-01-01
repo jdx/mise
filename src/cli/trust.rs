@@ -120,22 +120,26 @@ impl Trust {
         if self.show {
             return self.show().await;
         }
+        let mut descendants = vec![];
         if self.worktrees {
-            self.worktrees()
+            self.worktrees()?;
+            if self.untrust {
+                return Ok(());
+            }
         } else if self.untrust {
-            untrust_config_file(
+            return untrust_config_file(
                 self.config_file()?,
                 self.named_file(),
                 self.named_dir(),
                 &self.config_filenames,
-            )
+            );
         } else if self.ignore {
-            self.ignore()
+            return self.ignore();
         } else if self.all {
             // Each is already a trust root, which `trust` would resolve again to a file in it.
             while self.trust_next_config()? {}
             // Env files need trust whether or not their project's config was already trusted.
-            let descendants = self.get_descendants();
+            descendants = self.get_descendants();
             // Each found config is trusted by the root the scan checked, as the ancestor pass
             // does. Taking it as a file the user named would, with only `env_files` on, approve
             // one whose name only a `.miserc.toml` declares as an env file and leave its project
@@ -145,9 +149,8 @@ impl Trust {
             }
             Self::trust_env_files().await?;
             Self::trust_descendant_env_files(&descendants)?;
-            Ok(())
         } else if self.config_file.is_some() {
-            self.trust().await
+            self.trust().await?;
         } else {
             // With no path, trust what the project loads: its config and, in paranoid mode, the
             // env files and scripts that config reads.
@@ -159,8 +162,23 @@ impl Trust {
                     None => warn!("No untrusted config or environment files found."),
                 }
             }
-            Ok(())
         }
+        crate::shims::register_trusted_configs(|| {
+            if let Some(dir) = self.named_dir() {
+                return config_files_in_dir(dir).into_iter().collect();
+            }
+            if let Some(path) = &self.config_file {
+                // A named file can also be an env file or a task script.
+                return config::has_own_config_filename(path)
+                    .then(|| path.clone())
+                    .into_iter()
+                    .collect();
+            }
+            descendants.extend(config::load_config_paths(&self.config_filenames, false));
+            descendants
+        })
+        .await;
+        Ok(())
     }
     pub(crate) fn clean() -> Result<()> {
         // The scan asks whether each entry's target exists, which can stall on an offline
