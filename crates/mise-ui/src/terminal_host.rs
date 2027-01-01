@@ -264,3 +264,38 @@ fn metadata(run: &Run, ghostty: bool, rex: bool, active: bool) -> String {
     }
     text
 }
+
+#[test]
+fn install_warning_clears_live_frame() {
+    use crate::progress_report::{ProgressReport, SingleReport};
+    // Isolate the process-wide screen and check the actual stderr byte order.
+    const CHILD: &str = "MISE_TEST_INSTALL_WARNING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        mise_settings::set_loader(mise_settings::load_defaults);
+        clx::progress::set_output(clx::progress::ProgressOutput::Text);
+        let report = ProgressReport::new("example".into());
+        let screen = SCREEN.get_or_init(Default::default);
+        screen
+            .lock()
+            .unwrap()
+            .redraw(vec!["installing".into()], (24, 80));
+        report.println("install warning".into());
+        assert!(screen.lock().unwrap().is_empty());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "terminal_host::install_warning_clears_live_frame",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let (before, _) = stderr
+        .split_once("install warning")
+        .expect("missing warning");
+    assert!(before.contains("\x1b[2K"), "{stderr}");
+}

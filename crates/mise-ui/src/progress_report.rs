@@ -8,7 +8,7 @@ use std::sync::LazyLock as Lazy;
 use std::sync::OnceLock;
 
 use crate::ctrlc;
-use crate::multi_progress_report::print_unless_paused;
+use crate::multi_progress_report::{print_report_line, print_unless_paused};
 use crate::style;
 // Text here reaches the terminal through clx or stderr, not the logger, so it is
 // redacted the way the logger would.
@@ -102,7 +102,7 @@ impl SingleReport for ProgressReport {
 
     fn println(&self, message: String) {
         let job = self.job.clone();
-        print_unless_paused(move || job.println(&redact_output(&message)));
+        print_unless_paused(move || print_report_line(Some(&job), &message));
     }
 
     fn set_message(&self, message: String) {

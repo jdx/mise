@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use clx::progress::{ProgressJob, ProgressJobBuilder, ProgressJobDoneBehavior, ProgressStatus};
 
 use super::install_progress::{InstallProgress, ToolProgress};
-use super::multi_progress_report::print_unless_paused;
+use super::multi_progress_report::{print_report_line, print_unless_paused};
 use super::progress_report::{ProgressIcon, SingleReport};
 use super::style;
 use super::text_install_progress::{
@@ -355,7 +355,7 @@ impl InstallProgress for TtyInstallProgress {
             }
         }
         for line in lines {
-            self.header.println(&redact(&line));
+            print_report_line(Some(&self.header), &line);
         }
         // One last repaint so the header the summary lands under reads 3/3
         // with a full bar, not whatever the last tick happened to catch.
@@ -366,7 +366,7 @@ impl InstallProgress for TtyInstallProgress {
             ProgressIcon::Success
         };
         if let Some(summary) = final_summary(&state, now, self.hide_success_summary) {
-            self.header.println(&redact(&format!("{icon} {summary}")));
+            print_report_line(Some(&self.header), &format!("{icon} {summary}"));
         }
         self.header.progress_current(OSC_SCALE);
         self.header.set_status(ProgressStatus::Done);
@@ -498,7 +498,7 @@ impl ToolProgress for TtyToolProgress {
             // Through the queue like build output: a failure printed while
             // another tool's prompt is open would erase that prompt.
             let header = self.header.clone();
-            print_unless_paused(move || header.println(&redact(&line)));
+            print_unless_paused(move || print_report_line(Some(&header), &line));
         }
     }
 
@@ -527,7 +527,7 @@ impl SingleReport for TtyToolProgress {
         let header = self.header.clone();
         print_unless_paused(move || {
             for line in message.lines() {
-                header.println(&redact(&format!("{prefix} {line}")));
+                print_report_line(Some(&header), &format!("{prefix} {line}"));
             }
         });
     }
