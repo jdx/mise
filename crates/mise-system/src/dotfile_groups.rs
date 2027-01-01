@@ -1072,16 +1072,15 @@ impl RecordedPath {
         }
     }
 
+    /// Whether both are records of one file, which the older one may spell in
+    /// another letter case on Windows.
+    pub(crate) fn is_same_file(&self, older: &Self) -> bool {
+        self.target == older.target || files::same_path_any_case(&self.target, &older.target)
+    }
+
     /// Whether both say that the path holds the same.
     pub(crate) fn holds_the_same(&self, other: &Self) -> bool {
         self.digest == other.digest && self.link_text == other.link_text
-    }
-
-    /// Whether a prune may handle the path after a prompt that listed `shown`.
-    /// One that could not be removed then, such as an edited file, was not
-    /// listed. It is only reported, and stays if it can be removed by now.
-    pub(crate) fn is_agreed(&self, shown: &HashSet<PathBuf>, opts: &RemoveOpts) -> bool {
-        shown.contains(&self.target) || !self.is_removable(opts)
     }
 
     /// Whether [`remove_paths`] would remove what is there now.
@@ -1301,7 +1300,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         // a path the group no longer deploys but still owns, such as the
         // copy of a source file since deleted, stays recorded until removed
         record.paths.retain(|path| {
-            !deployed.iter().any(|p| p.target == path.target)
+            !deployed.iter().any(|p| p.is_same_file(path))
                 && path.safe_to_remove()
                 && (!applied(path)
                     || path.is_owned()
@@ -1335,7 +1334,7 @@ pub(crate) fn record_written(req: &FileRequest, written: &[PathBuf]) {
     record.version = GROUP_RECORD_VERSION;
     record
         .paths
-        .retain(|recorded| !paths.iter().any(|p| p.target == recorded.target));
+        .retain(|recorded| !paths.iter().any(|p| p.is_same_file(recorded)));
     record.paths.extend(paths);
     save_record(&record);
 }
@@ -1471,15 +1470,6 @@ fn is_another_hard_link(a: &Path, b: &Path) -> bool {
     dir_a != dir_b || a.file_name() != b.file_name() && is_listed(a) && is_listed(b)
 }
 
-/// Whether `a` and `b` are two spellings of one file's path that differ only in
-/// letter case, on a file system that ignores it.
-pub(crate) fn is_respelled(a: &Path, b: &Path) -> bool {
-    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
-    lower(a) == lower(b)
-        && file_id(a).is_some_and(|id| file_id(b) == Some(id))
-        && !is_another_hard_link(a, b)
-}
-
 /// Every target path an active entry deploys: its target, and each file of
 /// a tree it walks. Tracking only observes a file, a permissions-only entry
 /// only adjusts one, and an absent entry removes one, so none of them takes
@@ -1531,17 +1521,19 @@ fn inside_dotfiles_root(target: &Path) -> bool {
 pub struct RemoveOpts {
     pub dry_run: bool,
     pub force: bool,
+    /// The targets that the confirmation prompt listed, if only those may be
+    /// removed. One that could not be removed then, such as an edited file, was
+    /// not listed, and stays if it can be removed by now.
+    pub shown: Option<HashSet<PathBuf>>,
 }
 
 impl GroupRecord {
-    /// Only the paths that `asked` holds for the same group, without those that
-    /// the user did not agree to, see [`RecordedPath::is_agreed`].
-    pub fn among(mut self, asked: &[Self], shown: &HashSet<PathBuf>, opts: &RemoveOpts) -> Self {
+    /// Only the paths that `asked` holds for the same group.
+    pub fn among(mut self, asked: &[Self]) -> Self {
         self.paths.retain(|path| {
-            path.is_agreed(shown, opts)
-                && asked
-                    .iter()
-                    .any(|record| record.group == self.group && record.paths.contains(path))
+            asked
+                .iter()
+                .any(|record| record.group == self.group && record.paths.contains(path))
         });
         self
     }
@@ -1551,13 +1543,19 @@ impl GroupRecord {
 /// files still holding what mise wrote (any file with `force`). Anything
 /// else is left with a warning, and the record keeps it so a later
 /// `--force` can still find it. Directories emptied on the way are removed
-/// up to the entry target. Returns the removed paths.
-pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
+/// up to the entry target. Each removed path is added to `written`, also when
+/// this fails later.
+pub fn remove_recorded(
+    record: &GroupRecord,
+    opts: &RemoveOpts,
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
     let Removal {
         removed,
         kept,
         failed,
     } = remove_paths(&record.paths, Some(&record.group), opts);
+    written.extend(removed);
     // `record` may be only part of what the group deployed (see
     // [`orphaned`]); the rest of the stored record stays
     if !opts.dry_run
@@ -1575,7 +1573,7 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
     if !opts.dry_run {
         files::forget_group_symlink_each_states(&record.group);
     }
-    failed.map_or(Ok(removed), Err)
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether nothing is at `path`. False when that cannot be told, as in a
@@ -1655,6 +1653,18 @@ fn remove_each(
                 } else {
                     ""
                 }
+            );
+            kept.push(path.clone());
+            continue;
+        }
+        if opts
+            .shown
+            .as_ref()
+            .is_some_and(|shown| !shown.contains(&path.target))
+        {
+            warn!(
+                "files: {label}leaving {}, which changed while mise asked",
+                path.target.display_user()
             );
             kept.push(path.clone());
             continue;
@@ -2530,6 +2540,7 @@ mod tests {
         let opts = RemoveOpts {
             dry_run: false,
             force: false,
+            shown: None,
         };
         let removal = (!is_root).then(|| remove_paths(&paths, None, &opts));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;

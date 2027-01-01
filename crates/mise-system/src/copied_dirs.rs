@@ -200,7 +200,7 @@ fn try_record(req: &FileRequest, picked: impl Fn(&RecordedPath) -> bool) -> Resu
     if let Some(old) = &old {
         // what the entry does not deploy now stays recorded while it is there, so prune finds it
         let kept = old.paths.iter().filter(|path| {
-            !record.paths.iter().any(|new| new.target == path.target)
+            !record.paths.iter().any(|new| new.is_same_file(path))
                 && path.is_file_or_link()
                 && path.safe_to_remove()
         });
@@ -252,8 +252,25 @@ pub fn orphaned(
     config: &dyn BootstrapConfig,
     active: &[FileRequest],
     edits: &[EditRequest],
-) -> Vec<CopiedDir> {
+) -> Orphans {
     find(config, active, edits, |reason| warn!("files: {reason}"))
+}
+
+/// What [`orphaned`] found.
+pub struct Orphans {
+    pub copies: Vec<CopiedDir>,
+    /// every record that there was, by its path, with each target it held
+    recorded: HashSet<(PathBuf, PathBuf)>,
+}
+
+impl Orphans {
+    /// Whether a record other than the one at `file` holds `target` only since `before`: another
+    /// mise process copied a file there.
+    fn is_copied_since(&self, before: &Self, file: &Path, target: &Path) -> bool {
+        self.recorded
+            .difference(&before.recorded)
+            .any(|(other, path)| other != file && path == target)
+    }
 }
 
 fn find(
@@ -261,10 +278,21 @@ fn find(
     active: &[FileRequest],
     edits: &[EditRequest],
     explain: impl Fn(String),
-) -> Vec<CopiedDir> {
+) -> Orphans {
     let mut records = load_all();
+    let recorded = records
+        .iter()
+        .flat_map(|record| {
+            let file = record.path();
+            let targets = record.paths.iter().map(|path| path.target.clone());
+            targets.map(move |target| (file.clone(), target))
+        })
+        .collect();
     if records.is_empty() {
-        return vec![];
+        return Orphans {
+            copies: records,
+            recorded,
+        };
     }
     let claimed = dotfile_groups::claimed_paths(active).with_edits(edits);
     let loaded = config
@@ -305,7 +333,10 @@ fn find(
             }
         }
     });
-    records
+    Orphans {
+        copies: records,
+        recorded,
+    }
 }
 
 /// Whether mise knows that the paths of a record are not deployed any more.
@@ -455,36 +486,39 @@ pub fn remove(
     config: &dyn BootstrapConfig,
     active: &[FileRequest],
     edits: &[EditRequest],
-    asked: &[CopiedDir],
-    shown: &HashSet<PathBuf>,
+    asked: &Orphans,
     opts: &RemoveOpts,
-) -> Result<Vec<PathBuf>> {
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
     if opts.dry_run {
-        for record in asked {
+        for record in &asked.copies {
             let removal = dotfile_groups::remove_paths(&record.paths, None, opts);
             if let Some(err) = removal.failed {
                 return Err(err);
             }
         }
-        return Ok(vec![]);
+        return Ok(());
     }
-    if asked.is_empty() {
-        return Ok(vec![]);
+    if asked.copies.is_empty() {
+        return Ok(());
     }
     let _lock = lock()?;
-    let mut all_removed = vec![];
     // it said before why it leaves something out
-    for mut orphan in find(config, active, edits, |_| {}) {
+    let mut now = find(config, active, edits, |_| {});
+    for mut orphan in std::mem::take(&mut now.copies) {
         let file = orphan.path();
         orphan.paths.retain(|path| {
-            path.is_agreed(shown, opts)
+            !now.is_copied_since(asked, &file, &path.target)
                 && asked
+                    .copies
                     .iter()
                     .any(|record| record.path() == file && record.paths.contains(path))
         });
         let Removal {
             removed, failed, ..
         } = dotfile_groups::remove_paths(&orphan.paths, None, opts);
+        // also when the record cannot be updated
+        written.extend(removed.iter().cloned());
         if let Some(mut stored) = read(&file)? {
             stored
                 .paths
@@ -494,9 +528,8 @@ pub fn remove(
         if let Some(err) = failed {
             return Err(err);
         }
-        all_removed.extend(removed);
     }
-    Ok(all_removed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -553,28 +586,41 @@ mod tests {
             panic!("expected one entry, got {active:?}");
         };
         record_applied(req);
-        let opts = RemoveOpts {
+        let old = out.join("old");
+        let opts = |shown: &[&PathBuf]| RemoveOpts {
             dry_run: false,
             force: false,
+            shown: Some(shown.iter().copied().cloned().collect()),
         };
-        let ours = |found: Vec<CopiedDir>| {
-            let found = found.into_iter().filter(|record| record.target == out);
-            found.collect::<Vec<_>>()
+        let prune = |asked: &Orphans, shown: &[&PathBuf]| -> Result<Vec<PathBuf>> {
+            let mut removed = vec![];
+            remove(&*config, &active, &[], asked, &opts(shown), &mut removed)?;
+            Ok(removed)
         };
         file::remove_file(tree.join("old"))?;
-        let asked = ours(orphaned(&*config, &active, &[]));
-        assert_eq!(asked.len(), 1);
-        let shown = HashSet::from([out.join("old")]);
+        let mut asked = orphaned(&*config, &active, &[]);
+        // the state directory is shared with other tests
+        asked.copies.retain(|record| record.target == out);
+        assert_eq!(asked.copies.len(), 1);
         file::write(tree.join("old"), "old")?;
-        assert!(remove(&*config, &active, &[], &asked, &shown, &opts)?.is_empty());
-        assert!(out.join("old").exists());
+        assert!(prune(&asked, &[&old])?.is_empty());
+        assert!(old.exists());
         file::remove_file(tree.join("old"))?;
         // one that the prompt left out, because it was edited then
-        let none = HashSet::new();
-        assert!(remove(&*config, &active, &[], &asked, &none, &opts)?.is_empty());
-        assert!(out.join("old").exists());
-        let removed = remove(&*config, &active, &[], &asked, &shown, &opts)?;
-        assert_eq!(removed, [out.join("old")]);
+        assert!(prune(&asked, &[])?.is_empty());
+        assert!(old.exists());
+        // one that the entry of another loaded config file copied in the meantime
+        let mut other = asked.copies[0].clone();
+        other.config = dir.path().join("other.toml");
+        let before = find(&*config, &active, &[], |_| {});
+        save(&other)?;
+        let now = find(&*config, &active, &[], |_| {});
+        let file = asked.copies[0].path();
+        assert!(now.is_copied_since(&before, &file, &old));
+        assert!(!now.is_copied_since(&now, &file, &old));
+        assert!(!now.is_copied_since(&before, &other.path(), &old));
+        file::remove_file(other.path())?;
+        assert_eq!(prune(&asked, &[&old])?, [old]);
         assert!(out.join("keep").exists());
         Ok(())
     }

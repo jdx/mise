@@ -4418,7 +4418,7 @@ fn state_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Whether `a` and `b` name the same path, letter case aside on Windows where the directory
 /// ignores it (one marked case-sensitive tells `foo` from `Foo`).
-fn same_path_any_case(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path_any_case(a: &Path, b: &Path) -> bool {
     file::same_location_ignoring_case(&lexical_normalize(a), &lexical_normalize(b))
 }
 
@@ -5468,14 +5468,13 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
                 return (source, target, LastWrite::Unchanged);
             }
             let record = recorded.get(&target).or_else(|| {
-                // a record keeps the spelling of an earlier apply, and the file system may
-                // ignore case
+                // a record keeps the spelling of an earlier apply, and Windows ignores case
+                if !cfg!(windows) {
+                    return None;
+                }
                 recorded
                     .iter()
-                    .find(|(path, _)| {
-                        cfg!(windows) && same_path_any_case(path, &target)
-                            || crate::dotfile_groups::is_respelled(path, &target)
-                    })
+                    .find(|(path, _)| same_path_any_case(path, &target))
                     .map(|(_, record)| record)
             });
             let last_write = match record {

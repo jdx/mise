@@ -288,7 +288,11 @@ pub(crate) fn prune_orphans(
     // checked against this config, which an earlier apply may have replaced
     super::ensure_prune_sees_every_group(config)?;
     let active = system::files::files_from_config(config)?;
-    let opts = system::dotfile_groups::RemoveOpts { dry_run, force };
+    let mut opts = system::dotfile_groups::RemoveOpts {
+        dry_run,
+        force,
+        shown: None,
+    };
     let edits = system::edits::edits_from_config(config)?;
     let orphaned = system::dotfile_groups::orphaned(&active, &edits);
     let copies = system::copied_dirs::orphaned(config, &active, &edits);
@@ -296,7 +300,12 @@ pub(crate) fn prune_orphans(
         .iter()
         .flat_map(|record| &record.paths)
         .filter(|path| path.target.symlink_metadata().is_ok())
-        .chain(copies.iter().flat_map(|record| record.removable(&opts)))
+        .chain(
+            copies
+                .copies
+                .iter()
+                .flat_map(|record| record.removable(&opts)),
+        )
         .map(|path| path.target.clone())
         .unique()
         .collect::<Vec<_>>();
@@ -304,8 +313,8 @@ pub(crate) fn prune_orphans(
         .iter()
         .map(|path| path.display_user())
         .collect::<Vec<_>>();
-    let shown = shown.into_iter().collect();
-    if present.is_empty() && copies.is_empty() {
+    opts.shown = Some(shown.into_iter().collect());
+    if present.is_empty() && copies.copies.is_empty() {
         return Ok(());
     }
     // removal is confirmed like any other apply change
@@ -320,16 +329,14 @@ pub(crate) fn prune_orphans(
     }
     // again, since a source can be back by the time that the user agreed
     for record in system::dotfile_groups::orphaned(&active, &edits) {
-        let record = record.among(&orphaned, &shown, &opts);
+        let record = record.among(&orphaned);
         if record.paths.is_empty() {
             continue;
         }
-        written.extend(system::dotfile_groups::remove_recorded(&record, &opts)?);
+        system::dotfile_groups::remove_recorded(&record, &opts, written)?;
     }
     // after the groups, so a file that a group took over is gone already
-    written.extend(system::copied_dirs::remove(
-        config, &active, &edits, &copies, &shown, &opts,
-    )?);
+    system::copied_dirs::remove(config, &active, &edits, &copies, &opts, written)?;
     Ok(())
 }
 
