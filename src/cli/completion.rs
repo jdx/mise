@@ -1212,6 +1212,30 @@ mod shell_name_tests {
     }
 
     #[test]
+    fn lock_platform_completes_the_last_value_of_a_list() {
+        let ask = |line: &str| {
+            let argv: Vec<OsString> = ["__complete_word__", "--shell", "fish", "--line", line]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            completion_request(&argv).unwrap()
+        };
+        let answer = ask("mise lock --platform ");
+        assert!(answer.contains("common\tthe platforms"), "{answer}");
+        assert!(
+            answer.lines().any(|l| l.trim_end() == "linux-x64"),
+            "{answer}"
+        );
+        let answer = ask("mise lock --platform common,win");
+        assert!(
+            answer.lines().any(|l| l.trim_end() == "common,windows-x64"),
+            "{answer}"
+        );
+        let answer = ask("mise lock --platform linux-x64,com");
+        assert!(answer.contains("linux-x64,common\t"), "{answer}");
+    }
+
+    #[test]
     fn a_typed_completer_keeps_its_descriptions() {
         let argv: Vec<OsString> = [
             "__complete_word__",

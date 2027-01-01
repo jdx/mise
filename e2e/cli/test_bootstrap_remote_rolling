@@ -59,11 +59,15 @@ assert_contains_text "$output" "batch 2/2: mini-2 (health check here: grep -qx"
 assert_fail "test -e '$applied'"
 
 # mini-1 never turns healthy: the rollout stops there and mini-2 is untouched.
-output=$(MISE_FRIENDLY_ERROR=1 mise bootstrap remote --all --yes --only final-hook 2>&1) && fail "an unhealthy host did not fail the rollout"
+output=$(MISE_CLX=ci MISE_CLX_EVENTS=stopped.jsonl MISE_FRIENDLY_ERROR=1 mise bootstrap remote --all --yes --only final-hook 2>&1) && fail "an unhealthy host did not fail the rollout"
 assert_contains_text "$output" 'rolling apply stopped after batch 1 of 2
   done: none
   failed: mini-1 (health check `test -e'
 assert_contains_text "$output" "not started: mini-2"
+assert_contains_text "$output" "bootstrap remote batch [1/2]: mini-1"
+assert_contains "cat stopped.jsonl" '"label":"mini-1"'
+assert_not_contains "cat stopped.jsonl" '"label":"mini-2"'
+assert_contains "cat stopped.jsonl" '"outcome":"failure"'
 assert_contains_text "$output" "unhealthy"
 assert "cat '$applied'" "mini-1"
 

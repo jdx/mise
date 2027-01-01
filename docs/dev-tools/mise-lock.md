@@ -76,6 +76,31 @@ The [`lockfile_mode`](/configuration/settings.html#lockfile_mode) setting
 chooses how automatic updates rewrite the file; see
 [complete lockfile generation](/dev-tools/mise-lock-reference.html#complete-lockfile-generation).
 
+### Platforms in a shared lockfile {#shared-lockfile-platforms}
+
+For the first lock of a project that others use, run:
+
+```sh
+mise lock --platform common
+```
+
+A plain `mise lock` starts a new lockfile with the platforms in your
+[`lockfile_platforms`](/configuration/settings.html#lockfile_platforms) setting
+if you have one, which may leave out platforms your teammates use. `common`
+always means `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`,
+`macos-x64`, `macos-arm64` and `windows-x64`, plus the platform you are on. Add
+others with a comma, as in `--platform common,windows-arm64`. In a project that
+already has a lockfile, the same command fills in the platforms it lacks and
+keeps the rest.
+
+After that, `mise lock`, `mise install` and `mise upgrade` keep the platforms
+already recorded: an update refreshes those entries and adds no platform the
+lockfile never had, even if a new version of the tool supports more. There are
+two exceptions: automatic locking, as in `mise install`, also adds the platform
+you are on, and a `lockfile_platforms` list adds its platforms or, in a project
+config, replaces the recorded ones. To add a platform yourself, name it with
+`--platform`.
+
 ## Which lockfile a tool uses
 
 Each config file writes to the lockfile beside it:

@@ -288,6 +288,18 @@ pub(crate) fn is_weak_checksum(checksum: &str) -> bool {
         .is_some_and(|(algorithm, _)| is_weak_checksum_algorithm(algorithm.trim()))
 }
 
+/// Whether two checksums of the same algorithm differ. Those of two algorithms can both be right:
+/// an install records its own beside the one the config pins.
+pub(crate) fn checksums_contradict(configured: &str, recorded: &str) -> bool {
+    match (configured.split_once(':'), recorded.split_once(':')) {
+        (Some((algorithm, configured)), Some((other, recorded))) => {
+            algorithm.trim().eq_ignore_ascii_case(other.trim())
+                && !configured.trim().eq_ignore_ascii_case(recorded.trim())
+        }
+        _ => false,
+    }
+}
+
 /// Whether `checksum` pins a file in `mise.lock`: `algorithm:hash` with an
 /// algorithm mise checks, other than md5 or sha1. A checksum that does not
 /// (a bare hash names no algorithm, so no download is checked against it) is
@@ -1086,7 +1098,7 @@ pub(crate) fn template_string_for_target(
 
 /// The template engine whose `os()`, `arch()`, `libc()` and `avx2()` answer for `target`.
 /// `dir` is where its functions run commands and read files.
-fn tera_for(dir: Option<&Path>, target: &PlatformTarget) -> crate::tera::TeraEngine {
+pub(crate) fn tera_for(dir: Option<&Path>, target: &PlatformTarget) -> crate::tera::TeraEngine {
     crate::tera::get_tera_for_target(
         dir,
         target.os_name(),

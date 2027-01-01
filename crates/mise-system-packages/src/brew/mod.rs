@@ -141,6 +141,31 @@ fn unsupported_requirement_warnings(to_pour: &[resolve::ResolvedFormula]) -> Vec
     warnings
 }
 
+/// Count completed installations, not concurrent download starts. In a
+/// plain log the count belongs on the existing completion line.
+fn finish_package(
+    mpr: &MultiProgressReport,
+    pr: &dyn SingleReport,
+    version: String,
+    done: usize,
+    total: usize,
+) {
+    pr.finish_with_message(package_completion(
+        version,
+        done,
+        total,
+        mpr.use_tty_install_output(),
+    ));
+}
+
+fn package_completion(version: String, done: usize, total: usize, tty: bool) -> String {
+    if total > 1 && !tty {
+        format!("{version} [{done}/{total}]")
+    } else {
+        version
+    }
+}
+
 impl BrewManager {
     pub fn new() -> Self {
         Self {}
@@ -251,12 +276,20 @@ impl BrewManager {
             formulae: closure,
             unplanned,
             trimmed,
-        } = resolve::resolve_closure_with_taps(
-            pkgs,
-            tap_urls,
-            formula_options,
-            ruby,
-            resolve::ClosurePurpose::Install,
+        } = MultiProgressReport::during_lookup(
+            "brew",
+            format!(
+                "resolving dependencies for {} requested package(s)",
+                pkgs.len()
+            ),
+            opts.dry_run,
+            resolve::resolve_closure_with_taps(
+                pkgs,
+                tap_urls,
+                formula_options,
+                ruby,
+                resolve::ClosurePurpose::Install,
+            ),
         )
         .await?;
         for (name, reason) in &unplanned {
@@ -397,7 +430,7 @@ impl BrewManager {
         let mpr = MultiProgressReport::get();
         // overall [cur/total] header above the per-formula clx jobs, same as
         // tool installs (no-op when only one formula is being installed)
-        mpr.init_footer(false, "install", to_pour.len());
+        let batch = mpr.init_footer(Some("brew"), to_pour.len());
         let pkg_versions = to_pour
             .iter()
             .map(|rf| rf.formula.pkg_version())
@@ -542,7 +575,8 @@ impl BrewManager {
                     break;
                 }
             };
-            pr.finish_with_message(version);
+            finish_package(&mpr, &**pr, version, completed.len() + 1, to_pour.len());
+            batch.advance(1);
             completed.insert(index);
             caveats.add(
                 format!("brew:{}", rf.formula.name),
@@ -557,7 +591,6 @@ impl BrewManager {
                 }
                 poured.push((rf.formula.name.clone(), previous[index].clone()));
             }
-            mpr.footer_inc(1);
             // A bottle may have failed while this source build was already
             // running. Let that in-flight build finish, but do not start any
             // more prefix mutations after the earlier failure.
@@ -589,7 +622,7 @@ impl BrewManager {
             }
             // Render the final progress state so the propagated error is not
             // masked by live jobs.
-            mpr.footer_finish();
+            drop(batch);
             if let Err(runtime_err) = prefix::setup_linux_runtime() {
                 return Err(err.wrap_err(format!(
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
@@ -597,7 +630,7 @@ impl BrewManager {
             }
             return Err(err);
         }
-        mpr.footer_finish();
+        batch.finish(true);
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
         Ok(())
@@ -929,6 +962,15 @@ mod tests {
             update("1.8.1_1"),
             PackageUpdate::new(UpdateState::Current, "1.8.1_1")
         );
+    }
+
+    #[test]
+    fn package_counts_only_appear_in_multi_package_logs() {
+        let line = |done, total, tty| super::package_completion("tip".into(), done, total, tty);
+        assert_eq!(line(1, 3, false), "tip [1/3]");
+        assert_eq!(line(3, 3, false), "tip [3/3]");
+        assert_eq!(line(1, 1, false), "tip");
+        assert_eq!(line(1, 3, true), "tip");
     }
 
     fn resolved_with_requirements(name: &str, requirements: &[&str]) -> resolve::ResolvedFormula {

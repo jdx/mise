@@ -655,7 +655,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ci_info",
- "clx",
+ "clx 3.0.7",
  "console",
  "demand",
  "diffy",
@@ -1739,6 +1739,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
+]
+
+[[package]]
 name = "blowfish"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2207,6 +2216,27 @@ dependencies = [
  "nix 0.32.0",
  "serde",
  "serde_json",
+ "strum 0.28.0",
+ "tera 2.4.0",
+ "thiserror 2.0.21",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "clx"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b62acf91fae654323c68e17f2fb3b8410d7ee796f928dc95e6912ca2e87c4d17"
+dependencies = [
+ "console",
+ "ctrlc",
+ "is_ci",
+ "mise-agent-env 2026.12.1",
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "signal-hook 0.3.18",
  "strum 0.28.0",
  "tera 2.4.0",
  "thiserror 2.0.21",
@@ -2703,6 +2733,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix 0.32.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2946,7 +2987,7 @@ dependencies = [
  "fuzzy-matcher",
  "itertools 0.16.0",
  "libc",
- "signal-hook",
+ "signal-hook 0.4.6",
  "termcolor",
 ]
 
@@ -3212,6 +3253,18 @@ dependencies = [
  "option-ext",
  "redox_users",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "dispatch2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2",
+ "libc",
+ "objc2",
 ]
 
 [[package]]
@@ -4237,7 +4290,7 @@ dependencies = [
  "gix-zlib",
  "nonempty",
  "parking_lot 0.13.0",
- "signal-hook",
+ "signal-hook 0.4.6",
  "smallvec",
 ]
 
@@ -4955,7 +5008,7 @@ dependencies = [
  "gix-fs",
  "libc",
  "parking_lot 0.13.0",
- "signal-hook",
+ "signal-hook 0.4.6",
  "signal-hook-registry",
  "tempfile",
  "windows-sys 0.61.2",
@@ -7251,6 +7304,7 @@ dependencies = [
  "bytesize",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
+ "clx 4.0.0",
  "color-print",
  "comfy-table",
  "confique",
@@ -7365,7 +7419,7 @@ dependencies = [
  "sha2 0.11.3",
  "shell-escape",
  "shell-words",
- "signal-hook",
+ "signal-hook 0.4.6",
  "stacker",
  "strum 0.28.0",
  "supports-hyperlinks",
@@ -7412,6 +7466,12 @@ dependencies = [
 [[package]]
 name = "mise-agent-env"
 version = "0.1.0"
+
+[[package]]
+name = "mise-agent-env"
+version = "2026.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d2b4046473812197907d3510c72cd3a6aa9e8556e92f873b8f6c616ef0ab713"
 
 [[package]]
 name = "mise-archive-list"
@@ -7785,7 +7845,7 @@ dependencies = [
 name = "mise-ui"
 version = "2026.9.0"
 dependencies = [
- "clx",
+ "clx 4.0.0",
  "comfy-table",
  "console",
  "demand",
@@ -7848,7 +7908,7 @@ dependencies = [
  "lzxd",
  "md-5",
  "miniz_oxide",
- "mise-agent-env",
+ "mise-agent-env 0.1.0",
  "mise-cache-core",
  "mise-config",
  "mise-settings",
@@ -7882,7 +7942,7 @@ dependencies = [
  "sha2 0.11.3",
  "shell-escape",
  "shell-words",
- "signal-hook",
+ "signal-hook 0.4.6",
  "signal-hook-registry",
  "siphasher",
  "strum 0.28.0",
@@ -8320,6 +8380,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
+dependencies = [
+ "objc2-encode",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8337,6 +8406,12 @@ dependencies = [
  "libc",
  "objc2-core-foundation",
 ]
+
+[[package]]
+name = "objc2-encode"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33"
 
 [[package]]
 name = "object"
@@ -9962,7 +10037,7 @@ checksum = "792b59e1d2abe542f2ba9b10e9b19d46953e7b1dc7113897178074c6f1c04fe2"
 dependencies = [
  "libc",
  "nix 0.31.4",
- "signal-hook",
+ "signal-hook 0.4.6",
  "tokio",
 ]
 
@@ -11389,7 +11464,17 @@ checksum = "24f2b37f04360cd465089b87a9c3869c08220a2f3458463f0adf8badf5e77f2c"
 dependencies = [
  "libc",
  "os_pipe",
- "signal-hook",
+ "signal-hook 0.4.6",
+]
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
 ]
 
 [[package]]

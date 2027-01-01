@@ -339,6 +339,7 @@ rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
 [target.'cfg(unix)'.dependencies]
+clx = "4"
 exec = "0.3"
 nix = { version = "0.32", features = [
   "dir",

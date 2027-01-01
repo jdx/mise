@@ -1,0 +1,102 @@
+//! Command scopes shared with a clx host. With no host there is no
+//! allocation, process-wide renderer or output from these scopes.
+#[cfg(unix)]
+use clx::execution::protocol::{self, Outcome, Record};
+
+pub struct Activity {
+    id: String,
+    success: bool,
+}
+
+impl Activity {
+    pub fn start(label: &str, total: Option<usize>) -> Option<Self> {
+        Self::begin(label, total, None)
+    }
+
+    /// Include health checks in a host's lifetime. The caller decides
+    /// whether a completed operation was successful.
+    pub async fn track<T>(
+        parent: Option<&Self>,
+        label: &str,
+        work: impl Future<Output = T>,
+        succeeded: impl FnOnce(&T) -> bool,
+    ) -> T {
+        let child = parent.and_then(|p| Self::begin(label, None, Some(&p.id)));
+        let result = work.await;
+        if let Some(child) = child {
+            child.finish(succeeded(&result));
+        }
+        if let Some(parent) = parent {
+            parent.advance();
+        }
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        if !protocol::attached() {
+            return None;
+        }
+        let id = format!(
+            "mise.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        // A rejected (e.g. oversized) label must not orphan child records.
+        protocol::send(&Record::Start {
+            id: id.clone(),
+            parent: Some(parent.map_or_else(protocol::parent, String::from)),
+            label: mise_util::redactions::redact_output(label).to_string(),
+            total: total.map(|n| n as u64),
+            unit: None,
+        })
+        .ok()?;
+        Some(Self { id, success: false })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn message(&self, _message: String) {
+        #[cfg(unix)]
+        let _ = protocol::send(&Record::Message {
+            id: self.id.clone(),
+            message: _message,
+        });
+    }
+
+    fn advance(&self) {
+        #[cfg(unix)]
+        let _ = protocol::send(&Record::Advance {
+            id: self.id.clone(),
+            by: 1,
+        });
+    }
+
+    pub fn finish(mut self, success: bool) {
+        self.success = success;
+    }
+}
+
+// A cancelled future or an early return still closes its scope.
+#[cfg(unix)]
+impl Drop for Activity {
+    fn drop(&mut self) {
+        let _ = protocol::send(&Record::Finish {
+            id: std::mem::take(&mut self.id),
+            outcome: if self.success {
+                Outcome::Success
+            } else {
+                Outcome::Failure
+            },
+        });
+    }
+}

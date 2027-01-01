@@ -3,8 +3,6 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/auto-merge-release.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/cloudflare-deploy.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/comment-release-fixes.yml': []
@@ -80,13 +78,14 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
     '.github/workflows/release-plz.yml':
-        - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
+        - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
         - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/release-preview.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-    '.github/workflows/release-window.yml': []
     '.github/workflows/release-windows.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -98,7 +97,6 @@ workflows:
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
-        - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
         - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
         - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'
@@ -108,6 +106,11 @@ workflows:
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79'
+    '.github/workflows/start-release.yml':
+        - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
+        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
     '.github/workflows/test-impl.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -212,6 +215,14 @@ dependencies:
         commit: 'sha1-99012661954931238ded8c8b007157a8430204e1'
         owner_id: 5429470
         repo_id: 288487894
+    'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917':
+        ref: 'v1.19.0'
+        commit: 'sha1-f15a0595252d3ef3b58cf1c48d82680421cc0917'
+        owner_id: 216188
+        repo_id: 1155542902
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
     'jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249':
         ref: 'v0.1.0'
         commit: 'sha1-b3fba6c0438d6b73908147e62312d0504a9e4249'

@@ -45,7 +45,7 @@ fi
 
 echo "[Compare changes since $tag](https://github.com/jdx/mise/compare/$base...$source_sha)"
 
-# Match auto-merge-release.yml, including breaking changes and scoped subjects.
+# Match xtasks/release-plz, including breaking changes and scoped subjects.
 range="$base..$source_sha"
 subjects=$(git log --format=%s "$range")
 changes=$(awk '/^(fix|feat)(\([^)]+\))?!?: /' <<<"$subjects")

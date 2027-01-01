@@ -7,7 +7,7 @@ on:
       - ".github/workflows/test-vfox.yml"
       - ".github/workflows/test-vfox-impl.yml"
   push:
-    branches: [release]
+    branches: ["release/**"]
 
 # Held by the caller, which only calls test-vfox-impl.yml: a group set inside the
 # called workflow would use this workflow's name too and wait for this run.
@@ -27,7 +27,7 @@ jobs:
       trusted: true
     # Ordinary pull requests use the read-only job token.
     secrets:
-      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
+      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
 
   untrusted:
     if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}

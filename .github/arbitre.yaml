@@ -20,7 +20,7 @@ ignores:
   # that this checkout (with MISE_GH_TOKEN) leaves in the git config.
   - rule: artipacked
     file: .github/workflows/release-plz.yml
-    job: release-plz
+    job: publish
     reason: the release-plz task pushes tags with the persisted checkout credential
 
   # The jdx/mise repo installs mise with its own installer from mise.run. The

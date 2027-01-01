@@ -66,7 +66,10 @@ impl ProgressReport {
         // Use bytes(total=false, hide_complete=true) to show only current bytes and hide on completion
         let body = "{{ prefix }} {{ message | flex_fill }} {% if total %}{{ bytes(total=false, hide_complete=true) }} {{ eta(hide_complete=true) }} {{ progress_bar(width=20, hide_complete=true) }} {% endif %}{{ spinner(name=\"arc\") }}";
 
-        let job = ProgressJobBuilder::new()
+        let builder = ProgressJobBuilder::new();
+        #[cfg(unix)]
+        let builder = builder.activity_with_unit(redact_output(&prefix).to_string(), "bytes");
+        let job = builder
             .body(body)
             .prop("prefix", &redact_output(&formatted_prefix))
             .prop("message", "")
@@ -98,6 +101,13 @@ impl SingleReport for ProgressReport {
     }
 
     fn set_message(&self, message: String) {
+        // Only publish the phase. Details can include subprocess output.
+        #[cfg(unix)]
+        self.job.activity_message(&redact_output(&message));
+        self.set_process_output(message);
+    }
+
+    fn set_process_output(&self, message: String) {
         *self.phase.lock().unwrap() = message.replace('\r', "");
         self.render_message();
     }

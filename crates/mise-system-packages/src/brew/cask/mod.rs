@@ -657,9 +657,9 @@ impl BrewCaskManager {
             return Ok(());
         }
         let mpr = MultiProgressReport::get();
-        mpr.init_footer(false, "install", pkgs.len());
+        let batch = mpr.init_footer(Some(self.manager.label()), pkgs.len());
         let prestaged = prestage_archives(pkgs, mode, &mpr, self.manager, manager_options).await;
-        for pkg in pkgs {
+        for (index, pkg) in pkgs.iter().enumerate() {
             let pr: Box<dyn SingleReport> =
                 mpr.add(&format!("{}:{}", self.manager.label(), pkg.name));
             let root = InstallAncestry::root(&requested, &prestaged, &caveats);
@@ -668,17 +668,16 @@ impl BrewCaskManager {
                 .await
             {
                 Ok(version) => {
-                    pr.finish_with_message(version);
-                    mpr.footer_inc(1);
+                    super::finish_package(&mpr, &*pr, version, index + 1, pkgs.len());
+                    batch.advance(1);
                 }
                 Err(err) => {
                     pr.finish_with_icon("failed".to_string(), ProgressIcon::Error);
-                    mpr.footer_finish();
                     return Err(err);
                 }
             }
         }
-        mpr.footer_finish();
+        batch.finish(true);
         Ok(())
     }
 
@@ -1917,7 +1916,14 @@ async fn prestage_archives(
     // the serial path, which provisions properly.
     let mut candidates = Vec::new();
     for pkg in pkgs {
-        let Ok(cask) = resolve_cask_for(manager, pkg, manager_options, false, None).await else {
+        let Ok(cask) = MultiProgressReport::during_lookup(
+            manager.label(),
+            format!("fetching metadata for {}", pkg.name),
+            false,
+            resolve_cask_for(manager, pkg, manager_options, false, None),
+        )
+        .await
+        else {
             continue;
         };
         // git-backed casks clone instead of downloading an archive

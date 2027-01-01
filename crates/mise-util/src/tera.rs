@@ -2290,26 +2290,25 @@ fn tera_for_target(
 /// for the host at install time or for an arbitrary target during cross-platform
 /// `mise lock`. Mirrors how `{{ version }}` is preserved via a placeholder.
 pub fn get_tera_preserving_os_arch(dir: Option<&Path>) -> TeraEngine {
-    if use_tera_v1() {
-        let mut tera = get_tera_v1(dir);
-        tera.register_function("os", reemit_template_fn_v1("os"));
-        tera.register_function("arch", reemit_template_fn_v1("arch"));
-        tera.register_function("os_family", reemit_template_fn_v1("os_family"));
-        tera.register_function("libc", reemit_template_fn_v1("libc"));
-        tera.register_function("avx2", reemit_template_fn_v1("avx2"));
-        TeraEngine::V1(Box::new(tera))
-    } else {
-        let mut tera = get_tera_v2(dir);
-        tera.register_function("os", reemit_template_fn("os"));
-        tera.register_function("arch", reemit_template_fn("arch"));
-        // os_family() must be deferred too: it derives from the target OS, so
-        // resolving it against the host here would bake e.g. "unix" into a template
-        // that is later rendered for a windows target.
-        tera.register_function("os_family", reemit_template_fn("os_family"));
-        tera.register_function("libc", reemit_template_fn("libc"));
-        tera.register_function("avx2", reemit_template_fn("avx2"));
-        TeraEngine::V2(Box::new(tera))
+    // os_family() must be deferred too: it derives from the target OS, so
+    // resolving it against the host here would bake e.g. "unix" into a template
+    // that is later rendered for a windows target.
+    preserve_platform_fns(get_tera(dir), &PLATFORM_FNS)
+}
+
+/// The template functions whose result depends on the platform.
+pub const PLATFORM_FNS: [&str; 5] = ["os", "arch", "os_family", "libc", "avx2"];
+
+/// `tera` with the functions `names` re-emitting themselves; see
+/// [`get_tera_preserving_os_arch`].
+pub fn preserve_platform_fns(mut tera: TeraEngine, names: &[&'static str]) -> TeraEngine {
+    for &name in names {
+        match &mut tera {
+            TeraEngine::V1(tera) => tera.register_function(name, reemit_template_fn_v1(name)),
+            TeraEngine::V2(tera) => tera.register_function(name, reemit_template_fn(name)),
+        }
     }
+    tera
 }
 
 fn reemit_template_fn_v1(

@@ -1919,3 +1919,63 @@ fn a_command_does_not_inherit_overruled_certificates() {
     assert!(!removes(new().envs([own, (NIX, ours)])));
     assert!(!removes(new().env_clear().envs([own])));
 }
+
+/// The search done before a child starts finds the file `execvp` finds in it.
+#[cfg(unix)]
+#[test]
+fn find_on_path_finds_what_a_child_would_run() {
+    use super::{command_on_path, find_on_path};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let write = |path: &str, mode: u32| {
+        let file = cwd.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // The missing first line is on purpose: `execvp` hands such a file to `sh`.
+        std::fs::write(&file, format!("echo {path}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("plain/tool", 0o644);
+    std::fs::create_dir_all(cwd.join("dir/tool")).unwrap();
+    write("broken/tool", 0o755);
+    std::fs::write(cwd.join("broken/tool"), "#! /nonexistent/sh -e\n").unwrap();
+    write("good/tool", 0o755);
+    write("later/tool", 0o755);
+    let absolute = |dir: &str| cwd.join(dir).display().to_string();
+    for (path, expected) in [
+        (
+            [
+                absolute("none"),
+                absolute("plain"),
+                absolute("dir"),
+                absolute("broken"),
+                absolute("good"),
+                absolute("later"),
+            ]
+            .join(":"),
+            Some("good/tool"),
+        ),
+        // Relative to the directory of the child, not to that of mise.
+        ("plain:later:good".to_string(), Some("later/tool")),
+        (absolute("plain"), None),
+    ] {
+        let path = std::ffi::OsStr::new(&path);
+        let found = find_on_path("tool", path, cwd);
+        assert_eq!(found, expected.map(|file| cwd.join(file)), "{path:?}");
+        let output = command_on_path("tool", path, cwd)
+            .env("PATH", path)
+            .current_dir(cwd)
+            .output();
+        match expected {
+            Some(file) => assert_eq!(
+                String::from_utf8(output.unwrap().stdout).unwrap().trim(),
+                file
+            ),
+            None => assert!(output.is_err()),
+        }
+    }
+    assert_eq!(
+        find_on_path("good/tool", std::ffi::OsStr::new("later"), cwd),
+        None
+    );
+}

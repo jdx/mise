@@ -1029,6 +1029,7 @@ impl Config {
                     .and_then(|request| {
                         crate::toolset::configured_options_for_runtime_request(requests, request)
                     })
+                    .map(ToolRequest::options)
                     .or_else(|| requests.first().map(|req| req.options()))
             });
         let alias_opts = self.get_backend_alias_opts(backend_arg);

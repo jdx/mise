@@ -4199,6 +4199,24 @@ impl Lockfile {
         platforms
     }
 
+    /// `platforms`, those being locked, and the others this lockfile may have entries for. An
+    /// entry with a dependency graph does not name its platforms, so the common ones are there.
+    pub fn known_platforms(&self, platforms: &[Platform]) -> Vec<Platform> {
+        platforms
+            .iter()
+            .cloned()
+            .chain([Platform::current()])
+            .chain(Platform::common_platforms())
+            .chain(
+                self.all_platform_keys()
+                    .iter()
+                    .filter_map(|key| Platform::parse(key).ok()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn retain_graph_entries(&mut self, mut keep: impl FnMut(&str, &LockfileTool) -> bool) {
         for (short, entries) in &mut self.tools {
             let previous = entries.clone();
@@ -7222,7 +7240,7 @@ where
         }
         for variant in backend.platform_variants_for(tv, platform) {
             let target = PlatformTarget::new(variant.clone());
-            let options = backend.lockfile_options(&tv.request, &target)?;
+            let options = backend.locked_options(&tv.request, &target)?;
             let platform_key = variant.to_key();
             if predicate(tools, &tv.version, &platform_key, &options) {
                 return Ok(true);
@@ -7349,6 +7367,14 @@ fn configured_target_platforms(
     Ok(Some(platforms))
 }
 
+/// The platforms a new lockfile gets when nothing narrows them, and what
+/// `mise lock --platform common` names: the common set plus the current platform.
+pub fn default_platforms() -> BTreeSet<Platform> {
+    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
+    platforms.insert(Platform::current());
+    platforms
+}
+
 /// Determine target platforms for auto-lock from the pre-install lockfile snapshot.
 ///
 /// If the lockfile had platform entries before this install run, those are authoritative
@@ -7365,7 +7391,7 @@ fn determine_target_platforms_from_lockfile(
     };
     if platforms.is_empty() {
         // Fresh lockfile (or no parseable keys) — populate common defaults.
-        platforms = Platform::common_platforms().into_iter().collect();
+        platforms = default_platforms();
     }
     platforms.insert(Platform::current());
     Ok(platforms.into_iter().collect())
@@ -7389,9 +7415,7 @@ pub fn determine_existing_platforms(lockfile_path: &Path) -> Result<Vec<Platform
         return Ok(platforms.into_iter().collect());
     }
     // No lockfile, no platforms yet, or no valid platform keys — use common defaults
-    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
-    platforms.insert(Platform::current());
-    Ok(platforms.into_iter().collect())
+    Ok(default_platforms().into_iter().collect())
 }
 
 /// After installing new tool versions, resolve checksums/URLs for all common platforms
@@ -7547,7 +7571,7 @@ pub(crate) async fn auto_lock_new_versions(
                     // Skip complete targets unless a prior provenance-bearing version
                     // means this target still needs authoritative verification.
                     if let Some(ref backend) = backend
-                        && let Ok(options) = backend.lockfile_options(&tv.request, &target)
+                        && let Ok(options) = backend.locked_options(&tv.request, &target)
                         && let Some(tools) = lockfile.tools_for(&ba.short)
                         && !lockfile_target_needs_auto_lock(
                             tools,
@@ -7947,8 +7971,12 @@ pub async fn resolve_tool_lock_info(
     };
 
     let (info, options, conda_packages) = if let Some(backend) = backend {
-        let options = match backend.lockfile_options(&tv.request, &target) {
-            Ok(options) => options,
+        let resolved = tv.for_target(&target).and_then(|on_target| {
+            let options = backend.locked_options(&tv.request, &target)?;
+            Ok((on_target.into_owned(), options))
+        });
+        let (tv, options) = match resolved {
+            Ok(resolved) => resolved,
             Err(e) => {
                 return (
                     ba.short.clone(),

@@ -349,7 +349,8 @@ fn credential_command_process_with_path(
             return None;
         }
     };
-    let mut command = std::process::Command::new(&program);
+    let mut command =
+        crate::cmd::command_on_path(&program, path_without_shims, crate::git::detached_git_dir());
     command.args(&args);
     // On Windows, route a `cmd /c <credential-command>` through the verbatim
     // builder so inner double quotes survive (#9355). Other shells and Unix keep
@@ -523,7 +524,8 @@ fn run_git_credential_fill(
         Some(name) => format!("protocol={protocol}\nhost={host}\nusername={name}\n\n"),
         None => format!("protocol={protocol}\nhost={host}\n\n"),
     };
-    let mut command = std::process::Command::new("git");
+    let mut command =
+        crate::cmd::command_on_path("git", &path_without_shims, crate::git::detached_git_dir());
     command
         .args(["credential", "fill"])
         .env("PATH", &path_without_shims)
@@ -535,7 +537,6 @@ fn run_git_credential_fill(
     // A `credential.helper` from the repository mise happens to run in is a
     // shell command chosen by that project; use only the user's own helpers.
     crate::git::detach_git_command(&mut command);
-    prepare_noninteractive_child(&mut command);
     let ran = run_with_deadline(command, Some(input.as_bytes()), HELPER_DEADLINE);
     let keep = !matches!(ran, Err(HelperStop::TimedOut));
     let result = ran.ok().and_then(|output| {
@@ -874,6 +875,93 @@ mod tests {
         let output =
             output_with_deadline(command, None, std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(output.stdout, b"token");
+    }
+
+    /// Counts the `fork` calls of this thread. `posix_spawn` does not run these handlers.
+    #[cfg(target_os = "macos")]
+    fn forks_of_this_thread() -> u32 {
+        thread_local!(static FORKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        extern "C" fn count() {
+            FORKS.set(FORKS.get() + 1);
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the handler only touches a thread-local that needs no initialization.
+        REGISTER.call_once(|| unsafe {
+            assert_eq!(nix::libc::pthread_atfork(Some(count), None, None), 0);
+        });
+        FORKS.get()
+    }
+
+    /// `fork` can crash in the child on macOS while another thread is in a system library, and
+    /// mise then goes on without the token (#18074).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn credential_helpers_are_started_without_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[credential]\n\thelper = \"!echo username=x; echo password=from-helper; :\"\n",
+        )
+        .unwrap();
+        let mut env = crate::testing::EnvVarGuard::new();
+        env.set("GIT_CONFIG_GLOBAL", &global);
+        env.set("GIT_CONFIG_NOSYSTEM", "1");
+
+        let before = forks_of_this_thread();
+        // The count is worth something only if it notices a fork.
+        std::process::Command::new("true")
+            .env("PATH", "/usr/bin:/bin")
+            .status()
+            .unwrap();
+        assert_eq!(forks_of_this_thread(), before + 1);
+
+        let git = get_git_credential_token("no-fork", "no-fork.example.invalid", None);
+        assert_eq!(git.as_deref(), Some("from-helper"));
+        assert_eq!(forks_of_this_thread(), before + 1, "git credential fill");
+
+        let shell = get_credential_command_token("no-fork", "printf '%s' token", "example.com");
+        assert_eq!(shell.as_deref(), Some("token"));
+        assert_eq!(forks_of_this_thread(), before + 1, "credential_command");
+    }
+
+    /// The helper gets a process group of its own, which mise stops as a whole at the deadline,
+    /// and git may not ask on the terminal.
+    #[cfg(unix)]
+    #[test]
+    fn git_credential_fill_runs_in_its_own_group_without_prompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[credential \"https://group.example.invalid\"]\n\thelper = \"!echo \
+             username=$GIT_TERMINAL_PROMPT; echo password=$MISE_TASK_PGID_MANAGED/$(ps -o pgid= \
+             -p $$); :\"\n",
+        )
+        .unwrap();
+        let mut env = crate::testing::EnvVarGuard::new();
+        env.set("GIT_CONFIG_GLOBAL", &global);
+        env.set("GIT_CONFIG_NOSYSTEM", "1");
+        env.remove("GIT_ASKPASS");
+        env.remove("SSH_ASKPASS");
+
+        let answer = get_git_credential("group", "group.example.invalid", None, None).unwrap();
+        assert_eq!(answer.username.as_deref(), Some("0"));
+        let (managed, group) = answer.password.split_once('/').unwrap();
+        let own = nix::unistd::getpgrp().to_string();
+        // A mise that started these tests keeps their children in the group it manages.
+        let nested = std::env::var_os("MISE_TASK_PGID_MANAGED").is_some();
+        let leads_session = nix::unistd::getsid(None) == Ok(nix::unistd::getpid());
+        // One that leads its session leaves them in its group too, without the mark.
+        assert_eq!(managed, if nested || !leads_session { "1" } else { "" });
+        if !nested && !leads_session {
+            assert_ne!(group.trim(), own);
+        }
+
+        // Without a helper, git would ask here for a user name if it could.
+        let started = std::time::Instant::now();
+        assert!(get_git_credential("prompt", "prompt.example.invalid", None, None).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     /// A helper that stalled may answer once it recovers, so that miss is not remembered.

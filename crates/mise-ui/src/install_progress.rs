@@ -56,6 +56,11 @@ pub fn install_progress(
     mpr: &Arc<MultiProgressReport>,
     tools: impl Iterator<Item = (String, String)>,
 ) -> Option<Box<dyn InstallProgress>> {
+    // A tool provisioned inside a package build shares the outer display.
+    // Starting and clearing a separate region would erase that batch.
+    if mpr.has_active_footer() {
+        return None;
+    }
     progress_for(mpr, Action::Install, tools)
 }
 
