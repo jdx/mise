@@ -168,6 +168,10 @@ assert_fail "$run" "is not signed"
 assert_contains "$status" "signature not checked"
 assert_contains "$status --json" '"signature_verification": true'
 assert_succeed "$status"
+# A broken pin could represent a signed installation.
+printf broken >"$other/pull.toml"
+assert_fail "$install --repo fleet --skip-signature-verification --yes </dev/null" "cannot keep the existing pin"
+assert "cat '$other/pull.toml'" "broken"
 printf v1 >~/pull-out
 
 # so is a head signed by a key that is not an allowed signer

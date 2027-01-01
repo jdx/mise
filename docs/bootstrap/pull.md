@@ -507,7 +507,9 @@ Use either `--allowed-signers` or `--skip-signature-verification`. Reinstalling
 without either flag preserves the policy. Disabling checks on a signed host
 requires confirmation at a terminal. Installing with `--allowed-signers` turns
 checks back on. The next run verifies the tip even if the same commit was
-previously applied without checking it.
+previously applied without checking it. If mise cannot read the existing pin,
+restore it or replace it with `--repo` and `--allowed-signers` first. This
+prevents a broken pin from silently disabling checks.
 
 `mise bootstrap pull status --json` reports the active policy in
 `signature_verification`. The last applied record has a null `signer` if that

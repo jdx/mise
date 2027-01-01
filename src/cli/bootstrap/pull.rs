@@ -612,11 +612,13 @@ fn read_pin_bytes(paths: &Paths) -> Option<Vec<u8>> {
 
 /// The pin `install` replaces, if there is one. As root, it must be root's
 /// alone, like everything a run trusts, because `install` keeps what it
-/// says. A pin that cannot be read is replaced when `install` was given what
-/// a first install needs, and is an error otherwise.
+/// says. Only a full signed configuration can replace an unreadable pin.
+/// Otherwise we could silently downgrade a previously signed installation.
 fn load_previous_pin(paths: &Paths, complete: bool) -> Result<Option<Pin>> {
-    if std::fs::symlink_metadata(paths.pin()).is_err() {
-        return Ok(None);
+    match std::fs::symlink_metadata(paths.pin()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).wrap_err("cannot inspect the existing pin"),
+        Ok(_) => {}
     }
     match pull::check_root_owned(paths).and_then(|()| Pin::load(paths)) {
         Ok(pin) => Ok(Some(pin)),
