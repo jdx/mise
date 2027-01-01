@@ -331,8 +331,7 @@ impl Store {
         }
         let mut index = store::load_index_in(&self.state_dir)?;
         if let Some(repo) = &self.repo
-            && repo.ref_oid(HistoryRepo::HISTORY_REF)?.as_deref()
-                != index.entries.last().map(|entry| entry.commit.as_str())
+            && repo.ref_oid(HistoryRepo::HISTORY_REF)?.as_deref() != index.head()
         {
             index = self.rebuild_index_locked()?;
         }
@@ -1189,6 +1188,7 @@ impl Store {
             checkpoint.tree.coverage.nested = nested;
         }
         store::write_meta_cache_in(&self.state_dir, &checkpoint)?;
+        index.annotation_head = None;
         index.entries.push(IndexEntry {
             id,
             uuid: checkpoint.uuid.clone(),
@@ -1344,34 +1344,36 @@ impl Store {
             return store::load_index_in(&self.state_dir);
         };
         let existing = store::load_index_in(&self.state_dir)?;
-        let mut entries = vec![];
-        let commits: Vec<_> = repo
-            .history_messages()?
+        let ids: BTreeMap<_, _> = existing
+            .entries
             .into_iter()
-            .rev()
-            .map(|(commit, message)| Ok((commit, HistoryRepo::annotation_from_message(&message)?)))
-            .collect::<Result<_>>()?;
+            .map(|entry| (entry.uuid, entry.id))
+            .collect();
+        let mut index = Index {
+            next_id: existing.next_id.max(1),
+            ..Default::default()
+        };
+        let mut commits = vec![];
         let mut annotations: BTreeMap<String, Vec<Annotation>> = BTreeMap::new();
-        for (_, annotation) in &commits {
-            if let Some((target, annotation)) = annotation {
-                annotations
-                    .entry(target.clone())
-                    .or_default()
-                    .push(annotation.clone());
+        for (commit, message) in repo.history_messages()?.into_iter().rev() {
+            if let Some((target, annotation)) = HistoryRepo::annotation_from_message(&message)? {
+                annotations.entry(target).or_default().push(annotation);
+                index.annotation_head = Some(commit);
+            } else {
+                index.annotation_head = None;
+                commits.push(commit);
             }
         }
         let gix = repo.gix()?;
+        let mut manifest = None;
         let mut caches = store::CacheBatch::new(&self.state_dir, self.durability);
-        for (commit, annotation) in commits {
-            // Annotation commits remain in Git ancestry, but are not new file
-            // checkpoints and must not move `latest` in the history browser.
-            if annotation.is_some() {
-                continue;
-            }
+        // A checkpoint can carry hundreds of paths and modes. Keep only
+        // its index entry once its metadata has been written.
+        for commit in commits {
             let mut checkpoint = match store::read_commit_meta_cache_in(&self.state_dir, &commit)? {
                 Some(checkpoint) => checkpoint,
                 None => {
-                    let checkpoint = HistoryRepo::read_meta_in(&gix, &commit)?;
+                    let checkpoint = HistoryRepo::read_meta_in(&gix, &commit, &mut manifest)?;
                     caches.write_commit_meta(&commit, &checkpoint)?;
                     checkpoint
                 }
@@ -1387,18 +1389,9 @@ impl Store {
                 }
             }
             caches.write_meta(&checkpoint)?;
-            let id = existing.by_uuid(&commit).map(|entry| entry.id);
-            entries.push((id, checkpoint, commit));
-        }
-        let mut next_id = existing.next_id.max(1);
-        let mut index = Index {
-            next_id,
-            entries: vec![],
-        };
-        for (id, checkpoint, commit) in entries {
-            let id = id.unwrap_or_else(|| {
-                let id = next_id;
-                next_id += 1;
+            let id = ids.get(&commit).copied().unwrap_or_else(|| {
+                let id = index.next_id;
+                index.next_id += 1;
                 id
             });
             index.entries.push(IndexEntry {
@@ -1409,7 +1402,9 @@ impl Store {
                 trigger: checkpoint.trigger,
             });
         }
-        index.next_id = next_id.max(index.entries.iter().map(|e| e.id + 1).max().unwrap_or(1));
+        index.next_id = index
+            .next_id
+            .max(index.entries.iter().map(|e| e.id + 1).max().unwrap_or(1));
         caches.finish(&index)?;
         Ok(index)
     }
@@ -1428,6 +1423,14 @@ fn retain_unenrolled_modes(
     repo: &HistoryRepo,
     commit: &str,
 ) -> Result<()> {
+    // The usual case needs neither a second manifest read nor another
+    // reconstruction of the enrollment for every cached commit.
+    if captured
+        .keys()
+        .all(|path| checkpoint.tree.modes.contains_key(path))
+    {
+        return Ok(());
+    }
     let Some(manifest) = super::manifest::Manifest::read(repo, commit)? else {
         return Ok(());
     };
@@ -2464,7 +2467,10 @@ mod tests {
         )?;
         let annotation = repo.ref_oid(HistoryRepo::HISTORY_REF)?.unwrap();
         shadow::reset_read_meta_calls();
-        store.rebuild_index()?;
+        let annotated = store.rebuild_index()?;
+        assert_eq!(annotated.head(), Some(annotation.as_str()));
+        assert_eq!(annotated.entries.last().unwrap().commit, last);
+        assert_eq!(annotated.entries.len(), first.entries.len());
         assert_eq!(shadow::read_meta_calls(), 0);
         assert_eq!(
             store.list()?.last().unwrap().checkpoint.description,
@@ -2473,7 +2479,9 @@ mod tests {
 
         repo.update_history_head(&last, Some(&annotation))?;
         shadow::reset_read_meta_calls();
-        store.rebuild_index()?;
+        let restored = store.rebuild_index()?;
+        assert_eq!(restored.head(), Some(last.as_str()));
+        assert_eq!(restored.next_id, first.next_id);
         assert_eq!(shadow::read_meta_calls(), 0);
         assert_eq!(
             store.list()?.last().unwrap().checkpoint.description,

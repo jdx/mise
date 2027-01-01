@@ -65,7 +65,7 @@ impl Store {
         checkpoint.summary = checkpoint.description.clone();
         checkpoint.description_source = DescriptionSource::Computed;
         let mut index = store::load_index_in(&self.state_dir)?;
-        if index.entries.last().map(|entry| entry.commit.as_str()) != Some(head.as_str()) {
+        if index.head() != Some(head.as_str()) {
             index = self.rebuild_index_locked()?;
         }
         self.commit_record_locked(checkpoint, index, None, &[], false)

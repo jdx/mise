@@ -931,13 +931,18 @@ pub(crate) struct IndexEntry {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Index {
+    /// An annotation advances the branch without adding a file checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_head: Option<String>,
     pub next_id: u64,
     pub entries: Vec<IndexEntry>,
 }
 
 impl Index {
-    pub(crate) fn by_uuid(&self, uuid: &str) -> Option<&IndexEntry> {
-        self.entries.iter().find(|entry| entry.uuid == uuid)
+    pub(crate) fn head(&self) -> Option<&str> {
+        self.annotation_head
+            .as_deref()
+            .or_else(|| self.entries.last().map(|entry| entry.commit.as_str()))
     }
 }
 
@@ -950,7 +955,7 @@ pub(crate) fn load_index_in(state_dir: &Path) -> Result<Index> {
     if !path.exists() {
         return Ok(Index {
             next_id: 1,
-            entries: vec![],
+            ..Default::default()
         });
     }
     let text = file::read_to_string(&path)?;
@@ -1616,6 +1621,7 @@ mod commit_cache_tests {
 
     fn index_of(checkpoints: &[&Checkpoint]) -> Index {
         Index {
+            annotation_head: None,
             next_id: checkpoints.len() as u64 + 1,
             entries: (1..)
                 .zip(checkpoints)

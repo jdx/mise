@@ -21,6 +21,58 @@ use super::store::{Checkpoint, RootRecord, repo_dir_in};
 use mise_util::file::display_path;
 use mise_util::git::{GitPlumbing, PlumbingCall};
 
+/// Only the enrollment-derived part of a checkpoint is shared. Keep one
+/// validated blob per rebuild, even when every commit changes the manifest.
+pub(crate) struct SavedManifest {
+    oid: gix::ObjectId,
+    permissions: BTreeMap<String, u32>,
+    modes: BTreeMap<String, u32>,
+    coverage: super::store::Coverage,
+}
+
+impl SavedManifest {
+    fn matches(&self, entry: &gix::object::tree::Entry<'_>) -> bool {
+        entry.mode().value() == 0o100644 && entry.object_id() == self.oid
+    }
+
+    fn read<'a>(tree: &gix::Tree<'_>, cache: &'a mut Option<Self>) -> Result<Option<&'a Self>> {
+        let Some(entry) = tree.lookup_entry_by_path(super::manifest::PATH)? else {
+            return Ok(None);
+        };
+        if cache.as_ref().is_some_and(|saved| saved.matches(&entry)) {
+            return Ok(cache.as_ref());
+        }
+        let manifest = super::manifest::Manifest::read_gix_entry(&entry, true)?;
+        let tracked = manifest.saved_tracking()?;
+        let mut modes = BTreeMap::new();
+        let layout = super::sync::layout::Roots::current();
+        // only the record under the key that governs the path on this
+        // machine counts, the same key the pull planner applies: another
+        // stream's record for a directory whose governing stream has
+        // none (the default) is not this checkpoint's mode
+        for (portable, bits) in &manifest.permissions {
+            if let Some(path) = layout.locate(portable).path()
+                && super::tracked::governing_key(&layout, &tracked.entries, path).as_deref()
+                    == Some(portable)
+            {
+                modes.insert(mise_util::file::display_path(path), *bits);
+            }
+        }
+        let coverage = tracked.coverage(&super::tracked::Walk {
+            entries: tracked.entries.clone(),
+            ..Default::default()
+        });
+
+        *cache = Some(Self {
+            oid: entry.object_id(),
+            permissions: manifest.permissions,
+            modes,
+            coverage,
+        });
+        Ok(cache.as_ref())
+    }
+}
+
 /// Regular files above this size are left out of a snapshot.
 pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// An entry with more files than this is cut short.
@@ -1000,8 +1052,8 @@ impl HistoryRepo {
     }
 
     /// Visits every file at or under one of `paths` in each of `commits`, in
-    /// order. A subtree already visited at the same path is skipped, since
-    /// everything in it was visited with it.
+    /// order, skipping repeated subtrees at the same path. An unchanged
+    /// parent tree also covers every requested sibling in that group.
     pub(crate) fn visit_paths_in<'a>(
         &self,
         commits: impl IntoIterator<Item = &'a String>,
@@ -1009,40 +1061,63 @@ impl HistoryRepo {
         mut visit: impl FnMut(&str, TreeEntry) -> Result<()>,
     ) -> Result<()> {
         let repo = self.gix()?;
+        // Sibling encrypted files often live in a directory unchanged
+        // across thousands of commits. Remember one tree per group, only
+        // within this audit (a later audit may protect different paths).
+        let paths: Vec<_> = paths.iter().collect();
+        let mut groups: Vec<_> = paths
+            .chunk_by(|a, b| Path::new(a).parent() == Path::new(b).parent())
+            .map(|group| (group, None))
+            .collect();
         let mut subtrees = BTreeSet::new();
         for commit in commits {
             let tree = repo
                 .find_commit(gix::ObjectId::from_hex(commit.as_bytes())?)?
                 .tree()?;
-            for path in paths {
-                let Some(entry) = tree.lookup_entry_by_path(path)? else {
-                    continue;
-                };
-                let mode = entry.mode();
-                if mode.is_tree() {
-                    if !subtrees.insert((path.clone(), entry.object_id())) {
+            for (group, last) in &mut groups {
+                if group.len() > 1
+                    && let Some(parent) = Path::new(group[0])
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                    && let Some(entry) = tree.lookup_entry_by_path(parent)?
+                    && entry.mode().is_tree()
+                {
+                    let oid = entry.object_id();
+                    if *last == Some(oid) {
                         continue;
                     }
-                    let subtree = entry.object()?.into_tree();
-                    for mut nested in Self::gix_tree_entries(&repo, &subtree)? {
-                        nested.path = format!("{path}/{}", nested.path);
-                        visit(commit, nested)?;
+                    *last = Some(oid);
+                }
+                for &path in *group {
+                    let Some(entry) = tree.lookup_entry_by_path(path)? else {
+                        continue;
+                    };
+                    let mode = entry.mode();
+                    if mode.is_tree() {
+                        if !subtrees.insert((path.clone(), entry.object_id())) {
+                            continue;
+                        }
+                        let subtree = entry.object()?.into_tree();
+                        for mut nested in Self::gix_tree_entries(&repo, &subtree)? {
+                            nested.path = format!("{path}/{}", nested.path);
+                            visit(commit, nested)?;
+                        }
+                    } else {
+                        let mut bytes = [0; 6];
+                        let size = mode
+                            .is_blob_or_symlink()
+                            .then(|| repo.find_header(entry.object_id()).map(|h| h.size()))
+                            .transpose()?;
+                        visit(
+                            commit,
+                            TreeEntry {
+                                mode: std::str::from_utf8(mode.as_bytes(&mut bytes))?.to_string(),
+                                oid: entry.object_id().to_string(),
+                                size,
+                                path: path.clone(),
+                            },
+                        )?;
                     }
-                } else {
-                    let mut bytes = [0; 6];
-                    let size = mode
-                        .is_blob_or_symlink()
-                        .then(|| repo.find_header(entry.object_id()).map(|h| h.size()))
-                        .transpose()?;
-                    visit(
-                        commit,
-                        TreeEntry {
-                            mode: std::str::from_utf8(mode.as_bytes(&mut bytes))?.to_string(),
-                            oid: entry.object_id().to_string(),
-                            size,
-                            path: path.clone(),
-                        },
-                    )?;
                 }
             }
         }
@@ -1050,7 +1125,7 @@ impl HistoryRepo {
     }
 
     pub(crate) fn read_meta(&self, commit: &str) -> Result<Checkpoint> {
-        Self::read_meta_in(&self.gix()?, commit)
+        Self::read_meta_in(&self.gix()?, commit, &mut None)
     }
 
     /// The portable streams `commit`'s own record names as omitted or
@@ -1081,13 +1156,17 @@ impl HistoryRepo {
 
     /// [`Self::read_meta`] through an open repository, so a walk over many
     /// commits opens it once rather than once per commit.
-    pub(crate) fn read_meta_in(repo: &gix::Repository, commit: &str) -> Result<Checkpoint> {
+    pub(crate) fn read_meta_in(
+        repo: &gix::Repository,
+        commit: &str,
+        cache: &mut Option<SavedManifest>,
+    ) -> Result<Checkpoint> {
         #[cfg(test)]
         READ_META_CALLS.with(|count| count.set(count.get() + 1));
         let id = gix::ObjectId::from_hex(commit.as_bytes())?;
         let commit_object = repo.find_commit(id)?;
         let tree = commit_object.tree()?;
-        let manifest = super::manifest::Manifest::read_gix(&tree)?;
+        let manifest = SavedManifest::read(&tree, cache)?;
         let message = commit_object.message_raw()?;
         let message = String::from_utf8_lossy(message.as_ref()).trim().to_string();
         let own_record = message
@@ -1177,46 +1256,35 @@ impl HistoryRepo {
         record.tree.snapshot = Some(tree.id().to_string());
         record.tree.available = true;
         if let Some(manifest) = manifest {
-            let previous = if let Some(tree) = parent_tree.as_ref() {
-                super::manifest::Manifest::read_gix(tree)?.unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            for path in manifest
-                .permissions
-                .keys()
-                .chain(previous.permissions.keys())
-                .collect::<BTreeSet<_>>()
+            let previous = parent_tree
+                .as_ref()
+                .map(|tree| tree.lookup_entry_by_path(super::manifest::PATH))
+                .transpose()?
+                .flatten();
+            if !previous
+                .as_ref()
+                .is_some_and(|entry| manifest.matches(entry))
             {
-                if manifest.permissions.get(path) != previous.permissions.get(path) {
-                    let path = super::tracked::tree_path_to_display(path);
-                    if !record.changes.touches(&path) {
-                        record.changes.modified.push(path);
+                let previous = previous
+                    .map(|entry| super::manifest::Manifest::read_gix_entry(&entry, true))
+                    .transpose()?
+                    .unwrap_or_default();
+                for path in manifest
+                    .permissions
+                    .keys()
+                    .chain(previous.permissions.keys())
+                    .collect::<BTreeSet<_>>()
+                {
+                    if manifest.permissions.get(path) != previous.permissions.get(path) {
+                        let path = super::tracked::tree_path_to_display(path);
+                        if !record.changes.touches(&path) {
+                            record.changes.modified.push(path);
+                        }
                     }
                 }
             }
-            let tracked = manifest.saved_tracking()?;
-            record.tree.modes.clear();
-            let layout = super::sync::layout::Roots::current();
-            // only the record under the key that governs the path on this
-            // machine counts, the same key the pull planner applies: another
-            // stream's record for a directory whose governing stream has
-            // none (the default) is not this checkpoint's mode
-            for (portable, bits) in &manifest.permissions {
-                if let Some(path) = layout.locate(portable).path()
-                    && super::tracked::governing_key(&layout, &tracked.entries, path).as_deref()
-                        == Some(portable)
-                {
-                    record
-                        .tree
-                        .modes
-                        .insert(mise_util::file::display_path(path), *bits);
-                }
-            }
-            let mut coverage = tracked.coverage(&super::tracked::Walk {
-                entries: tracked.entries.clone(),
-                ..Default::default()
-            });
+            record.tree.modes = manifest.modes.clone();
+            let mut coverage = manifest.coverage.clone();
             // The writer's matcher determines known absences; rebuilding
             // metadata must not reinterpret an old snapshot as current.
             coverage.matcher = record.tree.coverage.matcher;
@@ -1245,6 +1313,7 @@ impl HistoryRepo {
             // writes its stream, so a stream its parent held and this
             // commit does not is this machine's own saved deletion, which
             // stays an absence.
+            let layout = super::sync::layout::Roots::current();
             let parent_trees = commit_object
                 .parent_ids()
                 .map(|id| repo.find_commit(id.detach())?.tree().map_err(Into::into))
@@ -1282,7 +1351,6 @@ impl HistoryRepo {
             }
             record.tree.coverage = coverage;
             let mut roots: BTreeMap<String, RootRecord> = BTreeMap::new();
-            let layout = super::sync::layout::Roots::current();
             for file in files {
                 let located = layout.locate(&file.path);
                 let Some(path) = located.path() else {
@@ -3346,6 +3414,84 @@ mod tests {
         assert!(repo.cat_object(&missing).is_err());
         assert_eq!(repo.cat_object_bounded(&file, 7).unwrap(), b"content");
         assert!(repo.cat_object_bounded(&file, 6).is_err());
+    }
+
+    #[test]
+    fn audit_visits_changed_siblings_and_identical_trees_at_other_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let Some(repo) = HistoryRepo::open_or_init_in(tmp.path())? else {
+            return Ok(());
+        };
+        let paths: BTreeSet<String> = ["home/a/x", "home/a/y", "home/b/x", "home/b/y"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let blob = repo.hash_blob(b"first")?;
+        let files: Vec<_> = paths
+            .iter()
+            .map(|path| Overlay {
+                path: path.clone(),
+                object: Some(("100644".into(), blob.clone())),
+            })
+            .collect();
+        let tree = repo.compose(&repo.empty_object("tree")?, &files)?;
+        let first = repo.commit_tree(&tree, vec![], "first")?;
+        let same = repo.commit_tree(&tree, vec![&first], "same")?;
+        let changed = repo.compose(
+            &tree,
+            &[Overlay {
+                path: "home/a/y".into(),
+                object: Some(("100644".into(), repo.hash_blob(b"second")?)),
+            }],
+        )?;
+        let next = repo.commit_tree(&changed, vec![&same], "next")?;
+        let mut seen = Vec::new();
+        repo.visit_paths_in([&first, &same, &next], &paths, |_, entry| {
+            seen.push(entry.path);
+            Ok(())
+        })?;
+        assert_eq!(
+            seen,
+            [
+                "home/a/x", "home/a/y", "home/b/x", "home/b/y", "home/a/x", "home/a/y"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_requires_the_same_blob_and_regular_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let Some(repo) = HistoryRepo::open_or_init_in(tmp.path())? else {
+            return Ok(());
+        };
+        let empty = repo.empty_object("tree")?;
+        let oid = repo.hash_blob(&serde_json::to_vec(
+            &crate::history::manifest::Manifest::default(),
+        )?)?;
+        let gix = repo.gix()?;
+        let tree = |mode: &str, blob: &str| -> Result<_> {
+            let id = repo.compose(
+                &empty,
+                &[Overlay {
+                    path: crate::history::manifest::PATH.into(),
+                    object: Some((mode.into(), blob.into())),
+                }],
+            )?;
+            Ok(gix.find_tree(gix::ObjectId::from_hex(id.as_bytes())?)?)
+        };
+        let mut cache = None;
+        let regular = tree("100644", &oid)?;
+        assert!(SavedManifest::read(&regular, &mut cache)?.is_some());
+        assert!(SavedManifest::read(&regular, &mut cache)?.is_some());
+        assert!(SavedManifest::read(&tree("100755", &oid)?, &mut cache).is_err());
+        assert!(
+            SavedManifest::read(&tree("100644", &repo.hash_blob(b"invalid")?)?, &mut cache)
+                .is_err()
+        );
+        let absent = gix.find_tree(gix::ObjectId::from_hex(empty.as_bytes())?)?;
+        assert!(SavedManifest::read(&absent, &mut cache)?.is_none());
+        Ok(())
     }
 
     #[test]

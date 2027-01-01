@@ -317,6 +317,7 @@ pub fn purge(
         old_head: head.clone(),
         new_head: new_head.clone(),
         index: store::Index {
+            annotation_head: None,
             next_id: index.next_id,
             entries,
         },
