@@ -335,22 +335,27 @@ jobs:
 
   # test.yml cancels superseded PR runs. Keep the quiet period off the Linux
   # path and off the scarce runners themselves. windows-e2e waits on build-windows.
+  # Skip the whole job on other events so they never queue for a no-op.
+  # The platform jobs use !failure() && !cancelled() to allow this skip
+  # while still rejecting a failed or cancelled dependency.
   platform-ready:
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job != ''
+    if: >-
+      needs.classify-changes.outputs.full-ci == 'true' &&
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+      github.run_attempt == '1' && !startsWith(github.head_ref, 'release/')
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - name: Allow a newer push to supersede this revision
-        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' && !startsWith(github.head_ref, 'release/')
         run: sleep 90
 
   build-windows:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
     timeout-minutes: 60
     needs: [classify-changes, platform-ready]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: ${{ !failure() && !cancelled() && needs.classify-changes.outputs.full-ci == 'true' }}
     env:
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
@@ -391,7 +396,7 @@ jobs:
     runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "macOS", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
     timeout-minutes: 180
     needs: [classify-changes, platform-ready]
-    if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos'
+    if: ${{ !failure() && !cancelled() && (needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos') }}
     env:
       # Enable the mise Cargo wrapper for unit tests and E2E rebuilds.
       MBX_DISABLE: "0"
@@ -842,7 +847,7 @@ jobs:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON(inputs.check-job == 'windows-unit' && format('["self-hosted", "Windows", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
     timeout-minutes: 60
     needs: [classify-changes, platform-ready]
-    if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'windows-unit'
+    if: ${{ !failure() && !cancelled() && (needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'windows-unit') }}
     env:
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
@@ -891,7 +896,7 @@ jobs:
       MBX_DISABLE: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && '0' || '1' }}
       MBX_TARGET_VIEWS: "0"
     needs: [classify-changes, platform-ready]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: ${{ !failure() && !cancelled() && needs.classify-changes.outputs.full-ci == 'true' }}
     steps:
       # Clippy builds the checked-out code and its build scripts, and nothing here needs git auth.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -940,7 +945,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 100
     needs: [build-windows, classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: ${{ !failure() && !cancelled() && needs.classify-changes.outputs.full-ci == 'true' && needs.build-windows.result == 'success' }}
     env:
       MBX_DISABLE: "1"
       MISE_DATA_DIR: ~/.local/share/mise
