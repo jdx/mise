@@ -64,6 +64,9 @@ pub struct LastApplied {
     /// The [`RUN_ID_ENV`] of the run that started this bootstrap, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Opaque identifiers for skipped restarts. Never persist check commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restarts: Vec<String>,
     /// The file this record was read from; not stored.
     #[serde(skip)]
     pub path: Option<PathBuf>,

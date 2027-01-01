@@ -1498,7 +1498,11 @@ impl BootstrapPullRun {
                 || record.user != pin.user
                 || (!pin.skip_signature_verification && record.signer.is_none())
         });
-        if matches!(decision, Decision::UpToDate) && env_changed {
+        // A successful apply can leave a busy service on its old definition.
+        // Reverify the commit and respect backoff just as for a changed pin.
+        if matches!(decision, Decision::UpToDate)
+            && (env_changed || !state.pending_restarts.is_empty())
+        {
             decision = match state.retry_after {
                 Some(until)
                     if until > now && state.failed_commit.as_deref() == Some(commit.as_str()) =>
@@ -1639,8 +1643,9 @@ impl BootstrapPullRun {
         // a bootstrap that never started did nothing, so the last one that
         // did stays; the setup failure is the run's error
         let mut applied_version = None;
+        let mut pending = vec![];
         if spawned {
-            let apply = apply_record(
+            let (apply, held) = apply_record(
                 pin,
                 pinned_exe,
                 &commit,
@@ -1649,6 +1654,7 @@ impl BootstrapPullRun {
                 applied.as_ref().ok().map(|()| run_id.as_str()),
                 log,
             );
+            pending = held;
             applied_version = apply.mise_version.clone();
             state.last_apply = Some(apply);
         }
@@ -1666,6 +1672,16 @@ impl BootstrapPullRun {
             return Err(failed(error));
         }
         pull::mark_good(paths, &commit).map_err(failed)?;
+        if !pending.is_empty() {
+            if pending.iter().any(|id| state.pending_restarts.contains(id)) {
+                log.line("warning: a service restart is still pending after repeated applies");
+            }
+            log.line(&format!(
+                "pending restarts: {}; the next pull will retry",
+                pending.len()
+            ));
+        }
+        state.pending_restarts = pending;
         state.good_commit = Some(commit.clone());
         state.good_at = Some(pull::rfc3339(pull::now_secs()));
         state.failed_commit = None;
@@ -1845,7 +1861,7 @@ fn apply_record(
     version_before: Option<String>,
     succeeded: Option<&str>,
     log: &mut RunLog,
-) -> ApplyRecord {
+) -> (ApplyRecord, Vec<String>) {
     let finished = pull::now_secs();
     let mise_version = if pinned_exe {
         bootstrap_mise_version(pin, pinned_exe)
@@ -1861,23 +1877,26 @@ fn apply_record(
     };
     // only the record this run's bootstrap wrote: another bootstrap, by hand
     // or from another pull directory, may have finished meanwhile
-    let steps = succeeded
+    let (steps, pending) = succeeded
         .and_then(crate::system::last_applied::read_for_run)
-        .map(|record| record.steps)
+        .map(|record| (record.steps, record.pending_restarts))
         .unwrap_or_default();
-    ApplyRecord {
-        started_at: pull::rfc3339(started),
-        finished_at: pull::rfc3339(finished),
-        outcome: if succeeded.is_some() {
-            Outcome::Applied
-        } else {
-            Outcome::Failed
+    (
+        ApplyRecord {
+            started_at: pull::rfc3339(started),
+            finished_at: pull::rfc3339(finished),
+            outcome: if succeeded.is_some() {
+                Outcome::Applied
+            } else {
+                Outcome::Failed
+            },
+            commit: commit.to_string(),
+            mise_version,
+            mise_updated_from,
+            steps,
         },
-        commit: commit.to_string(),
-        mise_version,
-        mise_updated_from,
-        steps,
-    }
+        pending,
+    )
 }
 
 /// Nanoseconds since the epoch, to tell this run's bootstrap from others.
@@ -2162,6 +2181,12 @@ impl BootstrapPullStatus {
                 ))
                 .unwrap_or_else(none)
         );
+        if !state.pending_restarts.is_empty() {
+            miseprintln!(
+                "pending restarts: {} (retry on next pull)",
+                state.pending_restarts.len()
+            );
+        }
         if let Some(apply) = &state.last_apply {
             miseprintln!("last apply:  {}", apply.describe());
             if let Some(steps) = apply.describe_steps() {

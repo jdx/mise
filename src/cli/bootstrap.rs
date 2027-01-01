@@ -802,6 +802,7 @@ impl Bootstrap {
             }
         }
         generation.refresh_tracked().await;
+        let mut pending_as_user = false;
         // while the operation lock is held, so a run that starts after this
         // one never has its record overwritten by this one's.
         // A declined prompt (Compose, say) lets the run go on without that
@@ -811,7 +812,7 @@ impl Bootstrap {
             && !is_declined(summary)
             && !crate::ui::prompt::any_declined()
         {
-            last_applied_record::write(
+            match last_applied_record::write(
                 self.only
                     .iter()
                     .map(|arg| bootstrap_part_name(&arg.part))
@@ -821,7 +822,13 @@ impl Bootstrap {
                     .map(|arg| bootstrap_part_name(&arg.part))
                     .collect(),
             )
-            .await;
+            .await
+            {
+                Ok(pending) => {
+                    pending_as_user = pending && system::bootstrap_user::running_as_user()
+                }
+                Err(error) => result = Err(error),
+            }
         }
         if result.is_err() && !self.dry_run && folders.is_some() {
             warn!(
@@ -840,6 +847,9 @@ impl Bootstrap {
             && self.skip.is_empty()
         {
             system::history::sync::run::bootstrap_completed();
+        }
+        if pending_as_user {
+            return Err(crate::request_exit(as_user::RESTART_PENDING));
         }
         result.map(|_| ())
     }
@@ -1901,7 +1911,8 @@ impl Bootstrap {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
         }
-        for held in system::restart_gate::take_held() {
+        for (identity, held) in system::restart_gate::take_held() {
+            last_applied_record::pending_restart(&identity);
             follow_up.add_skipped(held);
         }
         follow_up.print()?;

@@ -26,6 +26,10 @@ pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 /// checkout does not, once a dotfile has edited it.
 const WAITING_EXIT_CODE: i32 = 76;
 
+/// An account's part succeeded but left a busy service on its old definition.
+/// Only signal the part, never send user-controlled output to root's record.
+pub(super) const RESTART_PENDING: i32 = 77;
+
 /// Set for the second dotfiles or services part of a root run, which applies
 /// what waits for the account's tools (`requires_tools`). The first one leaves
 /// it out.
@@ -494,6 +498,9 @@ impl BootstrapAsUser {
                 Err(crate::request_exit(1))
             };
         };
+        if status.code() == Some(RESTART_PENDING) {
+            return Err(crate::request_exit(RESTART_PENDING));
+        }
         if status.code() == Some(DEFERRED_EXIT_CODE) {
             return Err(crate::request_exit(DEFERRED_EXIT_CODE));
         }
@@ -577,8 +584,16 @@ pub(super) fn run_part_deferring(
     flags: PartFlags,
 ) -> Result<Option<jdx_err::Report>> {
     let name = bootstrap_part_name(&part);
+    let can_restart = matches!(
+        part,
+        BootstrapPart::Systemd | BootstrapPart::Launchd | BootstrapPart::Services
+    );
     match run_part_status(user, part, flags)? {
         0 => Ok(None),
+        RESTART_PENDING if can_restart => {
+            super::last_applied_record::pending_restart(&format!("user {}: {name}", user.name));
+            Ok(None)
+        }
         DEFERRED_EXIT_CODE => Ok(Some(jdx_err::err!(
             "bootstrap {name} as {} left settings unapplied; see the errors above",
             user.name
@@ -673,7 +688,7 @@ fn run_status(
         .unwrap_or_else(|_| Err(jdx_err::err!("copying the configuration panicked")));
     let code = status
         .code()
-        .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE].contains(code));
+        .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE, RESTART_PENDING].contains(code));
     let Some(code) = code else {
         bail!("bootstrap {name} as {} failed with {status}", user.name);
     };

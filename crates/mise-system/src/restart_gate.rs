@@ -40,7 +40,7 @@ pub const FORCE_ENV: &str = "MISE_BOOTSTRAP_FORCE_RESTART";
 static FORCE: AtomicBool = AtomicBool::new(false);
 /// Entries a timed-out `on_timeout = "skip"` check left unchanged in this
 /// process, for the summary at the end of `mise bootstrap`.
-static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// A `restart_when` check, with its durations parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +115,8 @@ pub fn forced() -> bool {
 }
 
 /// Take the entries left unchanged because their check timed out with
-/// `on_timeout = "skip"`, one message each.
-pub fn take_held() -> Vec<String> {
+/// `on_timeout = "skip"`, one identity and message each.
+pub fn take_held() -> Vec<(String, String)> {
     std::mem::take(&mut *HELD.lock().unwrap_or_else(|err| err.into_inner()))
 }
 
@@ -423,9 +423,10 @@ impl<T> Waiter<T> {
                              it now"
                         );
                         self.held.push(name.clone());
-                        HELD.lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .push(format!("{section}: {message}; not restarted yet"));
+                        HELD.lock().unwrap_or_else(|err| err.into_inner()).push((
+                            format!("{section}: {name}"),
+                            format!("{section}: {message}; not restarted yet"),
+                        ));
                     }
                 }
                 continue;
@@ -807,7 +808,11 @@ mod tests {
         ]);
         assert_eq!(outcome.unwrap().held, ["busy"]);
         assert_eq!(applied, ["idle"]);
-        assert!(take_held().iter().any(|message| message.contains("busy")));
+        assert!(
+            take_held()
+                .iter()
+                .any(|(_, message)| message.contains("busy"))
+        );
     }
 
     #[test]
