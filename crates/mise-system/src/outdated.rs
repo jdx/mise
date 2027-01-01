@@ -192,11 +192,11 @@ async fn updates(mp: &ManagerPackages, installed: &[PackageStatus]) -> Result<Ve
             installed.len()
         );
     }
-    let mut answers = vec![];
-    for (status, update) in installed.iter().zip(updates) {
-        answers.push(hold_pinned(mp, status, update).await?);
-    }
-    Ok(answers)
+    let pins = mp.manager.supports_version_pins();
+    let answers = installed.iter().zip(updates);
+    Ok(answers
+        .map(|(status, update)| hold_pinned(status, update, pins))
+        .collect())
 }
 
 fn installed_version<'a>(mp: &ManagerPackages, status: &'a PackageStatus) -> Option<&'a str> {
@@ -205,35 +205,24 @@ fn installed_version<'a>(mp: &ManagerPackages, status: &'a PackageStatus) -> Opt
 }
 
 /// `upgrade` does not move a pinned package past its pin, so for one only a
-/// newer version that the pin allows is an update.
-async fn hold_pinned(
-    mp: &ManagerPackages,
-    status: &PackageStatus,
-    update: PackageUpdate,
-) -> Result<PackageUpdate> {
-    let (Some(pin), UpdateState::Outdated) = (&status.request.version, &update.state) else {
-        return Ok(update);
+/// newer version that the pin allows is an update. The manager can have that
+/// without choosing it by itself.
+fn hold_pinned(status: &PackageStatus, update: PackageUpdate, pins: bool) -> PackageUpdate {
+    let Some(pin) = &status.request.version else {
+        return update;
     };
-    let available = update.available.as_deref().unwrap_or_default();
-    if mp.manager.supports_version_pins() {
-        if mp.manager.pin_allows(pin, available) {
-            return Ok(update);
-        }
-        let mut newest = installed_version(mp, status).unwrap_or_default();
-        let mut found = false;
-        for version in &update.versions {
-            if mp.manager.pin_allows(pin, version)
-                && mp.manager.version_is_newer(version, newest).await?
-            {
-                (newest, found) = (version, true);
-            }
-        }
-        if found {
-            return Ok(PackageUpdate::outdated(newest));
-        }
+    if !matches!(update.state, UpdateState::Outdated | UpdateState::Current) {
+        return update;
+    }
+    if pins && let Some(version) = &update.pinned {
+        return PackageUpdate::outdated(version);
+    }
+    let reached = pins && update.available.as_ref() == Some(pin);
+    if update.state == UpdateState::Current || reached {
+        return update;
     }
     let reason = format!("the config pins {pin}");
-    Ok(PackageUpdate::held(reason, available))
+    PackageUpdate::held(reason, update.available.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -319,12 +308,6 @@ mod tests {
                     display_name: None,
                 })
                 .collect())
-        }
-        fn pin_allows(&self, pin: &str, version: &str) -> bool {
-            pin == version || version.starts_with(&format!("{pin}-"))
-        }
-        async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
-            Ok(version > than)
         }
         async fn updates(
             &self,
@@ -424,38 +407,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_pin_holds_only_what_upgrade_would_not_install() {
-        let mp = manager("a", Behavior::Answers, &["pinned"]);
-        let answer = async |pin: &str, installed: &str, versions: &[&str]| {
-            let mut request = mp.requests[0].clone();
-            request.version = Some(pin.to_string());
-            let status = PackageStatus {
-                request,
-                state: PackageState::VersionMismatch {
-                    installed: installed.to_string(),
-                },
-                display_name: None,
-            };
-            let newest = PackageUpdate::outdated(*versions.last().unwrap());
-            let update = newest.with_versions(versions.iter().copied());
-            let update = hold_pinned(&mp, &status, update).await.unwrap();
-            (update.state, update.available.unwrap())
+    #[test]
+    fn a_pin_holds_only_what_upgrade_would_not_install() {
+        let mut status = PackageStatus {
+            request: manager("a", Behavior::Answers, &["tool"]).requests[0].clone(),
+            state: PackageState::Installed {
+                version: "1.0".to_string(),
+            },
+            display_name: None,
         };
-        let outdated = |version: &str| (UpdateState::Outdated, version.to_string());
-        let held = |pin: &str, version: &str| {
-            let state = UpdateState::Held(format!("the config pins {pin}"));
-            (state, version.to_string())
-        };
-        assert_eq!(answer("2.0", "1.0", &["2.0"]).await, outdated("2.0"));
-        // the pin is not the newest version
-        let all = ["1.0", "2.0", "2.0-1", "3.0"];
-        assert_eq!(answer("2.0", "1.0", &all).await, outdated("2.0-1"));
-        assert_eq!(answer("2.0", "2.0", &all).await, outdated("2.0-1"));
-        assert_eq!(answer("2.0", "2.0-1", &all).await, held("2.0", "3.0"));
-        // no repository has it, or it is older than what is installed
-        assert_eq!(answer("2.5", "2.0", &all).await, held("2.5", "3.0"));
-        assert_eq!(answer("1.0", "2.0", &all).await, held("1.0", "3.0"));
+        let newest = PackageUpdate::outdated("3.0");
+        assert_eq!(hold_pinned(&status, newest.clone(), true), newest);
+
+        status.request.version = Some("2.0".to_string());
+        let held = PackageUpdate::held("the config pins 2.0", "3.0");
+        assert_eq!(hold_pinned(&status, newest.clone(), true), held);
+        let pinned = newest.clone().with_pinned(Some("2.0".to_string()));
+        assert_eq!(hold_pinned(&status, pinned.clone(), false), held);
+        let outdated = PackageUpdate::outdated("2.0");
+        assert_eq!(hold_pinned(&status, pinned, true), outdated);
+        assert_eq!(hold_pinned(&status, outdated.clone(), true), outdated);
+
+        // apt prefers the installed version, but also has the pinned one
+        let current = PackageUpdate::new(UpdateState::Current, "1.0");
+        assert_eq!(hold_pinned(&status, current.clone(), true), current);
+        let pinned = current.with_pinned(Some("2.0".to_string()));
+        assert_eq!(hold_pinned(&status, pinned, true), outdated);
+
+        // a hold of the manager's own is stronger
+        let hold = PackageUpdate::held("on hold", "3.0").with_pinned(Some("2.0".to_string()));
+        assert_eq!(hold_pinned(&status, hold.clone(), true), hold);
     }
 
     #[tokio::test]

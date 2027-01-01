@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::config::Config;
 use crate::system;
+use crate::system::UnresolvedPackage;
 use crate::system::outdated::{ManagerOutdated, OutdatedPackage, TIMEOUT, collect};
 use crate::system::packages::updates::UpdateState;
 use crate::ui::table::MiseTable;
@@ -42,13 +43,18 @@ pub(crate) struct SystemOutdated {
 impl SystemOutdated {
     pub(crate) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let mgrs = system::packages_from_config(&config)?;
+        // unprefixed keys that no manager can take are not checked either
+        let (mgrs, mut unresolved) = system::packages_and_unresolved_from_config(&config)?;
+        unresolved.retain(|package| !package.absent);
         let results = collect(mgrs, TIMEOUT).await;
         if self.json {
-            miseprintln!("{}", serde_json::to_string_pretty(&to_json(&results))?);
+            miseprintln!(
+                "{}",
+                serde_json::to_string_pretty(&to_json(&results, &unresolved))?
+            );
             return Ok(());
         }
-        let rows = to_rows(&results);
+        let rows = to_rows(&results, &unresolved);
         if !rows.is_empty() {
             let headers = ["Manager", "Package", "Installed", "Available", "State"];
             let mut table = MiseTable::new(false, &headers);
@@ -93,7 +99,10 @@ fn describe(state: &UpdateState) -> (&'static str, Option<&str>) {
     }
 }
 
-fn to_json(results: &[ManagerOutdated]) -> serde_json::Map<String, serde_json::Value> {
+fn to_json(
+    results: &[ManagerOutdated],
+    unresolved: &[UnresolvedPackage],
+) -> serde_json::Map<String, serde_json::Value> {
     let package = |package: &OutdatedPackage| {
         let (state, reason) = describe(&package.update.state);
         let mut out = json!({
@@ -111,7 +120,7 @@ fn to_json(results: &[ManagerOutdated]) -> serde_json::Map<String, serde_json::V
         }
         out
     };
-    results
+    let mut managers = results
         .iter()
         .map(|result| {
             let mut out = json!({
@@ -123,10 +132,29 @@ fn to_json(results: &[ManagerOutdated]) -> serde_json::Map<String, serde_json::V
             }
             (result.name.clone(), out)
         })
-        .collect()
+        .collect::<serde_json::Map<_, _>>();
+    if !unresolved.is_empty() {
+        let packages = unresolved.iter().map(|package| {
+            json!({
+                "package": package.key,
+                "requested_version": package.version,
+                "installed_version": null,
+                "available_version": null,
+                "state": "unknown",
+                "reason": package.reason,
+            })
+        });
+        let unprefixed = json!({
+            "available": false,
+            "reason": "no package manager is available",
+            "packages": packages.collect::<Vec<_>>(),
+        });
+        managers.insert("unprefixed".to_string(), unprefixed);
+    }
+    managers
 }
 
-fn to_rows(results: &[ManagerOutdated]) -> Vec<Vec<String>> {
+fn to_rows(results: &[ManagerOutdated], unresolved: &[UnresolvedPackage]) -> Vec<Vec<String>> {
     let mut rows = vec![];
     for result in results {
         for package in &result.packages {
@@ -151,6 +179,15 @@ fn to_rows(results: &[ManagerOutdated]) -> Vec<Vec<String>> {
                 reason.map_or_else(|| state.to_string(), |reason| format!("{state} ({reason})")),
             ]);
         }
+    }
+    for package in unresolved {
+        rows.push(vec![
+            "-".to_string(),
+            package.key.clone(),
+            "-".to_string(),
+            "-".to_string(),
+            format!("unknown ({})", super::one_line(&package.reason)),
+        ]);
     }
     rows
 }
@@ -201,7 +238,7 @@ mod tests {
 
     #[test]
     fn the_table_leaves_out_only_what_is_current() {
-        let rows = to_rows(&results());
+        let rows = to_rows(&results(), &[]);
         assert_eq!(
             rows,
             [
@@ -214,7 +251,7 @@ mod tests {
 
     #[test]
     fn json_has_every_package_and_says_why_a_manager_was_skipped() {
-        let json = to_json(&results());
+        let json = to_json(&results(), &[]);
         assert_eq!(
             json["pacman"]["packages"][0],
             json!({
@@ -239,5 +276,22 @@ mod tests {
             json["apt"],
             json!({"available": false, "reason": "apt-get not found", "packages": []})
         );
+    }
+
+    #[test]
+    fn a_key_that_no_manager_takes_is_unknown() {
+        let unresolved = [UnresolvedPackage {
+            key: "jq".to_string(),
+            reason: "no manager".to_string(),
+            version: "latest".to_string(),
+            absent: false,
+        }];
+        assert_eq!(
+            to_rows(&[], &unresolved),
+            [["-", "jq", "-", "-", "unknown (no manager)"]]
+        );
+        let package = &to_json(&[], &unresolved)["unprefixed"]["packages"][0];
+        assert_eq!(package["state"], "unknown");
+        assert_eq!(package["reason"], "no manager");
     }
 }

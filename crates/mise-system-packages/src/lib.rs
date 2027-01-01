@@ -394,17 +394,6 @@ pub trait SystemPackageManager: Send + Sync {
         true
     }
 
-    /// Whether `version` satisfies `pin`, as `installed` decides it.
-    fn pin_allows(&self, pin: &str, version: &str) -> bool {
-        pin == version
-    }
-
-    /// Whether `version` is newer than `than` by this manager's rules. Only
-    /// asked about the `versions` of its own `updates`.
-    async fn version_is_newer(&self, version: &str, than: &str) -> Result<bool> {
-        jdx_err::bail!("{} cannot compare {version} with {than}", self.name())
-    }
-
     /// The version in an installed state, without what this manager adds to it
     /// for display.
     fn bare_version<'a>(&self, installed: &'a str) -> &'a str {

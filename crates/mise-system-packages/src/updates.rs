@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Seek};
 use std::process::{Output, Stdio};
 
-use jdx_err::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr};
 
 use crate::PackageStatus;
 
@@ -31,8 +31,9 @@ pub struct PackageUpdate {
     pub state: UpdateState,
     /// The version the manager offers, where it says.
     pub available: Option<String>,
-    /// For a pinned package, every version its repositories have, in no order.
-    pub versions: Vec<String>,
+    /// For a pinned package, the newest version on offer that its pin allows,
+    /// if that is newer than the installed one.
+    pub pinned: Option<String>,
 }
 
 impl PackageUpdate {
@@ -40,13 +41,12 @@ impl PackageUpdate {
         Self {
             state,
             available: Some(available.into()).filter(|version| !version.is_empty()),
-            versions: vec![],
+            pinned: None,
         }
     }
 
-    /// Add the versions a pin can choose from.
-    pub fn with_versions<'a>(mut self, versions: impl IntoIterator<Item = &'a str>) -> Self {
-        self.versions = versions.into_iter().map(str::to_string).collect();
+    pub fn with_pinned(mut self, version: Option<String>) -> Self {
+        self.pinned = version;
         self
     }
 
@@ -89,21 +89,6 @@ pub(crate) async fn query(program: &str, args: &[&str]) -> Result<Output> {
         .output()
         .await
         .wrap_err_with(|| format!("could not run {program}"))
-}
-
-/// Whether `version` is newer than `than` by rpm's rules.
-pub(crate) async fn rpm_version_is_newer(version: &str, than: &str) -> Result<bool> {
-    // they go into Lua code
-    let plain = |c: char| c.is_ascii_alphanumeric() || "._+~^:-".contains(c);
-    if !version.chars().chain(than.chars()).all(plain) {
-        bail!("cannot compare the rpm versions {version} and {than}");
-    }
-    let compare = format!(r#"%{{lua:print(rpm.vercmp("{version}","{than}"))}}"#);
-    let order = query_stdout("rpm", &["--eval", &compare]).await?;
-    match order.trim().parse::<i32>() {
-        Ok(order) => Ok(order > 0),
-        Err(_) => bail!("rpm could not compare {version} with {than}"),
-    }
 }
 
 /// Run a shell script that runs other programs, for its exit status and its

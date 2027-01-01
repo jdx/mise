@@ -17,6 +17,9 @@ assert_contains "mise bootstrap packages status 2>&1" "no package manager is ava
 assert_contains "mise bootstrap packages status 2>/dev/null" "skipped (no package manager is available for 'git'"
 assert_contains "mise bootstrap packages status --json 2>/dev/null" '"unprefixed"'
 assert_contains "mise bootstrap packages status --json 2>/dev/null" '"requested_version": "latest"'
+# outdated did not check them, so it must not say that all is up to date
+assert_contains "mise bootstrap packages outdated 2>/dev/null" "unknown (no package manager is available for 'git'"
+assert "mise bootstrap packages outdated --json 2>/dev/null | jq -r '.unprefixed.packages[0].state'" "unknown"
 
 # prefixed keys ignore the preference list
 cat <<EOF2 >mise.toml
