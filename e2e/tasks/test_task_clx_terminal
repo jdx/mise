@@ -64,7 +64,9 @@ def run(task, output_style="interleave", **overrides):
             os.close(master)
     return output
 
-hook = run("bootstrap", MISE_NO_HOOKS="0")
+# Keep the test harness's isolated machine-wide record, even with passwordless sudo.
+hook = run("bootstrap", MISE_NO_HOOKS="0",
+           __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR=os.environ["__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"])
 # No repaint or cursor movement while a raw hook owns the terminal.
 assert b"hook-start\nhook-warning\nhook-end\n" in hook.replace(b"\r", b""), hook
 frame = run("build")
