@@ -5,14 +5,29 @@ if [[ "$(uname)" != Linux || -e /run/ostree-booted ]]; then
 fi
 
 mkdir -p fakebin
-printf '#!/bin/sh\nexit 99\n' >fakebin/dnf
+cat >fakebin/dnf <<'SH'
+#!/bin/sh
+echo "$1" >>dnf.log
+for file do :; done
+case "$file" in
+/*.rpm) cmp "$file" proxy/www/example.invalid/download.rpm || exit 99 ;;
+*) exit 99 ;;
+esac
+touch installed
+SH
 cat >fakebin/rpm <<'SH'
 #!/bin/sh
+if [ "$1" = -qp ]; then
+  [ "$2" = --qf ] && [ "$3" = '%{NAME}' ] && [ -s "$4" ] || exit 99
+  printf '%s' "${RPM_NAME:-demo}"
+  exit
+fi
 [ "$1" = -q ] && [ "$4" = demo ] || exit 99
 [ -f installed ] || exit 1
 printf 'demo\t1.0-1\n'
 SH
 chmod +x fakebin/dnf fakebin/rpm
+export MISE_SYSTEM_PACKAGES_ELEVATE_WITH=""
 export PATH="$PWD/fakebin:$PATH"
 
 cat >mise.toml <<'TOML'
@@ -31,3 +46,39 @@ assert_not_contains "cat out" "dnf install"
 mise bootstrap packages upgrade dnf:demo --dry-run >out 2>&1
 assert_contains "cat out" "verify SHA-256"
 assert_contains "cat out" "dnf upgrade -y --refresh <verified-demo.rpm>"
+
+cp mise.toml original.toml
+assert_fail "mise bootstrap packages use dnf:demo@2.0 --no-install"
+assert_succeed "cmp original.toml mise.toml"
+sed 's/{ url =/{ skip = true, url =/' original.toml >skipped.toml
+mise bootstrap packages use --path skipped.toml dnf:demo@2.0 --no-install
+assert_not_contains "cat skipped.toml" "download.rpm"
+
+# Serve a synthetic file through the local HTTPS fixture.
+require_cmd python3
+require_cmd openssl
+mkdir -p proxy/www/example.invalid
+printf fixture >proxy/www/example.invalid/download.rpm
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=example.invalid" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(printf '%s\n' 'subjectAltName=DNS:example.invalid' 'extendedKeyUsage=serverAuth') -out proxy/cert 2>/dev/null
+python3 "$TEST_ROOT/fixtures/flake_hosts.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill "$proxy"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+port=$(cat proxy/port)
+export MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem" HTTPS_PROXY="http://127.0.0.1:$port" NO_PROXY=localhost,127.0.0.1
+
+mv installed was-installed
+assert_fail "mise bootstrap packages apply --yes"
+assert_fail "test -e dnf.log"
+digest=$(sha256sum proxy/www/example.invalid/download.rpm | cut -d' ' -f1)
+sed -i "s/[a-f0-9]\\{64\\}/$digest/" mise.toml
+assert_fail "RPM_NAME=other mise bootstrap packages apply --yes"
+assert_fail "test -e dnf.log"
+mise bootstrap packages apply --yes
+mise bootstrap packages apply --yes
+mise bootstrap packages upgrade dnf:demo --yes
+assert "cat dnf.log" $'install\nupgrade'

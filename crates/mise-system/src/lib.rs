@@ -3621,8 +3621,15 @@ pub fn attach_entry_options(
         let mut rpms = BTreeMap::new();
         for request in &mp.requests {
             if let Some(package) = declared.get(&format!("dnf:{}", request.name))
+                && !package.is_skip()
                 && let Some(download) = rpm_download(&request.name, package)?
             {
+                if request.version.is_some() {
+                    bail!(
+                        "dnf:{}: an RPM download cannot be pinned to a version",
+                        request.name
+                    );
+                }
                 rpms.insert(request.name.clone(), download);
             }
         }
