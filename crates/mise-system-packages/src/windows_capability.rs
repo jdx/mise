@@ -89,6 +89,25 @@ fn package_state(request: &PackageRequest, installed: &[String]) -> PackageState
     }
 }
 
+/// A key in which Windows keeps the state of its own parts.
+#[cfg(windows)]
+fn open_servicing(key: &str) -> std::io::Result<winreg::RegKey> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\{key}"),
+        KEY_READ | KEY_WOW64_64KEY,
+    )
+}
+
+/// Whether a change to the parts of Windows waits for a restart.
+fn restart_pending() -> bool {
+    #[cfg(windows)]
+    return open_servicing("RebootPending").is_ok();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The identities of the installed capabilities whose own name, without the other parts, is this.
 ///
 /// DISM gives the state to administrators only, so this reads where Windows keeps it: a key per
@@ -97,19 +116,13 @@ fn package_state(request: &PackageRequest, installed: &[String]) -> PackageState
 fn installed_ids(name: &str) -> Result<Vec<String>> {
     use jdx_err::WrapErr;
     use std::io::ErrorKind;
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
 
-    const SERVICING: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing";
     // Waiting for a restart, installed, and permanently installed. A package that a newer one
     // replaced, or that is being removed, has a lower number.
     const INSTALLED: [u32; 3] = [0x60, 0x70, 0x80];
 
-    let open = |path: String| {
-        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
-    };
     let failed = || format!("failed to read the state of Windows capability '{name}'");
-    let packages = match open(format!(r"{SERVICING}\CapabilityIndex\{name}")) {
+    let packages = match open_servicing(&format!(r"CapabilityIndex\{name}")) {
         Ok(packages) => packages,
         // Windows makes the key when it first installs the capability.
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
@@ -119,7 +132,7 @@ fn installed_ids(name: &str) -> Result<Vec<String>> {
     for package in packages.enum_values() {
         let (package, _) = package.wrap_err_with(failed)?;
         let id: String = packages.get_value(&package).wrap_err_with(failed)?;
-        let state = open(format!(r"{SERVICING}\Packages\{package}"))
+        let state = open_servicing(&format!(r"Packages\{package}"))
             .and_then(|package| package.get_value::<u32, _>("CurrentState"));
         match state {
             Ok(state) if INSTALLED.contains(&state) && !ids.contains(&id) => ids.push(id),
@@ -176,7 +189,14 @@ async fn run_dism(command: &str, pkgs: &[PackageRequest], dry_run: bool) -> Resu
                 "changing Windows capability {} needs administrator rights; run mise in an administrator terminal",
                 pkg.name
             ),
-            _ => bail!("dism /{command} {} failed with {status}", pkg.name),
+            _ => {
+                let hint = if restart_pending() {
+                    "; earlier changes to Windows wait for a restart, which can cause this, so restart the computer and try again"
+                } else {
+                    ""
+                };
+                bail!("dism /{command} {} failed with {status}{hint}", pkg.name);
+            }
         }
     }
     Ok(())

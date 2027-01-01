@@ -576,8 +576,19 @@ config_roots = ["service-root"]
 
         # Changes the computer, so only where it is thrown away afterwards.
         It 'removes and adds a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+            function Get-StoredState {
+                (Get-Item "$servicing\CapabilityIndex\OpenSSH.Server" -ErrorAction SilentlyContinue).Property | ForEach-Object {
+                    (Get-ItemProperty "$servicing\Packages\$_" -ErrorAction SilentlyContinue).CurrentState
+                }
+            }
+            # Windows refuses to add it again after a second removal without a restart.
+            if ((Get-StoredState) -contains 5) {
+                Set-ItResult -Skipped -Because 'an earlier attempt left a removal that waits for a restart'
+                return
+            }
             $before = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
-            foreach ($state in 'absent', 'present', 'absent', 'present') {
+            foreach ($state in 'absent', 'present') {
                 @"
 [bootstrap.packages]
 "windows-capability:openssh.server" = { state = "$state" }
@@ -590,13 +601,10 @@ config_roots = ["service-root"]
                 $actual | Should -BeIn $expected -Because "$before, $state`: $out"
                 if ($actual -like '*Pending' -and $actual -ne $before) {
                     $out | Should -BeLike '*needs a restart to finish*'
+                    # what mise looks at when DISM fails
+                    Test-Path "$servicing\RebootPending" | Should -BeTrue
                 }
-                $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
-                $packages = (Get-Item "$servicing\CapabilityIndex\OpenSSH.Server" -ErrorAction SilentlyContinue).Property
-                $stored = $packages | ForEach-Object {
-                    '{0:x}' -f (Get-ItemProperty "$servicing\Packages\$_" -ErrorAction SilentlyContinue).CurrentState
-                }
-                $shown = "$before, $state`: $actual, registry $($stored -join ' ')"
+                $shown = "$before, $state`: $actual, registry $((Get-StoredState) -join ' ')"
                 Write-Host "capability: $shown"
                 $before = $actual
 

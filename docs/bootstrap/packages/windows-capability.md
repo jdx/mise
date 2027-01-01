@@ -61,7 +61,9 @@ as Hyper-V, which this manager does not handle.
 mise never restarts the computer. When a change needs a restart (exit code
 3010), mise warns once, in the run that makes the change. From then on it counts
 an added capability as installed and a removed one as gone, and a later `status`
-or `plan` does not mention the restart that is still needed.
+or `plan` does not mention the restart that is still needed. You can add a
+removed capability again before the restart, but after a second removal Windows
+refuses until you restart.
 
 ## Start the OpenSSH server
 
