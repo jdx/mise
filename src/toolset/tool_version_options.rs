@@ -3,8 +3,11 @@ use std::collections::BTreeSet;
 use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
+use crate::backend::platform_target::PlatformTarget;
 use crate::config::env_directive::EnvValue;
+use crate::toolset::platform_options::PlatformOptions;
 
 /// Option keys that are only relevant during initial installation and should not
 /// be persisted in the manifest or serialized into task/backend option specs.
@@ -334,6 +337,11 @@ pub struct ResolvedToolOptions {
     /// The backend whose registry entry supplied the `Registry` options. They
     /// are that backend's settings, and no other backend should read them.
     registry_backend: Option<String>,
+    /// The options a config's templates render another way for another platform.
+    platform_options: Option<Arc<PlatformOptions>>,
+    /// In safe mode, the options beneath a project's entry, whose credentials it must not
+    /// send to a host it chose, also not one it chooses only for another platform.
+    withheld: Option<Arc<RawBackendOptions>>,
 }
 
 impl std::fmt::Debug for ResolvedToolOptions {
@@ -401,6 +409,41 @@ impl ResolvedToolOptions {
                 remove_credential_opts(value);
             }
         }
+    }
+
+    /// [`Self::withhold_credentials_from`] `beneath` once any option differs from it, now or
+    /// when the options are rendered for another platform.
+    pub(crate) fn withhold_credentials_if_changed(&mut self, beneath: Arc<RawBackendOptions>) {
+        if self.options.opts != *beneath {
+            self.withhold_credentials_from(&beneath);
+        }
+        self.withheld = Some(beneath);
+    }
+
+    /// Go on withholding what `previous` does, whose options these are.
+    pub(super) fn keep_withheld(&mut self, previous: &Self) {
+        if self.withheld.is_none() {
+            self.withheld = previous.withheld.clone();
+        }
+    }
+
+    pub(super) fn set_platform_options(&mut self, options: Option<Arc<PlatformOptions>>) {
+        self.platform_options = options;
+    }
+
+    pub(super) fn platform_options(&self) -> Option<&Arc<PlatformOptions>> {
+        self.platform_options.as_ref()
+    }
+
+    /// Render the options that depend on the platform for `target`.
+    pub(super) fn render_for_target(&mut self, target: &PlatformTarget) -> jdx_err::Result<()> {
+        if let Some(options) = self.platform_options.clone() {
+            options.apply(&mut self.options, target)?;
+            if let Some(beneath) = self.withheld.clone() {
+                self.withhold_credentials_if_changed(beneath);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn effective(&self) -> &ToolVersionOptions {

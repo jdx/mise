@@ -74,6 +74,7 @@ pub mod install_state;
 mod lock_entries;
 pub(crate) mod nixpkgs_env;
 pub mod outdated_info;
+pub(crate) mod platform_options;
 mod running;
 mod tool_deps;
 pub(crate) mod tool_request;

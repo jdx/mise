@@ -84,17 +84,17 @@ async fn test_templated_tool_version_rendering_to_bad_selector() {
     assert!(err.contains("rendered to \"bogus:1.0\""), "{err}");
 }
 
-/// A filter that changes a deferred `os()` call fails without quoting the call, whose
-/// arguments can hold a secret the filter changed past its redaction, and names the file,
-/// the tool and the option instead.
+/// A filter that changes the deferred `version` fails without quoting the text, which can
+/// hold a secret the filter changed past its redaction, and names the file, the tool and
+/// the option instead.
 #[tokio::test]
-async fn test_changed_deferred_call_error_does_not_quote_its_arguments() {
+async fn test_changed_deferred_version_error_does_not_quote_the_text() {
     let _config = Config::get().await.unwrap();
     let p = CWD.as_ref().unwrap().join(".test.mise.toml");
     file::write(
         &p,
         r#"[tools]
-"http:hello" = { version = "1.0.0", url = "{% set token = 'hunter2-secret' %}{% filter upper %}https://example.com/{{ os(windows=token) }}{% endfilter %}" }
+"http:hello" = { version = "1.0.0", url = "{% set token = 'hunter2-secret' %}{% filter upper %}https://example.com/{{ token }}/{{ version }}{% endfilter %}" }
 "#,
     )
     .unwrap();
@@ -106,6 +106,25 @@ async fn test_changed_deferred_call_error_does_not_quote_its_arguments() {
     assert!(err.contains("in the options of tool http:hello"), "{err}");
     assert!(err.contains(".test.mise.toml"), "{err}");
     assert!(!err.to_lowercase().contains("hunter2"), "{err}");
+}
+
+/// `os()` in a block that changes text is not deferred, so the block gets its value.
+#[tokio::test]
+async fn test_url_filter_block_changes_the_platform() {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+    file::write(
+        &p,
+        r#"[tools]
+"http:hello" = { version = "1.0.0", url = "https://example.com/{% filter upper %}{{ os(linux='a', macos='a', windows='a') }}{% endfilter %}" }
+"#,
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    file::remove_file(&p).unwrap();
+    let request = &trs.tools.values().next().unwrap()[0];
+    assert_eq!(request.options().get("url"), Some("https://example.com/A"));
 }
 
 #[tokio::test]
@@ -449,5 +468,110 @@ async fn test_npm_table_syntax_preserves_aube_install_options() {
         Some(&toml::Value::Array(vec![toml::Value::String(
             "undici".to_string()
         )]))
+    );
+}
+
+/// A request keeps what its config renders per platform, so `mise lock` reads the options of the
+/// platform it locks, with conditions, filters and values of the config as an install there does.
+#[tokio::test]
+async fn test_options_render_for_the_locked_platform() {
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::platform::Platform;
+
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+    file::write(
+        &p,
+        r#"
+        [env]
+        EXT = "zip"
+
+        [tools."github:example/tool"]
+        version = "1.0.0"
+        matching = "{{ env.EXT }}"
+        asset_pattern = "tool-{{ version }}-{{ os(macos='darwin') }}-{{ arch() | upper }}{% if os() == 'windows' %}.exe{% endif %}.{{ env.EXT }}"
+        platforms.windows-arm64.bin_path = "{{ os() }}/bin"
+        "#,
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    file::remove_file(&p).unwrap();
+    let request = trs.tools.values().next().unwrap()[0].clone();
+    let host = request.options();
+    let pattern = |request: &crate::toolset::ToolRequest, platform: &str| {
+        let target = PlatformTarget::new(Platform::parse(platform).unwrap());
+        let options = request.for_target(&target).unwrap().options();
+        assert_eq!(options.opts["matching"].as_str(), Some("zip"));
+        options.opts["asset_pattern"].as_str().unwrap().to_string()
+    };
+    for (platform, expected) in [
+        ("linux-x64", "tool-{{ version }}-linux-X64.zip"),
+        ("macos-arm64", "tool-{{ version }}-darwin-ARM64.zip"),
+        ("windows-arm64", "tool-{{ version }}-windows-ARM64.exe.zip"),
+    ] {
+        assert_eq!(pattern(&request, platform), expected, "{platform}");
+        // Also once the options were resolved another way.
+        let request = request.without_registry_options();
+        assert_eq!(pattern(&request, platform), expected, "{platform}");
+    }
+    let windows = PlatformTarget::new(Platform::parse("windows-arm64").unwrap());
+    let options = request.for_target(&windows).unwrap().options();
+    assert_eq!(
+        options.get_nested_string("platforms.windows-arm64.bin_path"),
+        Some("windows/bin".to_string())
+    );
+    // The request itself still has this machine's options.
+    assert_eq!(request.options(), host);
+
+    // A value that did not come from the config is not replaced.
+    let mut overridden = request.clone();
+    overridden
+        .options_mut()
+        .opts
+        .insert("asset_pattern".into(), "mine-*".into());
+    assert_eq!(pattern(&overridden, "macos-arm64"), "mine-*");
+
+    // A request that takes the options from this one renders them as it does.
+    let expected = "tool-{{ version }}-darwin-ARM64.zip";
+    let bare = crate::toolset::ToolRequest::new(
+        Arc::new("github:example/tool".into()),
+        "1.0.0",
+        crate::toolset::ToolSource::Argument,
+    )
+    .unwrap();
+    let mut named = bare.clone();
+    named.apply_config_options(&request);
+    assert_eq!(pattern(&named, "macos-arm64"), expected);
+    assert_eq!(
+        pattern(&bare.clone().provided_by(&request), "macos-arm64"),
+        expected
+    );
+    // What it sets itself stays, also when the config renders the same here.
+    let mut own = bare.clone();
+    let here = host.opts["asset_pattern"].clone();
+    own.set_options(crate::toolset::ToolVersionOptions {
+        opts: [("asset_pattern".to_string(), here.clone())]
+            .into_iter()
+            .collect::<indexmap::IndexMap<_, _>>()
+            .into(),
+        ..Default::default()
+    });
+    own.apply_config_options(&request);
+    assert_eq!(pattern(&own, "macos-arm64"), here.as_str().unwrap());
+    assert_eq!(pattern(&own, "windows-arm64"), here.as_str().unwrap());
+
+    // One provided by a request with plain options does not bring its own templates.
+    let mut plain = bare.clone();
+    plain.set_options(host.clone());
+    assert_eq!(
+        request.clone().provided_by(&plain).options().opts,
+        request
+            .clone()
+            .provided_by(&plain)
+            .for_target(&windows)
+            .unwrap()
+            .options()
+            .opts
     );
 }

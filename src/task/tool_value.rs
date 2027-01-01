@@ -2,11 +2,17 @@
 
 use super::Task;
 use crate::args::{BackendArg, ToolArg};
+use crate::backend::static_helpers::tera_for;
 use crate::config::SettingsExt;
-use crate::tera::{TeraEngine, contains_template_syntax, render_str};
+use crate::config::config_file::mise_toml::{render_option_for_backend, shield_raw_blocks};
+use crate::tera::{
+    TeraEngine, contains_template_syntax, render_str, render_str_with_env, render_untrusted_str,
+};
+use crate::toolset::platform_options::{PlatformOptions, written_for_platform};
 use crate::toolset::{ToolRequest, ToolSource, ToolVersionOptions};
 use jdx_err::{Result, WrapErr, err};
 use mise_config::task::TaskToolValue;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Turning a task's tool declaration into a request, and rendering its templates, needs mise's
@@ -15,6 +21,17 @@ pub(crate) trait TaskToolValueExt {
     fn to_tool_arg(&self, tool: &str) -> Result<ToolArg>;
     fn has_template(&self) -> bool;
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()>;
+    /// The options that may depend on the platform, before [`Self::render_templates`].
+    fn written_for_platform(&self) -> Vec<(String, toml::Value)>;
+    /// The options of `written`, now rendered, with what renders them for another platform.
+    /// `operators`: only the operator wrote the task, so its templates keep `env` in safe mode.
+    fn platform_options(
+        &self,
+        written: Vec<(String, toml::Value)>,
+        dir: &Path,
+        context: &tera::Context,
+        operators: bool,
+    ) -> Option<Arc<PlatformOptions>>;
 }
 
 fn task_tool_value_has_template(value: &toml::Value) -> bool {
@@ -24,6 +41,50 @@ fn task_tool_value_has_template(value: &toml::Value) -> bool {
         toml::Value::Table(values) => values.values().any(task_tool_value_has_template),
         _ => false,
     }
+}
+
+/// Render the templates in `value`, the option `key`, with `render`.
+fn render_option(
+    key: &str,
+    value: &mut toml::Value,
+    render: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    // A typed core option (`install_env`, `lazy_bins`, ...) is read as this render leaves it,
+    // as it is for `[tools]`: nothing renders it again to undo an escape.
+    let for_backend = !ToolVersionOptions::is_typed_core_option(key);
+    render_value(value, for_backend, render).wrap_err_with(|| format!("in tool option {key}"))
+}
+
+/// `for_backend`: the option is rendered again by the backend.
+fn render_value(
+    value: &mut toml::Value,
+    for_backend: bool,
+    render: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    match value {
+        // Backends render tool options again at install time: a raw block's body is
+        // code for that render, and what this render substituted (an env var, a
+        // command's output) stays data there, as for `[tools]` options.
+        toml::Value::String(value) if contains_template_syntax(value) && for_backend => {
+            *value =
+                render_option_for_backend(shield_raw_blocks(value), |shielded| render(shielded))?;
+        }
+        toml::Value::String(value) if contains_template_syntax(value) => {
+            *value = render(value)?;
+        }
+        toml::Value::Array(values) => {
+            for value in values {
+                render_value(value, for_backend, render)?;
+            }
+        }
+        toml::Value::Table(values) => {
+            for (_, value) in values.iter_mut() {
+                render_value(value, for_backend, render)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl TaskToolValueExt for TaskToolValue {
@@ -69,46 +130,6 @@ impl TaskToolValueExt for TaskToolValue {
     }
 
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()> {
-        use crate::config::config_file::mise_toml::{render_option_for_backend, shield_raw_blocks};
-
-        /// `for_backend`: the option is rendered again by the backend.
-        fn render_value(
-            value: &mut toml::Value,
-            tera: &mut TeraEngine,
-            context: &tera::Context,
-            for_backend: bool,
-        ) -> Result<()> {
-            match value {
-                // Backends render tool options again at install time: a raw block's body is
-                // code for that render, and what this render substituted (an env var, a
-                // command's output) stays data there, as for `[tools]` options.
-                toml::Value::String(value) if contains_template_syntax(value) && for_backend => {
-                    *value = render_option_for_backend(shield_raw_blocks(value), |shielded| {
-                        Ok(render_str(tera, shielded, context)?)
-                    })?;
-                }
-                toml::Value::String(value) if contains_template_syntax(value) => {
-                    *value = render_str(tera, value, context)?;
-                }
-                toml::Value::Array(values) => {
-                    for value in values {
-                        if task_tool_value_has_template(value) {
-                            render_value(value, tera, context, for_backend)?;
-                        }
-                    }
-                }
-                toml::Value::Table(values) => {
-                    for (_, value) in values.iter_mut() {
-                        if task_tool_value_has_template(value) {
-                            render_value(value, tera, context, for_backend)?;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-
         match self {
             Self::String(version) => {
                 if contains_template_syntax(version) {
@@ -121,17 +142,54 @@ impl TaskToolValueExt for TaskToolValue {
                 }
                 for (key, value) in map.opts.iter_mut() {
                     if task_tool_value_has_template(value) {
-                        // A typed core option (`install_env`, `lazy_bins`, ...) is read as this
-                        // render leaves it, as it is for `[tools]`: nothing renders it again to
-                        // undo an escape.
-                        let for_backend = !ToolVersionOptions::is_typed_core_option(key);
-                        render_value(value, tera, context, for_backend)
-                            .wrap_err_with(|| format!("in tool option {key}"))?;
+                        render_option(key, value, &mut |template| {
+                            Ok(render_str(tera, template, context)?)
+                        })?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn written_for_platform(&self) -> Vec<(String, toml::Value)> {
+        match self {
+            Self::String(_) => vec![],
+            Self::Map(map) => written_for_platform(&map.opts),
+        }
+    }
+
+    fn platform_options(
+        &self,
+        written: Vec<(String, toml::Value)>,
+        dir: &Path,
+        context: &tera::Context,
+        operators: bool,
+    ) -> Option<Arc<PlatformOptions>> {
+        let Self::Map(map) = self else {
+            return None;
+        };
+        if written.is_empty() {
+            return None;
+        }
+        let dir = dir.to_path_buf();
+        PlatformOptions::new(
+            written,
+            |key| map.opts.get(key),
+            !operators,
+            context.clone(),
+            move |context, key, value, target| {
+                let mut tera = tera_for(Some(&dir), target);
+                render_option(key, value, &mut |template| {
+                    // The task's own trust, whatever the work this render happens in.
+                    Ok(if operators {
+                        render_str_with_env(&mut tera, template, context)?
+                    } else {
+                        render_untrusted_str(&mut tera, template, context)?
+                    })
+                })
+            },
+        )
     }
 }
 
@@ -140,7 +198,15 @@ impl Task {
         let tools = self
             .tools
             .iter()
-            .map(|(tool, value)| value.to_tool_arg(tool))
+            .map(|(tool, value)| {
+                let mut arg = value.to_tool_arg(tool)?;
+                if let Some(options) = self.platform_tool_options.get(tool)
+                    && let Some(request) = &mut arg.tvr
+                {
+                    request.set_platform_options(Some(options.clone()));
+                }
+                Ok(arg)
+            })
             .collect::<Result<Vec<_>>>()?;
         // These are requests the task's config makes, though they are built as arguments, so
         // in safe mode they are recorded as that config's `[tools]` are

@@ -167,19 +167,22 @@ fn lock_tool_matches(a: &LockTool, b: &LockTool) -> bool {
     a.0.full() == b.0.full()
         && a.1.version == b.1.version
         && a.1.request.version() == b.1.request.version()
-        && a.1.request.options() == b.1.request.options()
+        && a.1.request.same_options_everywhere(&b.1.request)
         && a.1.request.source() == b.1.request.source()
 }
 
 fn selected_python_requests<'a>(
     tools: impl IntoIterator<Item = &'a LockTool>,
+    platforms: &[Platform],
 ) -> Result<Vec<ToolRequest>> {
-    tools
-        .into_iter()
-        .filter_map(|(_, tv)| {
-            crate::backend::pipx::selected_python_dependency(&tv.request).transpose()
-        })
-        .collect()
+    let mut pythons = vec![];
+    for (_, tv) in tools {
+        pythons.extend(crate::backend::pipx::selected_python_dependencies(
+            &tv.request,
+            platforms,
+        )?);
+    }
+    Ok(pythons)
 }
 
 /// Resolves a request for the lockfile. Generating a lockfile is how a tool gets
@@ -237,6 +240,21 @@ async fn keep_locked_when_release_age_holds(
         }
     }
     resolved
+}
+
+/// The Pythons `requests` select on `platforms`, other than `locked`, those this run locks.
+fn other_selected_pythons<'a>(
+    requests: impl IntoIterator<Item = &'a ToolRequest>,
+    platforms: &[Platform],
+    locked: &BTreeSet<String>,
+) -> Vec<ToolRequest> {
+    requests
+        .into_iter()
+        .flat_map(|request| {
+            crate::backend::pipx::valid_selected_python_dependencies(request, platforms)
+        })
+        .filter(|python| !locked.contains(&python.version()))
+        .collect()
 }
 
 /// Adds the entries that `requests` already have in the lockfile, unchanged.
@@ -1880,8 +1898,9 @@ impl Lock {
                         // own source. A declaration that writes another
                         // lockfile was not upgraded and keeps its pin.
                         let source = tv.request.source().clone();
-                        *tv = actual.clone();
+                        let declared = std::mem::replace(tv, actual.clone());
                         tv.request.set_source(source);
+                        tv.request.copy_platform_options(&declared.request);
                         tv.strip_install_path_identity();
                     }
                 }
@@ -1895,6 +1914,13 @@ impl Lock {
                 .filter_map(|tool| Some((tool.ba.full(), tool.tvr.as_ref()?.version())))
                 .collect();
             reject_unverified_versions(&tools, &cli_versions)?;
+            // After an install, only what it installed was checked: an option of another tool,
+            // which was installed before, is not this command's to refuse.
+            if installed.is_none() {
+                for (_, tv) in &tools {
+                    crate::backend::check_request_options(tv.backend()?.as_ref(), &tv.request)?;
+                }
+            }
             for (_, tv) in &tools {
                 tv.ba()
                     .warn_if_locked_backend_superseded(
@@ -2219,7 +2245,7 @@ impl Lock {
             let mut pruned = written.clone();
             self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
             if !unseen {
-                self.prune_stale_versions(&mut pruned, &resolvable)?;
+                self.prune_stale_versions(&mut pruned, &resolvable, target_platforms)?;
             }
             update
                 .finish(&pruned)
@@ -2589,7 +2615,7 @@ impl Lock {
                         return false;
                     };
                     let Ok(options) = tv.backend().and_then(|backend| {
-                        backend.lockfile_options(
+                        backend.locked_options(
                             &tv.request,
                             &crate::backend::platform_target::PlatformTarget::from_current(),
                         )
@@ -2632,7 +2658,7 @@ impl Lock {
                 // a request moved off.
                 lockfile.remove_moved_entries(&previous);
             } else {
-                self.prune_stale_versions(&mut lockfile, tools)?;
+                self.prune_stale_versions(&mut lockfile, tools, target_platforms)?;
             }
         }
         if self.json && *unseen {
@@ -3255,7 +3281,7 @@ impl Lock {
                     continue;
                 }
                 for variant in backend.platform_variants_for(tv, platform) {
-                    let Ok(options) = backend.lockfile_options(
+                    let Ok(options) = backend.locked_options(
                         &tv.request,
                         &crate::backend::platform_target::PlatformTarget::new(variant),
                     ) else {
@@ -3305,7 +3331,12 @@ impl Lock {
     ///
     /// Note: This must be called AFTER process_tools() so that provenance checks
     /// can compare against the old version entries before they are removed.
-    fn prune_stale_versions(&self, lockfile: &mut Lockfile, tools: &[LockTool]) -> Result<()> {
+    fn prune_stale_versions(
+        &self,
+        lockfile: &mut Lockfile,
+        tools: &[LockTool],
+        platforms: &[Platform],
+    ) -> Result<()> {
         let current_versions = self.current_tool_versions(tools);
         // Entries that pin a package to more than one repository are what refuses
         // an install of a version they do not cover, so no cleanup below drops
@@ -3365,20 +3396,28 @@ impl Lock {
                 .flatten()
                 .any(|entry| entry.uv.is_some() || entry.aube.is_some())
         {
-            let variants = tools
-                .iter()
-                .map(|(ba, tv)| {
-                    Ok((
-                        crate::toolset::install_state::state_short(&ba.short).into_owned(),
-                        ba.stored_full(),
-                        tv.version.clone(),
-                        tv.backend()?.lockfile_options(
-                            &tv.request,
-                            &crate::backend::platform_target::PlatformTarget::from_current(),
-                        )?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            // An entry with a graph does not say which platforms it is for, so one that a tool
+            // here has on a platform this run does not lock is no stale variant either.
+            let platforms = lockfile.known_platforms(platforms);
+            let mut variants = vec![];
+            for (ba, tv) in tools {
+                let backend = tv.backend()?;
+                let mut options = vec![];
+                for platform in &platforms {
+                    // Unknown where the options do not render, and then nothing is stale.
+                    let on_platform = backend.locked_options(
+                        &tv.request,
+                        &crate::backend::platform_target::PlatformTarget::new(platform.clone()),
+                    );
+                    options.push(on_platform.ok());
+                }
+                variants.push((
+                    crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                    ba.stored_full(),
+                    tv.version.clone(),
+                    options,
+                ));
+            }
             lockfile.retain_graph_entries(|short, entry| {
                 if disagreeing.contains(short) {
                     return true;
@@ -3394,7 +3433,11 @@ impl Lock {
                 // Keep backends unavailable on this host; only prune variants
                 // for a backend and version resolved by this invocation.
                 matching.peek().is_none()
-                    || matching.any(|(_, _, _, options)| options == &entry.options)
+                    || matching.any(|(_, _, _, options)| {
+                        options
+                            .iter()
+                            .any(|options| options.as_ref().is_none_or(|o| o == &entry.options))
+                    })
             });
         }
         Ok(())
@@ -3525,7 +3568,7 @@ impl Lock {
             .flat_map(|platform| backend.platform_variants_for(tv, platform))
             .map(|variant| {
                 let target = crate::backend::platform_target::PlatformTarget::new(variant);
-                let options = backend.lockfile_options(&tv.request, &target).ok();
+                let options = backend.locked_options(&tv.request, &target).ok();
                 (specifier.clone(), options)
             })
             .collect()
@@ -3673,7 +3716,7 @@ impl Lock {
                 let key = variant.to_key();
                 let target = crate::backend::platform_target::PlatformTarget::new(variant);
                 let options = crate::backend::get(&ba)
-                    .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+                    .and_then(|backend| backend.locked_options(&tv.request, &target).ok());
                 let backend = locked_backend(&ba);
                 let locked = generated.tools_for(short).is_some_and(|entries| {
                     entries.iter().any(|tool| {
@@ -4313,6 +4356,7 @@ impl Lock {
                                         matched_resolved = true;
                                         let mut tv = tv.clone();
                                         tv.request.set_source(source.clone());
+                                        tv.request.copy_platform_options(request);
                                         let ba = match context.projects {
                                             Some(_) => tv.ba().clone(),
                                             None => ba.as_ref().clone(),
@@ -4429,8 +4473,9 @@ impl Lock {
         // Third pass: tool stubs that read their entries from this lockfile.
         // They are not part of any config, so nothing above sees them.
         let python_named = self.tool.iter().any(|t| t.ba.short == "python");
-        // The Pythons that stubs not named by a filtered `mise lock` select.
-        let mut stub_python_requests = Vec::new();
+        // The tools of stubs and tasks that a filtered `mise lock` does not name. It keeps the
+        // Pythons they select.
+        let mut unnamed_requests = Vec::new();
         for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths, merged)? {
             // The error of a file that does not parse quotes its content, and the
             // file is one the lockfile names, so only the debug log carries it.
@@ -4472,12 +4517,7 @@ impl Lock {
                     .iter()
                     .any(|tool| tool.ba.as_ref() == request.ba().as_ref())
             {
-                match crate::backend::pipx::selected_python_dependency(&request) {
-                    Ok(dependency) => stub_python_requests.extend(dependency),
-                    Err(err) => {
-                        debug!("skipping selected python of {}: {err:#}", request.ba())
-                    }
-                }
+                unnamed_requests.push(request);
                 continue;
             }
             let mut resolve_options = request.resolve_options(context.resolve_options)?;
@@ -4493,18 +4533,18 @@ impl Lock {
             push_unique_lock_tool(&mut all_tools, (tv.ba().clone(), tv));
         }
 
-        let task_python_requests = self
-            .add_task_tools_to_lock(
+        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
+        unnamed_requests.extend(
+            self.add_task_tools_to_lock(
                 config,
-                context.tasks,
                 target_lockfile_path,
                 config_paths,
                 context,
                 &mut all_tools,
             )
-            .await?;
+            .await?,
+        );
 
-        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
         // Version arguments change what a tool is locked at, so those settle below.
         if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
             settle_lock_backends(
@@ -4519,7 +4559,13 @@ impl Lock {
         }
 
         if self.tool.is_empty() {
-            let requests = selected_python_requests(&all_tools)?;
+            let requests = selected_python_requests(&all_tools, &platforms)?;
+            // The entries of a platform this run does not lock stay, and so do their Pythons.
+            let kept = other_selected_pythons(
+                all_tools.iter().map(|(_, tv)| &tv.request),
+                &target_lockfile.known_platforms(&platforms),
+                &requests.iter().map(|python| python.version()).collect(),
+            );
             self.add_selected_python_locks(
                 config,
                 context,
@@ -4528,6 +4574,7 @@ impl Lock {
                 &mut all_tools,
             )
             .await?;
+            keep_locked_python_entries(config, context, kept, &mut all_tools).await?;
             Ok(all_tools)
         } else {
             // The request a tool arg names for this tool, if any. A bare name
@@ -4551,9 +4598,22 @@ impl Lock {
                 all_tools
                     .iter()
                     .filter(|(ba, _)| specified_request(ba).is_none()),
+                &platforms,
             )?;
-            other_python_requests.extend(stub_python_requests);
-            other_python_requests.extend(task_python_requests);
+            other_python_requests.extend(other_selected_pythons(
+                &unnamed_requests,
+                &platforms,
+                &BTreeSet::new(),
+            ));
+            let known = target_lockfile.known_platforms(&platforms);
+            let other_pythons = other_selected_pythons(
+                all_tools
+                    .iter()
+                    .map(|(_, tv)| &tv.request)
+                    .chain(&unnamed_requests),
+                &known,
+                &BTreeSet::new(),
+            );
             let project_python: Vec<LockTool> = all_tools
                 .iter()
                 .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
@@ -4584,6 +4644,7 @@ impl Lock {
                     if let Ok(request) = &mut request {
                         request.set_source(tv.request.source().clone());
                         request.set_lockfile_scope(tv.request.lockfile_scope().clone());
+                        request.copy_platform_options(&tv.request);
                     }
                     let resolve_options = request
                         .as_ref()
@@ -4665,12 +4726,12 @@ impl Lock {
             };
             settle(&mut unique_tools).await?;
             // A tool that now comes from another backend selects no Python there.
-            let mut python_requests = selected_python_requests(&unique_tools)?;
+            let mut python_requests = selected_python_requests(&unique_tools, &platforms)?;
             // The python entries are rebuilt from the returned set, so once it
             // holds any python, the Pythons that other tools select must be in
             // it too. `mise lock python` locks them; otherwise they keep the
             // entry they have, as the tools that select them are not locked.
-            let kept_python_requests = if python_named {
+            let mut kept_python_requests = if python_named {
                 python_requests.append(&mut other_python_requests);
                 Vec::new()
             } else if python_requests.is_empty() {
@@ -4678,6 +4739,22 @@ impl Lock {
             } else {
                 other_python_requests
             };
+            if !python_requests.is_empty() {
+                let locked: BTreeSet<_> = python_requests
+                    .iter()
+                    .map(|python| python.version())
+                    .collect();
+                kept_python_requests.extend(
+                    other_pythons
+                        .into_iter()
+                        .chain(other_selected_pythons(
+                            unique_tools.iter().map(|(_, tv)| &tv.request),
+                            &known,
+                            &locked,
+                        ))
+                        .filter(|python| !locked.contains(&python.version())),
+                );
+            }
             // Generate rebuilds every tool in the returned set from scratch, so a
             // pipx tool's Python would replace the project's own Python entries.
             if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
@@ -4726,14 +4803,13 @@ impl Lock {
     async fn add_task_tools_to_lock(
         &self,
         config: &Arc<Config>,
-        tasks: &BTreeMap<String, Task>,
         target_lockfile_path: &Path,
         config_paths: &[PathBuf],
         context: &LockCollectionContext<'_>,
         all_tools: &mut Vec<LockTool>,
     ) -> Result<Vec<ToolRequest>> {
-        let mut unnamed_python_requests = Vec::new();
-        for task in tasks.values() {
+        let mut unnamed_requests = Vec::new();
+        for task in context.tasks.values() {
             let Some(config_path) =
                 task.tool_lock_config_path(config, context.config_files, config_paths)
             else {
@@ -4757,19 +4833,10 @@ impl Lock {
                     // tools it does not name select.
                     if let Some(request) = &tool.tvr {
                         // Read the task's own lockfile, as the named branch does.
-                        let request = ToolRequest::new_with_options(
+                        unnamed_requests.push(request.declared_in(
                             tool.ba.clone(),
-                            &request.version(),
-                            request.options(),
                             ToolSource::MiseToml(config_path.clone()),
-                        )?;
-                        match crate::backend::pipx::selected_python_dependency(&request) {
-                            Ok(dependency) => unnamed_python_requests.extend(dependency),
-                            Err(err) => debug!(
-                                "skipping selected python of task tool {}: {err:#}",
-                                tool.ba.short
-                            ),
-                        }
+                        )?);
                     }
                     continue;
                 }
@@ -4788,18 +4855,14 @@ impl Lock {
                 if crate::backend::url_logins::tool_key_login_url(&tool.ba.full()).is_some() {
                     trust_check(&config_path)?;
                 }
-                let request = ToolRequest::new_with_options(
-                    tool.ba.clone(),
-                    &request.version(),
-                    request.options(),
-                    ToolSource::MiseToml(config_path.clone()),
-                )
-                .map_err(|err| {
-                    err.wrap_err(format!(
-                        "failed to prepare tool `{}` for task `{}`",
-                        tool.ba.short, task.name
-                    ))
-                })?;
+                let request = request
+                    .declared_in(tool.ba.clone(), ToolSource::MiseToml(config_path.clone()))
+                    .map_err(|err| {
+                        err.wrap_err(format!(
+                            "failed to prepare tool `{}` for task `{}`",
+                            tool.ba.short, task.name
+                        ))
+                    })?;
                 let mut resolve_options = request
                     .resolve_options(context.resolve_options)
                     .map_err(|err| {
@@ -4827,7 +4890,7 @@ impl Lock {
                 push_unique_lock_tool(all_tools, (tool.ba.as_ref().clone(), tv));
             }
         }
-        Ok(unnamed_python_requests)
+        Ok(unnamed_requests)
     }
 
     fn platform_selection(&self, settings: &Settings) -> Result<PlatformSelection> {
@@ -4885,7 +4948,7 @@ impl Lock {
             let target = crate::backend::platform_target::PlatformTarget::new(platform.clone());
             let options = backend
                 .as_ref()
-                .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+                .and_then(|backend| backend.locked_options(&tv.request, &target).ok());
             if let Some(options) = &options {
                 lockfile::generate::use_locked_nixpkgs(lockfile, &ba, &mut tv, options);
             }
@@ -5735,7 +5798,8 @@ mod tests {
         let mut lockfile = lockfile_with_dummy(); // has dummy@1.0.0
         let tools = vec![configured_tool("dummy", "2.0.0")];
 
-        cmd.prune_stale_versions(&mut lockfile, &tools).unwrap();
+        cmd.prune_stale_versions(&mut lockfile, &tools, &[])
+            .unwrap();
 
         // Old version entry should be removed
         assert!(lockfile.all_platform_keys().is_empty());
@@ -5748,7 +5812,8 @@ mod tests {
         let mut lockfile = lockfile_with_dummy(); // has dummy@1.0.0
         let tools = vec![configured_tool("dummy", "1.0.0")];
 
-        cmd.prune_stale_versions(&mut lockfile, &tools).unwrap();
+        cmd.prune_stale_versions(&mut lockfile, &tools, &[])
+            .unwrap();
 
         // Entry should still be there
         assert_eq!(
@@ -5776,7 +5841,8 @@ mod tests {
         // Resolve dummy to a new version; jq is not targeted
         let tools = vec![configured_tool("dummy", "2.0.0")];
 
-        cmd.prune_stale_versions(&mut lockfile, &tools).unwrap();
+        cmd.prune_stale_versions(&mut lockfile, &tools, &[])
+            .unwrap();
 
         // dummy@1.0.0 (linux-x64) should be removed, jq@1.7.1 (macos-x64) should remain
         assert_eq!(
@@ -5792,7 +5858,8 @@ mod tests {
         let mut lockfile = lockfile_with_dummy(); // has dummy@1.0.0
         let tools = vec![configured_tool("dummy", "2.0.0")];
 
-        cmd.prune_stale_versions(&mut lockfile, &tools).unwrap();
+        cmd.prune_stale_versions(&mut lockfile, &tools, &[])
+            .unwrap();
 
         // Old version entry should be removed
         assert!(lockfile.all_platform_keys().is_empty());
@@ -5805,7 +5872,8 @@ mod tests {
         let mut lockfile = lockfile_with_dummy(); // has dummy@1.0.0
         let tools = vec![configured_tool("dummy", "1.0.0")];
 
-        cmd.prune_stale_versions(&mut lockfile, &tools).unwrap();
+        cmd.prune_stale_versions(&mut lockfile, &tools, &[])
+            .unwrap();
 
         // Entry should still be there
         assert_eq!(
