@@ -4,7 +4,8 @@
 //! `/etc/hosts` on Linux, and from `scutil --get` on macOS; the timezone from the
 //! `/etc/localtime` link. Writing needs root, so it goes through the
 //! `bootstrap __apply-system-plan` helper, which runs `hostnamectl` and `timedatectl` on Linux,
-//! and `scutil --set` and `systemsetup -settimezone` on macOS.
+//! and `scutil --set` and `systemsetup -settimezone` on macOS. Windows has functions for both
+//! (see `windows_host`), which need a process with administrator rights.
 
 use std::path::Path;
 
@@ -24,6 +25,7 @@ pub const NAME: &str = "host";
 #[cfg(any(target_os = "linux", test))]
 const LOOPBACK_NAME_ADDRESS: &str = "127.0.1.1";
 
+#[cfg(any(not(windows), test))]
 const ZONEINFO: &str = "/usr/share/zoneinfo";
 
 /// The hostname and timezone `[bootstrap.settings.host]` declares, rendered and merged across
@@ -62,11 +64,11 @@ impl HostSettings {
 }
 
 pub fn is_available() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
 }
 
 pub fn unavailable_reason() -> String {
-    "only available on Linux and macOS".to_string()
+    "only available on Linux, macOS and Windows".to_string()
 }
 
 /// The merged `[bootstrap.settings.host]`. Within one config hierarchy the most local config that
@@ -303,7 +305,8 @@ impl KeyStatus {
     }
 
     pub fn plan(&self) -> ResourcePlan {
-        ResourcePlan::new(
+        #[cfg_attr(not(windows), expect(unused_mut))]
+        let mut plan = ResourcePlan::new(
             self.resource_id(),
             self.current.clone(),
             self.desired.clone(),
@@ -312,7 +315,14 @@ impl KeyStatus {
                 KeyState::Differs => ResourceAction::Update,
                 KeyState::Unknown(_) => ResourceAction::Unknown,
             },
-        )
+        );
+        // elsewhere the apply asks for the rights itself
+        #[cfg(windows)]
+        {
+            plan.needs_sudo =
+                self.state == KeyState::Differs && !crate::windows_security::is_elevated();
+        }
+        plan
     }
 }
 
@@ -558,6 +568,7 @@ fn linux_hostname_parts(
 }
 
 /// The hostname in `/etc/hostname`: its first line that is not blank or a comment.
+#[cfg(any(not(windows), test))]
 fn parse_etc_hostname(content: &str) -> Option<String> {
     content
         .lines()
@@ -653,7 +664,12 @@ fn hostname_status(desired: &str) -> Result<(String, KeyState)> {
     Ok(HostnameParts { configured, notes }.status(desired))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+use crate::windows_host::{hostname_status, timezone_status};
+#[cfg(windows)]
+pub(crate) use crate::windows_host::{set_hostname, set_timezone};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn hostname_status(_desired: &str) -> Result<(String, KeyState)> {
     Err(err!(unavailable_reason()))
 }
@@ -688,6 +704,7 @@ fn scutil_get(key: &str) -> Result<Option<String>> {
 
 // --- timezone ---------------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 fn timezone_status(desired: &str) -> Result<(String, KeyState)> {
     let zone_file = Path::new(ZONEINFO).join(desired);
     let current = current_timezone(&zone_file)?;
@@ -715,6 +732,7 @@ fn timezone_status(desired: &str) -> Result<(String, KeyState)> {
     Ok((current_display, KeyState::Differs))
 }
 
+#[cfg(any(not(windows), test))]
 /// Whether `path` is a compiled zone: TZif files start with that magic.
 fn is_tzif(path: &Path) -> bool {
     use std::io::Read;
@@ -725,6 +743,7 @@ fn is_tzif(path: &Path) -> bool {
         && &magic == b"TZif"
 }
 
+#[cfg(not(windows))]
 /// The zone `/etc/localtime` holds, such as `Europe/Berlin`, or `None` when it is missing.
 ///
 /// `/etc/localtime` is normally a link into the zoneinfo database. A copy is compared with
@@ -766,6 +785,7 @@ fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 /// The zone a file under [`ZONEINFO`] holds.
 fn zone_name(zone_file: &Path) -> String {
     zone_file.strip_prefix(ZONEINFO).map_or_else(
@@ -774,6 +794,7 @@ fn zone_name(zone_file: &Path) -> String {
     )
 }
 
+#[cfg(any(not(windows), test))]
 /// `Europe/Berlin` from `/usr/share/zoneinfo/Europe/Berlin`, `../usr/share/zoneinfo/Europe/Berlin`
 /// or macOS's `/var/db/timezone/zoneinfo/Europe/Berlin`.
 fn zone_from_link(target: &Path) -> Option<String> {
@@ -825,7 +846,7 @@ pub(crate) fn set_hostname(hostname: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn set_hostname(_hostname: &str) -> Result<()> {
     bail!(
         "[bootstrap.settings.host] cannot set the hostname here: {}",
@@ -883,7 +904,7 @@ fn link_localtime(localtime: &Path, zone_file: &Path) -> Result<()> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn set_timezone(_timezone: &str) -> Result<()> {
     bail!(
         "[bootstrap.settings.host] cannot set the timezone here: {}",

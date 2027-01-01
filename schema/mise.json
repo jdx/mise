@@ -13513,16 +13513,16 @@
             },
             "host": {
               "type": "object",
-              "description": "the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin",
+              "description": "the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin",
               "properties": {
                 "hostname": {
                   "type": "string",
-                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
+                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName, and as the computer name on Windows, from the next restart on; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
                   "minLength": 1
                 },
                 "timezone": {
                   "type": "string",
-                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux and systemsetup on macOS; a Tera template",
+                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux, systemsetup on macOS, and as the matching Windows time zone on Windows; a Tera template",
                   "minLength": 1
                 }
               },

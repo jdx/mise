@@ -193,6 +193,58 @@ backend = "nftables"
         $out | Should -BeLike '*use `[bootstrap.windows.firewall`]*'
     }
 
+    Context 'host settings' {
+        It 'compares the computer name and the time zone' {
+            $name = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').'NV Hostname'
+            @"
+[bootstrap.settings.host]
+hostname = "$($name.ToLower())"
+timezone = "Mise/Nowhere"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $status = mise bootstrap settings status host --json | ConvertFrom-Json
+            ($status | Where-Object key -EQ hostname).state | Should -Be 'set'
+            ($status | Where-Object key -EQ timezone).state | Should -BeLike 'unknown*Windows has no time zone*'
+            $out = mise bootstrap settings apply host --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*Windows has no time zone for Mise/Nowhere*'
+        }
+
+        It 'sets the computer name and the time zone' {
+            # Only on a hosted runner, which is thrown away afterwards.
+            if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+                Set-ItResult -Skipped -Because 'it changes the computer'; return
+            }
+            $zone = (Get-TimeZone).Id
+            $parameters = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+            $name = (Get-ItemProperty $parameters).'NV Hostname'
+            try {
+                @"
+[bootstrap.settings.host]
+hostname = "mise-e2e"
+timezone = "Asia/Tokyo"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                $out = mise bootstrap --yes --only settings 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because $out
+                $out | Should -BeLike '*restart the computer*mise-e2e*'
+                (Get-ItemProperty $parameters).'NV Hostname' | Should -Be 'mise-e2e'
+                tzutil /g | Should -Be 'Tokyo Standard Time'
+
+                # Before the restart too, there is nothing left to do.
+                $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+                ($plan.resources | Where-Object { $_.id.kind -eq 'host' }).action | Should -Be @('noop', 'noop')
+            } finally {
+                # Rename-Computer refuses the name that is still in use until a restart.
+                @"
+[bootstrap.settings.host]
+hostname = "$name"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                mise bootstrap --yes --only settings 2>&1 | Out-Null
+                Set-TimeZone -Id $zone
+                (Get-ItemProperty $parameters).'NV Hostname' | Should -Be $name
+            }
+        }
+    }
+
     Context 'firewall' {
         BeforeAll {
             $script:Hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
