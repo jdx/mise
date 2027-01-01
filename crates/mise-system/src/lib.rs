@@ -579,12 +579,15 @@ fn resolve_unprefixed(
 /// mechanism), and bottles/casks can't be installed at a pinned version
 /// anyway. mas uses numeric ADAM IDs only.
 pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
-    let (mgr, rest) = parse_spec(spec)?;
+    let (written, rest) = parse_spec(spec)?;
+    // `brew_cask:` follows the rules of `brew-cask:`. The result keeps the spelling, which an
+    // entry in the config may have too.
+    let mgr = canonical_manager_name(written.clone(), &all_manager_names());
     let rest = normalize_use_spec_package_name(&mgr, &rest)?;
     validate_package_name(&mgr, rest)?;
     if is_opaque_package_manager(&mgr) {
         return Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: rest.to_string(),
                 version: None,
@@ -601,7 +604,7 @@ pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
     };
     match rest[group_prefix.len()..].rsplit_once('@') {
         Some((name, version)) if !name.is_empty() && !version.is_empty() => Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: format!("{group_prefix}{name}"),
                 version: (version != "latest").then(|| version.to_string()),
@@ -613,7 +616,7 @@ pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
             bail!("invalid system package spec '{spec}': expected '<manager>:<package>[@version]'")
         }
         None => Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: rest.to_string(),
                 version: None,
@@ -5583,12 +5586,21 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         for spec in [
             "windows-capability:OpenSSH.Server",
             "windows-capability:OpenSSH.Server@latest",
+            "windows_capability:OpenSSH.Server@latest",
         ] {
-            let (_, req) = parse_use_spec(spec).unwrap();
+            let (mgr, req) = parse_use_spec(spec).unwrap();
+            assert!(spec.starts_with(&format!("{mgr}:")));
             assert_eq!(req.name, "OpenSSH.Server");
             assert_eq!(req.version, None);
         }
-        assert!(parse_use_spec("windows-capability:OpenSSH.Server@0.0.1.0").is_err());
+        for mgr in ["windows-capability", "windows_capability"] {
+            assert!(parse_use_spec(&format!("{mgr}:OpenSSH.Server@0.0.1.0")).is_err());
+        }
+        let (mgr, req) = parse_use_spec("brew_cask:temurin@17").unwrap();
+        assert_eq!(
+            (mgr.as_str(), req.name.as_str()),
+            ("brew_cask", "temurin@17")
+        );
 
         assert!(parse_use_spec("apt:curl@").is_err());
         assert!(parse_use_spec("noprefix").is_err());

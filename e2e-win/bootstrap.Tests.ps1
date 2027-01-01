@@ -591,9 +591,23 @@ config_roots = ["service-root"]
                 if ($actual -like '*Pending' -and $actual -ne $before) {
                     $out | Should -BeLike '*needs a restart to finish*'
                 }
+                $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+                $packages = (Get-Item "$servicing\CapabilityIndex\OpenSSH.Server" -ErrorAction SilentlyContinue).Property
+                $stored = $packages | ForEach-Object {
+                    '{0:x}' -f (Get-ItemProperty "$servicing\Packages\$_" -ErrorAction SilentlyContinue).CurrentState
+                }
+                $shown = "$before, $state`: $actual, registry $($stored -join ' ')"
+                Write-Host "capability: $shown"
                 $before = $actual
+
+                # A change that waits for a restart counts as done, and is not made again.
                 $out = mise bootstrap packages status --missing 2>&1 | Out-String
-                $LASTEXITCODE | Should -Be 0 -Because $out
+                $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+                $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+                ($plan.resources | Where-Object { $_.id.kind -eq 'package' }).action | Should -Be 'noop' -Because $shown
+                $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
+                $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+                $out | Should -Not -BeLike '*dism*' -Because $shown
             }
         }
     }
