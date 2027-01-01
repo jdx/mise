@@ -8,6 +8,10 @@ export GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_OUTPUT="$work/
 export FIXTURES="$work"
 cat >"$work/gh" <<'GH'
 #!/usr/bin/env bash
+if [[ -f $FIXTURES/fail && $2 == *"$(cat "$FIXTURES/fail")"* ]]; then
+	echo failure >>"$FIXTURES/attempts"
+	exit 1
+fi
 case "$2" in
 */workflows/release.yml/runs*) cat "$FIXTURES/pr" ;;
 */workflows/release-windows.yml/runs*) cat "$FIXTURES/windows" ;;
@@ -56,3 +60,12 @@ cp "$work/both" "$work/zips"
 sed -i.bak 's/windows 42-/windows 99-/' "$work/windows"
 lookup windows
 [[ ! -s $GITHUB_OUTPUT ]]
+
+export RELEASE_LOOKUP_RETRY_SECONDS=0
+for request in /workflows/ /artifacts; do
+	echo "$request" >"$work/fail"
+	: >"$work/attempts"
+	lookup
+	[[ $(wc -l <"$work/attempts") -eq 3 ]]
+	[[ ! -s $GITHUB_OUTPUT ]]
+done

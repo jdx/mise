@@ -7,9 +7,24 @@ repo=${GITHUB_REPOSITORY:?}
 sha=${GITHUB_SHA:?}
 [[ $GITHUB_REF =~ ^refs/tags/v([0-9]{4}\.[0-9]+\.[0-9]+)$ ]] || exit 0
 branch=release/${BASH_REMATCH[1]}
+
+# Discovery is optional. A download or digest failure after selection is not.
+lookup() {
+	local answer attempt
+	for attempt in 1 2 3; do
+		if answer=$(gh api "$1"); then
+			printf '%s\n' "$answer"
+			return
+		fi
+		if [[ $attempt != 3 ]]; then sleep "${RELEASE_LOOKUP_RETRY_SECONDS:-5}"; fi
+	done
+	echo "::warning::Release build lookup unavailable. Building from source." >&2
+	echo '{"workflow_runs":[],"artifacts":[]}'
+}
+
 find_run() {
 	local workflow=$1 event=$2 parent=${3:-} runs
-	runs=$(gh api "repos/$repo/actions/workflows/$workflow/runs?event=$event&head_sha=$sha&status=success")
+	runs=$(lookup "repos/$repo/actions/workflows/$workflow/runs?event=$event&head_sha=$sha&status=success")
 	jq -r --arg repo "$repo" --arg sha "$sha" --arg branch "$branch" \
 		--arg parent "$parent" --arg workflow "$workflow" --arg event "$event" '
 		[.workflow_runs[] | select(
@@ -36,11 +51,12 @@ if [[ -z $run ]]; then
 fi
 
 # download-artifact verifies the digest. Leave enough time to queue the job.
-artifacts=$(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100")
+artifacts=$(lookup "repos/$repo/actions/runs/$run/artifacts?per_page=100")
 targets=$(jq -c --arg prefix "$prefix" '
 	[.artifacts[] | select(.expired == false and (.expires_at | fromdateiso8601) > now + 3600
 		and (.digest // "" | test("^sha256:[0-9a-f]{64}$")) and (.name | startswith($prefix)))
 	| .name | ltrimstr($prefix)]' <<<"$artifacts")
+[[ $targets != "[]" ]] || exit 0
 # Both Windows zips come from one GitHub-hosted run, or both are rebuilt.
 if [[ ${1:-} == windows ]] && ! jq -e 'index("aarch64-pc-windows-msvc") and index("x86_64-pc-windows-msvc")' <<<"$targets" >/dev/null; then
 	echo "No complete set of unsigned Windows zips. Building from source."

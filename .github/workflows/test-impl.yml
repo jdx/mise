@@ -696,7 +696,7 @@ jobs:
             if: github.event_name == 'pull_request'
             run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
           - run: bash scripts/test-release-preview.sh
-          - run: bash scripts/test-release-prebuilt.sh
+          - run: mise run test:release-prebuilt
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
