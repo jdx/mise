@@ -175,7 +175,7 @@ Compose commands, each in the variable its `env` names.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
 - `bootstrap.packages.<key>.classic` (`boolean`): snap only: install with classic confinement.
 - `bootstrap.packages.<key>.options` (`string[]`): brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source.
-- `bootstrap.packages.<key>.state` (`string`): desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.packages.<key>.state` (`string`): desired package state; apt, macports, pacman, scoop, snap, windows-capability, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.packages.<key>.names` (`table`): package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name.
 - `bootstrap.packages.<key>.names.<key>` (`string`)
 - `bootstrap.repeat` (`table`): entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars.

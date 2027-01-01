@@ -3099,7 +3099,7 @@ fn is_opaque_package_manager(mgr: &str) -> bool {
 }
 
 fn normalize_use_spec_package_name<'a>(mgr: &str, name: &'a str) -> jdx_err::Result<&'a str> {
-    if mgr == "mas"
+    if ["mas", "windows-capability"].contains(&mgr)
         && let Some(name) = name.strip_suffix("@latest")
     {
         if name.is_empty() {
@@ -5579,6 +5579,16 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 
         assert!(parse_use_spec("mas:com.example.App").is_err());
         assert!(parse_use_spec("mas:497799835@1").is_err());
+
+        for spec in [
+            "windows-capability:OpenSSH.Server",
+            "windows-capability:OpenSSH.Server@latest",
+        ] {
+            let (_, req) = parse_use_spec(spec).unwrap();
+            assert_eq!(req.name, "OpenSSH.Server");
+            assert_eq!(req.version, None);
+        }
+        assert!(parse_use_spec("windows-capability:OpenSSH.Server@0.0.1.0").is_err());
 
         assert!(parse_use_spec("apt:curl@").is_err());
         assert!(parse_use_spec("noprefix").is_err());

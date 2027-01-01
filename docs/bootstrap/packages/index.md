@@ -241,7 +241,7 @@ manager with `--manager` is an error.
 
 ## Remove packages {#remove-a-package-declaratively}
 
-`apt`, `macports`, `pacman`, `scoop`, `snap`, and `zypper` remove a package
+`apt`, `macports`, `pacman`, `scoop`, `snap`, `windows-capability`, and `zypper` remove a package
 declared with `state = "absent"`. So does `dnf` on a
 [Fedora Atomic host](/bootstrap/packages/dnf.html#fedora-atomic-hosts) that
 layers packages.
