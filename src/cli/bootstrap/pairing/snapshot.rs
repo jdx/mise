@@ -18,7 +18,7 @@ const SKIP: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
-    ".config/gcloud",
+    "**/.config/gcloud",
     ".env",
     ".env.*",
     "*.pem",
@@ -48,6 +48,18 @@ pub(super) fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+fn exclusion_globs(excludes: &[impl AsRef<str>]) -> Result<globset::GlobSet> {
+    let mut patterns = globset::GlobSetBuilder::new();
+    for pat in excludes {
+        patterns.add(
+            globset::GlobBuilder::new(pat.as_ref())
+                .case_insensitive(true)
+                .build()?,
+        );
+    }
+    Ok(patterns.build()?)
+}
+
 pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
     let input = ask("Directory to send [current directory]").await?;
     let dir = fs::canonicalize(if input.is_empty() { "." } else { &input })?;
@@ -55,15 +67,7 @@ pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
     excludes.extend(SKIP.iter().map(|p| p.to_string()));
     let host = crate::system::remote::ad_hoc_host("setup", dir.clone(), &excludes)?;
     host.check_source()?;
-    let mut patterns = globset::GlobSetBuilder::new();
-    for pat in &host.exclude {
-        patterns.add(
-            globset::GlobBuilder::new(pat)
-                .case_insensitive(true)
-                .build()?,
-        );
-    }
-    let globs = patterns.build()?;
+    let globs = exclusion_globs(&host.exclude)?;
     let mut data = vec![];
     let mut count = 0;
     safe_eprintln!(
@@ -192,6 +196,16 @@ pub(super) fn extract(data: &[u8], dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prune_gcloud_directories_at_any_depth() -> Result<()> {
+        let globs = exclusion_globs(SKIP)?;
+        assert!(globs.is_match(".config/gcloud"));
+        assert!(globs.is_match("user/home/.config/gcloud"));
+        assert!(globs.is_match("dotfiles/.Config/GCloud"));
+        assert!(!globs.is_match("user/home/.config/gcloud-tools"));
+        Ok(())
+    }
+
     #[test]
     fn directory_budget_counts_unique_parents_before_writing() -> Result<()> {
         fn append(data: &mut Vec<u8>, path: &str) {

@@ -27,11 +27,17 @@ fn terminal() -> Result<()> {
 // Read canonical terminal lines without blocking the session timeout or
 // leaving a background reader behind after cancellation.
 async fn ask(question: &str) -> Result<String> {
+    read_answer(std::io::stdin(), question).await
+}
+
+async fn read_answer(input: impl std::os::fd::AsFd, question: &str) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
+    // macOS kqueue rejects /dev/tty. Reopen the actual device so that
+    // O_NONBLOCK only affects this reader, not the caller's stdin.
     let tty = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
-        .open("/dev/tty")?;
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_NOFOLLOW)
+        .open(nix::unistd::ttyname(input)?)?;
     // SAFETY: AsyncFd owns the File and its descriptor stays open and
     // unchanged until the registration is dropped.
     let tty = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
@@ -46,6 +52,15 @@ async fn ask(question: &str) -> Result<String> {
         bail!("cancelled or incomplete terminal input");
     }
     Ok(std::str::from_utf8(&input[..size])?.trim().to_string())
+}
+
+#[tokio::test]
+async fn read_answer_from_pty() -> Result<()> {
+    let pty = nix::pty::openpty(None, None)?;
+    nix::unistd::write(&pty.master, b"yes\n")?;
+    let answer = timeout(Duration::from_secs(5), read_answer(&pty.slave, "test")).await??;
+    assert_eq!(answer, "yes");
+    Ok(())
 }
 
 async fn choice(question: &str, options: &[String]) -> Result<usize> {
