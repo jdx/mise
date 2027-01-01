@@ -58,6 +58,30 @@ Move them away and sync again. To use your own copy instead, remove the entry, o
 skill that comes with a tool only causes a warning, and so does any skipped skill
 when `mise install` or `mise use` links skills through `skills.auto_sync`.
 
+## Ignore generated skills in a linked Git worktree
+
+Git shares `info/exclude` across all worktrees of a clone. A rule for a link in
+one worktree can hide an untracked handwritten skill with the same name in
+another. That's why `mise skills sync` leaves this file alone in linked
+worktrees. If you sync the main checkout first, its rules already apply.
+
+If `git status` shows the generated files, choose where to add your rules:
+
+- For your clone, run `git rev-parse --git-path info/exclude` and edit the file
+  it prints. Keep your rules outside any `mise skills` block that sync rewrites.
+- To share the rules with the project, add them to the repository's root
+  `.gitignore` and commit it.
+
+For example, to ignore the `demo` link and the manifest while keeping other
+skills visible, add these lines to the file you chose:
+
+```gitignore
+/.agents/skills/demo
+/.agents/skills/.mise-skills.json
+```
+
+Adjust the directory and list each generated link by name.
+
 ## Choose a skill directory {#choose-a-skill-directory}
 
 Without `--dir`, sync uses the [`skills.dir`](/configuration/settings.html#skills.dir)
