@@ -136,7 +136,6 @@ fn find_binary(plugin: &str) -> Option<PathBuf> {
             let roots = Roots {
                 installs: &crate::dirs::INSTALLS,
                 state: &crate::dirs::STATE,
-                cache: &crate::dirs::CACHE,
             };
             find_installed(&roots, plugin)
         })
@@ -157,13 +156,11 @@ fn search_dirs(path: &std::ffi::OsStr) -> Vec<PathBuf> {
 struct Roots<'a> {
     installs: &'a Path,
     state: &'a Path,
-    cache: &'a Path,
 }
 
 impl Roots<'_> {
-    /// Whether mise started installing `tool`/`version` and has not finished:
-    /// its marker in the state directory, or in the cache, where mise
-    /// 2026.10.3 and earlier put it.
+    /// Whether mise started installing `tool`/`version` and has not finished,
+    /// which its marker in the state directory says.
     fn is_incomplete(&self, tool: &std::ffi::OsStr, version: &std::ffi::OsStr) -> bool {
         self.state
             .join("incomplete-installs")
@@ -171,12 +168,6 @@ impl Roots<'_> {
             .join(version)
             .join("incomplete")
             .exists()
-            || self
-                .cache
-                .join(tool)
-                .join(version)
-                .join("incomplete")
-                .exists()
     }
 }
 
@@ -804,17 +795,16 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn roots(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        (dir.join("installs"), dir.join("state"), dir.join("cache"))
+    fn roots(dir: &Path) -> (PathBuf, PathBuf) {
+        (dir.join("installs"), dir.join("state"))
     }
 
     fn find(dir: &Path, plugin: &str) -> Option<PathBuf> {
-        let (installs, state, cache) = roots(dir);
+        let (installs, state) = roots(dir);
         find_installed(
             &Roots {
                 installs: &installs,
                 state: &state,
-                cache: &cache,
             },
             plugin,
         )
@@ -846,7 +836,7 @@ mod tests {
     #[test]
     fn an_unfinished_install_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
-        let (installs, state, cache) = roots(dir.path());
+        let (installs, state) = roots(dir.path());
         let tool = installs.join("github-remko-age-plugin-se");
         let finished = tool.join("0.2.0/age-plugin-se");
         executable(&finished);
@@ -856,12 +846,6 @@ mod tests {
         let marker = state.join("incomplete-installs/github-remko-age-plugin-se/0.2.1");
         std::fs::create_dir_all(&marker).unwrap();
         std::fs::write(marker.join("incomplete"), "").unwrap();
-        assert_eq!(find(dir.path(), "se"), Some(finished.clone()));
-        // or in the cache, as mise 2026.10.3 and earlier marked it
-        std::fs::remove_dir_all(state.join("incomplete-installs")).unwrap();
-        let legacy = cache.join("github-remko-age-plugin-se/0.2.1");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("incomplete"), "").unwrap();
         assert_eq!(find(dir.path(), "se"), Some(finished));
     }
 

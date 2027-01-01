@@ -104,7 +104,7 @@ pub(crate) struct SystemPrune {
 
     /// Show what would be removed without removing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 
     /// Skip the confirmation prompt
     #[usage(long, short)]

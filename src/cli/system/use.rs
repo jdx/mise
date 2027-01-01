@@ -67,7 +67,7 @@ pub(crate) struct SystemUse {
 
     /// Show what would change without writing config or installing
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 
     /// Write to this config file or directory
     #[usage(

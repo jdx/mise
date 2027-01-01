@@ -26,6 +26,14 @@ impl Display for ProgressIcon {
 }
 
 pub trait SingleReport: Send + Sync + std::fmt::Debug {
+    /// Reports that participate in an ordered batch can name the active
+    /// operation that prevents them committing their prepared result.
+    fn activity_id(&self) -> Option<&str> {
+        None
+    }
+    fn wait_for(&self, _previous: &dyn SingleReport) {}
+    fn resume(&self) {}
+    fn retrying(&self) {}
     fn println(&self, _message: String) {}
     fn set_message(&self, _message: String) {}
 

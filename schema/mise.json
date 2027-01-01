@@ -794,6 +794,11 @@
                 "type": "string",
                 "description": "Remediation guidance displayed on failure; never executed."
               },
+              "show_output": {
+                "type": "boolean",
+                "description": "Show what run wrote to stdout and stderr when the check fails or errors. Off by default, because the output can contain credentials: mise hides only the values and URL credentials that it redacts elsewhere.",
+                "default": false
+              },
               "timeout": {
                 "type": "string",
                 "description": "Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s."

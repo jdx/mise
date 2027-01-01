@@ -138,6 +138,15 @@ struct BootstrapUserStatus {
 }
 
 impl BootstrapShell {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapShellCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapShellCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapShellCommands::Apply(cmd) => cmd.run().await,
@@ -227,6 +236,15 @@ impl BootstrapShellStatus {
 }
 
 impl BootstrapUser {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &mut self.command {
+            BootstrapUserCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapUserCommands::Status(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapUserCommands::Apply(cmd) => cmd.run().await,

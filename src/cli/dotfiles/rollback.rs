@@ -41,7 +41,7 @@ pub(crate) struct DotfilesRollback {
 
     /// Show the plan without changing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Apply without prompting
     #[usage(long, short)]

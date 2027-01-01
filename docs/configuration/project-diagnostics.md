@@ -39,7 +39,7 @@ mise doctor project
 PASS database: PostgreSQL accepts connections
 FAIL openssl: OpenSSL development files are discoverable
   Command exited with exit status: 1
-  Run `mise bootstrap packages apply` to install the declared build dependencies.
+  hint: Run `mise bootstrap packages apply` to install the declared build dependencies.
 SKIP signtool: The Windows SDK signing tool is installed
   Check does not apply to this operating system
 ```
@@ -64,6 +64,7 @@ Each `[doctor.checks.<name>]` table accepts:
 | `skip_if`     | Shell command that decides whether the check applies. Exit status 0 reports the check as `skipped` without running `run`. See [Skip a check that does not apply](#skip-a-check-that-does-not-apply).                                                                                                               |
 | `description` | The requirement in words. Text output shows the check name when it is missing.                                                                                                                                                                                                                                     |
 | `hint`        | What to do after a failure or error. mise prints it and never runs it.                                                                                                                                                                                                                                             |
+| `show_output` | Set to `true` to show what `run` wrote when the check fails or errors. Off by default. See [Show the output of a check](#show-the-output-of-a-check).                                                                                                                                                              |
 | `timeout`     | A duration such as `500ms` or `5s`. Applies to `run` and `skip_if` separately. Defaults to `10s`.                                                                                                                                                                                                                  |
 | `dir`         | Working directory. Defaults to the [config root](/configuration.html#config-root) of the declaring file, and relative paths resolve from it; `~/` and absolute paths are used as given. In global or system config, the directory mise runs in takes the place of the config root.                                 |
 | `shell`       | Program and arguments, including the command flag, such as `"bash -c"` or `"pwsh -Command"`. Defaults to [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) or [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args). |
@@ -112,6 +113,50 @@ run and its hint is not shown. A dependency that ends in `fail`, `error` or
 `skipped`, by `os` or [`skip_if`](#skip-a-check-that-does-not-apply), the check
 is `skipped` too. A `depends` entry that names an unknown check, or a cycle
 between checks, is an error and no check runs.
+
+## Show the output of a check
+
+The report leaves out what a check's command wrote, so a probe cannot leak a
+credential into it. Set `show_output` on a check whose output says what is
+wrong, such as one that goes through a list:
+
+```toml
+[doctor.checks.clones]
+description = "The project's repositories are cloned"
+run = """
+status=0
+for repo in app api; do
+  test -d "repos/$repo" || { echo "missing: repos/$repo"; status=1; }
+done
+exit $status
+"""
+show_output = true
+hint = "Run `mise run setup`."
+```
+
+```text
+FAIL clones: The project's repositories are cloned
+  Command exited with exit status: 1
+  output:
+    missing: repos/app
+  hint: Run `mise run setup`.
+```
+
+The output is shown when the check ends in `fail`, or in `error` after the
+command started, such as at its `timeout`. It is not shown for a check that
+passes or is skipped, and never for `skip_if`.
+
+- stdout comes first, then stderr. Add `2>&1` to the command to keep them in the
+  order they were written.
+- mise shows the last 8 KiB, in whole lines, and says so when something is
+  missing. Of a command that wrote more than the [limit](#limits), it shows the
+  end of what it read before it stopped the command.
+- Colors and other control characters are removed, and bytes that are not UTF-8
+  become `�`.
+- mise hides the values it [redacts](/environments/secrets/#redaction) elsewhere and
+  credentials in URLs. It cannot recognize any other secret, or one that the
+  command writes in another form, such as base64. Don't set `show_output` on a
+  check that prints those, above all when the report ends up in a CI log.
 
 ## Skip a check that does not apply
 
@@ -203,6 +248,10 @@ is not empty, `checks` is empty. Otherwise each declared check has an entry in
 }
 ```
 
+A failed check with [`show_output`](#show-the-output-of-a-check) that wrote something
+also has `output`, a string, and `output_truncated`, which is `true` when
+`output` is only the end of it. Other checks do not have these two fields.
+
 When config loads but the tool environment cannot be prepared, each check that
 applies to the machine reports `error`, and checks excluded by `os` stay
 `skipped`.
@@ -220,8 +269,9 @@ The step fails when any check fails or errors.
 
 mise stops a check when it reaches its `timeout` or writes more than 64 KiB of
 combined stdout and stderr, and ends the processes the check started. Command
-output is discarded, so a probe cannot leak a credential into the report. To see
-why a check failed, run its command yourself:
+output is not part of the report unless the check sets
+[`show_output`](#show-the-output-of-a-check). To see why another check failed, run its
+command yourself:
 
 ```sh
 mise exec -- pkg-config --exists openssl

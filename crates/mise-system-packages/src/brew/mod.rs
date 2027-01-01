@@ -444,7 +444,11 @@ impl BrewManager {
         // independent progress, then the same row advances through pouring.
         let reports = to_pour
             .iter()
-            .map(|rf| Arc::<dyn SingleReport>::from(mpr.add(&format!("brew:{}", rf.formula.name))))
+            .map(|rf| {
+                Arc::<dyn SingleReport>::from(
+                    mpr.add_ordered_transfer(&format!("brew:{}", rf.formula.name)),
+                )
+            })
             .collect::<Vec<_>>();
         let bottles = to_pour
             .iter()
@@ -504,6 +508,9 @@ impl BrewManager {
             let pkg_version = &pkg_versions[index];
             let pr = &reports[index];
             let bottle = &bottles[index];
+            if prepared.contains_key(&index) {
+                pr.resume();
+            }
             let installed = match bottle {
                 Some(_) => {
                     while !prepared.contains_key(&index) && failure.is_none() {
@@ -512,6 +519,9 @@ impl BrewManager {
                         };
                         match result {
                             Ok(bottle) => {
+                                if completed > index {
+                                    reports[completed].wait_for(&*reports[completed - 1]);
+                                }
                                 prepared.insert(completed, bottle);
                             }
                             Err(err) => {
@@ -546,6 +556,7 @@ impl BrewManager {
                             biased;
                             job = bottle_jobs.next(), if jobs_open => match job {
                                 Some((completed, Ok(bottle))) => {
+                                    reports[completed].wait_for(&*reports[completed - 1]);
                                     prepared.insert(completed, bottle);
                                 }
                                 Some((completed, Err(err))) => {

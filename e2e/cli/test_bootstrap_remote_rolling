@@ -19,10 +19,17 @@ while test "$#" -gt 0; do
     shift
     ;;
   -O)
-    exit 0
+    test "$2" = forward || exit 0
+    test -z "$REFUSE_FORWARD" || exit 1
+    shift 2
+    ;;
+  -R)
+    ln -s "${2#*:}" "${2%%:*}"
+    exit $?
     ;;
   *)
     shift
+    unset CLX_PROTOCOL_VERSION CLX_PARENT_ID CLX_PROGRESS_FD
     exec sh -c "$1"
     ;;
   esac
@@ -69,12 +76,23 @@ assert_contains "cat stopped.jsonl" '"label":"mini-1"'
 assert_not_contains "cat stopped.jsonl" '"label":"mini-2"'
 assert_contains "cat stopped.jsonl" '"outcome":"failure"'
 assert_contains_text "$output" "unhealthy"
+assert_contains "cat stopped.jsonl" '"label":"Health check"'
+python3 - <<'END'
+import json
+events = list(map(json.loads, open("stopped.jsonl")))
+host = next(e for e in events if e.get("label") == "mini-1")
+hook = next(e for e in events if e.get("label") == "final hooks")
+assert hook["parent"] == host["id"] and hook["id"].startswith("ssh.")
+assert any(e.get("outcome") == "success" and e["id"] == hook["id"] for e in events)
+END
 assert "cat '$applied'" "mini-1"
 
 # Healthy hosts: every batch runs, in order.
 touch ../mini-1-healthy
 : >"$applied"
-assert_succeed "mise bootstrap remote --all --yes --only final-hook"
+# Servers can refuse stream-local forwarding. The apply must still work.
+assert_succeed "REFUSE_FORWARD=1 MISE_CLX=ci MISE_CLX_EVENTS=refused.jsonl mise bootstrap remote --all --yes --only final-hook"
+assert_not_contains "cat refused.jsonl" '"label":"final hooks"'
 assert "cat '$applied'" "mini-1
 mini-2"
 

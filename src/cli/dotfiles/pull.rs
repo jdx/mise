@@ -58,7 +58,7 @@ pub(crate) struct DotfilesPull {
 
     /// Show the plan without changing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Accepted for compatibility; pull skips the apply confirmation
     #[usage(long, short = 'y')]
@@ -99,12 +99,16 @@ pub(crate) struct DotfilesPull {
     /// `skipped`, or `held`), the `reason` a path is held or skipped, the
     /// `conflict` kind of a path held for a conflict (such as
     /// `needs-adoption` or `same-hunk`), and its `group`.
-    #[usage(long, requires = "dry_run")]
+    #[usage(long)]
     json: bool,
 }
 
 impl DotfilesPull {
     pub(crate) async fn run(self) -> Result<()> {
+        // not `requires`: `mise bootstrap --dry-run` arrives after parsing
+        if self.json && !self.dry_run {
+            bail!("--json requires --dry-run");
+        }
         if !crate::config::Settings::get().history.enabled {
             bail!("history is disabled (history.enabled = false)");
         }
