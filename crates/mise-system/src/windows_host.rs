@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Time::{
 };
 
 use crate::host_settings::KeyState;
-use crate::windows_security::{BackupPrivileges, ELEVATION_HINT, check, is_elevated, text, wide};
+use crate::windows_security::{ELEVATION_HINT, check, is_elevated, text, wide, with_privilege};
 
 /// The name that the computer has, or will have once it restarts.
 pub(crate) fn configured_hostname() -> io::Result<String> {
@@ -156,15 +156,35 @@ pub(crate) fn timezone_status(desired: &str) -> Result<(String, KeyState)> {
     if unsafe { GetDynamicTimeZoneInformation(&mut current) } == TIME_ZONE_ID_INVALID {
         bail!("cannot read the time zone: {}", io::Error::last_os_error());
     }
-    let current = until_nul(&current.TimeZoneKeyName);
-    let state = match windows_zone(desired)? {
-        Some(zone) if zone.eq_ignore_ascii_case(&current) => KeyState::Set,
-        Some(_) => KeyState::Differs,
-        None => KeyState::Unknown(format!(
-            "Windows has no time zone for {desired}; check the name"
-        )),
+    let Some(name) = windows_zone(desired)? else {
+        return Ok((
+            until_nul(&current.TimeZoneKeyName),
+            KeyState::Unknown(format!(
+                "Windows has no time zone for {desired}; check the name"
+            )),
+        ));
     };
-    Ok((current, state))
+    compare_timezone(&current, &name, || find_zone(&name))
+}
+
+/// Compare the time zone of the computer with the one that has this name on Windows.
+fn compare_timezone(
+    current: &DYNAMIC_TIME_ZONE_INFORMATION,
+    desired: &str,
+    rules: impl FnOnce() -> Result<DYNAMIC_TIME_ZONE_INFORMATION>,
+) -> Result<(String, KeyState)> {
+    let name = until_nul(&current.TimeZoneKeyName);
+    if !name.eq_ignore_ascii_case(desired) {
+        return Ok((name, KeyState::Differs));
+    }
+    // With this off, the clock stays on standard time. A zone without a change has no month.
+    if current.DynamicDaylightTimeDisabled != 0 && rules()?.DaylightDate.wMonth != 0 {
+        return Ok((
+            format!("{name} (daylight saving is off)"),
+            KeyState::Differs,
+        ));
+    }
+    Ok((name, KeyState::Set))
 }
 
 pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
@@ -172,13 +192,13 @@ pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
     let Some(name) = windows_zone(timezone)? else {
         bail!("Windows has no time zone for {timezone}; check the name");
     };
-    let zone = find_zone(&name)?;
-    BackupPrivileges::enable_one("SeTimeZonePrivilege")
-        .and_then(|_| {
-            // SAFETY: a structure that Windows filled
-            check(unsafe { SetDynamicTimeZoneInformation(&zone) })
-        })
-        .map_err(|error| err!("cannot set the time zone to {name}: {error}"))
+    let mut zone = find_zone(&name)?;
+    zone.DynamicDaylightTimeDisabled = 0;
+    with_privilege("SeTimeZonePrivilege", || {
+        // SAFETY: a structure that Windows filled
+        check(unsafe { SetDynamicTimeZoneInformation(&zone) })
+    })
+    .map_err(|error| err!("cannot set the time zone to {name}: {error}"))
 }
 
 /// The rules of a zone, by the name that Windows gives it, such as "W. Europe Standard Time".
@@ -307,5 +327,16 @@ mod tests {
             .into_iter()
             .filter(|zone| timezone_status(zone).unwrap().1 == KeyState::Set);
         assert!(set.count() <= 1);
+    }
+
+    #[test]
+    fn notices_that_daylight_saving_is_off() {
+        for (name, off) in [("W. Europe Standard Time", true), ("UTC", false)] {
+            let mut zone = find_zone(name).unwrap();
+            let state = |zone: &_| compare_timezone(zone, name, || find_zone(name)).unwrap().1;
+            assert_eq!(state(&zone), KeyState::Set);
+            zone.DynamicDaylightTimeDisabled = 1;
+            assert_eq!(state(&zone) == KeyState::Differs, off, "{name}");
+        }
     }
 }

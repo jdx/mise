@@ -340,7 +340,7 @@ impl BackupPrivileges {
     }
 
     /// Turns the privilege on, returning what restores it.
-    pub(crate) fn enable_one(name: &str) -> io::Result<TOKEN_PRIVILEGES> {
+    fn enable_one(name: &str) -> io::Result<TOKEN_PRIVILEGES> {
         let name = wide(OsStr::new(name))?;
         let mut id = LUID::default();
         // SAFETY: the name is NUL-terminated and `id` receives the result
@@ -372,6 +372,19 @@ impl BackupPrivileges {
         })?;
         Ok(previous)
     }
+}
+
+/// Call `change` with a privilege that this process has but that is off, and turn it off again.
+pub(crate) fn with_privilege<T>(
+    name: &str,
+    change: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let previous = BackupPrivileges::enable_one(name)?;
+    let result = change();
+    if let Err(error) = BackupPrivileges::adjust(&previous) {
+        debug!("cannot turn {name} off again: {error}");
+    }
+    result
 }
 
 impl Drop for BackupPrivileges {

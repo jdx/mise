@@ -183,7 +183,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
     })
 }
 
-/// the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin
+/// the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin
 // Stays a raw table in `BootstrapTomlConfig::settings` so its strings can be rendered as Tera
 // templates against the declaring file's context; mise-system parses it into this type.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]

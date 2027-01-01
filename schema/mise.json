@@ -13508,7 +13508,7 @@
             },
             "host": {
               "type": "object",
-              "description": "the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin",
+              "description": "the machine's hostname and timezone, which mise sets at the start of `mise bootstrap`, with sudo on Linux and macOS and in an administrator terminal on Windows; `host` is built in, not a plugin",
               "properties": {
                 "hostname": {
                   "type": "string",

@@ -189,7 +189,8 @@ Windows has its own names for time zones. mise translates the IANA name with the
 list that comes with Windows, so `Europe/Berlin` becomes
 `W. Europe Standard Time`, which status shows as the current value. Several IANA
 names can mean the same Windows time zone. Changing one for another then changes
-nothing. Translating needs Windows 10 version 1703, Windows Server 2019, or
+nothing. When someone turned off "Adjust for
+daylight saving time automatically", mise turns it on again for a zone that has it. Translating needs Windows 10 version 1703, Windows Server 2019, or
 later.
 
 ## See also

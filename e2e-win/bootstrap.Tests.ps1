@@ -233,8 +233,14 @@ timezone = "Asia/Tokyo"
                 $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
                 ($plan.resources | Where-Object { $_.id.kind -eq 'host' }).action | Should -Be @('noop', 'noop')
             } finally {
-                Rename-Computer -NewName $name -Force -WarningAction SilentlyContinue -ErrorAction Ignore
+                # Rename-Computer refuses the name that is still in use until a restart.
+                @"
+[bootstrap.settings.host]
+hostname = "$name"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+                mise bootstrap --yes --only settings 2>&1 | Out-Null
                 Set-TimeZone -Id $zone
+                (Get-ItemProperty $parameters).'NV Hostname' | Should -Be $name
             }
         }
     }
