@@ -1707,7 +1707,7 @@
           "type": "object",
           "description": "Task defaults applied by task name across inferred and explicit workspace projects",
           "additionalProperties": {
-            "$ref": "#/$defs/task_template"
+            "$ref": "#/$defs/task_default"
           }
         },
         "projects": {
@@ -4336,6 +4336,26 @@
         }
       },
       "unevaluatedProperties": false
+    },
+    "task_default": {
+      "description": "defaults for the task of this name in every workspace project",
+      "allOf": [
+        {
+          "$ref": "#/$defs/task_props"
+        },
+        {
+          "properties": {
+            "secrets": false,
+            "create": {
+              "description": "create this task in every config root that does not declare it; needs run, run_windows, file, depends or depends_post",
+              "type": "boolean",
+              "default": false
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false,
+      "type": "object"
     },
     "task_dependency_item": {
       "description": "task name and args",
