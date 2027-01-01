@@ -31,7 +31,7 @@ pub struct GroupRequest {
     current: Option<Sid>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserRequest {
     pub name: String,
     pub state: AccountState,
@@ -73,15 +73,74 @@ pub struct AccountRequests {
 }
 
 impl AccountRequests {
-    /// Leave these accounts' own entries as they are.
+    /// Leave these accounts as they are: their own entries, and any group declared absent that one
+    /// of them is in now, since removing it would change that account's access too.
     pub fn leave_users(&mut self, users: &[String]) {
-        self.users.retain(|user| !users.contains(&user.name));
+        self.users.retain(|user| {
+            !users
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&user.name))
+        });
+        let members = users
+            .iter()
+            .map(|name| CurrentUser::look(name))
+            .collect::<Vec<_>>();
+        self.groups.retain(|group| {
+            group.state != AccountState::Absent
+                || !members.iter().any(|user| match user {
+                    Ok(None) => false,
+                    Ok(Some(user)) => contains(&user.groups, &group.name),
+                    // Keep the group rather than guess.
+                    Err(_) => true,
+                })
+        });
+    }
+
+    /// The entry for the account that `name`, as a file or directory gives it, stands for.
+    pub(crate) fn named(&self, name: &str) -> Option<(AccountState, ResourcePlan)> {
+        let name = local_name(name);
+        let users = self.users.iter();
+        let groups = self.groups.iter();
+        users
+            .filter(|user| user.name.eq_ignore_ascii_case(&name))
+            .map(|user| (user.state, user.plan()))
+            .chain(
+                groups
+                    .filter(|group| group.name.eq_ignore_ascii_case(&name))
+                    .map(|group| (group.state, group.plan())),
+            )
+            // A user can make way for a group of the same name.
+            .max_by_key(|(state, _)| *state == AccountState::Present)
     }
 
     /// The users whose lingering is turned off later: none here.
     pub fn hold_linger_off(&mut self) -> HeldLinger {
         HeldLinger {}
     }
+}
+
+/// `name` without the name of this computer, and the name of the account that a SID stands for.
+fn local_name(name: &str) -> String {
+    if Sid::is_written(name) {
+        return match Sid::lookup(name) {
+            Ok(Some(sid)) => sid.name(),
+            _ => name.to_string(),
+        };
+    }
+    match name.split_once('\\') {
+        Some((domain, account))
+            if std::env::var("COMPUTERNAME")
+                .is_ok_and(|computer| computer.eq_ignore_ascii_case(domain)) =>
+        {
+            account.to_string()
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Whether `names` has `name`, in any case.
+fn contains(names: &BTreeSet<String>, name: &str) -> bool {
+    names.iter().any(|other| other.eq_ignore_ascii_case(name))
 }
 
 /// A change to one account.
@@ -95,16 +154,21 @@ enum Action {
         groups: Vec<String>,
     },
     UpdateUser {
-        name: String,
-        sid: Sid,
-        full_name: Option<String>,
-        join: Vec<String>,
-        leave: Vec<String>,
+        request: Box<UserRequest>,
+        change: Change,
     },
     RemoveUser {
         name: String,
         sid: Sid,
     },
+}
+
+/// What differs in an existing user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Change {
+    full_name: Option<String>,
+    join: Vec<String>,
+    leave: Vec<String>,
 }
 
 /// The declared entries, the most local one for each name.
@@ -140,19 +204,19 @@ impl Declared {
                 return true;
             };
             messages.push(format!("user {name}: Windows has no {key}"));
-            unix_groups.extend(user.group.iter().cloned());
-            unix_groups.extend(user.groups.iter().flatten().cloned());
+            let groups = user.group.iter().chain(user.groups.iter().flatten());
+            unix_groups.extend(groups.map(|group| group.to_ascii_lowercase()));
             false
         });
         for user in self.users.values() {
             for group in user.groups.iter().flatten() {
-                unix_groups.remove(group);
+                unix_groups.remove(&group.to_ascii_lowercase());
             }
         }
         self.groups.retain(|name, group| {
             let reason = match unix_group_key(group) {
                 Some(key) => format!("Windows has no {key}"),
-                None if unix_groups.contains(name) => {
+                None if contains(&unix_groups, name) => {
                     "only users that are left out are in it".to_string()
                 }
                 None => return true,
@@ -205,16 +269,23 @@ fn unix_group_key(group: &GroupTomlConfig) -> Option<&'static str> {
         .find_map(|(key, set)| set.then_some(key))
 }
 
-/// Windows ignores the case of a name, and a user and a group cannot share one.
+/// Windows ignores the case of a name, and a user and a group cannot share one. An absent account
+/// can make way for one of the other kind.
 fn refuse_repeated_names(groups: &[GroupRequest], users: &[UserRequest]) -> Result<()> {
-    let mut names = IndexMap::new();
     let entries = groups
         .iter()
         .map(|group| ("group", &group.name, group.state))
         .chain(users.iter().map(|user| ("user", &user.name, user.state)))
-        .filter(|(.., state)| *state == AccountState::Present);
-    for (kind, name, _) in entries {
-        if let Some((other_kind, other)) = names.insert(name.to_lowercase(), (kind, name)) {
+        .collect::<Vec<_>>();
+    for (index, (kind, name, state)) in entries.iter().enumerate() {
+        let same = entries[..index]
+            .iter()
+            .find(|(other_kind, other, other_state)| {
+                other.eq_ignore_ascii_case(name)
+                    && (other_kind == kind
+                        || *state == AccountState::Present && *other_state == AccountState::Present)
+            });
+        if let Some((other_kind, other, _)) = same {
             bail!(
                 "bootstrap {other_kind} '{other}' and {kind} '{name}' have the same name, which Windows does not allow"
             );
@@ -248,6 +319,9 @@ fn validate_name(kind: &str, name: &str, limit: usize) -> Result<()> {
         bail!(
             "invalid bootstrap {kind} name '{name}': use at most {limit} ASCII letters, digits, '_' or '-', with an optional trailing '$'"
         );
+    }
+    if Sid::is_written(name) {
+        bail!("invalid bootstrap {kind} name '{name}': it reads as a SID");
     }
     Ok(())
 }
@@ -313,25 +387,32 @@ fn with_rights(mut plan: ResourcePlan) -> ResourcePlan {
 /// The name of the group that `reference`, a name or a SID, stands for: one that exists, or one
 /// that the config declares.
 fn resolve_group(user: &str, reference: &str, groups: &[GroupRequest]) -> Result<String> {
-    let declared = groups
-        .iter()
-        .find(|group| group.name.eq_ignore_ascii_case(reference));
-    if let Some(group) = declared {
-        if group.state == AccountState::Absent {
+    let declared = |name: &str| {
+        let group = groups
+            .iter()
+            .find(|group| group.name.eq_ignore_ascii_case(name));
+        if group.is_some_and(|group| group.state == AccountState::Absent) {
             bail!("bootstrap user '{user}' requires group '{reference}', but that group is absent");
         }
-        return Ok(group.name.clone());
-    }
-    let name = match Sid::lookup(reference)? {
-        // A name stays as it is: looking up its SID can lead to an account of a domain.
-        Some(sid) if sid.is_written_as(reference) => sid.name(),
-        _ => reference.to_string(),
+        Ok(group.map(|group| group.name.clone()))
     };
-    windows::group(&name)
-        .wrap_err_with(|| format!("failed to look up group '{reference}'"))?
-        .ok_or_else(|| {
-            jdx_err::err!("bootstrap user '{user}' requires undeclared group '{reference}'")
-        })
+    if let Some(name) = declared(reference)? {
+        return Ok(name);
+    }
+    let look = |name: &str| {
+        windows::group(name).wrap_err_with(|| format!("failed to look up group '{reference}'"))
+    };
+    let mut found = look(reference)?;
+    if found.is_none()
+        && Sid::is_written(reference)
+        && let Some(sid) = Sid::lookup(reference)?
+    {
+        found = look(&sid.name())?;
+    }
+    let Some(name) = found else {
+        bail!("bootstrap user '{user}' requires undeclared group '{reference}'");
+    };
+    Ok(declared(&name)?.unwrap_or(name))
 }
 
 impl UserRequest {
@@ -443,11 +524,11 @@ impl UserRequest {
     }
 
     /// The change that an existing user needs.
-    fn update(&self, user: &CurrentUser) -> Option<Action> {
+    fn update(&self, user: &CurrentUser) -> Option<Change> {
         let missing_from = |names: &BTreeSet<String>, others: &BTreeSet<String>| {
             names
                 .iter()
-                .filter(|name| !others.iter().any(|other| other.eq_ignore_ascii_case(name)))
+                .filter(|name| !contains(others, name))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -466,9 +547,7 @@ impl UserRequest {
             .comment
             .clone()
             .filter(|comment| *comment != user.full_name);
-        (full_name.is_some() || !join.is_empty() || !leave.is_empty()).then(|| Action::UpdateUser {
-            name: self.name.clone(),
-            sid: user.sid.clone(),
+        (full_name.is_some() || !join.is_empty() || !leave.is_empty()).then_some(Change {
             full_name,
             join,
             leave,
@@ -482,7 +561,12 @@ impl UserRequest {
                 full_name: self.comment.clone(),
                 groups: self.groups.iter().flatten().cloned().collect(),
             }),
-            (ResourceAction::Update, Some(user)) => self.update(user),
+            (ResourceAction::Update, Some(user)) => {
+                self.update(user).map(|change| Action::UpdateUser {
+                    request: Box::new(self.clone()),
+                    change,
+                })
+            }
             (ResourceAction::Remove, Some(user)) => Some(Action::RemoveUser {
                 name: self.name.clone(),
                 sid: user.sid.clone(),
@@ -520,8 +604,8 @@ pub fn plans(requests: &AccountRequests) -> Vec<ResourcePlan> {
         .collect()
 }
 
-/// The planned changes in the order in which to make them: groups before the users in them, and
-/// removals last.
+/// The planned changes in the order in which to make them: removals, so that their names are free,
+/// and then groups before the users in them.
 fn ordered(requests: &AccountRequests) -> Vec<(ResourcePlan, Option<Action>)> {
     let groups = |state| {
         requests
@@ -537,10 +621,10 @@ fn ordered(requests: &AccountRequests) -> Vec<(ResourcePlan, Option<Action>)> {
             .filter(move |user| user.state == state)
             .map(|user| (user.plan(), user.action()))
     };
-    groups(AccountState::Present)
-        .chain(users(AccountState::Present))
-        .chain(users(AccountState::Absent))
+    users(AccountState::Absent)
         .chain(groups(AccountState::Absent))
+        .chain(groups(AccountState::Present))
+        .chain(users(AccountState::Present))
         .collect()
 }
 
@@ -591,6 +675,8 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         info!("accounts: skipped");
         return Ok(false);
     }
+    // So that two runs do not each take a user out of a group that the other one keeps.
+    let _lock = windows::Lock::take().wrap_err("failed to lock the accounts of this computer")?;
     for action in actions {
         let description = action.description();
         info!("accounts: {description}");
@@ -613,24 +699,18 @@ impl Action {
             Self::CreateUser { name, groups, .. } => {
                 format!("create user {name} in {}", groups.join(", "))
             }
-            Self::UpdateUser {
-                name,
-                full_name,
-                join,
-                leave,
-                ..
-            } => {
+            Self::UpdateUser { request, change } => {
                 let mut changes = vec![];
-                if let Some(full_name) = full_name {
+                if let Some(full_name) = &change.full_name {
                     changes.push(format!("set its full name to '{full_name}'"));
                 }
-                if !join.is_empty() {
-                    changes.push(format!("add it to {}", join.join(", ")));
+                if !change.join.is_empty() {
+                    changes.push(format!("add it to {}", change.join.join(", ")));
                 }
-                if !leave.is_empty() {
-                    changes.push(format!("remove it from {}", leave.join(", ")));
+                if !change.leave.is_empty() {
+                    changes.push(format!("remove it from {}", change.leave.join(", ")));
                 }
-                format!("update user {name}: {}", changes.join("; "))
+                format!("update user {}: {}", request.name, changes.join("; "))
             }
             Self::RemoveUser { name, .. } => format!("remove user {name}, keeping its profile"),
         }
@@ -654,26 +734,31 @@ impl Action {
                     return Err(error);
                 }
             }
-            Self::UpdateUser {
-                name,
-                sid,
-                full_name,
-                join,
-                leave,
-            } => {
-                expect_user(&name, &sid)?;
-                if let Some(full_name) = full_name {
-                    windows::set_full_name(&name, &full_name)?;
+            Self::UpdateUser { request, .. } => {
+                // Another run can have changed it since.
+                let now = CurrentUser::look(&request.name)?;
+                let (Some(now), Some(planned)) = (now, &request.current) else {
+                    bail!("it is gone; run mise again");
+                };
+                expect_same(&now.sid, &planned.sid)?;
+                let Some(change) = request.update(&now) else {
+                    return Ok(());
+                };
+                if let Some(full_name) = change.full_name {
+                    windows::set_full_name(&request.name, &full_name)?;
                 }
-                join_groups(&sid, &join)?;
-                for group in leave {
-                    windows::remove_member(&group, &sid)
+                join_groups(&now.sid, &change.join)?;
+                for group in change.leave {
+                    windows::remove_member(&group, &now.sid)
                         .wrap_err_with(|| format!("failed to remove it from {group}"))?;
                 }
             }
             Self::RemoveUser { name, sid } => {
-                expect_user(&name, &sid)?;
-                windows::remove_user(&name)?;
+                // Another run can have removed it since.
+                if let Some(now) = windows::user(&name)? {
+                    expect_same(&now.sid, &sid)?;
+                    windows::remove_user(&name)?;
+                }
             }
         }
         Ok(())
@@ -698,12 +783,12 @@ fn join_groups(user: &Sid, groups: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Check that the name still stands for the user that was looked at.
-fn expect_user(name: &str, sid: &Sid) -> Result<()> {
-    match windows::user(name)? {
-        Some(user) if user.sid == *sid => Ok(()),
-        _ => bail!("it changed since mise looked at it; run mise again"),
+/// Check that a name still stands for the user that was looked at.
+fn expect_same(now: &Sid, planned: &Sid) -> Result<()> {
+    if now != planned {
+        bail!("it is another user than mise looked at; run mise again");
     }
+    Ok(())
 }
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
@@ -763,12 +848,12 @@ mod tests {
             gid = 900
             [groups.ours]
             [users.deploy]
-            group = "deploy"
+            group = "Deploy"
             groups = ["shared"]
             [users.gone]
             state = "absent"
             [users.runner]
-            groups = ["shared"]
+            groups = ["SHARED"]
             "#,
         );
         let messages = declared.leave_out_unix();
@@ -802,10 +887,17 @@ mod tests {
             "[users.x]\ncomment = \"a:b\"",
             "[users.x]\ngroups = [\"mise-no-such-group\"]",
             "[groups.g]\nstate = \"absent\"\n[users.x]\ngroups = [\"G\"]",
+            "[groups.S-1-readers]",
         ] {
             error(bad);
         }
-        assert!(error("[groups.X]\n[users.x]").contains("same name"));
+        for repeated in [
+            "[groups.X]\n[users.x]",
+            "[users.X]\n[users.x]\nstate = \"absent\"",
+            "[groups.x]\nstate = \"absent\"\n[groups.X]",
+        ] {
+            assert!(error(repeated).contains("same name"), "{repeated}");
+        }
     }
 
     #[test]
@@ -867,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn removals_come_last_and_users_before_their_groups() {
+    fn removals_come_first_and_groups_before_their_users() {
         let requests = declared(
             r#"
             [groups.mise-old]
@@ -885,9 +977,63 @@ mod tests {
             .iter()
             .map(|(plan, _)| plan.id.to_string())
             .collect::<Vec<_>>();
-        let expected = ["mise-new", "mise-new-user", "mise-old-user", "mise-old"];
+        let expected = ["mise-old-user", "mise-old", "mise-new", "mise-new-user"];
         for (id, name) in order.iter().zip(expected) {
             assert!(id.ends_with(name), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn excepted_users_keep_their_entry_and_their_groups() {
+        // It is in a group on every Windows, and only looked at.
+        let name = Sid::current_user().unwrap().name();
+        let Some(me) = CurrentUser::look(&name).unwrap() else {
+            return;
+        };
+        let group = |name: &str| GroupRequest {
+            name: name.to_string(),
+            state: AccountState::Absent,
+            current: None,
+        };
+        let mut own = user("state = \"absent\"");
+        own.name = name.to_uppercase();
+        let mut requests = AccountRequests {
+            groups: me
+                .groups
+                .iter()
+                .map(|name| group(&name.to_uppercase()))
+                .collect(),
+            users: vec![own, user("state = \"absent\"")],
+        };
+        requests.groups.push(group("mise-other"));
+        requests.leave_users(&[name.to_lowercase()]);
+        assert_eq!(requests.users.len(), 1);
+        assert_eq!(requests.groups.len(), 1);
+        assert_eq!(requests.groups[0].name, "mise-other");
+    }
+
+    #[test]
+    fn files_name_declared_accounts_in_every_form() {
+        let requests = declared(
+            r#"
+            [groups.mise-a]
+            [groups.mise-b]
+            state = "absent"
+            [users.mise-a]
+            state = "absent"
+            "#,
+        )
+        .requests()
+        .unwrap();
+        let computer = std::env::var("COMPUTERNAME").unwrap();
+        for name in ["MISE-A".to_string(), format!("{computer}\\mise-a")] {
+            let (state, plan) = requests.named(&name).unwrap();
+            assert_eq!(state, AccountState::Present);
+            assert_eq!(plan.id, ResourceId::new("group", "mise-a"));
+        }
+        assert_eq!(requests.named("mise-b").unwrap().0, AccountState::Absent);
+        for other in ["OTHER-DOMAIN\\mise-a", "S-1-5-32-544", "mise-c"] {
+            assert!(requests.named(other).is_none(), "{other}");
         }
     }
 }

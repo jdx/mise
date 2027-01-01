@@ -2553,16 +2553,7 @@ fn account_must_exist(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<bool> {
-    let Some(accounts) = accounts else {
-        return Ok(true);
-    };
-    let users = accounts.users.iter();
-    let groups = accounts.groups.iter();
-    let Some((_, state, plan)) = users
-        .map(|user| (&user.name, user.state, user.plan()))
-        .chain(groups.map(|group| (&group.name, group.state, group.plan())))
-        .find(|(declared, ..)| declared.eq_ignore_ascii_case(name))
-    else {
+    let Some((state, plan)) = accounts.and_then(|accounts| accounts.named(name)) else {
         return Ok(true);
     };
     let problem = if state == super::accounts::AccountState::Absent {

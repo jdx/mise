@@ -96,7 +96,7 @@ pub struct UserTomlConfig {
     pub group: Option<String>,
     /// supplementary groups; on Windows the local groups, by name or SID
     #[schemars(inner(regex(
-        pattern = r"^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\$|[^\\/]* [^\\/]*|S-1-[0-9-]+)$"
+        pattern = r"^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\$|[^\\/]*[^!-~][^\\/]*|S-1-[0-9-]+)$"
     )))]
     pub groups: Option<Vec<String>>,
     /// remove the user from supplementary groups not listed in groups

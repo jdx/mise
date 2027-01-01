@@ -72,10 +72,7 @@ impl Sid {
     /// The account called `name`, or the one a `S-1-...` identifier names, which is taken as
     /// given even when no account has it. `None` when there is no such account.
     pub(crate) fn lookup(name: &str) -> Result<Option<Self>> {
-        if name
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
-        {
+        if Self::is_written(name) {
             return Ok(Some(
                 Self::parse(name).wrap_err_with(|| format!("'{name}' is not a valid SID"))?,
             ));
@@ -162,9 +159,10 @@ impl Sid {
         result
     }
 
-    /// Whether `text` is this identifier itself, and not a name.
-    pub(crate) fn is_written_as(&self, text: &str) -> bool {
-        self.0.eq_ignore_ascii_case(text)
+    /// Whether `text` reads as an identifier, and not as a name.
+    pub(crate) fn is_written(text: &str) -> bool {
+        text.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
     }
 
     /// Whether the account comes with Windows, as Administrator and Users do. Those that are

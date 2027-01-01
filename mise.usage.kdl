@@ -980,7 +980,7 @@ Creates, updates, or removes the local accounts declared in
 state.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
+        cmd apply help="Create, update, or remove the configured users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --except-user help="Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more" var=#true {
@@ -990,7 +990,7 @@ state.
             example "mise bootstrap accounts apply --dry-run" help="Preview user and group changes"
             example "mise bootstrap accounts apply --yes" help="Apply user and group changes without prompting"
         }
-        cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
+        cmd status help="Show the state of the configured users and groups" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any account differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true

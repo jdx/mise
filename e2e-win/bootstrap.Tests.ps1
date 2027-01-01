@@ -230,10 +230,14 @@ content = "managed"
 owner = "mise-test-user"
 acl = { Administrators = "full", mise-test-group = "read" }
 "@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
-            & $apply --dry-run --only accounts,files | Should -BeLike '*would create user mise-test-user in *'
+            & $apply --dry-run --only "accounts,files" | Should -BeLike '*would create user mise-test-user in *'
             Get-LocalUser mise-test-user -ErrorAction Ignore | Should -BeNullOrEmpty
 
-            & $apply --yes --only accounts,files | Out-Null
+            $plan = mise bootstrap plan --json | ConvertFrom-Json
+            $file = $plan.resources | Where-Object { $_.id.kind -eq 'file' }
+            @($file.depends_on.name | Sort-Object) | Should -Be @('mise-test-group', 'mise-test-user')
+
+            & $apply --yes --only "accounts,files" | Out-Null
             $user = Get-LocalUser mise-test-user
             $user.Enabled | Should -BeTrue
             $user.FullName | Should -Be 'mise test'

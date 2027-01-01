@@ -6,7 +6,8 @@ use std::io;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MEMBER_IN_ALIAS, ERROR_MEMBER_NOT_IN_ALIAS, ERROR_NO_SUCH_ALIAS,
+    CloseHandle, ERROR_MEMBER_IN_ALIAS, ERROR_MEMBER_NOT_IN_ALIAS, ERROR_NO_SUCH_ALIAS, HANDLE,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::*;
 use windows_sys::Win32::NetworkManagement::NetManagement::{
@@ -15,6 +16,7 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
     NERR_UserExists as USER_EXISTS, NERR_UserNotFound as USER_NOT_FOUND,
 };
 use windows_sys::Win32::Security::PSID;
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use zeroize::Zeroizing;
 
 use crate::windows_security::{Sid, text, wide};
@@ -22,6 +24,46 @@ use crate::windows_security::{Sid, text, wide};
 pub(crate) struct User {
     pub(crate) sid: Sid,
     pub(crate) full_name: String,
+}
+
+/// How long to wait for another run of mise that changes accounts.
+const LOCK_TIMEOUT_MS: u32 = 60_000;
+
+/// Held by the one process of this computer that changes accounts.
+pub(crate) struct Lock(HANDLE);
+
+impl Lock {
+    pub(crate) fn take() -> io::Result<Self> {
+        let name = wide(OsStr::new("Global\\mise-accounts"))?;
+        // SAFETY: the name is NUL-terminated
+        let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        if mutex.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle is valid
+        let error = match unsafe { WaitForSingleObject(mutex, LOCK_TIMEOUT_MS) } {
+            // Abandoned is when the process that held it ended early.
+            WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(mutex)),
+            WAIT_TIMEOUT => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another run of mise is changing them",
+            ),
+            _ => io::Error::last_os_error(),
+        };
+        // SAFETY: opened above, and closed once
+        unsafe { CloseHandle(mutex) };
+        Err(error)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // SAFETY: this thread holds the mutex, since a raw handle keeps the lock on it
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
 }
 
 /// What a function returned in a buffer that it allocated.
@@ -108,10 +150,18 @@ pub(crate) fn add_user(name: &str) -> io::Result<()> {
     check(unsafe { NetUserAdd(null(), 1, (&raw const info).cast(), null_mut()) })
 }
 
-/// 256 random bits, with a character of each kind that a password policy can ask for.
+/// 256 random bits, with a character of each kind that a password policy can ask for. Such a
+/// policy also refuses a password that contains the user's name, if that is longer than two
+/// characters. The dots, which a name does not have, keep that from happening.
 fn password() -> Zeroizing<String> {
-    let bits = Zeroizing::new(rand::random::<[u128; 2]>());
-    Zeroizing::new(format!("Aa1!{:032x}{:032x}", bits[0], bits[1]))
+    let bytes = Zeroizing::new(rand::random::<[u8; 32]>());
+    let mut password = Zeroizing::new(String::with_capacity(128));
+    password.push_str("Aa.1!");
+    let digit = |value: u8| char::from(b"0123456789abcdef"[usize::from(value)]);
+    for byte in bytes.iter() {
+        password.extend(['.', digit(byte >> 4), digit(byte & 15)]);
+    }
+    password
 }
 
 pub(crate) fn set_full_name(user: &str, full_name: &str) -> io::Result<()> {
@@ -225,7 +275,10 @@ mod tests {
 
     #[test]
     fn passwords_are_long_and_differ() {
-        assert_eq!(password().len(), 68);
+        let parts = password();
+        let parts = parts.split('.').collect::<Vec<_>>();
+        assert_eq!(parts.len(), 34);
+        assert!(parts.iter().all(|part| part.len() == 2), "{parts:?}");
         assert_ne!(*password(), *password());
     }
 }

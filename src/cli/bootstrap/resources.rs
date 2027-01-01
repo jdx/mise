@@ -34,7 +34,7 @@ pub(super) enum BootstrapAccountsCommands {
     Status(BootstrapAccountsStatus),
 }
 
-/// Create, update, or remove the configured Linux and macOS users and groups
+/// Create, update, or remove the configured users and groups
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -60,7 +60,7 @@ pub(super) struct BootstrapAccountsApply {
     except_user: Vec<String>,
 }
 
-/// Show the state of the configured Linux and macOS users and groups
+/// Show the state of the configured users and groups
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
