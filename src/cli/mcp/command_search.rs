@@ -18,8 +18,8 @@ const LONG_HELP_MATCHES: usize = 6;
 /// Words that say nothing about which command is meant.
 const FILLER: &[&str] = &[
     "a", "all", "an", "and", "are", "can", "command", "commands", "do", "does", "for", "from",
-    "how", "i", "in", "is", "it", "me", "mise", "my", "of", "on", "or", "please", "that", "the",
-    "this", "to", "up", "want", "what", "with",
+    "how", "i", "in", "is", "it", "me", "mise", "my", "of", "on", "or", "please", "project",
+    "that", "the", "this", "to", "up", "want", "what", "with",
 ];
 
 struct Command<'a> {
@@ -228,11 +228,18 @@ fn names<'a>(name: &'a str, cmd: &'a usage::SpecCommand) -> impl Iterator<Item =
 /// a command line. One that starts with `mise` is, and the words after the command are its
 /// arguments. Without that they make the query a description, such as `run tests in ci`.
 fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec<&'a str>, bool)> {
-    let mut words = query.split_whitespace().peekable();
+    // An apostrophe in a description is no quote, so what does not parse is split at spaces.
+    let words = shell_words::split(query)
+        .unwrap_or_else(|_| query.split_whitespace().map(String::from).collect());
+    let mut words = words.iter().map(String::as_str).peekable();
     let is_command_line = words.next_if_eq(&"mise").is_some();
     let mut cmd = root;
     let mut path = vec![];
     while let Some(word) = words.peek() {
+        if *word == "--" {
+            // Only arguments follow.
+            break;
+        }
         if word.starts_with('-') {
             // The value of a flag can look like a command, as in `mise -C ls uninstall node`.
             if takes_next_word(root, cmd, word) {
@@ -250,6 +257,12 @@ fn spelled_command<'a>(root: &'a usage::SpecCommand, query: &str) -> Option<(Vec
         words.next();
         path.push(name.as_str());
         cmd = sub;
+    }
+    if is_command_line && path.is_empty() && words.peek().is_some() {
+        // `mise build` is short for `mise run build`. It can also be a description that starts
+        // with `mise`, so the other matches stay.
+        let (run, _) = root.subcommands.get_key_value("run")?;
+        return Some((vec![run], false));
     }
     let complete = is_command_line || words.peek().is_none();
     (complete && !path.is_empty()).then_some((path, is_command_line))
@@ -290,7 +303,8 @@ fn query_words(query: &str) -> Vec<String> {
 }
 
 fn split_words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    text.replace("'s ", " ")
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
             let word = w.to_lowercase();
@@ -386,12 +400,28 @@ mod tests {
             "mise -Cls uninstall node",
             "mise --cd=ls uninstall node",
             "mise -q uninstall --cd ls node",
+            r"mise -C my\ ls uninstall node",
+            "mise -C 'my ls' uninstall node",
         ] {
             let answer = answer(query);
             assert_eq!(paths(&answer), ["uninstall"], "{query:?}");
             assert_eq!(answer["commands"][0]["effect"], "destructive");
         }
         assert_eq!(first("mise tasks -C ls ls"), "tasks ls");
+    }
+
+    #[test]
+    fn words_after_a_double_dash_are_arguments() {
+        let answer = answer("mise tasks -- rm");
+        assert_eq!(answer["commands"][0]["command"], "tasks");
+        assert_eq!(answer["commands"][0]["effect"], "read");
+    }
+
+    #[test]
+    fn a_word_that_is_no_command_runs_a_task() {
+        let answer = answer("mise build");
+        assert_eq!(answer["commands"][0]["command"], "run");
+        assert!(answer["commands"][0].get("effect").is_none(), "{answer}");
     }
 
     #[test]
@@ -425,6 +455,7 @@ mod tests {
             ("how do I remove an installed tool", "uninstall"),
             ("unused versions", "prune"),
             ("list tasks", "tasks ls"),
+            ("list this project's tasks", "tasks ls"),
             ("environment variables", "set"),
             ("environment variables", "env"),
             ("delete a tool", "uninstall"),

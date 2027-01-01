@@ -86,6 +86,9 @@ assert_fail "test -e evaluated"
 assert_contains "connect -E prod" "build, deploy, lint"
 assert_contains "python3 $HOME/client.py -E prod -- run_task '{\"task\": \"deploy\"}'" "deployed"
 
+cd "$root" || exit 1
+assert_contains "MISE_CD=with connect" "for run_task: build, lint, and 1 more."
+
 echo "--- a project without tasks"
 cd "$root/without" || exit 1
 touch mise.toml

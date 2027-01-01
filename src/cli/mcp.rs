@@ -145,6 +145,8 @@ fn mise_child<S: AsRef<std::ffi::OsStr>>(
     command
         .args(server_config_args())
         .args(args)
+        // This server already changed to that directory, and a relative one would apply again.
+        .env_remove("MISE_CD")
         .env("NO_COLOR", "1")
         .env(REQUIRE_EXPLICIT_TRUST_ENV, "agent")
         .kill_on_drop(true)
