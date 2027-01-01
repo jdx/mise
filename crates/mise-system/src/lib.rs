@@ -2998,9 +2998,7 @@ fn packages_from_specs_with_config_files(
             snap_options.insert(name.clone(), options);
         }
         if mgr == "winget"
-            && let Some(configured) = winget_entry(&package_configs, &name)
-                .or_else(|| unprefixed_winget_entry(&package_configs, &name))
-            && let Some(options) = winget_options_for(&mgr, &name, configured)?
+            && let Some(options) = named_winget_options(&package_configs, &name)?
         {
             winget_options.insert(name.clone(), options);
         }
@@ -3362,31 +3360,46 @@ fn configured_snap_options(
     }
 }
 
-/// The `winget:<name>` entry of `package_configs`. WinGet IDs are
-/// case-insensitive, so an entry that spells it another way counts when no
-/// entry spells it the same.
-fn winget_entry<'a>(
-    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+/// The options of the `winget:<name>` entry, or `None` when no entry has that
+/// key. WinGet IDs are case-insensitive, so an entry that spells it another way
+/// counts when none spells it the same. Two of those must agree, as they must
+/// in a full apply.
+fn prefixed_winget_options(
+    package_configs: &IndexMap<String, PackageTomlConfig>,
     name: &str,
-) -> Option<&'a PackageTomlConfig> {
+) -> jdx_err::Result<Option<Option<packages::winget::WingetOptions>>> {
     let key = format!("winget:{name}");
-    package_configs.get(&key).or_else(|| {
-        package_configs
-            .iter()
-            .find(|(spec, _)| is_same_package(spec, &key))
-            .map(|(_, package)| package)
-    })
+    if let Some(package) = package_configs.get(&key) {
+        return winget_options_for("winget", name, package).map(Some);
+    }
+    let mut entries = package_configs
+        .iter()
+        .filter(|(spec, _)| is_same_package(spec, &key));
+    let Some((first, package)) = entries.next() else {
+        return Ok(None);
+    };
+    if let Some((other, _)) =
+        entries.find(|(_, other)| other.winget_options() != package.winget_options())
+    {
+        bail!(
+            "'{first}' and '{other}' in [bootstrap.packages] name the same package but set a different scope, installer_type or override; declare it once"
+        );
+    }
+    winget_options_for("winget", name, package).map(Some)
 }
 
-/// The unprefixed entry that sets winget options for `winget:<name>`, under its
-/// own spelling or the one it gives that manager. One enabled here wins over
-/// one for another OS or environment, and one that installs over one that
-/// removes.
-fn unprefixed_winget_entry<'a>(
-    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+/// The options that a full apply would use for `winget:<name>`, for a package
+/// named on the command line. An unprefixed entry counts when no prefixed one
+/// does. Of several, the first one that a full apply would not skip wins, and
+/// one that installs the package goes before one that removes it.
+fn named_winget_options(
+    package_configs: &IndexMap<String, PackageTomlConfig>,
     name: &str,
-) -> Option<&'a PackageTomlConfig> {
-    package_configs
+) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
+    if let Some(options) = prefixed_winget_options(package_configs, name)? {
+        return Ok(options);
+    }
+    let entry = package_configs
         .iter()
         .filter(|(key, package)| {
             !key.contains(':')
@@ -3394,17 +3407,24 @@ fn unprefixed_winget_entry<'a>(
                     .name_for("winget")
                     .unwrap_or(key)
                     .eq_ignore_ascii_case(name)
-                && package.winget_options().is_some()
         })
         .map(|(_, package)| package)
         .min_by_key(|package| {
+            let valid = package
+                .winget_options()
+                .is_none_or(|options| options.validate(name).is_ok());
             let active = package.is_os_supported()
                 && package.is_env_supported(crate::host::mise_env_with_auto());
             (
+                !valid,
                 !active,
                 package.desired() == packages::PackageDesiredState::Absent,
             )
-        })
+        });
+    match entry {
+        Some(package) => winget_options_for("winget", name, package),
+        None => Ok(None),
+    }
 }
 
 /// The `[bootstrap.packages]` table written in the config file at `path`, or
@@ -3464,15 +3484,14 @@ pub fn attach_entry_options(
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "winget") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
-            if let Some(configured) = winget_entry(declared, &request.name)
-                && let Some(options) = winget_options_for("winget", &request.name, configured)?
-            {
+            if let Some(options) = prefixed_winget_options(declared, &request.name)?.flatten() {
                 packages.insert(request.name.clone(), options);
             }
         }
         if !packages.is_empty() {
             mp.options = ManagerPackageOptions::Winget { packages };
         }
+        packages::winget::check_option_conflicts(&mp.requests, &mp.options)?;
     }
     Ok(())
 }
@@ -4266,6 +4285,62 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
             &managers[0].options,
             ManagerPackageOptions::Winget { packages } if *packages == wanted
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_winget_package_uses_the_entry_a_full_apply_would() -> Result<()> {
+        let other_os = if cfg!(windows) { "linux" } else { "windows" };
+        let scope = |entries: &str, name: &str| -> Result<Option<String>> {
+            let toml = format!(
+                "[bootstrap.packages]\n{}",
+                entries.replace("OTHER", other_os)
+            );
+            let (_dir, files) = config_map_from_toml(&[("mise.toml", &toml)])?;
+            let declared = package_configs_from_config_files(&files);
+            Ok(named_winget_options(&declared, name)?.and_then(|options| options.scope))
+        };
+        let names = "names = { winget = \"Git.Git\" }";
+
+        // an entry without options is still the one that counts
+        let plain_first = format!("a = {{ {names} }}\nb = {{ {names}, scope = \"user\" }}\n");
+        assert_eq!(scope(&plain_first, "Git.Git")?, None);
+        let inactive =
+            format!("a = {{ {names} }}\nb = {{ {names}, scope = \"user\", os = \"OTHER\" }}\n");
+        assert_eq!(scope(&inactive, "Git.Git")?, None);
+
+        // entries that a full apply skips do not count
+        for skipped in ["scope = \"system\"", "scope = \"machine\", os = \"OTHER\""] {
+            let entries =
+                format!("a = {{ {names}, {skipped} }}\nb = {{ {names}, scope = \"user\" }}\n");
+            assert_eq!(scope(&entries, "git.git")?.as_deref(), Some("user"));
+        }
+        assert!(
+            scope(
+                &format!("a = {{ {names}, scope = \"system\" }}\n"),
+                "Git.Git"
+            )
+            .is_err()
+        );
+
+        // a prefixed entry wins, and two spellings must agree
+        let prefixed =
+            format!("a = {{ {names}, scope = \"user\" }}\n\"winget:Git.Git\" = \"latest\"\n");
+        assert_eq!(scope(&prefixed, "Git.Git")?, None);
+        let disagree = "\"winget:Git.Git\" = { scope = \"user\" }\n\"winget:GIT.Git\" = { scope = \"machine\" }\n";
+        let error = scope(disagree, "git.git").unwrap_err().to_string();
+        assert!(error.contains("'winget:GIT.Git'"), "{error}");
+        assert_eq!(scope(disagree, "Git.Git")?.as_deref(), Some("user"));
+
+        // `use` attaches the options after the requests are resolved
+        let (_dir, files) =
+            config_map_from_toml(&[("mise.toml", &format!("[bootstrap.packages]\n{disagree}"))])?;
+        let declared = package_configs_from_config_files(&files);
+        let (_dir, none) = config_map_from_toml(&[("mise.toml", "[tools]\n")])?;
+        let specs = ["winget:Git.Git".to_string(), "winget:GIT.Git".to_string()];
+        let mut managers = packages_from_specs_with_config_files(&specs, &none)?;
+        let error = attach_entry_options(&declared, &mut managers).unwrap_err();
+        assert!(error.to_string().contains("declare it once"), "{error}");
         Ok(())
     }
 
