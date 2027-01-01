@@ -87,7 +87,7 @@ auto_env = true' >source/.miserc.local.toml
 assert_succeed "$run --dry-run"
 # Tera in a TOML comment leaves the controller's environment choices
 # readable. Exercise both the default and an explicit alias on a fresh host.
-echo '{# default #} env = ["work"] # {# use the work folders #}
+echo '{# default {{ name }} {% if #} env = ["work"] # {# use the work folders #}
 {# role aliases #} [env_sets]
 office = ["work"]' >source/.miserc.local.toml
 assert_succeed "mise bootstrap remote --host test --source source --remote-mise '$binary' --only dotfiles --yes --dry-run"

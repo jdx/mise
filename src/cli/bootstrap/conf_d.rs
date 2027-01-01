@@ -64,7 +64,7 @@ impl Manifest {
     // entire assignments. Leave either to the target and require the
     // controller to name roles explicitly in that case.
     fn remote_choices(text: &str) -> Option<Self> {
-        if text.contains("{{") || text.contains("{%") {
+        if !crate::config::miserc::comments_only(text) {
             return None;
         }
         // With expressions and statements excluded, Tera only removes
