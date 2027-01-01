@@ -153,7 +153,7 @@ async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Resu
         }
         return accept(endpoint).await;
     }
-    let input = ask("Invitation from setup")?;
+    let input = ask("Invitation from setup").await?;
     let (id, target) = input
         .split_once('@')
         .ok_or_else(|| err!("expected ID@address"))?;
@@ -197,7 +197,7 @@ pub(super) async fn pair(
         let invitation = if setup {
             name(rand::random())
         } else {
-            ask("Invitation from setup")?
+            ask("Invitation from setup").await?
         };
         relay::exchange(server, &invitation, setup, &network.mode, network).await?
     } else {
@@ -227,7 +227,7 @@ pub(super) async fn pair(
         );
     }
     safe_eprintln!("Compare on both screens    {}", name(key));
-    confirm("Do both screens show exactly the same comparison name?")?;
+    confirm("Do both screens show exactly the same comparison name?").await?;
     let (send, recv) = if setup {
         conn.accept_bi().await?
     } else {
@@ -382,7 +382,8 @@ async fn discover(endpoint: &Endpoint) -> Result<Connection> {
                 .iter()
                 .map(|(n, a, _)| format!("{n} ({})", a[0]))
                 .collect::<Vec<_>>(),
-        )?
+        )
+        .await?
     };
     let (name, addresses, id) = &peers[index];
     drop(mdns);

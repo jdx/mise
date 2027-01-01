@@ -82,7 +82,7 @@ export class Room extends DurableObject {
     if (states.some((s) => s.messages !== 2)) return;
     const direct = states.every((s) => s.direct);
     const env = this.env;
-    const grants = [null, null];
+    let proposed = null;
     if (
       !direct &&
       states.every((s) => s.hosted) &&
@@ -95,22 +95,32 @@ export class Room extends DurableObject {
         states[0].id === states[1].id
       )
         return this.close();
-      const key = "grants/" + Math.floor(Date.now() / 86400000);
-      if (!(await env.ROOMS.getByName(key).reserve(states.map((s) => s.ip)))) {
-        for (const ws of [a, b]) ws.send("limit");
-        return this.close();
-      }
-      initSync({ module: signer });
-      for (const [i, state] of states.entries()) {
-        const token = issue(env.IROH_SERVICES_API_SECRET, state.id);
-        if (!token) return this.close();
-        grants[i] = [env.IROH_RELAY_URL, token];
-      }
+      proposed = env.IROH_RELAY_URL;
     }
     for (const [i, ws] of [a, b].entries()) {
-      ws.serializeAttachment({ ...states[i], fallback: !direct });
-      ws.send(encode([direct, grants[i]]));
+      ws.serializeAttachment({ ...states[i], fallback: !direct, proposed });
+      ws.send(encode([direct, proposed]));
     }
+  }
+
+  // Mint only after both operators approved. Neither the approval delay
+  // nor a declined prompt should consume the lifetime of a grant.
+  async grant(a, b) {
+    const states = [a, b].map((s) => s.deserializeAttachment());
+    if (!states.every((s) => s.approved)) return;
+    const env = this.env;
+    if (!states.every((s) => s.proposed === env.IROH_RELAY_URL))
+      return this.close();
+    const key = "grants/" + Math.floor(Date.now() / 86400000);
+    if (!(await env.ROOMS.getByName(key).reserve(states.map((s) => s.ip)))) {
+      for (const ws of [a, b]) ws.send("limit");
+      return this.close();
+    }
+    initSync({ module: signer });
+    const tokens = states.map((s) => issue(env.IROH_SERVICES_API_SECRET, s.id));
+    if (!tokens.every(Boolean)) return this.close();
+    a.send(encode(tokens[0]));
+    b.send(encode(tokens[1]));
   }
 
   async webSocketMessage(socket, data) {
@@ -159,6 +169,12 @@ export class Room extends DurableObject {
         socket.serializeAttachment(state);
         await this.decide(socket, peer);
         return;
+      } else if (state.proposed) {
+        if (fields !== true) return this.close();
+        state.approved = true;
+        socket.serializeAttachment(state);
+        await this.grant(socket, peer);
+        return;
       } else if (
         !state.fallback ||
         typeof fields !== "string" ||
@@ -194,7 +210,8 @@ export class Room extends DurableObject {
     }
   }
 
-  webSocketClose() {
+  webSocketClose(ws) {
+    ws.close(1000, "session ended");
     this.close();
   }
   webSocketError() {

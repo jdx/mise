@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 data-encoding = "2"
-iroh-services = "=2.1.0"
+iroh-services = "2.1"
 wasm-bindgen = "=0.2.131"
 
 [profile.release]

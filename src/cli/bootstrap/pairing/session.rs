@@ -24,31 +24,98 @@ fn terminal() -> Result<()> {
     Ok(())
 }
 
-fn ask(question: &str) -> Result<String> {
+// Read canonical terminal lines without blocking the session timeout or
+// leaving a background reader behind after cancellation.
+async fn ask(question: &str) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+        .open("/dev/tty")?;
+    // SAFETY: AsyncFd owns the File and its descriptor stays open and
+    // unchanged until the registration is dropped.
+    let tty = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
     safe_eprintln!("{question} >");
-    let mut input = String::new();
-    if std::io::stdin().read_line(&mut input)? == 0 {
-        bail!("cancelled");
+    let mut input = [0; 4096];
+    let size = tty
+        .async_io(tokio::io::Interest::READABLE, |mut file| {
+            std::io::Read::read(&mut file, &mut input)
+        })
+        .await?;
+    if size == 0 || input[size - 1] != b'\n' {
+        bail!("cancelled or incomplete terminal input");
     }
-    Ok(input.trim().to_string())
+    Ok(std::str::from_utf8(&input[..size])?.trim().to_string())
 }
 
-fn choice(question: &str, options: &[String]) -> Result<usize> {
+async fn choice(question: &str, options: &[String]) -> Result<usize> {
     for (index, value) in options.iter().enumerate() {
         safe_eprintln!("  {}. {value}", index + 1);
     }
-    let n = ask(question)?.parse::<usize>()?;
+    let n = ask(question).await?.parse::<usize>()?;
     if n == 0 || n > options.len() {
         bail!("invalid selection");
     }
     Ok(n - 1)
 }
 
-fn confirm(question: &str) -> Result<()> {
-    if !prompt::confirm_on_terminal(question, false)?.is_yes() {
+async fn confirm(question: &str) -> Result<()> {
+    terminal()?;
+    let answer = ask(&format!("{question} [y/N]")).await?;
+    if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
         bail!("cancelled");
     }
     Ok(())
+}
+
+// Keep global controls, including --no-hooks and explicit environments, in
+// both children. Only the parent handles transport and the preview policy.
+fn child_args(args: &[String]) -> Vec<&str> {
+    let mut forwarded = vec![];
+    let mut args = args.iter().skip(1).map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "setup" | "--direct" | "--internet" | "--anonymous" | "--dry-run" => {}
+            "--relay" | "--rendezvous" | "--cd" | "-C" => {
+                args.next();
+            }
+            _ if arg.starts_with("--relay=")
+                || arg.starts_with("--rendezvous=")
+                || arg.starts_with("--cd=")
+                || arg.starts_with("-C") && arg.len() > 2 => {}
+            _ => {
+                forwarded.push(arg);
+                if source::global_option_takes_value(arg)
+                    && let Some(value) = args.next()
+                {
+                    forwarded.push(value);
+                }
+            }
+        }
+    }
+    forwarded
+}
+
+#[test]
+fn preserve_setup_globals_only() {
+    let args = [
+        "mise",
+        "-C",
+        "old",
+        "-E",
+        "work",
+        "--no-hooks",
+        "bootstrap",
+        "setup",
+        "--rendezvous",
+        "wss://example.org",
+        "--relay=https://example.org",
+        "--dry-run",
+    ]
+    .map(String::from);
+    assert_eq!(child_args(&args), ["-E", "work", "--no-hooks", "bootstrap"]);
+    let args = ["mise", "bootstrap", "setup", "--env", "setup"].map(String::from);
+    assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
 impl Setup {
@@ -67,15 +134,17 @@ impl Setup {
                     "Fetch a GitHub repository".into(),
                     "Receive a local project".into(),
                 ],
-            )? == 0;
+            )
+            .await?
+                == 0;
         let mut request = String::new();
         let mut git_ref = String::new();
         if github {
-            request = repository(&ask("GitHub repository (OWNER/REPO)")?)?;
+            request = repository(&ask("GitHub repository (OWNER/REPO)").await?)?;
             if request.len() > 200 || request.ends_with(".git") {
                 bail!("use OWNER/REPO without .git");
             }
-            git_ref = ask("Branch or tag [default branch]")?;
+            git_ref = ask("Branch or tag [default branch]").await?;
             if git_ref.starts_with('-')
                 || git_ref.len() > 240
                 || !git_ref
@@ -105,26 +174,28 @@ impl Setup {
         let mut commit = None;
         if let Some(digest) = digest {
             safe_eprintln!("Snapshot SHA-256    {digest}");
-            confirm("Load this snapshot and preview changes? This can already run code.")?;
+            confirm("Load this snapshot and preview changes? This can already run code.").await?;
         } else {
             let url = format!("https://github.com/{request}.git");
             source::checkout_unapproved(&url, git_ref, &checkout)?;
-            commit = Some(
-                source::git_stdout(&checkout, ["rev-parse", "HEAD"])
-                    .ok_or_else(|| err!("missing HEAD"))?,
-            );
+            let head = source::git_stdout(&checkout, ["rev-parse", "HEAD"])
+                .ok_or_else(|| err!("missing HEAD"))?;
             role = Some(
                 review::approve_source(&url, git_ref, &checkout, None, &checkout)
                     .await?
                     .ok_or_else(|| err!("project declined"))?,
             );
+            source::require_reviewed(&checkout, "HEAD", None, &head)?;
+            source::allow_git_code(&checkout)?;
+            commit = Some(head);
         }
+        let args = crate::env::ARGS.read().unwrap().clone();
         let run = |preview| -> Result<()> {
             if let Some(commit) = &commit {
                 source::require_reviewed(&checkout, "HEAD", None, commit)?;
             }
             let mut cmd = Command::new(std::env::current_exe()?);
-            cmd.arg("--cd").arg(&checkout).arg("bootstrap");
+            cmd.arg("--cd").arg(&checkout).args(child_args(&args));
             if let Some(review::Role::Picked(name)) = &role {
                 cmd.arg("--env").arg(name);
             }
@@ -209,7 +280,7 @@ impl Offer {
             if network.internet() {
                 bail!("local snapshots require LAN discovery or --direct");
             }
-            let data = snapshot::build(&self.exclude)?;
+            let data = snapshot::build(&self.exclude).await?;
             tls.write_u32(data.len().try_into()?).await?;
             tls.write_all(&data).await?;
             tls.flush().await?;
@@ -230,7 +301,7 @@ impl Offer {
             safe_eprintln!(
                 "Allow read-only Git access to {repo} until the clone ends or this 10-minute session expires."
             );
-            confirm("Allow once? The other computer can keep a copy.")?;
+            confirm("Allow once? The other computer can keep a copy.").await?;
             tls.write_u8(1).await?;
             tls.flush().await?;
             serve_git(tls, &repo).await?;

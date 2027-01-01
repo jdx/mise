@@ -6,6 +6,7 @@ description: "Help a computer running mise bootstrap setup fetch its project onc
 # `mise bootstrap offer`
 
 - **Usage:** `mise bootstrap offer [FLAGS]`
+- **Effect:** modifies state
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Help a computer running mise bootstrap setup fetch its project once

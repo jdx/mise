@@ -78,8 +78,7 @@ pub(super) async fn exchange(
         direct = punch(socket, peer, id, key.clone(), setup).await.ok();
     }
     // Both sides must agree on the same transport before closing the room.
-    let (connected, grant): (bool, Option<(String, String)>) =
-        message(&mut ws, direct.is_some()).await?;
+    let (connected, origin): (bool, Option<String>) = message(&mut ws, direct.is_some()).await?;
     if let Some(pair) = direct {
         if connected {
             safe_eprintln!("Connected directly without an iroh relay.");
@@ -90,14 +89,10 @@ pub(super) async fn exchange(
     }
 
     safe_eprintln!("Direct connection unavailable. Trying iroh relay…");
-    let selected = if let Some((origin, token)) = grant {
-        if !matches!(mode, RelayMode::Default)
-            || token.is_empty()
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-        {
-            bail!("unexpected relay grant");
+    let hosted = origin.is_some();
+    let selected = if let Some(origin) = origin {
+        if !matches!(mode, RelayMode::Default) {
+            bail!("unexpected hosted relay");
         }
         let relay = origin.parse::<RelayUrl>()?;
         if relay.scheme() != "https"
@@ -112,7 +107,16 @@ pub(super) async fn exchange(
         }
         super::confirm(&format!(
             "Use the fallback relay {relay} supplied by the rendezvous service?"
-        ))?;
+        ))
+        .await?;
+        let token: String = message(&mut ws, true).await?;
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+        {
+            bail!("invalid relay grant");
+        }
         RelayMode::Custom(
             RelayMode::custom([relay])
                 .relay_map()
@@ -132,7 +136,11 @@ pub(super) async fn exchange(
         .next()
         .cloned()
         .ok_or_else(|| jdx_err::err!("no home relay"))?;
-    let relay: String = message(&mut ws, home.to_string()).await?;
+    let relay: String = if hosted {
+        home.to_string()
+    } else {
+        message(&mut ws, home.to_string()).await?
+    };
     let peer = with_relay(EndpointAddr::new(id), &relay, &selected)?;
     drop(ws);
     transport::connect(&local, setup, peer).await

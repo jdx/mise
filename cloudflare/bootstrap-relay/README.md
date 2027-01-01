@@ -3,7 +3,7 @@
 One Durable Object matches two WebSockets by invitation. Each sends at most
 three binary JSON messages of at most 512 bytes each. They carry an ephemeral
 endpoint ID and STUN port, a direct connection result and, only on failure,
-an iroh home relay URL. The Worker supplies the IPv4 address it observes for
+an iroh home relay URL or approval of the hosted relay. The Worker supplies the IPv4 address it observes for
 the WebSocket. IPv6, proxies and destination-dependent NAT can require fallback.
 The computers compare a separate name derived from the QUIC session before exchanging any project data. The Worker cannot grant access.
 
@@ -26,7 +26,9 @@ or prevent unrelated clients from using an open relay.
 
 ## Optional authenticated fallback
 
-Without bindings, peers use their own iroh settings. For authenticated shared
+The default build requires no secrets. Peers use their own iroh settings.
+For authenticated fallback use `--mode hosted` with `cf dev`, `cf build` and
+`cf deploy`. Only this mode declares the two required secrets. For shared
 relays, enable authentication on the relay and set two Worker secrets.
 `IROH_SERVICES_API_SECRET` holds the project key. `IROH_RELAY_URL` holds the
 HTTPS relay origin. Configure both together. Keep the key out of client builds,
@@ -34,7 +36,7 @@ source control, logs and invitation URLs. Community relays are public and
 cannot enforce this access policy.
 
 When both peers opt into hosted fallback and at least one reports a direct
-failure, the Worker issues two relay-only grants. Each is bound to one
+failure, the Worker waits for both users to approve the relay. It then issues two relay-only grants. Each is bound to one
 ephemeral endpoint and expires after 120 seconds. This limits when a client
 can authenticate. It does not cap connection duration or bytes transferred.
 An explicit `--relay` skips issuance. Clients ask before using a Worker-supplied
@@ -46,6 +48,6 @@ per UTC day. The daily counter and IP entries are deleted after 24 hours.
 Peers can fake a failed connection. These limits slow abuse and can affect
 people behind shared NAT. Monitor egress separately.
 
-Use `TEST_GRANTS=1` only against a fresh local test instance configured with a
+Use `TEST_GRANTS=1` only against a fresh local hosted test instance configured with a
 disposable key and `https://paid.invalid/` as the relay. The test consumes the
 hourly allowance. Never run this test against a live project.

@@ -32,7 +32,7 @@ const SKIP: &[&str] = &[
 fn validate(path: &str) -> Result<()> {
     if path.len() > 4096
         || path.contains('\\')
-        || review::printable(path) != path
+        || !review::printable_chars(path).eq(path.chars())
         || path
             .split('/')
             .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
@@ -46,8 +46,8 @@ pub(super) fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-pub(super) fn build(extra: &[String]) -> Result<Vec<u8>> {
-    let input = ask("Directory to send [current directory]")?;
+pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
+    let input = ask("Directory to send [current directory]").await?;
     let dir = fs::canonicalize(if input.is_empty() { "." } else { &input })?;
     let mut excludes = extra.to_vec();
     excludes.extend(SKIP.iter().map(|p| p.to_string()));
@@ -116,7 +116,7 @@ pub(super) fn build(extra: &[String]) -> Result<Vec<u8>> {
         bail!("empty snapshot");
     }
     safe_eprintln!("Snapshot SHA-256    {}", digest(&data));
-    confirm("Send exactly these files? Check for secrets before allowing.")?;
+    confirm("Send exactly these files? Check for secrets before allowing.").await?;
     Ok(data)
 }
 
@@ -165,6 +165,9 @@ mod tests {
     #[test]
     fn only_new_regular_files_inside_the_project() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let prefix = "dir/".repeat(70);
+        validate(&format!("{prefix}file"))?;
+        assert!(validate(&format!("{prefix}bad\nname")).is_err());
         for bad in [
             "../bad",
             "/bad",

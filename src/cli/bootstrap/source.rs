@@ -316,7 +316,7 @@ fn run_unapproved_git(mut command: Command) -> Result<()> {
 
 /// Makes an approved [`clone_unapproved`] an ordinary clone, and writes its
 /// files again with the filters they need, such as Git LFS.
-fn allow_git_code(checkout: &Path) -> Result<()> {
+pub(super) fn allow_git_code(checkout: &Path) -> Result<()> {
     let git_dir = checkout.join(".git");
     std::fs::remove_file(git_dir.join("info/attributes"))?;
     run_bootstrap_git(checkout, ["config", "--local", "--unset", "core.hooksPath"])?;

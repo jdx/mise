@@ -99,20 +99,19 @@ test(
     for (let i = 0; i < 7; i++) {
       const { a, b } = await pair(t);
       await exchange(a, b, hosted(), hosted());
-      const results = await exchange(a, b, encode(false), encode(false));
+      const proposal = [false, "https://paid.invalid/"];
+      assert.deepEqual(await exchange(a, b, encode(false), encode(false)), [
+        proposal,
+        proposal,
+      ]);
+      const results = await exchange(a, b, encode(true), encode(true));
       if (i === 6) {
         assert.deepEqual(results, ["limit", "limit"]);
         return;
       }
-      for (const [direct, grant] of results) {
-        assert.equal(direct, false);
-        assert.ok(
-          grant &&
-            grant[0] === "https://paid.invalid/" &&
-            /^[a-z2-7]+$/.test(grant[1]),
-        );
-      }
-      assert.ok(results[0][1][1] !== results[1][1][1]);
+      for (const token of results)
+        assert.ok(typeof token === "string" && /^[a-z2-7]+$/.test(token));
+      assert.ok(results[0] !== results[1]);
       a.close();
       b.close();
     }

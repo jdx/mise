@@ -2035,7 +2035,7 @@ afterward.
             example "mise bootstrap mise-shell-activate status --missing" help="Exit with status 1 if any activation differs"
         }
     }
-    cmd offer help="Help a computer running mise bootstrap setup fetch its project once" {
+    cmd offer help="Help a computer running mise bootstrap setup fetch its project once" effect=write {
         long_help #"""
 Help a computer running mise bootstrap setup fetch its project once
 
@@ -3256,7 +3256,7 @@ It does not ask for confirmation.
             example "mise bootstrap settings status git --missing" help="Exit with status 1 if any git setting differs"
         }
     }
-    cmd setup help="Receive and review a project from a computer running mise bootstrap offer" {
+    cmd setup help="Receive and review a project from a computer running mise bootstrap offer" effect=destructive {
         long_help #"""
 Receive and review a project from a computer running mise bootstrap offer
 

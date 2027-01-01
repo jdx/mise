@@ -495,13 +495,15 @@ fn is_role_name(name: &str) -> bool {
 /// Text from the repository, without the characters that could move the cursor
 /// or reorder the line and so change what the question seems to say.
 pub(super) fn printable(text: &str) -> String {
+    printable_chars(text).take(200).collect()
+}
+
+pub(super) fn printable_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .map(|c| {
             let reorders = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
             if c.is_control() || reorders { '\u{fffd}' } else { c }
         })
-        .take(200)
-        .collect()
 }
 
 struct Commit {
