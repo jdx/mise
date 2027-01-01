@@ -51,6 +51,11 @@ jobs:
       actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The ci-fleet job-started hooks accept pushes to the literal branch
+    # "release", but reject release/<version> before checkout. Keep the
+    # same tests on hosted runners for those pushes, including reruns.
+    env:
+      RELEASE_BRANCH_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
     outputs:
       full-ci: ${{ steps.classify.outputs.full-ci }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
@@ -138,6 +143,9 @@ jobs:
         env:
           SELF_HOSTED: ${{ inputs.trusted && !inputs.windows-hosted && (vars.WINDOWS_SELF_HOSTED == 'true' || inputs.check-job == 'windows-unit') && 'true' || 'false' }}
         run: |
+          if [ "$RELEASE_BRANCH_PUSH" = true ]; then
+            SELF_HOSTED=false
+          fi
           echo "windows-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "Windows jobs: self-hosted=$SELF_HOSTED (trusted=${{ inputs.trusted }}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
 
@@ -157,7 +165,7 @@ jobs:
           # Compared in the shell: expression comparisons ignore case, and only
           # exactly "true" opts in.
           SELF_HOSTED=false
-          if [ "$TRUSTED" = true ] && { [ "$MACOS_SELF_HOSTED" = true ] || [ "$CHECK_JOB" = unit-macos ]; }; then
+          if [ "$RELEASE_BRANCH_PUSH" != true ] && [ "$TRUSTED" = true ] && { [ "$MACOS_SELF_HOSTED" = true ] || [ "$CHECK_JOB" = unit-macos ]; }; then
             SELF_HOSTED=true
           fi
           echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
