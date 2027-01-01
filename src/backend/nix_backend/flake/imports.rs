@@ -274,7 +274,7 @@ impl<'a> Generator<'a> {
             recorded.execute_source_trusted_with_requests(go::upstream(
                 None,
                 &builds,
-                go::get,
+                |_| Err::<io::Empty, _>(io::Error::other("unapproved public Go module download")),
                 download,
             ))
         });
