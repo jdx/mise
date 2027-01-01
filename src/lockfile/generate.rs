@@ -3748,6 +3748,12 @@ mod tests {
     #[tokio::test]
     async fn packslip_keeps_the_tree_without_verification_only_for_unchanged_artifacts() {
         crate::backend::load_tools().await.unwrap();
+        let _guard = crate::test::SettingsGuard::lock();
+        use confique::Layer;
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        settings.verify_installs = Some(false);
+        crate::config::Settings::reset(Some(settings));
         let ba = BackendArg::from("packslip:github.com/jdx/hk");
         let request =
             ToolRequest::new(Arc::new(ba.clone()), "2.19.0", ToolSource::Argument).unwrap();
