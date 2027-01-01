@@ -60,6 +60,7 @@ jobs:
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
+      shadow: ${{ steps.shadow.outputs.candidate }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
       # 'true' runs unit-macos on the self-hosted Mac minis (label jdx-mac-trusted-v1),
@@ -114,6 +115,41 @@ jobs:
           if [ "$changed" -eq 1 ]; then
             echo "full-ci=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Observation only. Never use this output to schedule jobs or pass the gate.
+      - name: Predict redundant platform jobs
+        id: shadow
+        if: github.event_name == 'pull_request' && steps.classify.outputs.full-ci == 'true' && inputs.trusted && !startsWith(github.head_ref, 'release/')
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Treat both sides of a rename as changes. Only consider individual
+          # tests, never helpers or fixtures shared with another suite.
+          paths="$RUNNER_TEMP/platform-paths"
+          git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" -- > "$paths"
+          candidate=none
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ ^e2e-win/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.Tests\.ps1$ ]]; then
+              skip=macos
+            elif [[ "$path" =~ ^e2e/(backend|cli)/test_[a-z0-9_]+$ ]]; then
+              # macOS also runs selected shell tests from the Linux corpus.
+              case "$path" in
+                *macos*|*/test_dotfiles_*|*/test_bootstrap_*|*/test_self_update_install*) skip=windows ;;
+                *) skip=both ;;
+              esac
+            else
+              candidate=none
+              break
+            fi
+            if [[ "$candidate" != none && "$candidate" != "$skip" ]]; then
+              candidate=none
+              break
+            fi
+            candidate=$skip
+          done < "$paths"
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
 
       # The RustSec advisory DB changes on its own, so `cargo deny check
       # advisories` only blocks a PR that changes the dependency graph. The
@@ -944,6 +980,31 @@ jobs:
     # the workflow is cancelled. A runner check has only the one job's result.
     if: ${{ always() && !cancelled() && inputs.check-job == '' }}
     steps:
+      - name: Compare predicted skips with actual results
+        if: always() && needs.classify-changes.outputs.shadow != ''
+        continue-on-error: true
+        env:
+          CANDIDATE: ${{ needs.classify-changes.outputs.shadow }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MAC: ${{ needs.unit.result }}
+          BUILD: ${{ needs.build-windows.result }}
+          LINT: ${{ needs.windows-lint.result }}
+          UNIT: ${{ needs.windows-unit.result }}
+          E2E: ${{ needs.windows-e2e.result }}
+        run: |
+          review=no
+          if [[ "$CANDIDATE" == macos || "$CANDIDATE" == both ]] && [[ "$MAC" != success ]]; then
+            review=yes
+          fi
+          if [[ "$CANDIDATE" == windows || "$CANDIDATE" == both ]] && [[ "$BUILD $LINT $UNIT $E2E" != "success success success success" ]]; then
+            review=yes
+          fi
+          {
+            echo "### Platform coverage trial"
+            echo "Would skip **$CANDIDATE** on $HEAD_SHA. Review needed **$review**."
+            echo
+            echo "Mac $MAC. Windows build $BUILD, lint $LINT, unit $UNIT, e2e $E2E."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Check CI job results
         env:
           BASE_REF: ${{ github.base_ref }}
