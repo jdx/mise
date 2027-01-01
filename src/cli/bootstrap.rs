@@ -82,7 +82,8 @@ use status::BootstrapStatus;
 ///
 /// 1. `accounts`, then `plugins` (package manager plugins)
 /// 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-/// 3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
+/// 3. The remaining `files`, then `ssh`, `windows-environment`, `services`,
+///    `firewall`, and `compose`
 /// 4. `repos`, then `dotfiles`
 /// 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
 ///    `macos-launchd-daemons`
@@ -977,6 +978,13 @@ impl Bootstrap {
         } else {
             vec![]
         };
+        let windows_environment =
+            if skip.contains(&BootstrapPart::WindowsEnvironment) || in_user_part {
+                None
+            } else {
+                Some(system::windows_environment::from_config(&config)?)
+                    .filter(|environment| !environment.is_empty())
+            };
         let mut managed_firewall = if skip.contains(&BootstrapPart::Firewall) {
             None
         } else {
@@ -1257,6 +1265,18 @@ impl Bootstrap {
             system::ssh::apply(&requests, self.dry_run, self.yes, false)?;
         } else {
             debug!("bootstrap: no [bootstrap.ssh] configured");
+        }
+
+        // after packages, whose installers may add Path entries of their own, and before services
+        if skip.contains(&BootstrapPart::WindowsEnvironment) {
+            debug!("bootstrap: Windows environment skipped");
+        } else if in_user_part {
+            debug!("bootstrap: the Windows environment is applied by the root bootstrap");
+        } else if let Some(environment) = &windows_environment {
+            info!("bootstrap: windows-environment");
+            system::windows_environment::apply(environment, self.dry_run)?;
+        } else {
+            debug!("bootstrap: no [bootstrap.windows.environment] configured");
         }
 
         if let Some(services) = &mut managed_services {

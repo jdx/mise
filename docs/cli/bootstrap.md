@@ -17,7 +17,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `windows-environment`, `services`,
+   `firewall`, and `compose`
 4. `repos`, then `dotfiles`
 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
    `macos-launchd-daemons`
@@ -82,7 +83,7 @@ resource-level changes.
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
 
-  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
+  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `windows-environment`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`--prompt-vars`** — Ask for `[vars]` entries that declare a `prompt` and have no saved answer
 
@@ -94,7 +95,7 @@ resource-level changes.
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
 
-  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
+  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `windows-environment`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--update`** — Refresh package metadata and update repositories before applying
 
   Also fast-forwards a checkout that `--from` or `--adopt` reuses. Without either, fast-forwards the global config when it is a Git checkout with an upstream, as `--adopt` makes, or links into one, as `--config-dir` makes, then bootstraps from the new commit. Without `--update`, a checkout stays at its current commit.

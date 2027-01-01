@@ -12768,6 +12768,41 @@
                 }
               },
               "additionalProperties": false
+            },
+            "environment": {
+              "type": "object",
+              "description": "environment variables and Path entries of the whole machine, which every account gets; mise sets them before it starts services",
+              "properties": {
+                "variables": {
+                  "type": "object",
+                  "description": "variables to set, such as CARGO_HOME = \"C:\\\\cargo\"; false removes one. Every account can read them, so they are no place for secrets. Names do not depend on the case",
+                  "additionalProperties": {
+                    "description": "The value of a variable: text, where Windows replaces names such as %ProgramFiles%; a number; true; or false to remove the variable. Text is a Tera template.",
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^[^=]+$"
+                  }
+                },
+                "path": {
+                  "type": "array",
+                  "description": "directories to add to the end of the Path of the machine when they are not in it yet; other entries stay as they are",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

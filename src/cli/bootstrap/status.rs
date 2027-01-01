@@ -246,6 +246,7 @@ impl BootstrapStatus {
         self.collect_files(files, directories, unavailable_files, &mut report)?;
         self.collect_on_change(&on_change, &mut report);
         self.collect_ssh(config, &mut report)?;
+        self.collect_windows_environment(config, &mut report)?;
         self.collect_services(&service_requests, &notified_services, &mut report);
         self.collect_user_services(config, &mut report).await?;
         self.collect_firewall(firewall_request.as_ref(), &mut report);
@@ -469,6 +470,34 @@ impl BootstrapStatus {
         report
             .json
             .insert("user_services".to_string(), json!(statuses));
+        Ok(())
+    }
+
+    fn collect_windows_environment(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let environment = system::windows_environment::from_config(config)?;
+        let resources = system::windows_environment::plans(&environment);
+        for resource in &resources {
+            let missing = resource.action != system::resources::ResourceAction::Noop;
+            let current = if missing {
+                format!("{} (want {})", resource.current, resource.desired)
+            } else {
+                resource.current.clone()
+            };
+            report.row(
+                resource.id.kind.clone(),
+                resource.id.name.clone(),
+                current,
+                resource.action.to_string(),
+                missing,
+            );
+        }
+        report
+            .json
+            .insert("windows_environment".to_string(), json!(resources));
         Ok(())
     }
 

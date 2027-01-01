@@ -302,6 +302,11 @@ pub async fn plan(
         })
         .collect::<Vec<_>>();
     plan.add_file_phase_ordering(&builtin_packages)?;
+    for variable in
+        super::windows_environment::plans(&super::windows_environment::from_config(config)?)
+    {
+        plan.insert(variable)?;
+    }
     let service_dependencies = plan
         .ids()
         .filter(|id| match id.kind.as_str() {
@@ -586,7 +591,13 @@ pub async fn add_repos_and_hooks(
         .filter(|id| {
             matches!(
                 id.kind.as_str(),
-                "service" | "user-service" | "firewall" | "firewall-rule" | "compose"
+                "service"
+                    | "user-service"
+                    | "firewall"
+                    | "firewall-rule"
+                    | "compose"
+                    | super::windows_environment::VARIABLE
+                    | super::windows_environment::PATH_ENTRY
             ) && !late_names.contains(id)
                 || plan.get(id).is_some_and(|r| {
                     r.phase == Some(mise_bootstrap::ManagedFilePhase::PostPackages)

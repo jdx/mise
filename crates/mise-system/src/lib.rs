@@ -155,6 +155,7 @@ pub mod unapply;
 pub mod user_services;
 #[cfg(windows)]
 mod windows_accounts;
+pub mod windows_environment;
 #[cfg(windows)]
 mod windows_firewall;
 #[cfg(windows)]
@@ -465,6 +466,12 @@ impl BootstrapMerge for BootstrapTomlConfig {
             (Some(own), Some(lower)) => Some(lower.merge(own)),
             (own, lower) => own.or(lower),
         };
+        let environment = lower.windows.environment;
+        fill(
+            &mut self.windows.environment.variables,
+            environment.variables,
+        );
+        self.windows.environment.path.extend(environment.path);
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);
         or(&mut self.user.login_shell, lower.user.login_shell);
         or(&mut self.brew.adopt, lower.brew.adopt);
