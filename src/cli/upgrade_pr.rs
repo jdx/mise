@@ -1720,7 +1720,15 @@ where
         None => super::upgrade_groups::release_notes(&config)?,
     };
     if let Some((tool, package)) = &opts.same_version {
-        let lock = std::env::current_dir()?.join("Cargo.lock");
+        // A tools-only change may have no planned Cargo update. In
+        // that case use the same root as provider discovery.
+        let lock = opts
+            .upgrades
+            .locks
+            .iter()
+            .find(|lock| lock.lockfile.ends_with("Cargo.lock"))
+            .map(|lock| lock.lockfile.clone())
+            .unwrap_or_else(|| PathBuf::from("Cargo.lock"));
         if !lock.symlink_metadata()?.is_file() {
             bail!("same_version needs a regular Cargo.lock");
         }
@@ -2600,7 +2608,7 @@ fn check_same_version<'a>(
         .filter(|p| p.name == package)
         .map(|p| p.version.as_str())
         .collect();
-    let tools: BTreeSet<_> = versions.collect();
+    let tools: BTreeSet<_> = versions.map(|v| v.strip_prefix('v').unwrap_or(v)).collect();
     if tools.len() != 1 || tools != crates {
         bail!(
             "same_version requires one matching version of {tool} ({tools:?}) and Cargo package {package} ({crates:?}), so no pull request was opened"
@@ -4092,7 +4100,7 @@ mod tests {
         let lock = "[[package]]\nname='lib'\nversion='1.2.3'\n";
         let check =
             |versions: Vec<&str>| check_same_version("cli", versions.into_iter(), "lib", lock);
-        check(vec!["1.2.3", "1.2.3"]).unwrap();
+        check(vec!["1.2.3", "v1.2.3"]).unwrap();
         assert!(check(vec![]).is_err());
         assert!(check(vec!["1.2.2"]).is_err());
         assert!(check(vec!["1.2.3", "1.2.4"]).is_err());

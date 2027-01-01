@@ -772,11 +772,17 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         |tool: &&String| include.is_match(tool) && !exclude.is_match(tool);
                     for tool in universe.tools.iter().filter(matches) {
                         if taken_tools[moves].insert(tool) {
+                            if group.same_version {
+                                taken_tools[1 - moves].insert(tool);
+                            }
                             claims.tools.push(tool.clone());
                         }
                     }
                     for tool in universe.task_tools.iter().filter(matches) {
                         if group.include_task_tools && taken_task_tools[moves].insert(tool) {
+                            if group.same_version {
+                                taken_task_tools[1 - moves].insert(tool);
+                            }
                             claims.task_tools.push(tool.clone());
                         }
                     }
@@ -944,7 +950,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
         result.push(claims);
     }
     for ((_, group), claims) in groups.iter().zip(&mut result) {
-        if group.bump || group.pin {
+        if (group.bump || group.pin) && !group.same_version {
             let shared = |tools: &[String], taken: &BTreeSet<&String>| {
                 let tools = tools.iter().filter(|tool| taken.contains(tool));
                 tools.cloned().collect()
@@ -3609,6 +3615,38 @@ mod tests {
         let err = jdx_err::Report::from(in_tasks).wrap_err("while locking");
         assert!(err.is::<LostTaskPlatforms>());
         assert_eq!(losing_platforms(&err, &tools).unwrap()[0].short, "jq");
+    }
+
+    #[test]
+    fn same_version_reserves_both_kinds_of_tool_update() {
+        let mut pair = group(
+            r#"
+            tools = ["aube"]
+            cargo = ["aube"]
+            same_version = true
+            include_task_tools = true
+        "#,
+        );
+        let mut rest = group(
+            r#"tools = ["*"]
+            include_task_tools = true"#,
+        );
+        let universe = Universe {
+            task_tools: vec!["aube".into()],
+            ..universe()
+        };
+        for bump in [true, false] {
+            pair.bump = bump;
+            rest.bump = !bump;
+            let claims = claim(&[("pair", &pair), ("rest", &rest)], &universe);
+            assert!(claims[0].error.is_none());
+            assert_eq!(claims[0].tools, ["aube"]);
+            assert_eq!(claims[0].task_tools, ["aube"]);
+            assert!(claims[0].requirement_only.is_empty());
+            assert!(claims[0].task_requirement_only.is_empty());
+            assert!(!claims[1].tools.iter().any(|name| name == "aube"));
+            assert!(claims[1].task_tools.is_empty());
+        }
     }
 
     #[test]
