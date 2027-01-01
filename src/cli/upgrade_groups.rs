@@ -676,8 +676,13 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     // listed: a later group takes none of the names one matches, and none of
     // the provider at all after one that is itself broken (None).
     let mut blocked: BTreeMap<&str, Vec<(&str, Option<GlobSet>)>> = BTreeMap::new();
-    let mut result = vec![];
-    for (name, group) in groups {
+    // Reserve both halves before ordinary groups can claim either mode.
+    // Keep declaration order within each class and return claims in the
+    // original order, which the caller uses to associate them with names.
+    let mut order = groups.iter().enumerate().collect_vec();
+    order.sort_by_key(|(_, (_, group))| !group.same_version);
+    let mut result = (0..groups.len()).map(|_| Claims::default()).collect_vec();
+    for (index, (name, group)) in order {
         let mut claims = Claims::default();
         let mut errors = vec![];
         for (key, unused) in [
@@ -688,6 +693,38 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 errors.push(format!(
                     "[upgrade_prs.groups.{name}] {key} applies to packages, and this group takes none"
                 ));
+            }
+        }
+        if group.same_version
+            && (group.tools.len() != 1
+                || group.providers.len() != 1
+                || group
+                    .providers
+                    .get("cargo")
+                    .is_none_or(|names| names.len() != 1)
+                || group
+                    .tools
+                    .iter()
+                    .chain(group.providers.values().flatten())
+                    .any(|name| name.contains(['*', '?', '[', '{']))
+                || group.breaking != Breaking::Together)
+        {
+            errors.push(format!("[upgrade_prs.groups.{name}] same_version needs one literal tool, one literal cargo package and breaking = \"together\""));
+        }
+        if group.same_version {
+            for (other, pair) in groups {
+                if other == name || !pair.same_version {
+                    continue;
+                }
+                let shared_tool = group.tools.iter().any(|tool| pair.tools.contains(tool));
+                let shared_crate = group
+                    .providers
+                    .get("cargo")
+                    .zip(pair.providers.get("cargo"))
+                    .is_some_and(|(a, b)| a.iter().any(|package| b.contains(package)));
+                if shared_tool || shared_crate {
+                    errors.push(format!("[upgrade_prs.groups.{name}] same_version cannot share a tool or Cargo crate with group {other} in this directory"));
+                }
             }
         }
         if group.include_task_tools && group.tools.is_empty() {
@@ -756,11 +793,17 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         |tool: &&String| include.is_match(tool) && !exclude.is_match(tool);
                     for tool in universe.tools.iter().filter(matches) {
                         if taken_tools[moves].insert(tool) {
+                            if group.same_version {
+                                taken_tools[1 - moves].insert(tool);
+                            }
                             claims.tools.push(tool.clone());
                         }
                     }
                     for tool in universe.task_tools.iter().filter(matches) {
                         if group.include_task_tools && taken_task_tools[moves].insert(tool) {
+                            if group.same_version {
+                                taken_task_tools[1 - moves].insert(tool);
+                            }
                             claims.task_tools.push(tool.clone());
                         }
                     }
@@ -925,10 +968,10 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
         if !errors.is_empty() {
             claims.error = Some(errors.join("; "));
         }
-        result.push(claims);
+        result[index] = claims;
     }
     for ((_, group), claims) in groups.iter().zip(&mut result) {
-        if group.bump || group.pin {
+        if (group.bump || group.pin) && !group.same_version {
             let shared = |tools: &[String], taken: &BTreeSet<&String>| {
                 let tools = tools.iter().filter(|tool| taken.contains(tool));
                 tools.cloned().collect()
@@ -1213,6 +1256,8 @@ struct Context<'a> {
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
     /// The actions any group here excludes, which no group here updates.
     excluded_actions: Vec<String>,
+    /// Only groups in this directory share the provider's Cargo.lock.
+    paired_crates: BTreeSet<String>,
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
@@ -1350,6 +1395,15 @@ fn apply_conditions<'a>(
     (waiting, errors)
 }
 
+fn paired_crates(here: &[(&str, &UpgradePrGroup)]) -> BTreeSet<String> {
+    here.iter()
+        .filter(|(_, group)| group.same_version)
+        .filter_map(|(_, group)| group.providers.get("cargo"))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
 /// The actions and reusable workflows that a group taking github-actions
 /// excludes. arbitre stops at a reference it cannot verify, such as one
 /// pinned to a commit no release tag names, so they are left out wherever
@@ -1427,8 +1481,10 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
 /// Leaves only what can have advisories to look up in `group`. Listing anything else
 /// could fail.
 fn only_advisories(group: &mut UpgradePrGroup) {
-    group.tools.clear();
-    group.include_task_tools = false;
+    if !group.same_version {
+        group.tools.clear();
+        group.include_task_tools = false;
+    }
     group
         .providers
         .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
@@ -1658,6 +1714,7 @@ async fn run_groups(
         conflicting,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
+        paired_crates: paired_crates(&here),
         built_in,
         shared: shared.as_ref(),
         shared_verify: &shared_verify,
@@ -2566,6 +2623,12 @@ async fn plan_group(
             job.upgrades.extend(plan.upgrades)?;
         }
     }
+    // A security-only run may move the companion only when it is
+    // actually fixing the crate. Never open a tool-only security PR.
+    if ctx.security && group.same_version && !main.packages.is_empty() {
+        main.tools.clone_from(&claims.tools);
+        main.task_tools.clone_from(&claims.task_tools);
+    }
     let resolved = is_checked && !has_rest;
     if ctx.security && single_package(&main.packages).is_none() {
         main.title = Some(format!("Fix advisories in {name} dependencies"));
@@ -2820,6 +2883,13 @@ async fn publish_job(
         .conflicting
         .as_ref()
         .and_then(|branches| branches.get(&job.branch).copied());
+    let mut other_paired_crates = ctx.paired_crates.clone();
+    let same_version = group.same_version.then(|| {
+        let package = group.providers["cargo"][0].clone();
+        // Only this group may move the crate. claim rejects overlapping pairs.
+        other_paired_crates.remove(&package);
+        (group.tools[0].clone(), package)
+    });
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -2834,7 +2904,9 @@ async fn publish_job(
         scope: Some(ConfigScope::LocalOnly),
         defer_lazy: true,
         tools,
-        task_tools: !job.task_tools.is_empty(),
+        same_version,
+        other_paired_crates,
+        task_tools: !job.task_tools.is_empty() || (group.same_version && group.include_task_tools),
         upgrades: job.upgrades,
         unplanned: kind.unplanned,
         retire: kind.retire,
@@ -3586,6 +3658,78 @@ mod tests {
         let err = jdx_err::Report::from(in_tasks).wrap_err("while locking");
         assert!(err.is::<LostTaskPlatforms>());
         assert_eq!(losing_platforms(&err, &tools).unwrap()[0].short, "jq");
+    }
+
+    #[test]
+    fn paired_crates_are_local_to_the_groups_here() {
+        let pair = group(
+            r#"tools = ["cli"]
+            cargo = ["lib"]
+            same_version = true"#,
+        );
+        let ordinary = group(r#"cargo = ["lib"]"#);
+        assert!(paired_crates(&[("root", &ordinary)]).is_empty());
+        assert_eq!(
+            paired_crates(&[("first", &pair)]),
+            BTreeSet::from(["lib".to_string()])
+        );
+    }
+
+    #[test]
+    fn overlapping_pairs_fail_for_both_owners() {
+        let pair = group(
+            r#"tools = ["cli"]
+            cargo = ["lib"]
+            same_version = true"#,
+        );
+        for (tool, package) in [("other", "lib"), ("cli", "other")] {
+            let other = group(&format!(
+                r#"tools = ["{tool}"]
+                cargo = ["{package}"]
+                same_version = true"#
+            ));
+            let claims = claim(&[("first", &pair), ("second", &other)], &universe());
+            for owner in claims {
+                assert!(owner.error.unwrap().contains("cannot share"));
+            }
+        }
+    }
+
+    #[test]
+    fn same_version_reserves_both_kinds_of_tool_update() {
+        let mut pair = group(
+            r#"
+            tools = ["aube"]
+            cargo = ["aube"]
+            same_version = true
+            include_task_tools = true
+        "#,
+        );
+        let mut rest = group(
+            r#"tools = ["*"]
+            include_task_tools = true"#,
+        );
+        let universe = Universe {
+            task_tools: vec!["aube".into()],
+            ..universe()
+        };
+        for bump in [true, false] {
+            pair.bump = bump;
+            rest.bump = !bump;
+            let claims = claim(&[("pair", &pair), ("rest", &rest)], &universe);
+            assert!(claims[0].error.is_none());
+            assert_eq!(claims[0].tools, ["aube"]);
+            assert_eq!(claims[0].task_tools, ["aube"]);
+            assert!(claims[0].requirement_only.is_empty());
+            assert!(claims[0].task_requirement_only.is_empty());
+            assert!(!claims[1].tools.iter().any(|name| name == "aube"));
+            assert!(claims[1].task_tools.is_empty());
+            let reversed = claim(&[("rest", &rest), ("pair", &pair)], &universe);
+            assert_eq!(reversed[1].tools, ["aube"]);
+            assert_eq!(reversed[1].task_tools, ["aube"]);
+            assert!(!reversed[0].tools.iter().any(|name| name == "aube"));
+            assert!(reversed[0].task_tools.is_empty());
+        }
     }
 
     #[test]
