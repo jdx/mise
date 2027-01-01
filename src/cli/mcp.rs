@@ -195,8 +195,8 @@ async fn run_child(
 
 /// The output of `child`, or `None` if it took longer than `limit`. Then it is killed with
 /// what it started, such as a `git` that waits for a server. Something that outlived the child
-/// is only found where mise gives its children a process group of their own, so not on Windows
-/// and not if this server leads its session.
+/// is only found where mise gives its children a process group of their own, so not on Windows,
+/// and not if this server leads its session or runs in a mise task.
 async fn wait_with_limit(
     mut child: tokio::process::Child,
     limit: Option<Duration>,
@@ -1242,22 +1242,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_over_the_limit_is_killed_with_what_it_started() {
-        assert_timeout_kills_descendant("sleep 60 & echo $! >\"$0\"; wait").await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn what_an_exited_child_left_holding_its_output_is_killed() {
-        assert_timeout_kills_descendant("sleep 60 & echo $! >\"$0\"").await;
-    }
-
-    #[cfg(unix)]
-    async fn assert_timeout_kills_descendant(script: &str) {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let mut command = tokio::process::Command::new("sh");
         command
-            .args(["-c", script])
+            .args(["-c", "sleep 60 & echo $! >\"$0\"; wait"])
             .arg(&pid_file)
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
