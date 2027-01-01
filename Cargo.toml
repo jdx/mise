@@ -28,7 +28,7 @@ members = [
 
 # Drop this preview override when Demand publishes prompt control.
 [patch.crates-io]
-demand = { git = "https://github.com/jdx/demand", rev = "a769248e681e92e6fc2a41f42f1843ec02a10f0d" }
+demand = { git = "https://github.com/jdx/demand", rev = "12252642879604ce47ce7ac2b4e54ae62ab7c4e6" }
 
 [package]
 name = "mise"
