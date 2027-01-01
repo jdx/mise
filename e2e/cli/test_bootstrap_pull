@@ -183,7 +183,9 @@ assert_contains "cat '$other/pull.log'" "Commit signature verification disabled"
 assert_contains "$status --json" '"signer": null'
 assert_contains "cat '$other/last-applied.json'" '"format": 2'
 assert_succeed "$run --force"
-assert_fail "$install --allowed-signers '$keys/allowed_signers' --mise-bin /bin/true" "too old to read a record without a signer"
+# The external true is in /usr/bin on macOS and may be in /bin on Linux.
+true_bin=$(type -P true)
+assert_fail "$install --allowed-signers '$keys/allowed_signers' --mise-bin '$true_bin'" "too old to read a record without a signer"
 assert_contains "$status --json" '"signature_verification": false'
 assert_contains "cat '$other/state.json'" '"signer": null'
 assert_succeed "$install --allowed-signers '$keys/allowed_signers'"

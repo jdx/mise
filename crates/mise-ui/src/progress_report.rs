@@ -222,7 +222,7 @@ impl VerboseReport {
 
 impl SingleReport for VerboseReport {
     fn println(&self, message: String) {
-        print_unless_paused(move || safe_eprintln!("{}", redact_output(&message)));
+        crate::multi_progress_report::println_unless_paused(message);
     }
     fn set_process_output(&self, message: String) {
         // Not set_message: its dedup collapses repeated phase text, which would

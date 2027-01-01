@@ -33,6 +33,10 @@ fn publish_phases_but_keep_build_output_local() {
         first.inc(42);
         first.retrying();
         second.set_process_output("private build output".into());
+        let pause = mpr.pause_progress();
+        second.println("private source build".into());
+        std::io::Write::write_all(&mut std::io::stderr(), b"prompt finished\n").unwrap();
+        drop(pause);
         second.wait_for(&*first);
         first.inc(458);
         first.finish();
@@ -56,6 +60,11 @@ fn publish_phases_but_keep_build_output_local() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("prompt finished\nprivate source build\n"),
+        "{stderr}"
+    );
     let events = String::from_utf8(output.stdout).unwrap();
     assert!(events.contains("brew:account"), "{events}");
     assert!(events.contains("building formula"), "{events}");

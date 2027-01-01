@@ -162,6 +162,18 @@ pub(crate) fn print_unless_paused(print: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Direct stderr writes bypass the logger. Clear the live frame at the
+/// time of the write, including when a prompt deferred this line.
+pub(crate) fn println_unless_paused(message: String) {
+    print_unless_paused(move || {
+        let line = mise_util::redactions::redact_output(&message);
+        #[cfg(unix)]
+        crate::terminal_host::print(|| safe_eprintln!("{line}"));
+        #[cfg(not(unix))]
+        safe_eprintln!("{line}");
+    });
+}
+
 impl MultiProgressReport {
     pub fn try_get() -> Option<Arc<Self>> {
         INSTANCE.lock().unwrap().as_ref().cloned()
