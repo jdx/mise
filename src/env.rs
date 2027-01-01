@@ -146,6 +146,13 @@ pub(crate) fn env_conf_d_default() -> bool {
     *DEFAULT
 }
 
+/// [`env_conf_d`] for miserc files that say `from_miserc`.
+pub fn env_conf_d_given(from_miserc: Option<bool>) -> bool {
+    MISE_ENV_CONF_D
+        .or(from_miserc)
+        .unwrap_or_else(env_conf_d_default)
+}
+
 /// [`env_conf_d`] as a run from `dir` would resolve it.
 pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
     MISE_ENV_CONF_D
@@ -485,8 +492,9 @@ fn split_env_names(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The environments named by `-E`, `None` when there are none.
-fn arg_environment(args: &[String]) -> Option<Vec<String>> {
+/// The environments named by `-E`, before set names expand. `None` when there
+/// are none.
+pub fn arg_environment(args: &[String]) -> Option<Vec<String>> {
     let arg_defs = HashSet::from(["--profile", "-P", "--env", "-E"]);
 
     let from_args: Vec<String> = if *IS_RUNNING_AS_SHIM {

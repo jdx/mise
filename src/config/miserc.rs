@@ -40,6 +40,12 @@ pub(crate) fn init_global_only() {
 /// Merge the system and global miserc files, skipping project files found
 /// from the working directory.
 fn load_global_miserc_settings() -> MisercSettings {
+    load_global_miserc_settings_from(startup_dir())
+}
+
+/// [`load_global_miserc_settings`] with `cwd` as what templates see as the
+/// working directory.
+fn load_global_miserc_settings_from(cwd: Option<&Path>) -> MisercSettings {
     if super::Settings::no_config() {
         return MisercSettings::default();
     }
@@ -50,7 +56,7 @@ fn load_global_miserc_settings() -> MisercSettings {
         dirs::CONFIG.join("miserc.toml"),
         dirs::CONFIG.join("miserc.local.toml"),
     ] {
-        if let Ok(layer) = load_miserc_files(vec![path]) {
+        if let Ok(layer) = load_miserc_files_from(vec![path], cwd) {
             merge_settings(&mut settings, layer);
         }
     }
@@ -341,6 +347,59 @@ pub(crate) fn get_global_ignored_config_paths() -> Option<&'static BTreeSet<Path
 /// load, which a project `.miserc.toml`, read without trust, must not change.
 pub(crate) fn get_global_env_conf_d() -> Option<bool> {
     global()?.env_conf_d
+}
+
+/// What the miserc files of the machine say about environments.
+#[derive(Debug, Default)]
+pub struct MachineEnvironments {
+    pub env: Option<Vec<String>>,
+    pub env_sets: indexmap::IndexMap<String, Vec<String>>,
+    pub env_conf_d: Option<bool>,
+    /// What the project files above the directory of the run say. A file in the
+    /// directory itself wins over them.
+    pub above: EnvironmentsAbove,
+}
+
+#[derive(Debug, Default)]
+pub struct EnvironmentsAbove {
+    pub env: Option<Vec<String>>,
+    pub env_sets: indexmap::IndexMap<String, Vec<String>>,
+    pub env_conf_d: Option<bool>,
+}
+
+/// [`MachineEnvironments`] for a run in `dir`, which need not exist yet. With
+/// `system_only`, the run gets another global config directory, so the files of
+/// the current one are left out.
+pub fn machine_environments(dir: &Path, system_only: bool) -> MachineEnvironments {
+    let settings = if super::Settings::no_config() {
+        MisercSettings::default()
+    } else if system_only {
+        let path = env::MISE_SYSTEM_CONFIG_DIR.join("miserc.toml");
+        load_miserc_files_from(vec![path], Some(dir)).unwrap_or_default()
+    } else {
+        load_global_miserc_settings_from(Some(dir))
+    };
+    let above = match dir.parent() {
+        Some(parent) if !super::Settings::no_config() => {
+            let files = find_miserc_files(Some(parent))
+                .into_iter()
+                .filter(|path| !path.parent().is_some_and(is_global_miserc_dir))
+                .collect();
+            load_miserc_files_from(files, Some(dir)).unwrap_or_default()
+        }
+        _ => MisercSettings::default(),
+    };
+    let _ = take_tera_accessed_files();
+    MachineEnvironments {
+        env: settings.env,
+        env_sets: settings.env_sets.unwrap_or_default(),
+        env_conf_d: settings.env_conf_d,
+        above: EnvironmentsAbove {
+            env: above.env,
+            env_sets: above.env_sets.unwrap_or_default(),
+            env_conf_d: above.env_conf_d,
+        },
+    }
 }
 
 /// The system and global miserc settings, without project files.

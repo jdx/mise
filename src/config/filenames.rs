@@ -452,6 +452,20 @@ fn env_config_patterns_with_conf_d(env: &str, local: bool, env_conf_d: bool) -> 
     patterns
 }
 
+/// Whether a directory above `dir` has a config file for the environment `env`.
+/// Dotted `conf.d` fragments count also where `env_conf_d` is off.
+pub fn environment_file_above(dir: &Path, env: &str) -> bool {
+    let patterns = [false, true]
+        .into_iter()
+        .flat_map(|local| env_config_patterns_with_conf_d(env, local, true))
+        .collect_vec();
+    dir.ancestors().skip(1).any(|dir| {
+        patterns
+            .iter()
+            .any(|pattern| config_glob(dir, pattern).into_iter().any(|p| p.is_file()))
+    })
+}
+
 pub static DEFAULT_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
     layer_config_filenames(
         SHARED_CONFIG_FILENAMES.iter().map(String::as_str),
