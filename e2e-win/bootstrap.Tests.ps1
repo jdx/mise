@@ -308,6 +308,45 @@ restart_when = { run = "exit 1", timeout = "1s", interval = "1s", on_timeout = "
             Get-State mise-test | Should -Be 'Stopped Manual'
         }
 
+        It 'does not restart a service while one that needs it is busy or disabled' {
+            if (-not $script:Hosted) { Set-ItResult -Skipped -Because 'it changes services'; return }
+            Set-Service mise-test-user -StartupType Manual
+            Start-Service mise-test-user
+            $before = Get-ServiceProcess mise-test-user
+            $before | Should -Not -Be 0
+            $config = @"
+[bootstrap.services.mise-test]
+enabled = false
+
+[bootstrap.files."$script:FileTarget"]
+content = "busy"
+notify = ["mise-test"]
+"@
+            @"
+$config
+
+[bootstrap.services.mise-test-user]
+enabled = false
+restart_when = { run = "exit 1", timeout = "1s", interval = "1s", on_timeout = "skip" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap --yes --only files,services 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-ServiceProcess mise-test-user | Should -Be $before
+
+            # The restart is still to be made, and now nothing holds it but the startup type.
+            $config | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            Set-Service mise-test-user -StartupType Disabled
+            $out = mise bootstrap services apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Not -Be 0
+            $out | Should -BeLike '*mise-test-user*disabled*'
+            Get-ServiceProcess mise-test-user | Should -Be $before
+
+            Set-Service mise-test-user -StartupType Manual
+            $out = mise bootstrap services apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            Get-ServiceProcess mise-test-user | Should -Not -BeIn @(0, $before)
+        }
+
         It 'leaves out a service that this computer does not have, unless asked for it' {
             @"
 [bootstrap.services.mise-no-such-service]

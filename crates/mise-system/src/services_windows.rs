@@ -4,6 +4,9 @@
 //! started, as a service with the startup type "Manual" can, and a masked one cannot, as with
 //! "Disabled".
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use jdx_err::{Context, Result, bail, err};
 use windows_sys::Win32::System::Services::{
     SERVICE_CHANGE_CONFIG, SERVICE_PAUSE_CONTINUE, SERVICE_START, SERVICE_STOP,
@@ -11,12 +14,17 @@ use windows_sys::Win32::System::Services::{
 
 use crate::host::Config;
 use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
+use crate::restart_gate::RestartWhen;
 use crate::service_apply;
 use crate::windows_service_manager::{
     LOOK, Manager, RunState, Snapshot, StartType, is_denied, is_missing,
 };
 
 pub use super::services_common::*;
+
+/// The services that the config declares, by their name in lower case, with the entry's name and
+/// check.
+type Declared = HashMap<String, (String, Option<RestartWhen>)>;
 
 const USER_UNIT: &str = "managing an existing systemd user unit is only supported on Linux; set `command` to define a user service";
 
@@ -30,7 +38,10 @@ pub struct ServiceRequest {
     /// and cannot be applied here.
     existing_user_unit: bool,
     origin: Option<ResourceOrigin>,
-    restart_when: Option<crate::restart_gate::RestartWhen>,
+    restart_when: Option<RestartWhen>,
+    /// Every declared service, also those that are not applied: a restart of this one can
+    /// restart them too.
+    declared: Arc<Declared>,
     inspection: Option<Inspection>,
 }
 
@@ -83,6 +94,8 @@ struct ServiceAction {
     /// The name in one spelling, since Windows ignores its case.
     unit: String,
     notified: bool,
+    /// The checks that pass before it is applied.
+    checks: Vec<RestartWhen>,
 }
 
 impl service_apply::Action for ServiceAction {
@@ -130,14 +143,35 @@ pub fn status_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest
 pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
     let system = compose_system_declarations(config)?;
     let user = compose_existing_user_unit_declarations(config)?;
-    system
+    let mut requests = system
         .into_iter()
         .map(|entry| (entry, false))
         .chain(user.into_iter().map(|entry| (entry, true)))
         .map(|((name, (config, origin)), user)| {
             ServiceRequest::from_toml(name, config, Some(origin), user)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    know_each_other(&mut requests);
+    Ok(requests)
+}
+
+fn know_each_other(requests: &mut [ServiceRequest]) {
+    let mut declared = Declared::new();
+    for request in requests
+        .iter()
+        .filter(|request| !request.existing_user_unit)
+    {
+        let (_, check) = declared
+            .entry(request.unit())
+            .or_insert_with(|| (request.name.clone(), None));
+        if check.is_none() {
+            *check = request.restart_when.clone();
+        }
+    }
+    let declared = Arc::new(declared);
+    for request in requests {
+        request.declared = declared.clone();
+    }
 }
 
 /// The requests in `declared` that `names` selects, inspected. Two entries can name one service
@@ -217,10 +251,8 @@ impl ServiceRequest {
             bail!("invalid bootstrap service name '{name}'");
         }
         validate_masked(&name, &config)?;
-        let restart_when = crate::restart_gate::RestartWhen::from_toml(
-            &format!("bootstrap service '{name}'"),
-            config.restart_when,
-        )?;
+        let restart_when =
+            RestartWhen::from_toml(&format!("bootstrap service '{name}'"), config.restart_when)?;
         Ok(Self {
             name,
             state: config.state,
@@ -233,6 +265,7 @@ impl ServiceRequest {
             existing_user_unit,
             origin,
             restart_when,
+            declared: Arc::default(),
             inspection: None,
         })
     }
@@ -242,10 +275,7 @@ impl ServiceRequest {
     }
 
     fn inspect(&self, manager: &Manager) -> Inspection {
-        let service = match manager
-            .service(&self.name, LOOK)
-            .and_then(|service| service.snapshot())
-        {
+        let service = match manager.look(&self.name) {
             Ok(service) => service,
             Err(error) if is_missing(&error) => {
                 return Inspection::Missing(manager.name_of(&self.name));
@@ -306,6 +336,59 @@ impl ServiceRequest {
         }
     }
 
+    /// Whether the service has to be resumed before it is told to reload.
+    fn resumes_to_reload(&self, service: &Snapshot, notified: bool) -> bool {
+        self.operation(service, notified) == Some(Operation::Reload)
+            && matches!(service.state, RunState::Paused | RunState::Pausing)
+    }
+
+    /// A service that would have to restart too and cannot, since it is disabled.
+    fn blocked_by<'a>(&self, service: &'a Snapshot, notified: bool) -> Option<&'a str> {
+        (self.operation(service, notified) == Some(Operation::Restart))
+            .then(|| service.disabled_dependents.first().map(String::as_str))
+            .flatten()
+    }
+
+    /// As [`Self::blocked_by`], leaving out the services that the config declares: they may
+    /// change before this one does.
+    fn blocked_for_good<'a>(&self, service: &'a Snapshot, notified: bool) -> Option<&'a str> {
+        self.blocked_by(service, notified)?;
+        service
+            .disabled_dependents
+            .iter()
+            .find(|name| !self.declared.contains_key(&name.to_lowercase()))
+            .map(String::as_str)
+    }
+
+    /// The different checks to wait for before the change, with the entry that sets each: that
+    /// of this service, and those of the services that stop with it.
+    fn checks(&self, service: &Snapshot, notified: bool) -> Vec<(&str, &RestartWhen)> {
+        if !self.interrupts(service, notified) {
+            return vec![];
+        }
+        let own = self
+            .restart_when
+            .as_ref()
+            .map(|check| (self.name.as_str(), check));
+        let stops = matches!(
+            self.operation(service, notified),
+            Some(Operation::Stop | Operation::Restart)
+        );
+        let others = service
+            .dependents
+            .iter()
+            .filter(|_| stops)
+            .filter_map(|name| self.declared.get(&name.to_lowercase()))
+            .filter_map(|(name, check)| Some((name.as_str(), check.as_ref()?)));
+        let mut checks: Vec<(&str, &RestartWhen)> = vec![];
+        for (name, check) in own.into_iter().chain(others) {
+            if !checks.iter().any(|(_, other)| *other == check) {
+                checks.push((name, check));
+            }
+        }
+        checks
+    }
+
     fn plan(&self, notified: bool) -> ResourcePlan {
         let (current, action, denied) = match &self.inspection {
             None => ("not inspected".to_string(), ResourceAction::Unknown, false),
@@ -329,6 +412,19 @@ impl ServiceRequest {
                 ResourceAction::Unknown,
                 false,
             ),
+            Some(Inspection::Present { service, .. })
+                if let Some(name) = self.blocked_for_good(service, notified) =>
+            {
+                (
+                    format!(
+                        "{}; {}; a restart would stop service {name}, which is disabled and could not start again",
+                        service.state.as_str(),
+                        service.start_type.as_str()
+                    ),
+                    ResourceAction::Unknown,
+                    false,
+                )
+            }
             Some(Inspection::Present { service, denied }) => {
                 let changes = service.start_type != self.start_type
                     || self.operation(service, notified).is_some();
@@ -366,9 +462,7 @@ impl ServiceRequest {
                     in_brief(&service.dependents)
                 ));
             }
-            if let Some(check) = &self.restart_when
-                && self.interrupts(service, notified)
-            {
+            for (_, check) in self.checks(service, notified) {
                 desired.push_str(&format!("; a restart waits {}", check.describe()));
             }
         }
@@ -407,6 +501,9 @@ impl ServiceRequest {
                     ));
                 }
             }
+            if self.resumes_to_reload(service, notified) {
+                steps.push(format!("resume service {}", self.name));
+            }
             steps.push(format!("{} service {}", operation.as_str(), self.name));
         }
         if service.start_type != self.start_type {
@@ -420,18 +517,52 @@ impl ServiceRequest {
         steps
     }
 
+    /// Why the change must not be made after all, now that the service is as it is. `passed` are
+    /// the checks that it waited for.
+    fn refusal(
+        &self,
+        now: &Snapshot,
+        notified: bool,
+        passed: &[RestartWhen],
+        forced: bool,
+    ) -> Option<String> {
+        if now.driver {
+            return Some(format!(
+                "refusing to change '{}': it is a driver",
+                self.name
+            ));
+        }
+        if let Some(name) = self.blocked_by(now, notified) {
+            return Some(format!(
+                "cannot restart service {}: service {name} needs it, and is disabled, so it could not start again",
+                self.name
+            ));
+        }
+        // A service started after the plan was made, which now would be interrupted.
+        self.checks(now, notified)
+            .into_iter()
+            .find(|(_, check)| !forced && !passed.contains(check))
+            .map(|(name, _)| {
+                format!(
+                    "not changing service {}: it would now interrupt service {name}, whose \
+                     restart_when check has not run; apply again",
+                    self.name
+                )
+            })
+    }
+
     /// Make the change, from the state that the service is in now.
-    fn converge(&self, manager: &Manager, notified: bool) -> Result<()> {
+    fn converge(&self, manager: &Manager, notified: bool, passed: &[RestartWhen]) -> Result<()> {
         let look = |rights| {
             manager
                 .service(&self.name, LOOK | rights)
                 .wrap_err_with(|| format!("failed to open service {}", self.name))
         };
-        let now = look(0)?
-            .snapshot()
+        let now = manager
+            .look(&self.name)
             .wrap_err_with(|| format!("failed to look at service {}", self.name))?;
-        if now.driver {
-            bail!("refusing to change '{}': it is a driver", self.name);
+        if let Some(reason) = self.refusal(&now, notified, passed, crate::restart_gate::forced()) {
+            bail!(reason);
         }
         let operation = self.operation(&now, notified);
         let mut rights = operation.map_or(0, Operation::rights);
@@ -449,9 +580,14 @@ impl ServiceRequest {
             None => Ok(()),
             Some(Operation::Start) => service.start(),
             Some(Operation::Resume) => service.resume(),
-            Some(Operation::Reload) => service.reload(),
-            Some(Operation::Stop) => manager.stop(&service).1,
-            Some(Operation::Restart) => manager.restart(&service),
+            Some(Operation::Reload) => {
+                if self.resumes_to_reload(&now, notified) {
+                    service.resume()?;
+                }
+                service.reload()
+            }
+            Some(Operation::Stop) => manager.stop(&service, &now.dependents).1,
+            Some(Operation::Restart) => manager.restart(&service, &now.dependents),
         }
     }
 }
@@ -534,7 +670,9 @@ fn apply_requests(
                 unknown = true;
                 continue;
             }
-            Some(Inspection::Present { service, .. }) if !service.driver => service,
+            Some(Inspection::Present { service, .. }) if plan.action != ResourceAction::Unknown => {
+                service
+            }
             _ if dry_run => {
                 warn!(
                     "would not change {}: current {}, desired {} (manual action required)",
@@ -553,7 +691,16 @@ fn apply_requests(
         if plan.action == ResourceAction::Noop {
             continue;
         }
+        let checks = request.checks(service, notified);
+        if let [(name, _), (other, _), ..] = checks.as_slice() {
+            bail!(
+                "services: changing '{}' interrupts '{name}' and '{other}', which have a different \
+                 restart_when; give them the same check or remove one",
+                request.name
+            );
+        }
         let action = ServiceAction {
+            checks: checks.iter().map(|(_, check)| (*check).clone()).collect(),
             unit: request.unit(),
             request: request.clone(),
             // A service that the change starts anyway needs no second look at its files, but
@@ -562,9 +709,7 @@ fn apply_requests(
                 && request.state == ServiceState::Running
                 && request.on_change != ServiceChangeAction::None,
         };
-        if let Some(check) = &request.restart_when
-            && request.interrupts(service, notified)
-        {
+        for (_, check) in checks {
             service_apply::add_gate(&mut gates, &action, &request.name, check)?;
             if dry_run {
                 miseprintln!(
@@ -613,7 +758,10 @@ fn apply_now(actions: Vec<ServiceAction>) -> Result<()> {
         .map_err(|error| err!("the Service Control Manager cannot be reached: {error}"))?;
     let mut result = Ok(());
     for action in actions {
-        if let Err(error) = action.request.converge(&manager, action.notified) {
+        if let Err(error) = action
+            .request
+            .converge(&manager, action.notified, &action.checks)
+        {
             if result.is_ok() {
                 result = Err(error);
             } else {
@@ -647,6 +795,7 @@ mod tests {
             reloads: false,
             driver: false,
             dependents: vec![],
+            disabled_dependents: vec![],
         }
     }
 
@@ -770,6 +919,89 @@ mod tests {
                 "set the startup type of service example to automatic",
                 "start service example"
             ]
+        );
+    }
+
+    const CHECK: &str = "restart_when = { run = \"exit 1\", on_timeout = \"skip\" }";
+
+    #[test]
+    fn a_restart_waits_for_the_checks_of_what_stops_with_it() {
+        let mut requests = [
+            try_request("example", "").unwrap(),
+            try_request("Worker", CHECK).unwrap(),
+        ];
+        know_each_other(&mut requests);
+        let [request, _] = requests;
+        let needed = Snapshot {
+            dependents: vec!["other".to_string(), "worker".to_string()],
+            ..service(RunState::Running, StartType::Automatic)
+        };
+        let checks = request.checks(&needed, true);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].0, "Worker");
+        assert!(request.checks(&needed, false).is_empty());
+        let desired = inspected(request.clone(), needed.clone())
+            .plan(true)
+            .desired;
+        assert!(desired.contains("; a restart waits "), "{desired}");
+
+        // A reload stops nothing.
+        let reloading = Snapshot {
+            reloads: true,
+            ..needed.clone()
+        };
+        assert!(request.checks(&reloading, true).is_empty());
+
+        // The worker started after the plan was made, so its check has not run.
+        let passed = [checks[0].1.clone()];
+        assert!(request.refusal(&needed, true, &[], false).is_some());
+        assert_eq!(request.refusal(&needed, true, &[], true), None);
+        assert_eq!(request.refusal(&needed, true, &passed, false), None);
+    }
+
+    #[test]
+    fn a_service_that_started_after_the_plan_is_not_interrupted_unchecked() {
+        let request = request(CHECK);
+        let stopped = service(RunState::Stopped, StartType::Automatic);
+        assert!(request.checks(&stopped, true).is_empty());
+        assert_eq!(request.refusal(&stopped, true, &[], false), None);
+        let running = service(RunState::Running, StartType::Automatic);
+        let reason = request.refusal(&running, true, &[], false).unwrap();
+        assert!(reason.contains("apply again"), "{reason}");
+    }
+
+    #[test]
+    fn does_not_stop_what_could_not_start_again() {
+        let needed = Snapshot {
+            dependents: vec!["worker".to_string()],
+            disabled_dependents: vec!["worker".to_string()],
+            ..service(RunState::Running, StartType::Automatic)
+        };
+        let plan = inspected(request(""), needed.clone()).plan(true);
+        assert_eq!(plan.action, ResourceAction::Unknown);
+        assert!(plan.current.contains("worker"), "{}", plan.current);
+        assert!(request("").refusal(&needed, true, &[], true).is_some());
+        // Only a restart needs it to start again.
+        assert_eq!(request("").refusal(&needed, false, &[], false), None);
+        let stop = request("state = \"stopped\"");
+        assert_eq!(stop.refusal(&needed, false, &[], false), None);
+
+        // One that the config declares may be enabled by the time of the restart.
+        let mut requests = [request(""), try_request("Worker", "").unwrap()];
+        know_each_other(&mut requests);
+        let plan = inspected(requests[0].clone(), needed).plan(true);
+        assert_eq!(plan.action, ResourceAction::Update);
+    }
+
+    #[test]
+    fn resumes_a_paused_service_before_a_reload() {
+        let paused = Snapshot {
+            reloads: true,
+            ..service(RunState::Paused, StartType::Automatic)
+        };
+        assert_eq!(
+            request("").steps(&paused, true),
+            ["resume service example", "reload service example"]
         );
     }
 

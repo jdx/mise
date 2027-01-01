@@ -104,6 +104,8 @@ pub(crate) struct Snapshot {
     pub(crate) driver: bool,
     /// The running services that need this one, in the order to stop them.
     pub(crate) dependents: Vec<String>,
+    /// Those of them that are disabled: once stopped, they do not start again.
+    pub(crate) disabled_dependents: Vec<String>,
 }
 
 pub(crate) struct Manager(Handle);
@@ -160,6 +162,23 @@ impl Manager {
         })
     }
 
+    /// What the service is and does now.
+    pub(crate) fn look(&self, name: &str) -> io::Result<Snapshot> {
+        let mut snapshot = self.service(name, LOOK)?.snapshot()?;
+        // One that may not be looked at may not be stopped either, which is found out later.
+        snapshot.disabled_dependents = snapshot
+            .dependents
+            .iter()
+            .filter(|name| {
+                self.service(name, LOOK)
+                    .and_then(|service| service.start_type())
+                    .is_ok_and(|start_type| start_type == StartType::Disabled)
+            })
+            .cloned()
+            .collect();
+        Ok(snapshot)
+    }
+
     /// The name of the service that Windows shows as `display_name`.
     pub(crate) fn name_of(&self, display_name: &str) -> Option<String> {
         let display_name = wide(display_name);
@@ -189,49 +208,80 @@ impl Manager {
         }
     }
 
-    /// Stop the service, after the running services that need it. Returns those, in the order in
-    /// which they stopped, also when the service itself then did not stop.
-    pub(crate) fn stop(&self, service: &Service) -> (Vec<String>, Result<()>) {
-        let mut stopped = vec![];
-        let mut stop_all = || {
-            for name in service
-                .active_dependents()
-                .wrap_err_with(|| format!("failed to list what needs {}", service.name))?
-            {
-                self.service(&name, LOOK | SERVICE_STOP)
-                    .wrap_err_with(|| format!("failed to open service {name}"))?
-                    .stop()?;
-                stopped.push(name);
+    /// Stop the service, after `dependents`, the running services that need it. Windows refuses
+    /// when another one needs it by now. Returns those that were told to stop, in that order and
+    /// with the service itself, also when one of them then did not stop.
+    pub(crate) fn stop(
+        &self,
+        service: &Service,
+        dependents: &[String],
+    ) -> (Vec<String>, Result<()>) {
+        let mut told = vec![];
+        let mut stop = |service: &Service| {
+            // Noted before the wait, which can fail for a service that stops later.
+            if service.request_stop()? {
+                told.push(service.name.clone());
             }
-            service.stop()
+            service.wait_for(RunState::Stopped)
         };
-        let result = stop_all();
-        (stopped, result)
+        let result = dependents
+            .iter()
+            .try_for_each(|name| {
+                let dependent = self
+                    .service(name, LOOK | SERVICE_STOP)
+                    .wrap_err_with(|| format!("failed to open service {name}"))?;
+                stop(&dependent)
+            })
+            .and_then(|()| stop(service));
+        (told, result)
     }
 
-    /// Stop and start the service, and the running services that need it.
-    pub(crate) fn restart(&self, service: &Service) -> Result<()> {
-        let (stopped, result) = self.stop(service);
-        let mut result = result.and_then(|()| service.start());
-        // Those that ran before run again, whatever became of the service.
-        for name in stopped.iter().rev() {
+    /// Stop and start the service, and `dependents`, the running services that need it.
+    pub(crate) fn restart(&self, service: &Service, dependents: &[String]) -> Result<()> {
+        let (told, mut result) = self.stop(service, dependents);
+        // Those that ran before run again, whatever failed.
+        for name in told.iter().rev() {
             let started = self
                 .service(name, LOOK | SERVICE_START)
                 .wrap_err_with(|| format!("failed to open service {name}"))
-                .and_then(|service| service.start());
+                .and_then(|service| service.start())
+                .wrap_err_with(|| {
+                    format!("service {name} was stopped for a restart and did not start again")
+                });
             match (started, &result) {
                 (Err(error), Ok(())) => result = Err(error),
                 (Err(error), Err(_)) => warn!("services: {error:#}"),
                 (Ok(()), _) => {}
             }
         }
+        // It had stopped by itself in the meantime.
+        if result.is_ok() && !told.contains(&service.name) {
+            result = service.start();
+        }
         result
     }
 }
 
 impl Service {
-    pub(crate) fn snapshot(&self) -> io::Result<Snapshot> {
+    /// What [`Manager::look`] returns, without the start types of the dependents.
+    fn snapshot(&self) -> io::Result<Snapshot> {
         let status = self.status()?;
+        let state = RunState::from_code(status.dwCurrentState);
+        Ok(Snapshot {
+            state,
+            start_type: self.start_type()?,
+            reloads: status.dwControlsAccepted & SERVICE_ACCEPT_PARAMCHANGE != 0,
+            driver: status.dwServiceType & SERVICE_DRIVER != 0,
+            dependents: if state == RunState::Stopped {
+                vec![]
+            } else {
+                self.active_dependents()?
+            },
+            disabled_dependents: vec![],
+        })
+    }
+
+    fn start_type(&self) -> io::Result<StartType> {
         let mut size = 0;
         // SAFETY: an empty buffer only asks for the size
         unsafe { QueryServiceConfigW(self.handle.0, null_mut(), 0, &mut size) };
@@ -248,23 +298,11 @@ impl Service {
             )
         })?;
         // SAFETY: filled in by the call
-        let start_type = match unsafe { (*config).dwStartType } {
+        Ok(match unsafe { (*config).dwStartType } {
             SERVICE_DEMAND_START => StartType::Manual,
             SERVICE_DISABLED => StartType::Disabled,
             // Drivers have two more, for starting with Windows itself.
             _ => StartType::Automatic,
-        };
-        let state = RunState::from_code(status.dwCurrentState);
-        Ok(Snapshot {
-            state,
-            start_type,
-            reloads: status.dwControlsAccepted & SERVICE_ACCEPT_PARAMCHANGE != 0,
-            driver: status.dwServiceType & SERVICE_DRIVER != 0,
-            dependents: if state == RunState::Stopped {
-                vec![]
-            } else {
-                self.active_dependents()?
-            },
         })
     }
 
@@ -319,13 +357,14 @@ impl Service {
             .wrap_err_with(|| format!("failed to reload service {}", self.name))
     }
 
-    fn stop(&self) -> Result<()> {
+    /// Tell the service to stop, without waiting for it. Whether it still ran.
+    fn request_stop(&self) -> Result<bool> {
         self.settle()?;
         match self.control(SERVICE_CONTROL_STOP) {
-            Err(error) if !is(&error, ERROR_SERVICE_NOT_ACTIVE) => {
-                Err(error).wrap_err_with(|| format!("failed to stop service {}", self.name))
-            }
-            _ => self.wait_for(RunState::Stopped),
+            Err(error) if is(&error, ERROR_SERVICE_NOT_ACTIVE) => Ok(false),
+            result => result
+                .map(|()| true)
+                .wrap_err_with(|| format!("failed to stop service {}", self.name)),
         }
     }
 
@@ -462,7 +501,7 @@ mod tests {
 
     fn look(name: &str) -> Option<Snapshot> {
         match Manager::open().unwrap().service(name, LOOK) {
-            Ok(service) => Some(service.snapshot().unwrap()),
+            Ok(_) => Some(Manager::open().unwrap().look(name).unwrap()),
             // Some services show themselves only to administrators and users at the console.
             Err(error) => {
                 assert!(is_denied(&error) && !crate::windows_security::is_elevated());

@@ -430,7 +430,11 @@ shows, such as "OpenSSH SSH Server". `Get-Service` lists both, and
 
 Windows cannot stop a service while others that need it are running, so mise
 stops those first. After a restart it starts them again; with
-`state = "stopped"` they stay stopped. The dry run lists each of them.
+`state = "stopped"` they stay stopped. The dry run lists each of them. If one
+that you declare has a [`restart_when`](#restart-when) check, mise waits for
+that check too, and refuses the change if two different checks would apply. mise
+also refuses a restart that would stop a disabled service, because Windows
+would not start it again.
 
 Changing a service needs administrator rights, and mise does not ask for them:
 run it in a terminal opened with "Run as administrator". Without them, plans
