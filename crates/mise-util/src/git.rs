@@ -1604,10 +1604,21 @@ fn resolve_checkout_path(path: &Path) -> PathBuf {
     let Ok(path) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
-    // One name at a time, because a `..` goes to the parent of the directory a
-    // link names, and a link can follow a `..` out of a missing directory.
+    resolve_missing_path(&path, MAX_LINKS)
+}
+
+/// Most links followed for one missing path, as many as Linux follows.
+const MAX_LINKS: usize = 40;
+
+/// [`resolve_checkout_path`] for an absolute path that cannot be canonicalized.
+///
+/// It goes one name at a time, because a `..` goes to the parent of the
+/// directory a link names, a link can follow a `..` out of a missing directory,
+/// and a link can name something that is missing itself.
+fn resolve_missing_path(path: &Path, links: usize) -> PathBuf {
     let mut resolved = PathBuf::new();
-    for component in path.components() {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
         match component {
             Component::ParentDir => {
                 resolved.pop();
@@ -1616,6 +1627,12 @@ fn resolve_checkout_path(path: &Path) -> PathBuf {
                 resolved.push(name);
                 if let Ok(real) = resolved.canonicalize() {
                     resolved = real;
+                } else if links > 0
+                    && let Ok(target) = resolved.read_link()
+                {
+                    resolved.pop();
+                    let path = resolved.join(target).join(components.as_path());
+                    return resolve_missing_path(&path, links - 1);
                 }
             }
             root => resolved.push(root),

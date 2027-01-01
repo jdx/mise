@@ -314,5 +314,21 @@ mod tests {
         assert_eq!(name(&repo.base.join("gone/../link/gone")), hashed);
         std::fs::create_dir(repo.base.join("gone")).unwrap();
         assert_eq!(name(&repo.base.join("gone/../link/gone")), hashed);
+
+        // a link to what does not exist yet leads to the same checkout
+        for (link, target) in [
+            ("absolute", repo.base.join("fix_login/a")),
+            ("relative", PathBuf::from("fix_login/b/../c")),
+        ] {
+            let link = repo.base.join(link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(name(&link), hashed);
+            assert_eq!(name(&link.join("data")), hashed);
+            std::fs::create_dir_all(repo.base.join(&target)).unwrap();
+            assert_eq!(name(&link.join("data")), hashed);
+        }
+        // and one that leads nowhere ends
+        std::os::unix::fs::symlink("loop", repo.base.join("loop")).unwrap();
+        assert_eq!(name(&repo.base.join("loop/data")), "main");
     }
 }
