@@ -41,7 +41,7 @@ A local transfer includes uncommitted changes and untracked files, including
 files ignored by Git. It skips Git metadata, `target`, `node_modules`, and
 some common credential files such as `.env`. Check the list for secrets.
 Use `mise bootstrap offer --exclude 'private*'` to omit additional files.
-Only regular files are supported, up to 10,000 files and 64 MiB per snapshot.
+Snapshots support only regular files. Each snapshot can contain up to 10,000 files and 10,000 directories, with a total size limit of 64 MiB.
 Compare the SHA-256 digest on both computers before loading it.
 
 Applying keeps the project under `$MISE_DATA_DIR/bootstrap-projects`.

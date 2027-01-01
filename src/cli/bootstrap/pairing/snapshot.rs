@@ -4,6 +4,7 @@ use super::{ask, confirm, review};
 use jdx_err::{Result, bail, err};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -12,6 +13,7 @@ use std::{
 
 pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 const FILES: usize = 10_000;
+const DIRECTORIES: usize = 10_000;
 const SKIP: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -115,6 +117,8 @@ pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
     if count == 0 {
         bail!("empty snapshot");
     }
+    // Check the same directory budget before asking to send the snapshot.
+    parse(&data)?;
     safe_eprintln!("Snapshot SHA-256    {}", digest(&data));
     confirm("Send exactly these files? Check for secrets before allowing.").await?;
     Ok(data)
@@ -126,14 +130,22 @@ fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
         .ok_or_else(|| err!("truncated snapshot"))
 }
 
-pub(super) fn extract(mut data: &[u8], dir: &Path) -> Result<()> {
+struct Entry<'a> {
+    path: &'a str,
+    mode: u32,
+    bytes: &'a [u8],
+}
+
+// Validate the entire tree before writing anything. File and byte limits
+// alone allow millions of distinct directories in a single snapshot.
+fn parse(mut data: &[u8]) -> Result<Vec<Entry<'_>>> {
     if data.is_empty() || data.len() > LIMIT {
         bail!("invalid snapshot size");
     }
-    let mut count = 0;
+    let mut entries = Vec::new();
+    let mut directories = HashSet::new();
     while !data.is_empty() {
-        count += 1;
-        if count > FILES {
+        if entries.len() == FILES {
             bail!("too many snapshot files");
         }
         let n = u16::from_be_bytes(take(&mut data, 2)?.try_into()?);
@@ -146,6 +158,24 @@ pub(super) fn extract(mut data: &[u8], dir: &Path) -> Result<()> {
         };
         let size = u32::from_be_bytes(take(&mut data, 4)?.try_into()?);
         let bytes = take(&mut data, size as usize)?;
+        let mut current = path;
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            // Every previously seen directory already includes its ancestors.
+            if !directories.insert(parent) {
+                break;
+            }
+            if directories.len() > DIRECTORIES {
+                bail!("snapshot exceeds {DIRECTORIES} directories");
+            }
+            current = parent;
+        }
+        entries.push(Entry { path, mode, bytes });
+    }
+    Ok(entries)
+}
+
+pub(super) fn extract(data: &[u8], dir: &Path) -> Result<()> {
+    for Entry { path, mode, bytes } in parse(data)? {
         let file = dir.join(path);
         fs::create_dir_all(file.parent().ok_or_else(|| err!("invalid path"))?)?;
         OpenOptions::new()
@@ -154,7 +184,7 @@ pub(super) fn extract(mut data: &[u8], dir: &Path) -> Result<()> {
             .mode(mode)
             .open(file)?
             .write_all(bytes)?;
-        safe_eprintln!("  {path} ({size} bytes)");
+        safe_eprintln!("  {path} ({} bytes)", bytes.len());
     }
     Ok(())
 }
@@ -162,6 +192,28 @@ pub(super) fn extract(mut data: &[u8], dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_budget_counts_unique_parents_before_writing() -> Result<()> {
+        fn append(data: &mut Vec<u8>, path: &str) {
+            data.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            data.extend_from_slice(path.as_bytes());
+            data.extend_from_slice(&[0; 5]);
+        }
+
+        let dir = tempfile::tempdir()?;
+        let mut data = Vec::new();
+        for i in 0..DIRECTORIES / 2 {
+            append(&mut data, &format!("{i}/sub/file"));
+        }
+        append(&mut data, "0/sub/another");
+        assert!(parse(&data).is_ok());
+        append(&mut data, "0/extra/file");
+        let error = extract(&data, dir.path()).unwrap_err();
+        assert!(error.to_string().contains("directories"));
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
     #[test]
     fn only_new_regular_files_inside_the_project() -> Result<()> {
         let dir = tempfile::tempdir()?;
