@@ -68,7 +68,7 @@ resource-level changes.
   mise clones the repository, then shows it, its commit, who signed the commit according to GitHub, and the role, and asks before it loads any configuration from it or updates an existing checkout. It then shows what would change and asks again, or stops there with `--dry-run`. A role is an environment or a set from `[env_sets]`. Without `-E`, `MISE_ENV` or a default in the repository or your global config, mise offers those the repository has. One given with `-E` that neither it nor your own config has is an error. `--yes` does not answer these questions, and without a terminal nothing runs. See <https://mise.jdx.dev/bootstrap/from-repository.html#review>.
 - **`-n --dry-run`** — Show what would change without changing anything
 
-  Hooks and the `bootstrap` task are printed instead of run.
+  Hooks and the `bootstrap` task are printed instead of run. Before a subcommand, it is the same as that subcommand's own `--dry-run`; a subcommand that makes changes and cannot preview them fails.
 - **`-y --yes`** — Skip confirmation prompts
 - **`--skip-dirty`** — Skip configured repositories with local changes instead of failing
 - **`--force-dotfiles`** — Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory

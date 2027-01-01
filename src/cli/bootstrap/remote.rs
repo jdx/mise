@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use jdx_err::{Result, WrapErr, bail};
 
-use super::bootstrap_hooks_enabled;
 use super::parts::{BootstrapPartArg, bootstrap_part_name, warn_legacy_part_aliases};
 use super::source::parse_repository_source;
+use super::{bootstrap_hooks_enabled, no_dry_run};
 
 use crate::config::Config;
 use crate::system;
@@ -542,6 +542,16 @@ struct BootstrapRemoteStatus {
 }
 
 impl BootstrapRemote {
+    /// `mise bootstrap --dry-run` before this command
+    pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
+        match &self.command {
+            None => self.dry_run = true,
+            Some(BootstrapRemoteCommands::Exec(_)) => no_dry_run("bootstrap remote exec")?,
+            Some(BootstrapRemoteCommands::Status(_)) => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         if let Some(command) = &self.command {
             let name = match command {

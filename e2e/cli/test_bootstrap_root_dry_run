@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# `mise bootstrap --dry-run <subcommand>` previews as `<subcommand> --dry-run`
+# does, and refuses a subcommand that makes changes but has no dry run.
+
+git_commit() {
+  git -C "$1" add .
+  git -C "$1" -c user.email=test@example.com -c user.name="Test User" commit -q -m "$2"
+}
+
+src="$PWD/source-repo"
+mkdir -p "$src" sources project
+git -C "$src" init -q -b main
+echo v1 >"$src/version.txt"
+git_commit "$src" v1
+echo "set number" >sources/vimrc
+echo "set ruler" >sources/extra
+
+# a compose that only records that it was asked to start something
+cat >fake-compose <<'EOF'
+#!/bin/sh
+case " $* " in
+*" ps "*) ;;
+*" up "*) touch "$(dirname "$0")/compose-up" ;;
+*" --services "*) echo cache ;;
+*" --format json "*) echo '{"services":{"cache":{}}}' ;;
+*" --hash=* "*) echo "cache one" ;;
+esac
+EOF
+
+cat >mise.toml <<EOF
+[bootstrap.repos]
+"~/src/repo" = { url = "file://$src", ref = "main" }
+
+[bootstrap.mise_shell_activate]
+zsh = true
+
+[bootstrap.compose.demo]
+project_dir = "$PWD/project"
+files = ["compose.yaml"]
+wait = false
+command = ["sh", "$PWD/fake-compose"]
+engine_command = ["true"]
+
+[dotfiles]
+"~/.vimrc" = { source = "$PWD/sources/vimrc", mode = "copy" }
+EOF
+cat >mise.extra.toml <<EOF
+[dotfiles]
+"~/.extra" = { source = "$PWD/sources/extra", mode = "copy" }
+EOF
+echo "services: {cache: {image: cache}}" >project/compose.yaml
+cp mise.toml before.toml
+
+for flag in --dry-run -n; do
+  assert_contains "mise bootstrap $flag repos apply --yes 2>&1" "git clone --branch main file://$src"
+  assert_directory_not_exists "$HOME/src/repo"
+done
+# the flag before `bootstrap` reaches the subcommand too
+assert_succeed "mise --dry-run bootstrap repos apply --yes"
+assert_directory_not_exists "$HOME/src/repo"
+
+assert_contains "mise bootstrap --dry-run mise-shell-activate apply --yes 2>&1" "edit ~/.zshrc (block:activate)"
+assert_fail "test -e ~/.zshrc"
+
+assert_succeed "mise bootstrap --dry-run compose apply --yes"
+assert_fail "test -e compose-up"
+
+assert_succeed "mise bootstrap --dry-run dotfiles apply --yes"
+assert_fail "test -e ~/.vimrc"
+
+assert_succeed "mise bootstrap --dry-run packages use apt:mise-e2e-not-a-package --yes"
+assert_succeed "diff before.toml mise.toml"
+
+# without the flag the same commands apply, so the checks above mean something
+assert_succeed "mise bootstrap repos apply --yes"
+assert "cat ~/src/repo/version.txt" "v1"
+assert_succeed "mise bootstrap mise-shell-activate apply --yes"
+assert_succeed "test -e ~/.zshrc"
+# the fake reports no running container afterward, which may fail the command
+mise bootstrap compose apply --yes || true
+assert_succeed "test -e compose-up"
+assert_succeed "mise -E extra bootstrap dotfiles apply --yes"
+assert "cat ~/.vimrc" "set number"
+
+# commands that need something applied first
+echo v2 >"$src/version.txt"
+git_commit "$src" v2
+assert_succeed "mise bootstrap --dry-run repos update --yes"
+assert "cat ~/src/repo/version.txt" "v1"
+assert_succeed "mise bootstrap --dry-run repos exec -- touch executed"
+assert_fail "test -e ~/src/repo/executed"
+assert_succeed "mise bootstrap --dry-run unapply extra --yes"
+assert "cat ~/.extra" "set ruler"
+
+# nothing to inherit the flag: fail before doing anything
+for cmd in "pull run" "pull uninstall" "remote exec host -- true" "dotfiles save" \
+  "dotfiles origin --remove" "dotfiles history describe latest x" "dotfiles untrack ~/.vimrc"; do
+  assert_fail "mise bootstrap --dry-run $cmd" "has no dry run"
+done
+assert_succeed "diff before.toml mise.toml"
+
+# a command that only reads works as before
+assert_succeed "mise bootstrap --dry-run repos status"
+assert_succeed "mise bootstrap --dry-run dotfiles history"

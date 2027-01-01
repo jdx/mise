@@ -40,7 +40,7 @@ pub(crate) struct HistoryPurge {
 
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 
     /// Rewrite without prompting
     #[usage(long, short)]
