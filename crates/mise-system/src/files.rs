@@ -5476,21 +5476,20 @@ fn copy_last_writes(req: &FileRequest) -> Vec<(PathBuf, PathBuf, LastWrite)> {
             });
             let last_write = match record {
                 Some(CopyRecord::Link(text)) if link_holds(&target, text) => LastWrite::Unchanged,
-                // a file took the link's place, and holds what the source now has
-                Some(CopyRecord::Link(_))
-                    if !target.is_symlink()
-                        && matches!(copy_kind(req, &source), Ok(CopyKind::Content))
-                        && hash(&source).is_some_and(|digest| {
-                            LastWrite::of(&target, Some(&digest)) == LastWrite::Unchanged
-                        }) =>
-                {
-                    LastWrite::Unchanged
-                }
-                Some(CopyRecord::Digest(digest)) => match LastWrite::of(&target, Some(digest)) {
-                    LastWrite::Edited if hash(&source) == hash(&target) => LastWrite::Unchanged,
-                    last_write => last_write,
-                },
+                Some(CopyRecord::Digest(digest)) => LastWrite::of(&target, Some(digest)),
                 _ => LastWrite::Unknown,
+            };
+            // a recorded file that already holds what the source now has loses
+            // nothing, unless the copy puts a link in its place
+            let last_write = if record.is_some()
+                && last_write != LastWrite::Unchanged
+                && (!req.source.is_dir()
+                    || matches!(copy_kind(req, &source), Ok(CopyKind::Content)))
+                && LastWrite::of(&target, hash(&source).as_deref()) == LastWrite::Unchanged
+            {
+                LastWrite::Unchanged
+            } else {
+                last_write
             };
             (source, target, last_write)
         })

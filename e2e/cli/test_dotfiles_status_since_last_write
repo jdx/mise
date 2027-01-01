@@ -179,6 +179,14 @@ assert "since ~/links" "differs,unknown"
 echo file >"$HOME/links/link"
 assert "since ~/links" "applied,unchanged"
 
+# An apply that puts a link in place of an edited file loses the edit, even if
+# the link leads to the same content.
+assert_succeed "mise dot apply --yes ~/links"
+echo elsewhere >"$DOTS/links/tree/other"
+ln -sfn other "$DOTS/links/tree/link"
+echo elsewhere >"$HOME/links/link"
+assert "since ~/links" "differs,edited"
+
 # A file the group did not deploy has no record.
 echo new >"$DOTS/etc/tree/new.conf"
 echo mine >"$HOME/etc-copy/new.conf"
