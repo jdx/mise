@@ -78,6 +78,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CHECK_RUNNER: ${{ inputs.check-runner }}
           CHECK_JOB: ${{ inputs.check-job }}
+          TRUSTED_PR: ${{ inputs.trusted && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev') }}
         run: |
           # A runner check turns the full set of jobs off; `check-job` starts its one job.
           if [ -n "$CHECK_RUNNER$CHECK_JOB" ]; then
@@ -99,6 +100,22 @@ jobs:
           echo "full-ci=true" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             exit 0
+          fi
+
+          # Only the current PR head can opt in. Read trailers as data, never
+          # from the synthetic merge commit, earlier pushes, labels or PR text.
+          if [[ "$TRUSTED_PR" == true ]]; then
+            requests=$(git log -1 --format='%(trailers:key=CI,valueonly)' "$HEAD_SHA" --)
+            while IFS= read -r request; do
+              case "$request" in
+                windows|macos|full)
+                  # The only reduced plan today is docs-only. Promote it to
+                  # the existing full plan so the required gate checks every job.
+                  echo "CI request **$request** by $GITHUB_ACTOR on $HEAD_SHA selects full CI." >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+              esac
+            done <<< "$requests"
           fi
 
           changed=0
@@ -980,6 +997,10 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           full_ci="${{ needs.classify-changes.outputs.full-ci }}"
+          if [[ "${{ needs.classify-changes.result }}" != success || ! "$full_ci" =~ ^(true|false)$ ]]; then
+            echo "Missing or failed CI classification"
+            exit 1
+          fi
           if [ "${{ needs.build-ubuntu.result }}" != "success" ]; then
             echo "build-ubuntu failed or was skipped"
             exit 1
