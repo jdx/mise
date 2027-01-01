@@ -214,8 +214,7 @@ fn validate_path_entry(entry: &str) -> Result<()> {
 }
 
 /// Windows does not tell names apart by case.
-#[cfg(any(windows, test))]
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 

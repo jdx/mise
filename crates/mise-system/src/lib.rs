@@ -466,7 +466,12 @@ impl BootstrapMerge for BootstrapTomlConfig {
             (Some(own), Some(lower)) => Some(lower.merge(own)),
             (own, lower) => own.or(lower),
         };
-        let environment = lower.windows.environment;
+        let mut environment = lower.windows.environment;
+        let own = &self.windows.environment.variables;
+        environment.variables.retain(|name, _| {
+            !own.keys()
+                .any(|own| windows_environment::same_name(own, name))
+        });
         fill(
             &mut self.windows.environment.variables,
             environment.variables,
@@ -3672,6 +3677,18 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         ));
         assert_eq!(own.tools["ci"].tools["node"].versions(), ["24"]);
         assert_eq!(own.tools["deploy"].tools["jq"].versions(), ["1.7.1"]);
+    }
+
+    #[test]
+    fn merge_below_ignores_case_in_windows_variables() {
+        let parse = |s: &str| -> BootstrapTomlConfig { toml::from_str(s).unwrap() };
+        let mut own = parse("[windows.environment.variables]\nJava_Home = 'own'\n");
+        own.merge_below(parse(
+            "[windows.environment.variables]\nJAVA_HOME = 'included'\nTwice = 'a'\nTWICE = 'b'\n",
+        ));
+        // A file that names a variable twice itself is still refused later.
+        let names: Vec<_> = own.windows.environment.variables.keys().collect();
+        assert_eq!(names, ["Java_Home", "Twice", "TWICE"]);
     }
 
     #[test]
