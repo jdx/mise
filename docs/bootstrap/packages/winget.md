@@ -66,7 +66,10 @@ Set `scope` to `"user"` or `"machine"` to decide it:
 mise then also passes the scope to `winget list`, so a package installed only in
 the other scope counts as missing. mise does not remove that other copy. WinGet
 refuses a scope that the package has no installer for. Most machine-wide
-installers need administrator rights.
+installers need administrator rights, and some versions of WinGet also need them
+for `winget list --scope machine`. When WinGet refuses that query, mise compares
+the packages installed in any scope with those installed for the user instead, so
+`status` works without administrator rights.
 
 ## Installer type
 

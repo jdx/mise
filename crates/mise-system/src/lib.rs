@@ -2998,7 +2998,9 @@ fn packages_from_specs_with_config_files(
             snap_options.insert(name.clone(), options);
         }
         if mgr == "winget"
-            && let Some(options) = configured_winget_options(&package_configs, &name)?
+            && let Some(configured) = winget_entry(&package_configs, &name)
+                .or_else(|| unprefixed_winget_entry(&package_configs, &name))
+            && let Some(options) = winget_options_for(&mgr, &name, configured)?
         {
             winget_options.insert(name.clone(), options);
         }
@@ -3360,15 +3362,49 @@ fn configured_snap_options(
     }
 }
 
-/// The checked winget options that the config declares for `winget:<name>`.
-fn configured_winget_options(
-    package_configs: &IndexMap<String, PackageTomlConfig>,
+/// The `winget:<name>` entry of `package_configs`. WinGet IDs are
+/// case-insensitive, so an entry that spells it another way counts when no
+/// entry spells it the same.
+fn winget_entry<'a>(
+    package_configs: &'a IndexMap<String, PackageTomlConfig>,
     name: &str,
-) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
-    match package_configs.get(&format!("winget:{name}")) {
-        Some(configured) => winget_options_for("winget", name, configured),
-        None => Ok(None),
-    }
+) -> Option<&'a PackageTomlConfig> {
+    let key = format!("winget:{name}");
+    package_configs.get(&key).or_else(|| {
+        package_configs
+            .iter()
+            .find(|(spec, _)| is_same_package(spec, &key))
+            .map(|(_, package)| package)
+    })
+}
+
+/// The unprefixed entry that sets winget options for `winget:<name>`, under its
+/// own spelling or the one it gives that manager. One enabled here wins over
+/// one for another OS or environment, and one that installs over one that
+/// removes.
+fn unprefixed_winget_entry<'a>(
+    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+    name: &str,
+) -> Option<&'a PackageTomlConfig> {
+    package_configs
+        .iter()
+        .filter(|(key, package)| {
+            !key.contains(':')
+                && package
+                    .name_for("winget")
+                    .unwrap_or(key)
+                    .eq_ignore_ascii_case(name)
+                && package.winget_options().is_some()
+        })
+        .map(|(_, package)| package)
+        .min_by_key(|package| {
+            let active = package.is_os_supported()
+                && package.is_env_supported(crate::host::mise_env_with_auto());
+            (
+                !active,
+                package.desired() == packages::PackageDesiredState::Absent,
+            )
+        })
 }
 
 /// The `[bootstrap.packages]` table written in the config file at `path`, or
@@ -3428,7 +3464,9 @@ pub fn attach_entry_options(
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "winget") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
-            if let Some(options) = configured_winget_options(declared, &request.name)? {
+            if let Some(configured) = winget_entry(declared, &request.name)
+                && let Some(options) = winget_options_for("winget", &request.name, configured)?
+            {
                 packages.insert(request.name.clone(), options);
             }
         }
@@ -3619,11 +3657,13 @@ pub fn is_same_manager(a: &str, b: &str) -> bool {
 }
 
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
-/// `brew-cask:firefox` do.
+/// `brew-cask:firefox` do. WinGet IDs are case-insensitive.
 pub fn is_same_package(a: &str, b: &str) -> bool {
     match (a.split_once(':'), b.split_once(':')) {
         (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            a_name == b_name && is_same_manager(a_mgr, b_mgr)
+            let same_name =
+                a_name == b_name || (a_mgr == "winget" && a_name.eq_ignore_ascii_case(b_name));
+            same_name && is_same_manager(a_mgr, b_mgr)
         }
         _ => a == b,
     }
@@ -3682,10 +3722,14 @@ fn resolve_managers(
                 // machine state rather than by config, so reject the pair
                 // wherever requests are aggregated — `status` included.
                 packages::check_name_conflicts(manager.as_ref(), &requests)?;
+                let options = manager_options.shift_remove(&name).unwrap_or_default();
+                if manager.name() == "winget" {
+                    packages::winget::check_option_conflicts(&requests, &options)?;
+                }
                 out.push(ManagerPackages {
                     manager: manager.clone(),
                     requests,
-                    options: manager_options.shift_remove(&name).unwrap_or_default(),
+                    options,
                     disabled,
                 });
             }
@@ -4158,6 +4202,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 "winget:Example.Tool" = { scope = "machine", installer_type = "exe", override = "--quiet --wait" }
 "winget:Example.Typo" = { scope = "system" }
 "scoop:example" = { scope = "user" }
+bare = { scope = "user", names = { winget = "Example.Bare" } }
 "#,
         )])?;
         let wanted = packages::winget::WingetPackages::from([(
@@ -4174,13 +4219,15 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             by_mgr[mgr]
                 .iter()
                 .map(|request| request.name.as_str())
+                .filter(|name| *name != "Example.Bare" && *name != "bare")
                 .collect::<Vec<_>>()
         };
         assert_eq!(names("winget"), ["Example.Plain", "Example.Tool"]);
         assert_eq!(names("scoop"), ["example"]);
         assert!(matches!(
             options.get("winget"),
-            Some(ManagerPackageOptions::Winget { packages }) if *packages == wanted
+            Some(ManagerPackageOptions::Winget { packages })
+                if packages["Example.Tool"] == wanted["Example.Tool"]
         ));
         assert!(!options.contains_key("scoop"));
 
@@ -4190,6 +4237,22 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         assert!(matches!(
             &managers[0].options,
             ManagerPackageOptions::Winget { packages } if *packages == wanted
+        ));
+        // however it spells the ID
+        let specs = ["winget:example.tool".to_string()];
+        let other_case = packages_from_specs_with_config_files(&specs, &files)?;
+        assert!(matches!(
+            &other_case[0].options,
+            ManagerPackageOptions::Winget { packages }
+                if packages["example.tool"] == wanted["Example.Tool"]
+        ));
+        // and if the entry has no manager prefix
+        let specs = ["winget:Example.Bare".to_string()];
+        let bare = packages_from_specs_with_config_files(&specs, &files)?;
+        assert!(matches!(
+            &bare[0].options,
+            ManagerPackageOptions::Winget { packages }
+                if packages["Example.Bare"].scope.as_deref() == Some("user")
         ));
         let specs = ["winget:Example.Typo".to_string()];
         assert!(packages_from_specs_with_config_files(&specs, &files).is_err());
@@ -5717,6 +5780,8 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         assert!(!is_same_package("brew:firefox", "brew-cask:firefox"));
         assert!(is_same_package("curl", "curl"));
         assert!(!is_same_package("curl", "apt:curl"));
+        assert!(is_same_package("winget:Git.Git", "winget:git.git"));
+        assert!(!is_same_package("apt:Git", "apt:git"));
     }
 
     #[test]

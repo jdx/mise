@@ -4,7 +4,10 @@ use std::process::Stdio;
 use async_trait::async_trait;
 use jdx_err::bail;
 
-use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use super::{
+    InstallOpts, PackageDesiredState, PackageRequest, PackageState, PackageStatus,
+    SystemPackageManager,
+};
 use crate::options::ManagerPackageOptions;
 use jdx_err::Result;
 
@@ -12,6 +15,8 @@ use jdx_err::Result;
 // a signed process exit code on Windows.
 const NO_APPLICATIONS_FOUND: i32 = -1_978_335_212;
 const UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189;
+// E_ACCESSDENIED, 0x80070005.
+const ACCESS_DENIED: i32 = -2_147_024_891;
 
 /// What `winget --scope` takes.
 const SCOPES: [&str; 2] = ["user", "machine"];
@@ -66,6 +71,30 @@ fn winget_options<'a>(options: &'a ManagerPackageOptions, name: &str) -> Option<
         ManagerPackageOptions::Winget { packages } => packages.get(name),
         _ => None,
     }
+}
+
+/// Rejects two spellings of one package ID whose entries set different options.
+/// Both would reach winget, and the one that runs last would win.
+pub fn check_option_conflicts(
+    pkgs: &[PackageRequest],
+    options: &ManagerPackageOptions,
+) -> Result<()> {
+    for (index, pkg) in pkgs.iter().enumerate() {
+        for other in &pkgs[index + 1..] {
+            if pkg.desired == PackageDesiredState::Present
+                && pkg.name.eq_ignore_ascii_case(&other.name)
+                && winget_options(options, &pkg.name) != winget_options(options, &other.name)
+            {
+                bail!(
+                    "[bootstrap.packages]: 'winget:{}' and 'winget:{}' name the same package but \
+                     set a different scope, installer_type or override; declare it once",
+                    pkg.name,
+                    other.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Options keyed by package ID, as [`ManagerPackageOptions::Winget`] holds them.
@@ -169,12 +198,15 @@ fn package_state(request: &PackageRequest, installed: &[String]) -> PackageState
     }
 }
 
-/// Extracts every installed version from exact-ID WinGet list rows.
+/// Extracts every installed version from exact-ID WinGet list rows. WinGet
+/// prints an ID in its own spelling, which can differ in case from the request.
 fn parse_list_rows(output: &str, package_id: &str) -> Vec<String> {
+    let folded_id = package_id.to_ascii_lowercase();
     output
         .lines()
         .filter_map(|line| {
-            line.match_indices(package_id)
+            line.to_ascii_lowercase()
+                .match_indices(&folded_id)
                 .filter_map(|(offset, _)| {
                     let before = &line[..offset];
                     let after = &line[offset + package_id.len()..];
@@ -221,12 +253,79 @@ fn query_state(
     }
 }
 
+/// The output of a `winget list` query.
+struct ListOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl ListOutput {
+    fn state(&self, request: &PackageRequest) -> Result<PackageState> {
+        query_state(self.code, &self.stdout, &self.stderr, request)
+    }
+
+    fn versions(&self, request: &PackageRequest) -> Vec<String> {
+        parse_list_rows(&self.stdout, &request.name)
+    }
+}
+
+/// The state of a package in the machine scope, worked out from what is
+/// installed in any scope and what is installed for the user.
+fn machine_state(
+    request: &PackageRequest,
+    any: &ListOutput,
+    user: &ListOutput,
+) -> Result<PackageState> {
+    if any.state(request)? == PackageState::Missing {
+        return Ok(PackageState::Missing);
+    }
+    let mut machine = any.versions(request);
+    if user.state(request)? != PackageState::Missing {
+        for version in user.versions(request) {
+            if let Some(index) = machine.iter().position(|other| *other == version) {
+                machine.remove(index);
+            }
+        }
+    }
+    Ok(if machine.is_empty() {
+        PackageState::Missing
+    } else {
+        package_state(request, &machine)
+    })
+}
+
 /// Queries one package without accepting agreements or changing WinGet state.
+///
+/// Some WinGet versions refuse `list --scope machine` without administrator
+/// rights, because they also look for packages provisioned for every user.
+/// Status must not need elevation, so those fall back to the other queries.
 async fn query_package(
     request: &PackageRequest,
     options: Option<&WingetOptions>,
 ) -> Result<PackageStatus> {
-    let args = list_args(request, options);
+    let scoped = run_list(list_args(request, options)).await?;
+    let machine = options.is_some_and(|options| options.scope.as_deref() == Some("machine"));
+    let state = if machine && scoped.code == Some(ACCESS_DENIED) {
+        let user = WingetOptions {
+            scope: Some("user".to_string()),
+            ..Default::default()
+        };
+        let any = run_list(list_args(request, None)).await?;
+        let user = run_list(list_args(request, Some(&user))).await?;
+        machine_state(request, &any, &user)?
+    } else {
+        scoped.state(request)?
+    };
+    Ok(PackageStatus {
+        request: request.clone(),
+        state,
+        display_name: None,
+    })
+}
+
+/// Runs one `winget list` query.
+async fn run_list(args: Vec<String>) -> Result<ListOutput> {
     debug!("$ winget {}", args.join(" "));
     let output = tokio::process::Command::new("winget")
         .args(args)
@@ -236,13 +335,10 @@ async fn query_package(
         .stderr(Stdio::piped())
         .output()
         .await?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let state = query_state(output.status.code(), &stdout, &stderr, request)?;
-    Ok(PackageStatus {
-        request: request.clone(),
-        state,
-        display_name: None,
+    Ok(ListOutput {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
 
@@ -556,6 +652,64 @@ mod tests {
             list_args(&request, Some(&options("", "exe", "/S"))),
             list_args(&request, None)
         );
+    }
+
+    fn listed(versions: &[&str]) -> ListOutput {
+        ListOutput {
+            code: Some(if versions.is_empty() {
+                NO_APPLICATIONS_FOUND
+            } else {
+                0
+            }),
+            stdout: versions
+                .iter()
+                .map(|version| format!("Example Example.Tool {version} winget\n"))
+                .collect(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn machine_scope_can_be_told_without_administrator_rights() {
+        assert_eq!(ACCESS_DENIED as u32, 0x8007_0005);
+        let request = req("Example.Tool", None);
+        let state =
+            |any: &[&str], user: &[&str]| machine_state(&request, &listed(any), &listed(user));
+        let installed = |version: &str| PackageState::Installed {
+            version: version.to_string(),
+        };
+        assert_eq!(state(&[], &[]).unwrap(), PackageState::Missing);
+        assert_eq!(state(&["1.0"], &[]).unwrap(), installed("1.0"));
+        assert_eq!(state(&["1.0"], &["1.0"]).unwrap(), PackageState::Missing);
+        assert_eq!(state(&["1.0", "2.0"], &["1.0"]).unwrap(), installed("2.0"));
+        assert_eq!(state(&["1.0", "1.0"], &["1.0"]).unwrap(), installed("1.0"));
+    }
+
+    #[test]
+    fn parses_a_row_that_spells_the_id_in_another_case() {
+        let output = "Git  Git.Git 2.55.0.5 winget\n";
+        assert_eq!(parse_list_rows(output, "git.git"), vec!["2.55.0.5"]);
+    }
+
+    #[test]
+    fn rejects_two_spellings_with_different_options() {
+        let pkgs = [req("Example.Tool", None), req("example.tool", None)];
+        let with = |entries: &[(&str, WingetOptions)]| ManagerPackageOptions::Winget {
+            packages: entries
+                .iter()
+                .map(|(name, options)| (name.to_string(), options.clone()))
+                .collect(),
+        };
+        let machine = options("machine", "", "");
+        let one = with(&[("Example.Tool", machine.clone())]);
+        let error = check_option_conflicts(&pkgs, &one).unwrap_err().to_string();
+        assert!(
+            error.contains("'winget:Example.Tool' and 'winget:example.tool'"),
+            "{error}"
+        );
+        let both = with(&[("Example.Tool", machine.clone()), ("example.tool", machine)]);
+        check_option_conflicts(&pkgs, &both).unwrap();
+        check_option_conflicts(&pkgs[..1], &one).unwrap();
     }
 
     #[test]

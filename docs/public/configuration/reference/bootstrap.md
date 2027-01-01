@@ -929,6 +929,13 @@ version = "16"
 os = "linux"
 ```
 
+### `bootstrap.packages.<key>.override`
+
+```toml
+[bootstrap.packages."winget:Microsoft.VisualStudio.2022.BuildTools"]
+override = "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools"
+```
+
 ### `bootstrap.packages.<key>.options`
 
 ```toml
