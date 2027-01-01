@@ -1775,13 +1775,30 @@ where
         // Preserve the resolver's original check when it also verified age.
         verified_cargo.get_or_insert((lock, contents));
         // A clean filter can also rewrite a tool declaration or mise.lock.
-        // Capture the group's changed inputs before staging, including tools
-        // declared in separate task files.
-        for file in &files {
-            let path = root.join(file);
-            if path.is_file() {
-                verified_inputs.insert(file.clone(), std::fs::read_to_string(path)?);
+        // A smudge filter can leave an unchanged declaration different
+        // from HEAD too. Compare regular files under their real paths:
+        // the Git blob of a symlink holds the link name, not those bytes.
+        let mut inputs = BTreeSet::new();
+        for (_, tv) in &after.items {
+            if tv.ba().short != *tool {
+                continue;
             }
+            let source = tv.request.source();
+            if let Some(path) = source.path() {
+                inputs.insert(path.to_path_buf());
+            }
+            if let Some((path, _)) = crate::lockfile::lockfile_path_for_tool_source(&config, source)
+            {
+                inputs.insert(path);
+            }
+        }
+        for path in inputs {
+            if !path.is_file() {
+                continue;
+            }
+            let path = dunce::canonicalize(path)?;
+            let relative = path.strip_prefix(&root)?;
+            verified_inputs.insert(relative.to_owned(), std::fs::read_to_string(&path)?);
         }
     }
     let mut tools = tool_changes(before, &after);
