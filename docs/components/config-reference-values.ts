@@ -520,6 +520,7 @@ export const values: Record<string, string> = {
     "services.<key>.scope": '"user"',
     "services.<key>.builtin": '"tool-update"',
     "services.<key>.command": '"node server.js"',
+    "services.<key>.requires_paths": '["/opt/runner/.runner"]',
     "services.<key>.description": '"My app"',
     "services.<key>.restart": '"always"',
     "services.<key>.environment": '{ PORT = "3000" }',
@@ -684,6 +685,7 @@ export const values: Record<string, string> = {
     "windows.firewall.rules[].program":
       '"C:/Windows/System32/OpenSSH/sshd.exe"',
     "windows.firewall.rules[].profiles": '["domain", "private"]',
+    "linux.systemd.units.<key>.requires_paths": '["/opt/runner/.runner"]',
     "linux.systemd.units.<key>.description": '"Sync notes"',
     "linux.systemd.units.<key>.after": '["network-online.target"]',
     "linux.systemd.units.<key>.wants": '["network-online.target"]',

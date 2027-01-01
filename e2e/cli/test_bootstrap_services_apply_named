@@ -218,6 +218,17 @@ requires_paths = ["$STATE/pending"]
 EOF
 assert "mise bootstrap services apply --dry-run | grep -c 'runner.service waits for'" "2"
 
+# An explicit stop still takes effect when registration disappears.
+cat <<EOF >mise.toml
+[bootstrap.services.runner]
+scope = "user"
+command = "/bin/sleep 302"
+state = "stopped"
+requires_paths = ["$STATE/pending"]
+EOF
+assert_succeed "mise bootstrap services apply runner --yes"
+assert_fail "test -e $STATE/active/dev.mise.runner.service"
+
 # Removal still works after the registration file disappears.
 cat <<EOF >mise.toml
 [bootstrap.services.runner]
@@ -228,3 +239,15 @@ requires_paths = ["$STATE/pending"]
 EOF
 assert_succeed "mise bootstrap services apply runner --yes"
 assert_fail "test -f $UNITS/dev.mise.runner.service"
+
+# The sibling timer must not be able to start a waiting user service.
+cat <<EOF >mise.toml
+[bootstrap.services.runner]
+scope = "user"
+command = "/bin/sleep 302"
+requires_paths = ["$STATE/pending"]
+
+[bootstrap.services."dev.mise.runner.timer"]
+scope = "user"
+EOF
+assert_contains "mise bootstrap services apply --dry-run" "dev.mise.runner.timer waits for $STATE/pending"

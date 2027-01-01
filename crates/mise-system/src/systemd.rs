@@ -496,10 +496,20 @@ pub async fn apply(
     let mut now = vec![];
     let mut gated = vec![];
     for req in requests {
-        if req.stage_if_waiting(dry_run)? {
+        let mut stop;
+        let req = if req.stage_if_waiting(dry_run)? {
             waiting.push(req.to_string());
-            continue;
-        }
+            if req.start || !is_active(&req.unit).await? {
+                continue;
+            }
+            // Keep the explicit stop subject to restart_when, without
+            // enabling the service before its prerequisites exist.
+            stop = req.clone();
+            stop.wanted_by.clear();
+            &stop
+        } else {
+            req
+        };
         let Some(check) = &req.restart_when else {
             now.push(req.clone());
             continue;

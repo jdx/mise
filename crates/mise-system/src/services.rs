@@ -188,15 +188,40 @@ pub fn select_pending(
 pub(crate) fn share_required_paths(
     declarations: &mut IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>,
 ) {
-    fn key(name: &str, service: &ServiceTomlConfig) -> (bool, String) {
+    if declarations
+        .values()
+        .all(|(service, _)| service.requires_paths.is_empty())
+    {
+        return;
+    }
+    let defined = declarations
+        .iter()
+        .filter_map(|(name, (service, _))| {
+            (service.scope() == ServiceScope::User
+                && !service.adopts_existing_unit()
+                && service.state != ServiceState::Absent)
+                .then_some(name.clone())
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let key = |name: &str, service: &ServiceTomlConfig| {
         let user = service.scope() == ServiceScope::User;
         let unit = if user && !service.adopts_existing_unit() {
             format!("dev.mise.{name}.service")
         } else {
             effective_unit(name).into_owned()
         };
+        // A managed user service also owns its sibling timer, which can
+        // activate the service without an explicit start.
+        if user
+            && let Some(owner) = unit
+                .strip_prefix("dev.mise.")
+                .and_then(|s| s.strip_suffix(".timer"))
+            && defined.contains(owner)
+        {
+            return (user, format!("dev.mise.{owner}.service"));
+        }
         (user, unit)
-    }
+    };
 
     let mut paths = std::collections::HashMap::new();
     for (name, (service, _)) in declarations.iter() {
@@ -207,11 +232,9 @@ pub(crate) fn share_required_paths(
                 .extend(service.requires_paths.iter().cloned());
         }
     }
-    if !paths.is_empty() {
-        for (name, (service, _)) in declarations {
-            if let Some(required) = paths.get(&key(name, service)) {
-                service.requires_paths = required.iter().cloned().collect();
-            }
+    for (name, (service, _)) in declarations {
+        if let Some(required) = paths.get(&key(name, service)) {
+            service.requires_paths = required.iter().cloned().collect();
         }
     }
 }
@@ -382,12 +405,27 @@ impl ServiceRequest {
         crate::systemd::missing_path(&self.requires_paths)
     }
 
+    // A missing prerequisite must not prevent an explicit stop. Preserve
+    // current enablement while stopping, so we never enable a new unit.
+    fn stop_while_waiting(&self) -> Option<Self> {
+        if self.state != ServiceState::Stopped || !self.is_active() {
+            return None;
+        }
+        let mut stop = self.clone();
+        stop.enabled = matches!(&self.inspection, Some(ServiceInspection::Present { unit_file_state, .. }) if unit_file_state_is_enabled(unit_file_state));
+        Some(stop)
+    }
+
     fn plan_with_change(&self, change: ServiceChange) -> ResourcePlan {
         let mut plan = self.plan();
         match self.waiting_for() {
             Ok(Some(path)) => {
                 plan.current = format!("waiting for {path}");
-                plan.action = ResourceAction::Noop;
+                plan.action = if self.stop_while_waiting().is_some() {
+                    ResourceAction::Update
+                } else {
+                    ResourceAction::Noop
+                };
                 return plan;
             }
             Err(error) => {
@@ -639,12 +677,19 @@ pub fn apply_with_notifications(
     let mut unknown = vec![];
     let mut gates = crate::service_apply::Gates::new();
     for request in requests {
-        if let Some(path) = request.waiting_for()? {
+        let stop;
+        let request = if let Some(path) = request.waiting_for()? {
             // Keep pending file notifications for the first apply after registration.
             miseprintln!("services: {} waits for {path}", request.unit);
-            continue;
-        }
-        configured.push(request.name.clone());
+            let Some(pending_stop) = request.stop_while_waiting() else {
+                continue;
+            };
+            stop = pending_stop;
+            &stop
+        } else {
+            configured.push(request.name.clone());
+            request
+        };
         let change = notifications.change_for(request);
         let plan = request.ready_plan(change, request.plan());
         if dry_run && plan.action == ResourceAction::Unknown {
@@ -660,7 +705,7 @@ pub fn apply_with_notifications(
             actions.push(action);
         }
     }
-    if configured.is_empty() && !requests.is_empty() {
+    if configured.is_empty() && actions.is_empty() && !requests.is_empty() {
         return Ok(GatedServices::default());
     }
     if dry_run {
@@ -1569,6 +1614,17 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
             plans_with_notifications(&[request], &notifications("/etc/example.conf"))[0].action,
             ResourceAction::Update
         );
+    }
+
+    #[test]
+    fn registration_does_not_block_a_stop_or_enable_a_disabled_unit() {
+        let mut request = running_example(
+            "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nNeedDaemonReload=no\n",
+        );
+        request.state = ServiceState::Stopped;
+        let stop = request.stop_while_waiting().unwrap();
+        assert!(!stop.enabled);
+        assert_eq!(stop.plan().action, ResourceAction::Update);
     }
 
     #[test]
