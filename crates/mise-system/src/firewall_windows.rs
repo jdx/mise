@@ -491,6 +491,12 @@ impl WindowsRequest {
     /// when adding one fails.
     fn steps(&self, firewall: &Firewall) -> Result<Vec<Step>> {
         let (mut allows, mut denies, mut rest) = (vec![], vec![], vec![]);
+        // A rule with a name that exists would take the place of that rule.
+        let mut taken: HashSet<_> = firewall
+            .rules
+            .iter()
+            .map(|rule| rule.name.to_lowercase())
+            .collect();
         for declared in &self.rules {
             let mut new = declared.rule.clone();
             let change = declared.change(firewall);
@@ -501,7 +507,13 @@ impl WindowsRequest {
                 }
                 Change::Create => {}
                 Change::Replace(names) => {
-                    new.name = format!("{} (new {})", new.name, std::process::id());
+                    let free = (std::process::id()..)
+                        .map(|number| format!("{} (new {number})", declared.rule.name))
+                        .find(|name| taken.insert(name.to_lowercase()));
+                    let Some(free) = free else {
+                        bail!("no free name for the new firewall rule '{}'", declared.name);
+                    };
+                    new.name = free;
                     rest.extend(names.iter().cloned().map(Step::Remove));
                     rest.push(Step::Rename(new.name.clone(), declared.rule.name.clone()));
                 }
@@ -685,7 +697,7 @@ impl DeclaredRule {
                 } else {
                     profile_names.iter().fold(0, |bits, (_, bit)| bits | bit)
                 },
-                some_interfaces: false,
+                other_limits: false,
                 edge_traversal: false,
             },
             name,
@@ -838,7 +850,7 @@ impl Ssh {
             // mise does not look up these.
             one_of(&rule.remote_ports, |_| None),
             one_of(&rule.service, |_| None),
-            if rule.some_interfaces {
+            if rule.other_limits {
                 Coverage::Maybe
             } else {
                 Coverage::Yes
@@ -1197,7 +1209,7 @@ mod tests {
         assert!(!check(this_sshd, &[&allow], &session(None)));
         for edited in [
             Rule {
-                some_interfaces: true,
+                other_limits: true,
                 ..allow.clone()
             },
             Rule {
@@ -1211,6 +1223,9 @@ mod tests {
         ] {
             assert!(!check(remove, &[&edited], &ssh), "{edited:?}");
         }
+        let with_ipsec = windows::with_ipsec_as_windows_reads(&allow).unwrap();
+        assert!(with_ipsec.other_limits);
+        assert!(!check(remove, &[&allow, &with_ipsec], &ssh));
         let local_subnet = Rule {
             remote_addresses: "LocalSubnet".to_string(),
             ..windows_own.clone()
@@ -1254,6 +1269,29 @@ mod tests {
                 Step::Rename(temporary(0), old_name(0)),
                 Step::Remove(old_name(1)),
                 Step::Rename(temporary(1), old_name(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_reuse_the_name_of_a_rule_that_a_run_left() {
+        let old = rule("protocol = \"tcp\"\nport = 80").rule;
+        let left = Rule {
+            name: format!("{} (NEW {})", old.name, std::process::id()),
+            ..old.clone()
+        };
+        let request = request("[[rules]]\nname = \"ssh\"\nprotocol = \"tcp\"\nport = 22");
+        let steps = request.steps(&firewall(&[&old, &left])).unwrap();
+        let Step::Add(new) = &steps[0] else {
+            panic!("{steps:?}");
+        };
+        assert!(!new.name.eq_ignore_ascii_case(&left.name));
+        assert_eq!(
+            steps[1..],
+            [
+                Step::Remove(old.name.clone()),
+                Step::Remove(left.name),
+                Step::Rename(new.name.clone(), old.name),
             ]
         );
     }

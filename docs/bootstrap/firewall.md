@@ -570,12 +570,14 @@ changes anything:
 
 mise relies on another rule only when it is sure that the rule allows the
 connection. That leaves out a rule for `LocalSubnet`, which the OpenSSH server
-of Windows comes with. When mise cannot read the connection or find the SSH
-server's program, it refuses every change that could affect them. Set `allow_lockout = true` in
+of Windows comes with, and a rule that needs IPsec. When mise cannot read the
+connection or find the SSH server's program, it refuses every change that could
+affect them. Set `allow_lockout = true` in
 `[bootstrap.windows.firewall]` only when you have another way into the computer.
 
-mise adds all new and changed rules before it removes an old one, so an allowed
-port stays open during the change.
+mise adds all new and changed rules before it removes an old one, so a port that
+is allowed before and after the change is not closed in between. A new `deny`
+rule takes effect as soon as mise adds it.
 
 ## Other platforms
 

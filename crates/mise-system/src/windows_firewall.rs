@@ -38,8 +38,9 @@ pub(crate) struct Rule {
     pub(crate) program: String,
     pub(crate) service: String,
     pub(crate) profiles: i32,
-    /// Limited to some network interfaces, which mise's rules never are.
-    pub(crate) some_interfaces: bool,
+    /// Limited in a way that mise's rules never are: to some network interfaces, users, computers
+    /// or apps, or to traffic that IPsec protects.
+    pub(crate) other_limits: bool,
     /// Whether traffic that a router did not ask for gets in too.
     pub(crate) edge_traversal: bool,
 }
@@ -204,6 +205,7 @@ fn read_rule(rule: &INetFwRule) -> windows::core::Result<Rule> {
     let text = |value: windows::core::Result<BSTR>| value.unwrap_or_default().to_string();
     // SAFETY: a valid interface
     unsafe {
+        let limits: INetFwRule3 = rule.cast()?;
         let interface_types = text(rule.InterfaceTypes());
         Ok(Rule {
             name: rule.Name()?.to_string(),
@@ -219,8 +221,18 @@ fn read_rule(rule: &INetFwRule) -> windows::core::Result<Rule> {
             program: text(rule.ApplicationName()),
             service: text(rule.ServiceName()),
             profiles: rule.Profiles()?,
-            some_interfaces: !rule.Interfaces()?.is_empty()
-                || !(interface_types.is_empty() || interface_types.eq_ignore_ascii_case("all")),
+            other_limits: !rule.Interfaces()?.is_empty()
+                || !(interface_types.is_empty() || interface_types.eq_ignore_ascii_case("all"))
+                || limits.SecureFlags()? != NET_FW_AUTHENTICATE_NONE.0
+                || [
+                    limits.LocalAppPackageId(),
+                    limits.LocalUserOwner(),
+                    limits.LocalUserAuthorizedList(),
+                    limits.RemoteUserAuthorizedList(),
+                    limits.RemoteMachineAuthorizedList(),
+                ]
+                .into_iter()
+                .any(|limit| !text(limit).is_empty()),
             edge_traversal: rule.EdgeTraversal()?.as_bool(),
         })
     }
@@ -228,8 +240,8 @@ fn read_rule(rule: &INetFwRule) -> windows::core::Result<Rule> {
 
 /// A rule that is not in the firewall yet.
 fn new_rule(rule: &Rule) -> Result<INetFwRule> {
-    if rule.some_interfaces || !rule.service.is_empty() {
-        bail!("rules for interfaces and services are not supported");
+    if rule.other_limits || !rule.service.is_empty() {
+        bail!("such rules are not supported");
     }
     let flag = |value: bool| -> VARIANT_BOOL { if value { VARIANT_TRUE } else { VARIANT_FALSE } };
     // SAFETY: COM is set up on this thread, and the interface is valid
@@ -269,6 +281,20 @@ fn new_rule(rule: &Rule) -> Result<INetFwRule> {
 }
 
 type Setter = unsafe fn(&INetFwRule, &BSTR) -> windows::core::Result<()>;
+
+/// What Windows makes of a rule that lets in only traffic that IPsec authenticates.
+#[cfg(test)]
+pub(crate) fn with_ipsec_as_windows_reads(rule: &Rule) -> Result<Rule> {
+    on_com_thread(|| {
+        let new = new_rule(rule)?;
+        // SAFETY: a valid interface
+        unsafe {
+            new.cast::<INetFwRule3>()?
+                .SetSecureFlags(NET_FW_AUTHENTICATE_WITH_INTEGRITY.0)?;
+        }
+        Ok(read_rule(&new)?)
+    })
+}
 
 /// What Windows makes of a rule, without adding it to the firewall.
 #[cfg(test)]
