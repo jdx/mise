@@ -149,6 +149,13 @@ assert_contains_text "$output" "third setup"
 assert_contains_text "$output" "has local edits"
 assert "git -C '$checkout' log -1 --format=%s" "third setup"
 assert "git -C '$checkout' symbolic-ref --short HEAD" "main"
+
+# A branch that the checkout does not have yet follows the one on origin.
+git -C "$source_repo" branch -q fresh main
+output="$(answer yy "mise bootstrap --from '$source_repo?ref=fresh' --from-dir $checkout --review -E mac")"
+assert "git -C '$checkout' rev-parse --abbrev-ref fresh@{upstream}" "origin/fresh"
+git -C "$checkout" switch -q main
+
 git -C "$checkout" -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m "own commit"
 git -C "$checkout" switch -q dev
 output="$(answer y "mise bootstrap --from '$source_repo?ref=main' --from-dir $checkout --review -E mac")" && fail "a commit of the checkout was dropped"

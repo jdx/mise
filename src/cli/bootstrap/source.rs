@@ -975,8 +975,9 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
             let remote_branch = format!("refs/remotes/origin/{git_ref}");
             let local = has_local.then_some(branch.as_str());
             require_reviewed(checkout, &remote_branch, local, reviewed)?;
-            // Each of these fails if something else commits to the branch in
-            // the meantime, so no commit gets lost.
+            // Each of these names the reviewed commit, as a fetch can move
+            // origin's branch in the meantime. And each fails if something else
+            // commits to the local branch, so no commit gets lost.
             let head = git_stdout(checkout, ["symbolic-ref", "--quiet", "HEAD"]);
             if head.as_deref() == Some(branch.as_str()) {
                 return run_bootstrap_git(checkout, ["merge", "--ff-only", reviewed]);
@@ -984,7 +985,7 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
             if has_local {
                 // moves the branch before the switch, so that the files of its
                 // older commit are never checked out
-                let forward = format!("{remote_branch}:{branch}");
+                let forward = format!("{reviewed}:{branch}");
                 run_bootstrap_git(
                     checkout,
                     [
@@ -996,8 +997,14 @@ fn update_bootstrap_ref(checkout: &Path, git_ref: &str, reviewed: Option<&str>) 
                         &forward,
                     ],
                 )?;
+                return run_bootstrap_git(checkout, ["switch", git_ref]);
             }
-            return switch_to_bootstrap_branch(checkout, git_ref);
+            run_bootstrap_git(
+                checkout,
+                ["switch", "--no-track", "--create", git_ref, reviewed],
+            )?;
+            let upstream = format!("--set-upstream-to={remote_branch}");
+            return run_bootstrap_git(checkout, ["branch", "--quiet", &upstream, git_ref]);
         }
         switch_to_bootstrap_branch(checkout, git_ref)?;
         // from origin itself, whatever upstream the local branch tracks

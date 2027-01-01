@@ -87,7 +87,7 @@ pub(crate) use filenames::all_config_files;
 pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
-    has_own_config_filename, trust_config_filenames,
+    environment_file_above, has_own_config_filename, trust_config_filenames,
 };
 use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{

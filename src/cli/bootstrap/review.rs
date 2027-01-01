@@ -53,8 +53,7 @@ pub(super) async fn approve_source(
     run_dir: &Path,
 ) -> Result<Option<Role>> {
     // as the run sees it: the files above it count too
-    let run_dir = std::path::absolute(run_dir)?;
-    let run_dir = dunce::canonicalize(&run_dir).unwrap_or(run_dir);
+    let run_dir = future_path(run_dir)?;
     let machine = miserc::machine_environments(&run_dir, config_dir.is_some());
     let miserc = read_miserc(checkout, config_dir, &machine);
     let roles = find_roles(checkout, config_dir, &miserc);
@@ -67,7 +66,7 @@ pub(super) async fn approve_source(
                 && !roles.contains_key(name)
                 && !machine.env_sets.contains_key(name)
                 && !machine.above.env_sets.contains_key(name)
-                && !has_config_above(&run_dir, name)
+                && !crate::config::environment_file_above(&run_dir, name)
                 // the run loads the config of this machine too
                 && !crate::config::machine_has_environment_file(name, config_dir.is_some())
                 && !has_unlisted_config(checkout, config_dir, &miserc, name)
@@ -392,24 +391,20 @@ fn env_of_fragment(file_name: &str) -> Option<String> {
     (!any.is_empty() && !any.starts_with('.')).then(|| format!("{env}{local}"))
 }
 
-/// Whether a project directory above `run_dir`, which the run loads as well,
-/// has a config file for the environment `name`.
-fn has_config_above(run_dir: &Path, name: &str) -> bool {
-    let prefixes = [
-        "mise",
-        ".mise",
-        ".config/mise",
-        "mise/config",
-        ".mise/config",
-        ".config/mise/config",
-    ];
-    run_dir.ancestors().skip(1).any(|dir| {
-        prefixes.iter().any(|prefix| {
-            ["toml", "local.toml"]
-                .iter()
-                .any(|suffix| dir.join(format!("{prefix}.{name}.{suffix}")).is_file())
+/// The absolute path that `dir` will have without links once it exists.
+fn future_path(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    let resolved = dir.ancestors().find_map(|existing| {
+        let rest = dir.strip_prefix(existing).ok()?;
+        let real = dunce::canonicalize(existing).ok()?;
+        // joining an empty path would add a separator
+        Some(if rest.as_os_str().is_empty() {
+            real
+        } else {
+            real.join(rest)
         })
-    })
+    });
+    Ok(resolved.unwrap_or(dir))
 }
 
 /// The names in the directory `dir` of the checkout. Empty for anything but a
@@ -767,14 +762,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
-            &["mise.mine.toml", "a/.config/mise/config.b.local.toml"],
+            &[
+                "mise.mine.toml",
+                "a/.config/mise/config.b.local.toml",
+                "a/.config/mise/conf.d/team/mise.work.toml",
+                "a/mise/conf.d/tools.ci.toml",
+            ],
         );
         let run_dir = dir.path().join("a/not-there-yet");
-        assert!(has_config_above(&run_dir, "mine"));
-        assert!(has_config_above(&run_dir, "b"));
-        assert!(!has_config_above(&run_dir, "mnie"));
+        let above = crate::config::environment_file_above;
+        for name in ["mine", "b", "work", "ci"] {
+            assert!(above(&run_dir, name), "{name}");
+        }
+        assert!(!above(&run_dir, "mnie"));
         // the run's own directory is the checkout, which is looked at apart
-        assert!(!has_config_above(dir.path(), "mine"));
+        assert!(!above(dir.path(), "mine"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_above_a_future_checkout_are_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        assert_eq!(
+            future_path(&root.join("link/new/checkout")).unwrap(),
+            root.join("real/new/checkout")
+        );
+        assert_eq!(future_path(&root.join("link")).unwrap(), root.join("real"));
     }
 
     #[test]

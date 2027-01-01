@@ -40,6 +40,12 @@ pub(crate) fn init_global_only() {
 /// Merge the system and global miserc files, skipping project files found
 /// from the working directory.
 fn load_global_miserc_settings() -> MisercSettings {
+    load_global_miserc_settings_from(startup_dir())
+}
+
+/// [`load_global_miserc_settings`] with `cwd` as what templates see as the
+/// working directory.
+fn load_global_miserc_settings_from(cwd: Option<&Path>) -> MisercSettings {
     if super::Settings::no_config() {
         return MisercSettings::default();
     }
@@ -50,7 +56,7 @@ fn load_global_miserc_settings() -> MisercSettings {
         dirs::CONFIG.join("miserc.toml"),
         dirs::CONFIG.join("miserc.local.toml"),
     ] {
-        if let Ok(layer) = load_miserc_files(vec![path]) {
+        if let Ok(layer) = load_miserc_files_from(vec![path], cwd) {
             merge_settings(&mut settings, layer);
         }
     }
@@ -369,9 +375,9 @@ pub fn machine_environments(dir: &Path, system_only: bool) -> MachineEnvironment
         MisercSettings::default()
     } else if system_only {
         let path = env::MISE_SYSTEM_CONFIG_DIR.join("miserc.toml");
-        load_miserc_files(vec![path]).unwrap_or_default()
+        load_miserc_files_from(vec![path], Some(dir)).unwrap_or_default()
     } else {
-        load_global_miserc_settings()
+        load_global_miserc_settings_from(Some(dir))
     };
     let above = match dir.parent() {
         Some(parent) if !super::Settings::no_config() => {
@@ -379,7 +385,7 @@ pub fn machine_environments(dir: &Path, system_only: bool) -> MachineEnvironment
                 .into_iter()
                 .filter(|path| !path.parent().is_some_and(is_global_miserc_dir))
                 .collect();
-            load_miserc_files(files).unwrap_or_default()
+            load_miserc_files_from(files, Some(dir)).unwrap_or_default()
         }
         _ => MisercSettings::default(),
     };
