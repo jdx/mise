@@ -281,6 +281,9 @@ Write mise activation into the configured shell startup files
 \fBbootstrap mise\-shell\-activate status\fR
 Show the state of the configured shell activation
 .TP
+\fBbootstrap offer\fR
+Help a computer running mise bootstrap setup fetch its project once
+.TP
 \fBbootstrap packages\fR
 Manage packages from `[bootstrap.packages]`
 .TP
@@ -412,6 +415,9 @@ Write the settings that differ from `[bootstrap.settings]`
 .TP
 \fBbootstrap settings status\fR
 Show each setting in `[bootstrap.settings]` and its current value
+.TP
+\fBbootstrap setup\fR
+Receive and review a project from a computer running mise bootstrap offer
 .TP
 \fBbootstrap ssh\fR
 Manage SSH trust from `[bootstrap.ssh]`
@@ -1757,7 +1763,8 @@ parts as `\-\-only` and `\-\-skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre\-packages"`, then built\-in `packages`
-3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `windows\-environment`, `services`,
+   `firewall`, and `compose`
 4. `repos`, then `dotfiles`
 5. `mise\-shell\-activate`, `macos\-defaults`, `macos\-launchd\-agents`, and
    `macos\-launchd\-daemons`
@@ -2818,6 +2825,33 @@ Exit with status 1 if any activation differs
 .RS 4
 mise bootstrap mise\-shell\-activate status \-\-missing
 .RE
+.SH "MISE BOOTSTRAP OFFER"
+Help a computer running mise bootstrap setup fetch its project once
+
+On Linux and macOS. Approve a single read\-only GitHub repository or select a local directory to send. The GitHub credential stays here.
+.PP
+\fBUsage:\fR mise bootstrap offer [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-internet\fR
+Use iroh's public relays to connect across networks with a pasted invitation
+.TP
+\fB\-\-direct\fR
+Use a pasted ID@HOST:PORT with no discovery or relay
+.TP
+\fB\-\-relay\fR \fI<HTTPS_URL>\fR
+Use this iroh relay instead of the public relays (implies \-\-internet)
+.TP
+\fB\-\-rendezvous\fR \fI<WSS_URL>\fR
+Use a short invitation and try direct via Cloudflare STUN before relaying
+.TP
+\fB\-\-exclude\fR \fI<GLOB>\fR
+Exclude an additional glob from a local project snapshot
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP PACKAGES"
 Manage packages from `[bootstrap.packages]`
 
@@ -4737,6 +4771,36 @@ Exit with status 1 if any git setting differs
 .RS 4
 mise bootstrap settings status git \-\-missing
 .RE
+.SH "MISE BOOTSTRAP SETUP"
+Receive and review a project from a computer running mise bootstrap offer
+
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+.PP
+\fBUsage:\fR mise bootstrap setup [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-internet\fR
+Use iroh's public relays to connect across networks with a pasted invitation
+.TP
+\fB\-\-direct\fR
+Use a pasted ID@HOST:PORT with no discovery or relay
+.TP
+\fB\-\-relay\fR \fI<HTTPS_URL>\fR
+Use this iroh relay instead of the public relays (implies \-\-internet)
+.TP
+\fB\-\-rendezvous\fR \fI<WSS_URL>\fR
+Use a short invitation and try direct via Cloudflare STUN before relaying
+.TP
+\fB\-\-anonymous\fR
+Advertise a generic name on the local network
+.TP
+\fB\-\-dry\-run\fR
+Stop after previewing changes
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP SSH"
 Manage SSH trust from `[bootstrap.ssh]`
 
@@ -4898,6 +4962,15 @@ entry.
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-live\fR
+Read the local pull activity or last apply without checking for drift
+.TP
+\fB\-\-tag\fR \fI<TAG>\fR
+Read live status over SSH for inventory hosts matching any given tag
+.TP
+\fB\-\-watch\fR
+Poll again two seconds after each live status check finishes. With \-\-json, print one array per poll
 .TP
 \fB\-J, \-\-json\fR
 Output in JSON format

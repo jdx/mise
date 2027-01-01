@@ -689,6 +689,46 @@ pub async fn status(
     Ok(report)
 }
 
+/// Read a compact snapshot from the installed binary without provisioning a
+/// project, forwarding credentials or prompting for input.
+pub async fn live_status(host: &RemoteHost) -> Result<String> {
+    host.validate_ssh_config()?;
+    let session = SshSession {
+        ssh: mise_util::file::which_spawnable("ssh").ok_or_else(|| err!("ssh not found"))?,
+        host,
+        relay: false,
+        connect_timeout: 5,
+        control_path: None,
+        quiet: true,
+        prefix: None,
+        batch_mode: true,
+    };
+    // Resolve and execute in one login shell. A second connection would
+    // spend another connect timeout on every poll, especially for ~/ paths.
+    let lookup = if let Some(path) = host.remote_mise.as_deref().or(host.install_mise.as_deref()) {
+        validate_remote_executable(path)?;
+        if let Some(suffix) = path.strip_prefix("~/") {
+            format!(r#"mise_path="$HOME"/{}"#, shell_quote(suffix))
+        } else if path.starts_with('/') {
+            format!("mise_path={}", shell_quote(path))
+        } else if path.contains('/') {
+            bail!("a relative remote_mise needs a staged project");
+        } else {
+            format!("mise_path=$(command -v {} 2>/dev/null)", shell_quote(path))
+        }
+    } else {
+        remote_mise_find_script().to_string()
+    };
+    let script = format!(
+        r#"{lookup}
+case "$mise_path" in /*) ;; *) exit 127 ;; esac
+exec "$mise_path" --no-config bootstrap status --live --json"#
+    );
+    session
+        .output_limited_async(&["sh", "-lc", &script], 16384)
+        .await
+}
+
 /// The version of the mise the host keeps: at its `install_mise` path, or
 /// else the first one its login shell finds.
 async fn installed_mise_version(session: &SshSession<'_>) -> Option<String> {

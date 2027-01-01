@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+
+# A native progress display must not replace any of the child's tty streams.
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.final]
+run = 'echo hook-start; sleep 0.35; echo hook-warning >&2; sleep 0.35; echo hook-end'
+
+[tasks.build]
+run = "python3 child.py"
+
+[tasks.prompt]
+interactive = true
+run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && read -r answer && echo "got:$answer"'
+
+[tasks.plain]
+run = 'test -z "$CLX_PROGRESS_FD" && echo plain-ok'
+TOML
+
+cat >child.py <<'PY'
+import json, os, time
+
+if not os.environ.get("PREFIX"):
+    assert all(os.isatty(n) for n in range(3))
+assert os.environ["CLX_PROTOCOL_VERSION"] == "1"
+def send(**event):
+    os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(dict(id="child", **event)) + "\n").encode())
+secret = os.environ.get("CLX_TEST_SECRET", "")
+send(event="start", parent=os.environ["CLX_PARENT_ID"], label="Nested checks" + secret, total=5, unit=secret or "items")
+if secret:
+    send(event="message", message=secret)
+send(event="advance")
+time.sleep(.6)
+send(event="finish", outcome="success")
+print("child finished")
+PY
+
+python3 - <<'PY'
+import fcntl, os, pty, select, struct, subprocess, termios, time
+
+def run(task, output_style="interleave", **overrides):
+    env = {k:v for k,v in os.environ.items() if k.startswith(("MISE_", "XDG_")) or k in {"PATH", "HOME", "USER", "TMPDIR", "LANG"}}
+    for k in ("MISE_CLX", "MISE_QUIET", "MISE_SILENT", "MISE_RAW", "MISE_VERBOSE", "MISE_DEBUG", "MISE_TRACE", "MISE_LOG_LEVEL", "MISE_CI", "MISE_TASK_OUTPUT"):
+        env.pop(k, None)
+    env.update(TERM="xterm-256color", TERM_PROGRAM="ghostty", CLX_REX="1")
+    env.update(overrides)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 64, 0, 0))
+    output = b""
+    cmd = ["mise", "bootstrap", "--yes", "--only", "final-hook"] if task == "bootstrap" else ["mise", "run", "--output", output_style, task]
+    with subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave) as p:
+        try:
+            os.write(master, b"answer\n")
+            deadline = time.monotonic()+15
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    output += os.read(master, 65536)
+                elif p.poll() is not None:
+                    break
+            assert p.poll() == 0, (task, output)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            os.close(slave)
+            os.close(master)
+    return output
+
+# Keep the test harness's isolated machine-wide record, even with passwordless sudo.
+hook = run("bootstrap", MISE_NO_HOOKS="0",
+           __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR=os.environ["__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"])
+# No repaint or cursor movement while a raw hook owns the terminal.
+assert b"hook-start\nhook-warning\nhook-end\n" in hook.replace(b"\r", b""), hook
+frame = run("build")
+assert b"Nested checks" in frame and b"child finished" in frame, frame
+assert b"\x1b]9;4;" in frame and b"\x1b]9;4;0;" in frame, frame
+assert b"\x1b]7501;state=working" in frame, frame
+assert b"\x1b[?2026h" not in frame, frame
+prefixed = run("build", "prefix", PREFIX="1")
+assert b"Nested checks" in prefixed and b"\x1b[?2026h" in prefixed, prefixed
+assert b"got:answer" in run("prompt")
+assert b"plain-ok" in run("plain", MISE_CLX="off")
+assert b"plain-ok" in run("plain", TERM="dumb")
+assert b"plain-ok" in run("plain", CI="true")
+assert b"plain-ok" in run("plain", AI_AGENT="1")
+assert b"\x1b]" not in run("build", MISE_TERMINAL_PROGRESS="0")
+with open("mise.toml", "a") as config:
+    config.write('\n[env]\nCLX_TEST_SECRET = { value = "private-key", redact = true }\n')
+masked = run("build", "prefix", PREFIX="1")
+assert b"private-key" not in masked and b"[redacted]" in masked, masked
+PY

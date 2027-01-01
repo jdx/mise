@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use jdx_err::{Result, WrapErr, bail, err};
 use serde_json::json;
 
-use super::no_dry_run;
+use super::{live, no_dry_run};
 use crate::system::pull::{
     self, ApplyRecord, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin,
     RunRecord, SelfUpdateCheck, State,
@@ -1239,7 +1239,10 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
     // the run
     let own_group = getpgrp() == getpid();
     let paths = paths.clone();
-    let log = log.file.try_clone().ok().map(|file| RunLog { file });
+    let log = log.file.try_clone().ok().map(|file| RunLog {
+        file,
+        progress: None,
+    });
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         TIMED_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1341,6 +1344,8 @@ const RUN_FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Writes timestamped lines to `pull.log` and to stderr.
 struct RunLog {
+    #[cfg(unix)]
+    progress: Option<live::Observer>,
     file: std::fs::File,
 }
 
@@ -1373,6 +1378,8 @@ impl BootstrapPullRun {
         }
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
+            #[cfg(unix)]
+            progress: live::Observer::start(&paths).ok(),
         };
         if pin.skip_signature_verification {
             log.line(DISABLED);
@@ -1459,6 +1466,10 @@ impl BootstrapPullRun {
         let signature = if pin.skip_signature_verification {
             pull::Signature::Skipped
         } else {
+            #[cfg(unix)]
+            if let Some(progress) = &log.progress {
+                progress.set(live::Phase::Verify);
+            }
             pull::verify(paths, pin, &commit).map_err(rejected)?
         };
         let relation =
@@ -1590,6 +1601,10 @@ impl BootstrapPullRun {
             Decision::Reject(reason) => return Err(rejected(err!("{commit}: {reason}"))),
             Decision::Apply { principal } => principal,
         };
+        #[cfg(unix)]
+        if let Some(progress) = &log.progress {
+            progress.set(live::Phase::Apply);
+        }
         match &principal {
             Some(name) => log.line(&format!("applying {commit}, signed by {name}")),
             None => log.line(&format!("applying {commit}, signature not checked")),
@@ -1960,6 +1975,10 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>)
     }
     in_checkout(&mut command, pin, &checkout);
     command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    #[cfg(unix)]
+    if let Some(progress) = &log.progress {
+        progress.attach(&mut command);
+    }
     run_logged(command, paths, log, "mise bootstrap", spawned)?;
     log.line("bootstrap finished");
     Ok(())
@@ -2040,6 +2059,7 @@ impl BootstrapPullStatus {
             .ok()
             .and_then(|s| serde_json::from_str::<LastApplied>(&s).ok());
         let service = pull::installed_service_files();
+        let progress = live::Progress::read(&paths);
         if self.json {
             miseprintln!(
                 "{}",
@@ -2050,11 +2070,15 @@ impl BootstrapPullStatus {
                     "state": state,
                     "last_applied": last_applied,
                     "service": service,
+                    "progress": progress,
                 }))?
             );
             return Ok(());
         }
         let none = || "none".to_string();
+        if let Some(progress) = progress {
+            miseprintln!("progress:    {}", progress.describe());
+        }
         miseprintln!("repository:  {} ({})", pin.repository, pin.full_ref());
         miseprintln!(
             "{}",

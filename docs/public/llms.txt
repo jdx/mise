@@ -188,6 +188,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.md): Install and remove openSUSE and SUSE Linux Enterprise packages with zypper from mise.toml.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.md): Extend bootstrap packages with plugins for VS Code extensions, Helm plugins, and similar state.
 - [Hostname and timezone](https://mise.jdx.dev/bootstrap/host.md): Set a machine's hostname and timezone from mise.toml, on Linux, macOS, and Windows.
+- [Windows environment variables](https://mise.jdx.dev/bootstrap/windows-environment.md): Set environment variables and Path entries for every account of a Windows machine from mise.toml.
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.md): Create, update, and remove local users and groups on Linux, macOS, and Windows with mise bootstrap.
 - [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.md): Install tools as another account, such as a CI runner's service account, with mise bootstrap.
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.md): Write system files and directories with exact content, owner, and permissions, using sudo only where a change needs it.
@@ -296,7 +297,7 @@ pages for the version that is installed, as a skill for coding agents:
 
 ## CLI reference
 
-- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 294 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
+- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 296 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
 
 ## About
 

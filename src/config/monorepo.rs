@@ -1097,11 +1097,11 @@ pub(super) fn resolve_monorepo_config_at_root(
         }
         monorepo.projects.extend(layer.projects.clone());
         monorepo.task_defaults.extend(layer.task_defaults.clone());
-        task_defaults.extend(layer.task_defaults.iter().map(|(name, template)| {
+        task_defaults.extend(layer.task_defaults.iter().map(|(name, default)| {
             (
                 name.clone(),
                 SourcedTaskTemplate {
-                    template: template.clone(),
+                    template: default.template.clone(),
                     source: cf.get_path().to_path_buf(),
                 },
             )

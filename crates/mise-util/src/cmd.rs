@@ -1390,6 +1390,16 @@ impl Drop for TimeoutGuard {
 static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_LOCK: Lazy<tokio::sync::RwLock<()>> = Lazy::new(|| tokio::sync::RwLock::new(()));
 
+// The renderer lives in mise-ui. It can lend the terminal to raw children
+// without introducing a dependency from the command runner back to the UI.
+#[cfg(unix)]
+static PAUSE_TERMINAL: std::sync::OnceLock<fn() -> Box<dyn Send>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+pub fn set_terminal_pause(pause: fn() -> Box<dyn Send>) {
+    let _ = PAUSE_TERMINAL.set(pause);
+}
+
 // Keep the signalling policy under the same lock as the PID. In particular,
 // the Ctrl-C handler and a foreground waiter can race to forward SIGINT.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2580,6 +2590,8 @@ impl<'a> CmdLineRunner<'a> {
         if (Settings::get().raw || self.raw) && !self.never_raw {
             drop(read_lock);
             let _write_lock = raw_write_lock_blocking();
+            #[cfg(unix)]
+            let _pause = PAUSE_TERMINAL.get().map(|pause| pause());
             return self.execute_raw();
         }
         #[cfg(unix)]
@@ -2786,6 +2798,8 @@ impl<'a> CmdLineRunner<'a> {
         if (Settings::get().raw || self.raw) && !self.never_raw {
             drop(read_lock);
             let _write_lock = raw_write_lock().await;
+            #[cfg(unix)]
+            let _pause = PAUSE_TERMINAL.get().map(|pause| pause());
             return self.execute_raw_async_with_cancel_check(is_cancelled).await;
         }
         #[cfg(unix)]

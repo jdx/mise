@@ -91,7 +91,7 @@ pub(crate) fn declares_task_packages(config: &Config) -> bool {
                 workspace
                     .task_defaults
                     .values()
-                    .any(|t| !t.packages.is_empty())
+                    .any(|d| !d.template.packages.is_empty())
             })
     })
 }

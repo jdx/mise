@@ -30,6 +30,7 @@ fn test_resolve_task_template_tracks_definition_sources() -> Result<()> {
                 source: defaults_source.clone(),
             },
         )]),
+        created: None,
     });
     let primary_source = project_root.join("mise.toml");
     let mut task = Task {
@@ -174,4 +175,28 @@ fn test_expand_task_inputs_rejects_unknown_and_cyclic_groups() {
     )
     .unwrap_err();
     assert!(cycle.to_string().contains("a -> b -> a"));
+}
+
+#[test]
+fn test_created_tasks_need_the_setting_and_something_to_run() {
+    let defaults = |toml: &str| {
+        toml::from_str::<mise_config::monorepo::MonorepoConfig>(toml)
+            .unwrap()
+            .task_defaults
+    };
+    let roots = || vec![PathBuf::from("/workspace/app")];
+
+    // Nobody who leaves the setting out pays for finding the config roots.
+    let off =
+        defaults("[task_defaults.a]\nrun = 'a'\n[task_defaults.b]\ncreate = false\nrun = 'b'");
+    assert!(created_tasks(&off, || panic!("roots were looked up")).is_none());
+
+    let on = defaults(
+        "[task_defaults.a]\ncreate = true\nrun = 'a'\n\
+         [task_defaults.idle]\ncreate = true\nsources = ['x']\n\
+         [task_defaults.group]\ncreate = true\ndepends = ['a']",
+    );
+    let created = created_tasks(&on, roots).unwrap();
+    assert_eq!(created.names, ["a", "group"]);
+    assert!(created.roots.contains(Path::new("/workspace/app")));
 }

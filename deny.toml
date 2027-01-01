@@ -115,7 +115,12 @@ confidence-threshold = 0.8
 exceptions = [
   # Each entry is the crate and version constraint, and its specific allow
   # list
-  #{ allow = ["Zlib"], crate = "adler32" },
+  # iroh-relay's browser transport and its two stream dependencies. Cargo
+  # resolves them for wasm32-unknown-unknown, but pairing only builds on
+  # Linux and macOS. Keep the exceptions specific to these locked versions.
+  { allow = ["Unlicense"], crate = "async_io_stream@0.3.3" },
+  { allow = ["Unlicense"], crate = "pharos@0.5.3" },
+  { allow = ["Unlicense"], crate = "ws_stream_wasm@0.7.5" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

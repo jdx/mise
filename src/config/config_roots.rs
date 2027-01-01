@@ -5,11 +5,14 @@ use itertools::Itertools;
 use jdx_err::{Context, Result, bail, err};
 use mise_util::git::{has_dot_git, may_be_sparse_checkout, repository_is_off_limits};
 use path_absolutize::Absolutize;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::ConfigMap;
-use super::discovery::{UnlistedDir, glob_off_shares_with_errors, load_config_glob};
+use super::discovery::{
+    UnlistedDir, config_dir_is_ignored, glob_off_shares_with_errors, load_config_glob,
+};
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
 use super::global_config::is_global_config;
 use super::monorepo::find_monorepo_config;
@@ -574,6 +577,45 @@ fn expand_config_roots_inner_for(
     Ok(subdirs)
 }
 
+/// The `dirs` that `[monorepo].config_roots` of `root` expanded to
+/// ([`expand_config_root_dirs`]) in which a root task default can create its task. A config root
+/// needs no config file for that, but a glob also matches directories that are not projects.
+/// Without a config or tasks of its own, a match is left out when it is hidden or when it only
+/// groups other config roots: `stacks/media` for `["stacks/*", "stacks/media/*"]`.
+pub(super) fn config_roots_that_take_created_tasks(
+    root: &Path,
+    patterns: &[String],
+    dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let listed = patterns
+        .iter()
+        .filter(|pattern| !pattern.contains('*'))
+        .map(|pattern| root.join(pattern))
+        .collect::<HashSet<_>>();
+    let groups = dirs
+        .iter()
+        .flat_map(|dir| dir.ancestors().skip(1))
+        .collect::<HashSet<_>>();
+    let hidden = |dir: &Path| {
+        dir.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+    };
+    dirs.iter()
+        .filter(|dir| !config_dir_is_ignored(dir, false))
+        .filter(|dir| {
+            listed.contains(*dir)
+                || (!hidden(dir) && !groups.contains(dir.as_path()))
+                || has_mise_config(dir)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `dir` has a mise config file or a task directory.
+pub(super) fn has_mise_config(dir: &Path) -> bool {
+    has_mise_config_with_filenames(dir, &DEFAULT_CONFIG_FILENAMES)
+}
+
 /// Whether `dir` has a config file named like one of `filenames`, or tasks. In safe mode, what
 /// leads to a network share does not count and is not looked at.
 pub(super) fn has_mise_config_with_filenames(dir: &Path, filenames: &[String]) -> bool {
@@ -911,5 +953,46 @@ mod tests {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod created_task_root_tests {
+    use super::*;
+
+    #[test]
+    fn a_glob_match_has_to_look_like_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for dir in [
+            "s/web",
+            "s/.git",
+            "s/media/video",
+            "s/shared/db",
+            "listed/sub",
+            // a folder of projects with tasks of its own is a project too
+            "s/shared/mise-tasks",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let patterns = ["s/*/", "s/media/*", "s/shared/d*", "listed", "listed/*"].map(String::from);
+        let dirs = expand_config_root_dirs(&root, &patterns, None).unwrap();
+        let roots = config_roots_that_take_created_tasks(&root, &patterns, &dirs)
+            .iter()
+            .map(|dir| dir.strip_prefix(&root).unwrap().to_path_buf())
+            .sorted()
+            .collect_vec();
+        assert_eq!(
+            roots,
+            [
+                "listed",
+                "listed/sub",
+                "s/media/video",
+                "s/shared",
+                "s/shared/db",
+                "s/web"
+            ]
+            .map(PathBuf::from)
+        );
     }
 }

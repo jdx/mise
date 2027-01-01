@@ -13,18 +13,26 @@ macro_rules! safe_eprintln {
     }};
 }
 
+#[cfg(unix)]
+pub use mise_ui::terminal_host::print as task_line;
+
+#[cfg(not(unix))]
+pub fn task_line(print: impl FnOnce()) {
+    print();
+}
+
 #[macro_export]
 macro_rules! prefix_println {
     ($prefix:expr, $($arg:tt)*) => {{
         let msg = format!($($arg)*);
-        let _ = mise_util::output::print_line(format_args!("{} {}", $prefix, msg));
+        $crate::output::task_line(|| { let _ = mise_util::output::print_line(format_args!("{} {}", $prefix, msg)); });
     }};
 }
 #[macro_export]
 macro_rules! prefix_eprintln {
     ($prefix:expr, $($arg:tt)*) => {{
         let msg = format!($($arg)*);
-        $crate::safe_eprintln!("{} {}", $prefix, msg);
+        $crate::output::task_line(|| { $crate::safe_eprintln!("{} {}", $prefix, msg); });
     }};
 }
 

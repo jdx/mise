@@ -323,6 +323,9 @@ export const commands: { [key: string]: Command } = {
           },
         },
       },
+      offer: {
+        hide: false,
+      },
       packages: {
         hide: false,
         subcommands: {
@@ -457,6 +460,9 @@ export const commands: { [key: string]: Command } = {
             hide: false,
           },
         },
+      },
+      setup: {
+        hide: false,
       },
       ssh: {
         hide: false,

@@ -225,6 +225,14 @@ pub fn init() {
             Ok(settings) => settings.log_level(),
             Err(_) => Settings::cli_log_level().unwrap_or(LevelFilter::Info),
         };
+        // iroh's UDP stack turns on tracing's fallback to log for the
+        // entire binary, including unrelated dependencies such as Conda.
+        // Keep tracing events opt-in. An existing subscriber takes priority.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !*env::MISE_LOG_VERBOSE_DEPS {
+            use tracing_core::dispatcher::{Dispatch, set_global_default};
+            let _ = set_global_default(Dispatch::none());
+        }
         let logger = LOGGER.get_or_init(|| Logger::init(*env::MISE_LOG_FILE_LEVEL));
         if let Err(err) = log::set_logger(logger) {
             safe_eprintln!("mise: could not initialize logger: {err}");

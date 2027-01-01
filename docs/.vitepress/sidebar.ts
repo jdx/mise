@@ -325,6 +325,10 @@ export const sidebar: SidebarItem[] = [
         text: "Host setup",
         items: [
           { text: "Hostname and timezone", link: "/bootstrap/host" },
+          {
+            text: "Windows environment variables",
+            link: "/bootstrap/windows-environment",
+          },
           { text: "Linux users and groups", link: "/bootstrap/accounts" },
           {
             text: "Tools for other accounts",

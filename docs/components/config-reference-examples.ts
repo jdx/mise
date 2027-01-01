@@ -1201,6 +1201,59 @@ monorepo_root = true
 [monorepo]
 affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
 `,
+  "monorepo.task_defaults": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["stacks/*"]
+
+# every stack's compose task runs this, and create adds the task to
+# the stacks that don't declare it
+[monorepo.task_defaults.compose]
+create = true
+run = "docker compose"
+raw = true
+raw_args = true
+`,
+  "monorepo.task_defaults.<key>": toml`
+[monorepo.task_defaults.build]
+sources = ["src/**/*.ts"]
+outputs = ["dist/**"]
+`,
+  // Unlike a template, a default applies to the task of its own name, without `extends`.
+  "monorepo.task_defaults.<key>.depends": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# \`test\` in a project runs that project's build and lint (in parallel) first
+[monorepo.task_defaults.test]
+depends = [":build", ":lint"]
+run = "cargo test"
+`,
+  "monorepo.task_defaults.<key>.depends_post": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# \`build\` in a project also runs that project's notify afterwards
+[monorepo.task_defaults.build]
+run = "cargo build"
+depends_post = [":notify"]
+`,
+  "monorepo.task_defaults.<key>.wait_for": toml`
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+# lint is not required, but if it is part of the run, build waits for it
+[monorepo.task_defaults.build]
+run = "cargo build"
+wait_for = [":lint"]
+`,
   "monorepo.path_aliases": toml`
 monorepo_root = true
 
@@ -2380,6 +2433,11 @@ port = 22
 protocol = "tcp"
 source = "192.168.0.0/24"
 `,
+  "bootstrap.windows.environment": toml`
+[bootstrap.windows.environment]
+variables = { JAVA_HOME = 'C:\\Java\\jdk-21' }
+path = ['%JAVA_HOME%\\bin']
+`,
   "bootstrap.windows.firewall": toml`
 [[bootstrap.windows.firewall.rules]]
 name = "ssh-lan"
@@ -2468,6 +2526,14 @@ const taskSections = { tasks: "build", task_templates: "ci" } as const;
 // `[tasks.build.tools]` where `tools.python` shows `[tools]`.
 export function exampleFor(path: string): string | undefined {
   if (path in examples) return examples[path];
+  // a root task default takes the keys of a task template
+  const taskDefault = path.match(/^monorepo\.task_defaults\.<key>\.(.+)$/);
+  if (taskDefault) {
+    return exampleFor(`task_templates.<name>.${taskDefault[1]}`)?.replace(
+      /^(\[\[?)task_templates\./gm,
+      "$1monorepo.task_defaults.",
+    );
+  }
   // a task template takes the keys of a task
   const template = path.match(/^task_templates\.<name>\.(.+)$/);
   if (template && `tasks.<name>.${template[1]}` in examples) {

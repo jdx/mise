@@ -639,7 +639,13 @@ fn run_status(
     if Settings::get().verbose {
         command.env("MISE_VERBOSE", "1");
     }
+    #[cfg(unix)]
+    mise_ui::activity::inherit_progress(&mut command);
     prepare(&mut command);
+    // This child inherits stdout and stderr directly, outside CmdLineRunner.
+    // Keep receiving its events, but never move the cursor over its output.
+    #[cfg(unix)]
+    let _direct = mise_ui::terminal_host::enabled().then(mise_ui::terminal_host::direct_output);
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             jdx_err::err!(

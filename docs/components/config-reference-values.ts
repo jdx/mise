@@ -780,8 +780,11 @@ const BACKEND = /<[a-z0-9-]+:…>/;
 export function candidates(path: string): string[] {
   const out = [path];
   const add = (p: string) => out.includes(p) || out.push(p);
-  // a task template's, and a task's tool, env or vars, are written the same as the top level's
-  const task = path.replace(/^task_templates\.<name>\./, "tasks.<name>.");
+  // a task template's, a root task default's, and a task's tool, env or vars, are written the
+  // same as the top level's
+  const task = path
+    .replace(/^task_templates\.<name>\./, "tasks.<name>.")
+    .replace(/^monorepo\.task_defaults\.<key>\./, "tasks.<name>.");
   add(task);
   add(task.replace(/^tasks\.<name>\.(tools|env|vars)\./, "$1."));
   for (const p of [...out]) {

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use indexmap::IndexMap;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::task::TaskTemplate;
 
@@ -30,7 +32,7 @@ pub struct MonorepoConfig {
     /// Task defaults applied by task name across inferred and explicit workspace projects
     #[serde(default)]
     #[schemars(schema_with = "task_defaults")]
-    pub task_defaults: IndexMap<String, TaskTemplate>,
+    pub task_defaults: IndexMap<String, TaskDefault>,
     /// Explicit additions, removals, and overrides applied to provider-inferred workspace projects
     // Consumed when workspace providers are connected to task loading.
     #[serde(default)]
@@ -44,8 +46,94 @@ pub struct MonorepoPathAlias(pub String);
 fn task_defaults(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "object",
-        "additionalProperties": {"$ref": "#/$defs/task_template"}
+        "additionalProperties": {"$ref": "#/$defs/task_default"}
     })
+}
+
+/// A `[monorepo.task_defaults.<name>]` table: the fields of a task template, and `create`.
+// `task_default` in `task/schema.rs` is its schema.
+#[derive(Debug, Default, Clone)]
+pub struct TaskDefault {
+    /// Create the task in every config root that does not declare it.
+    pub create: bool,
+    pub template: TaskTemplate,
+}
+
+impl TaskDefault {
+    /// Whether `create = true` adds a task: one with nothing to run is not created.
+    pub fn creates_task(&self) -> bool {
+        self.create && self.has_something_to_run()
+    }
+
+    fn has_something_to_run(&self) -> bool {
+        let template = &self.template;
+        !template.run.is_empty()
+            || template
+                .run_windows
+                .as_ref()
+                .is_some_and(|run| !run.is_empty())
+            || template.file.is_some()
+            || !template.depends.is_empty()
+            || !template.depends_post.is_empty()
+    }
+}
+
+// Not `#[serde(flatten)]`, which takes every key and so hides the unknown ones from
+// `serde_ignored`: this keeps `create` and passes the other keys on to the template.
+impl<'de> Deserialize<'de> for TaskDefault {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TaskDefaultVisitor;
+
+        impl<'de> Visitor<'de> for TaskDefaultVisitor {
+            type Value = TaskDefault;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a table of task defaults")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let mut create = false;
+                let template =
+                    TaskTemplate::deserialize(MapAccessDeserializer::new(TemplateKeys {
+                        map,
+                        create: &mut create,
+                    }))?;
+                Ok(TaskDefault { create, template })
+            }
+        }
+
+        deserializer.deserialize_map(TaskDefaultVisitor)
+    }
+}
+
+/// The keys of a [`TaskDefault`] that belong to its template.
+struct TemplateKeys<'a, M> {
+    map: M,
+    create: &'a mut bool,
+}
+
+impl<'de, M: MapAccess<'de>> MapAccess<'de> for TemplateKeys<'_, M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.map.next_key::<String>()? {
+            if key != "create" {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            *self.create = self.map.next_value()?;
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.map.next_value_seed(seed)
+    }
 }
 
 // Explicit changes applied after workspace providers discover their projects.
@@ -66,4 +154,35 @@ pub struct WorkspaceProjectOverride {
     pub depends_add: BTreeSet<String>,
     /// Remove dependency edges after an optional depends replacement
     pub depends_remove: BTreeSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `create` is the default's own key, and the template still reports the keys it cannot read.
+    #[test]
+    fn a_task_default_keeps_create_apart_from_its_template() {
+        let mut ignored = vec![];
+        let config: MonorepoConfig = serde_ignored::deserialize(
+            toml::Deserializer::parse(
+                "[task_defaults.compose]\nrun = 'docker compose'\ncreate = true\nextends = 'x'\nraw = true\n\
+                 [task_defaults.build]\nrun = 'make'",
+            )
+            .unwrap(),
+            |path| ignored.push(path.to_string()),
+        )
+        .unwrap();
+        let compose = &config.task_defaults["compose"];
+        assert!(compose.create);
+        assert_eq!(compose.template.run.len(), 1);
+        assert_eq!(compose.template.raw, Some(true));
+        assert!(!config.task_defaults["build"].create);
+        assert_eq!(ignored, ["task_defaults.compose.extends"]);
+
+        for bad in ["create = 'yes'", "secrets = ['A']"] {
+            let toml = format!("[task_defaults.compose]\n{bad}");
+            assert!(toml::from_str::<MonorepoConfig>(&toml).is_err(), "{bad}");
+        }
+    }
 }

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+
+# Neither discovery nor a relay connection may start on a piped approval.
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+assert_fail "mise bootstrap setup --yes </dev/null" "interactive terminal"
+assert_fail "mise bootstrap offer --yes </dev/null" "interactive terminal"
+assert_fail "mise bootstrap setup --rendezvous wss://invalid.example --dry-run </dev/null" "interactive terminal"
+assert_fail "mise bootstrap --dry-run offer </dev/null" "--dry-run belongs"
+assert_fail "mise bootstrap setup --direct </dev/null" "interactive terminal"
+assert_fail "mise bootstrap offer --internet </dev/null" "interactive terminal"
+assert_fail "mise bootstrap offer --relay https://relay.example.org </dev/null" "interactive terminal"

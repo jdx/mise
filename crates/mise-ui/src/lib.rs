@@ -69,3 +69,5 @@ mod test_harness {
 
 #[cfg(unix)]
 pub mod remote_progress;
+#[cfg(unix)]
+pub mod terminal_host;

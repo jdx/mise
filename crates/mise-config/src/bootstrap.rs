@@ -713,6 +713,29 @@ pub struct BootstrapWindowsTomlConfig {
     /// Windows firewall rules managed with `mise bootstrap firewall`
     #[serde(default)]
     pub firewall: Option<firewall::WindowsFirewallTomlConfig>,
+    /// environment variables and Path entries of the whole machine, which every account gets; mise sets them before it starts services
+    #[serde(default)]
+    pub environment: WindowsEnvironmentTomlConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct WindowsEnvironmentTomlConfig {
+    /// variables to set, such as CARGO_HOME = "C:\\cargo"; false removes one. Every account can read them, so they are no place for secrets. Names do not depend on the case
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[^=]+$"}))]
+    pub variables: IndexMap<String, Templated<WindowsEnvironmentValue>>,
+    /// directories to add to the end of the Path of the machine when they are not in it yet; other entries stay as they are
+    #[serde(default)]
+    pub path: Vec<Templated<String>>,
+}
+
+/// The value of a variable: text, where Windows replaces names such as %ProgramFiles%; a number; true; or false to remove the variable. Text is a Tera template.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WindowsEnvironmentValue {
+    Boolean(bool),
+    Integer(i64),
+    String(String),
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
