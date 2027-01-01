@@ -2570,7 +2570,11 @@ impl Client {
             let partial = partial.clone();
             let outcome = outcome.clone();
             async move {
-                attempt.fetch_add(1, Ordering::Relaxed);
+                if attempt.fetch_add(1, Ordering::Relaxed) > 0
+                    && let Some(pr) = pr
+                {
+                    pr.retrying();
+                }
                 progress.start_attempt();
                 // Boxed: inlined, this future nests deeply enough to overflow
                 // the compiler's layout query depth in some callers.

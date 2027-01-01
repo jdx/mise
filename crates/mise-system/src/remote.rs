@@ -1053,6 +1053,16 @@ async fn run_staged(
         sudo_env,
     )?;
     argv.extend(provisioned.durable_env());
+    #[cfg(unix)]
+    let progress = if !options.dry_run {
+        start_progress(session, staging).await
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if progress.is_some() {
+        argv.push(format!("__MISE_CLX_SSH={staging}/progress.sock"));
+    }
     if first_run_grant {
         // the grant is this run's own, removed after it: the host's bootstrap
         // must not take it for one an earlier run left behind
@@ -1188,6 +1198,10 @@ async fn run_staged(
         } else {
             command.await
         };
+    #[cfg(unix)]
+    if let Some(progress) = progress {
+        progress.drain().await;
+    }
     if result.is_ok() && !options.dry_run {
         info!(
             "{}: mise bootstrap finished in {}",
@@ -1336,6 +1350,31 @@ async fn upload_secrets(
                 session.host.name
             )
         })
+}
+
+// A refused stream-local forward must never prevent the apply. Both
+// endpoints are inside per-run private directories removed with the session.
+#[cfg(unix)]
+async fn start_progress(
+    session: &SshSession<'_>,
+    staging: &str,
+) -> Option<mise_ui::remote_progress::Receiver> {
+    let control = session.control_path.as_ref()?;
+    let socket = control.parent()?.join("progress.sock");
+    let receiver = mise_ui::remote_progress::Receiver::listen(&socket)?;
+    let mut cmd = session.control_command(control);
+    cmd.kill_on_drop(true)
+        .args(["-O", "forward", "-o", "ExitOnForwardFailure=yes", "-R"])
+        .arg(format!("{staging}/progress.sock:{}", socket.display()))
+        .arg(session.host.destination())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status())
+        .await
+        .ok()?
+        .ok()?;
+    status.success().then_some(receiver)
 }
 
 #[cfg(unix)]
