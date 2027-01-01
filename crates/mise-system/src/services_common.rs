@@ -203,7 +203,7 @@ pub fn user_service_names(config: &Config) -> Result<Vec<String>> {
 pub(crate) fn compose_declarations(
     config: &Config,
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
-    let declarations = raw_declarations(config)?;
+    let declarations = raw_declarations(config, |_, _| true)?;
     #[cfg(target_os = "linux")]
     {
         let mut declarations = declarations;
@@ -224,11 +224,12 @@ pub(crate) fn compose_declarations(
 
 pub(crate) fn raw_declarations(
     config: &Config,
+    include: impl Fn(&str, &ServiceTomlConfig) -> bool,
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
     let mut composed: IndexMap<String, (ServiceTomlConfig, ResourceOrigin)> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         for (name, declaration) in services_from_config_files(&config_files) {
-            if declaration.0.skip {
+            if declaration.0.skip || !include(&name, &declaration.0) {
                 continue;
             }
             if let Some(existing) = composed.get(&name) {

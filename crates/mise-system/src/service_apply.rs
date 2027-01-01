@@ -23,7 +23,7 @@ pub(crate) trait Action: Send + 'static {
     /// Whether it is made without asking, because of a managed file.
     fn dependency_changed(&self) -> bool;
     /// Recheck prerequisites after a potentially long restart gate.
-    fn ready(&self) -> Result<bool> {
+    fn ready(&mut self) -> Result<bool> {
         Ok(true)
     }
 }
@@ -150,7 +150,7 @@ pub(crate) fn run<A: Action>(
                     "services",
                     gated,
                     false,
-                    |action| {
+                    |mut action| {
                         if !action.ready()? {
                             return Ok(());
                         }

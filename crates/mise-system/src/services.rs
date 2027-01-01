@@ -64,6 +64,8 @@ enum ServiceInspection {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ServiceAction {
+    #[serde(default)]
+    stop_only: bool,
     #[serde(skip)]
     requires_paths: Vec<String>,
     /// the `[bootstrap.services]` entry it applies; not sent to the helper
@@ -184,6 +186,14 @@ pub fn select_pending(
         .collect()
 }
 
+pub(crate) fn user_unit_name(name: &str, service: &ServiceTomlConfig) -> String {
+    if service.adopts_existing_unit() {
+        effective_unit(name).into_owned()
+    } else {
+        format!("dev.mise.{name}.service")
+    }
+}
+
 /// A second declaration for the same unit must not start it before the
 /// first declaration's prerequisites exist. Include user units defined by
 /// mise before splitting them off from adopted user units.
@@ -209,8 +219,8 @@ pub(crate) fn share_required_paths(
         .collect::<std::collections::HashSet<_>>();
     let key = |name: &str, service: &ServiceTomlConfig| {
         let user = service.scope() == ServiceScope::User;
-        let unit = if user && !service.adopts_existing_unit() {
-            format!("dev.mise.{name}.service")
+        let unit = if user {
+            user_unit_name(name, service)
         } else {
             effective_unit(name).into_owned()
         };
@@ -416,7 +426,7 @@ impl ServiceRequest {
         if self.state != ServiceState::Running && !self.enabled {
             return Ok(None);
         }
-        crate::systemd::missing_path(&self.requires_paths)
+        crate::systemd::missing_path_for_manager(&self.requires_paths, !self.user)
     }
 
     // A missing prerequisite must not prevent an explicit stop. Preserve
@@ -505,6 +515,7 @@ impl ServiceRequest {
                 Ok(None)
             }
             ResourceAction::Noop | ResourceAction::Update => Ok(Some(ServiceAction {
+                stop_only: false,
                 requires_paths: self.requires_paths.clone(),
                 name: self.name.clone(),
                 unit: self.unit.clone(),
@@ -518,6 +529,7 @@ impl ServiceRequest {
                 active: self.is_active(),
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
+                stop_only: false,
                 requires_paths: self.requires_paths.clone(),
                 name: self.name.clone(),
                 unit: self.unit.clone(),
@@ -694,7 +706,8 @@ pub fn apply_with_notifications(
     let mut gates = crate::service_apply::Gates::new();
     for request in requests {
         let stop;
-        let request = if let Some(path) = request.waiting_for()? {
+        let waiting = request.waiting_for()?;
+        let request = if let Some(path) = waiting {
             // Keep pending file notifications for the first apply after registration.
             miseprintln!("services: {} waits for {path}", request.unit);
             let Some(pending_stop) = request.stop_while_waiting() else {
@@ -712,7 +725,8 @@ pub fn apply_with_notifications(
             unknown.push(plan);
             continue;
         }
-        if let Some(action) = request.action(change)? {
+        if let Some(mut action) = request.action(change)? {
+            action.stop_only = waiting.is_some();
             if let Some(check) = &request.restart_when
                 && action.interrupts()
             {
@@ -827,6 +841,10 @@ fn apply_actions_with(
     run_systemctl(systemctl, &["daemon-reload".to_string()], user)?;
     let mut commands = vec![];
     for action in actions {
+        if action.stop_only {
+            commands.push(action.commands());
+            continue;
+        }
         let mut request = ServiceRequest::from_action(action);
         // daemon-reload already reached the manager. Fail closed here without
         // extending the interval after the interruption checks.
@@ -856,12 +874,14 @@ fn scoped(user: bool, args: Vec<String>) -> Vec<String> {
 }
 
 impl crate::service_apply::Action for ServiceAction {
-    fn ready(&self) -> Result<bool> {
-        if self.state == ServiceState::Running
-            && let Some(path) = crate::systemd::missing_path(&self.requires_paths)?
+    fn ready(&mut self) -> Result<bool> {
+        if (self.state == ServiceState::Running || self.enabled)
+            && let Some(path) =
+                crate::systemd::missing_path_for_manager(&self.requires_paths, !self.user)?
         {
             miseprintln!("services: {} waits for {path}", self.unit);
-            return Ok(false);
+            self.stop_only = self.state == ServiceState::Stopped;
+            return Ok(self.stop_only);
         }
         Ok(true)
     }
@@ -901,6 +921,9 @@ impl ServiceAction {
 
     fn commands(&self) -> Vec<Vec<String>> {
         let unit = self.unit.clone();
+        if self.stop_only {
+            return vec![vec!["stop".to_string(), unit]];
+        }
         if self.masked {
             return vec![
                 vec!["stop".to_string(), unit.clone()],
@@ -1198,6 +1221,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let action = ServiceAction {
+            stop_only: false,
             requires_paths: vec![],
             name: String::new(),
             unit: "gnome-keyring-daemon.service".to_string(),
@@ -1542,6 +1566,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
     #[test]
     fn orders_mask_and_unmask_actions_safely() {
         let masked = ServiceAction {
+            stop_only: false,
             requires_paths: vec![],
             name: String::new(),
             unit: "example.service".to_string(),
@@ -1563,6 +1588,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
             ]
         );
         let running = ServiceAction {
+            stop_only: false,
             requires_paths: vec![],
             name: String::new(),
             unit: "example.service".to_string(),
@@ -1654,6 +1680,23 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         let stop = request.stop_while_waiting().unwrap();
         assert!(!stop.enabled);
         assert_eq!(stop.plan().action, ResourceAction::Update);
+    }
+
+    #[test]
+    fn registration_lost_during_restart_check_leaves_only_the_stop() {
+        use crate::service_apply::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registered");
+        std::fs::write(&path, "").unwrap();
+        let mut request = running_example(
+            "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nNeedDaemonReload=no\n",
+        );
+        request.requires_paths = vec![path.display().to_string()];
+        request.state = ServiceState::Stopped;
+        let mut action = request.action(ServiceChange::default()).unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(action.ready().unwrap());
+        assert_eq!(action.commands(), vec![vec!["stop", "example.service"]]);
     }
 
     #[test]

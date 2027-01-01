@@ -459,8 +459,9 @@ requires_paths = ["/var/lib/runner/.registered"]
 If a required path is missing, bootstrap still installs managed files and writes
 new user units. It reports the first missing path, including on a dry run, and
 defers enabling, starting, or restarting the service. Once all paths exist, run
-`mise bootstrap` again to activate it. The user running mise must be able to
-check each path.
+`mise bootstrap` again to activate it. For system services, mise retries a permission-denied path check with
+non-interactive sudo when available. User services always check as the
+current user.
 
 This also works for [systemd user services](/bootstrap/systemd.html).
 Declarations for the same unit share prerequisites. A user timer targeting a

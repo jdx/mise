@@ -129,11 +129,29 @@ pub(crate) fn validate_required_paths(name: &str, paths: &[String]) -> Result<()
 }
 
 pub(crate) fn missing_path(paths: &[String]) -> Result<Option<&str>> {
+    missing_path_for_manager(paths, false)
+}
+
+pub(crate) fn missing_path_for_manager(paths: &[String], system: bool) -> Result<Option<&str>> {
     for path in paths {
-        if !Path::new(path)
-            .try_exists()
-            .map_err(|e| err!("checking required path '{path}': {e}"))?
-        {
+        let exists = match Path::new(path).try_exists() {
+            Ok(exists) => exists,
+            Err(e) if system && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Status and dry runs must not prompt for authentication.
+                let output =
+                    crate::sudo::output_quietly("test", &["-e".into(), path.clone()], &[])?;
+                match output.status.code() {
+                    Some(0) => true,
+                    Some(1) if output.stderr.is_empty() => false,
+                    _ => bail!(
+                        "could not check required path '{path}': {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                }
+            }
+            Err(e) => return Err(err!("checking required path '{path}': {e}")),
+        };
+        if !exists {
             return Ok(Some(path));
         }
     }
@@ -141,6 +159,23 @@ pub(crate) fn missing_path(paths: &[String]) -> Result<Option<&str>> {
 }
 
 impl SystemdRequest {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn activation_targets(&self) -> impl Iterator<Item = String> + '_ {
+        let timer = (self.kind == SystemdUnitKind::Timer).then(|| {
+            self.timer_unit
+                .as_deref()
+                .map(resolve_timer_unit)
+                .unwrap_or_else(|| sibling_unit(self))
+        });
+        self.wants
+            .iter()
+            .chain(&self.requires)
+            .chain(&self.binds_to)
+            .flat_map(|s| s.split_whitespace())
+            .map(str::to_owned)
+            .chain(timer)
+    }
+
     pub(crate) fn stage_if_waiting(&self, dry_run: bool) -> Result<bool> {
         if self.is_absent() || (!self.start && self.wanted_by.is_empty()) {
             return Ok(false);
@@ -501,23 +536,8 @@ pub(crate) fn inherit_required_paths(
                 .or_default()
                 .extend(req.requires_paths.iter().cloned());
         }
-        for target in req
-            .wants
-            .iter()
-            .chain(&req.requires)
-            .chain(&req.binds_to)
-            .flat_map(|s| s.split_whitespace())
-        {
-            dependents
-                .entry(target.to_owned())
-                .or_default()
-                .push(req.unit.clone());
-        }
-        if let Some(target) = &req.timer_unit {
-            dependents
-                .entry(resolve_timer_unit(target))
-                .or_default()
-                .push(req.unit.clone());
+        for target in req.activation_targets() {
+            dependents.entry(target).or_default().push(req.unit.clone());
         }
     }
     // Each path is added once per unit, even for cycles.
