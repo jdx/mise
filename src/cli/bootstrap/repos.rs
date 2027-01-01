@@ -1,13 +1,13 @@
 //! `mise bootstrap repos`: Git repositories from `[bootstrap.repos]`.
 
-use jdx_err::Result;
+use jdx_err::{Result, bail};
 use serde_json::json;
 
 use crate::cli::system::install;
 use crate::config::Config;
 use crate::system;
 use crate::system::history::OperationScope;
-use crate::system::repos::RepoState;
+use crate::system::repos::{RepoRequest, RepoState};
 use crate::ui::table::MiseTable;
 
 /// Manage Git repositories from `[bootstrap.repos]`
@@ -41,6 +41,10 @@ enum BootstrapReposCommands {
     example(
         "mise bootstrap repos apply --skip-dirty",
         help = "Skip repositories with uncommitted changes"
+    ),
+    example(
+        "mise bootstrap repos apply --no-global",
+        help = "Leave out the repositories of your global config"
     )
 )]
 struct BootstrapReposApply {
@@ -55,6 +59,13 @@ struct BootstrapReposApply {
     /// Skip repositories with local changes instead of failing
     #[usage(long)]
     skip_dirty: bool,
+
+    /// Skip repositories from global and system configs
+    ///
+    /// A path that a project config declares too is kept, with the project's
+    /// settings.
+    #[usage(long, verbatim_doc_comment)]
+    no_global: bool,
 }
 
 /// Clone missing Git repositories and fast-forward the rest
@@ -72,6 +83,10 @@ struct BootstrapReposApply {
     example(
         "mise bootstrap repos update ~/src/mise",
         help = "Update one repository"
+    ),
+    example(
+        "mise bootstrap repos update --no-global --yes",
+        help = "Update only the project's repositories, as in a project task"
     )
 )]
 struct BootstrapReposUpdate {
@@ -90,6 +105,14 @@ struct BootstrapReposUpdate {
     /// Skip repositories with local changes instead of failing
     #[usage(long)]
     skip_dirty: bool,
+
+    /// Skip repositories from global and system configs
+    ///
+    /// A path that a project config declares too is kept, with the project's
+    /// settings. Naming a path that only global or system config declares is an
+    /// error.
+    #[usage(long, verbatim_doc_comment)]
+    no_global: bool,
 }
 
 /// Run a command in each configured Git repository
@@ -127,6 +150,14 @@ struct BootstrapReposExec {
     #[usage(long, short = 'n')]
     dry_run: bool,
 
+    /// Skip repositories from global and system configs
+    ///
+    /// A path that a project config declares too is kept, with the project's
+    /// settings. Naming a path that only global or system config declares is an
+    /// error.
+    #[usage(long, verbatim_doc_comment)]
+    no_global: bool,
+
     /// Command and arguments to run in each repository
     #[usage(double_dash = "required", required = true)]
     command: Vec<String>,
@@ -152,6 +183,13 @@ struct BootstrapReposStatus {
     /// Exit with status 1 if any repository differs from the config (all are still listed)
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
+
+    /// Skip repositories from global and system configs
+    ///
+    /// A path that a project config declares too is kept, with the project's
+    /// settings.
+    #[usage(long, verbatim_doc_comment)]
+    no_global: bool,
 }
 
 impl BootstrapRepos {
@@ -173,7 +211,7 @@ impl BootstrapReposApply {
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
         install::apply_repos(
-            system::repos_from_config(&config),
+            configured_repos(&config, self.no_global),
             self.dry_run,
             self.yes,
             self.skip_dirty,
@@ -189,7 +227,7 @@ impl BootstrapReposUpdate {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let repos = filter_repos(system::repos_from_config(&config), &self.paths)?;
+        let repos = selected_repos(&config, self.no_global, &self.paths)?;
         install::update_repos(repos, self.dry_run, self.yes, self.skip_dirty).await
     }
 }
@@ -197,42 +235,54 @@ impl BootstrapReposUpdate {
 impl BootstrapReposExec {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let repos = filter_repos(system::repos_from_config(&config), &self.paths)?;
+        let repos = selected_repos(&config, self.no_global, &self.paths)?;
         system::repos::exec(&repos, &self.command, self.dry_run, self.continue_on_error).await
     }
 }
 
-fn filter_repos(
-    repos: Vec<system::repos::RepoRequest>,
-    filters: &[String],
-) -> Result<Vec<system::repos::RepoRequest>> {
-    if filters.is_empty() {
+/// The repositories of the config, without those of global and system configs
+/// when `no_global` is set.
+fn configured_repos(config: &Config, no_global: bool) -> Vec<RepoRequest> {
+    if no_global {
+        system::project_repos_from_config(config)
+    } else {
+        system::repos_from_config(config)
+    }
+}
+
+/// [`configured_repos`] at `paths`, or all of them when `paths` is empty.
+fn selected_repos(config: &Config, no_global: bool, paths: &[String]) -> Result<Vec<RepoRequest>> {
+    let mut repos = configured_repos(config, no_global);
+    if paths.is_empty() {
         return Ok(repos);
     }
-    for filter in filters {
-        let expanded = crate::file::replace_path(filter);
-        if !repos
-            .iter()
-            .any(|repo| repo.path_raw == *filter || repo.path == expanded)
-        {
-            jdx_err::bail!("no configured repo matched path: {filter}");
+    for path in paths {
+        if repos.iter().any(|repo| is_at(repo, path)) {
+            continue;
         }
+        if no_global
+            && system::repos_from_config(config)
+                .iter()
+                .any(|repo| is_at(repo, path))
+        {
+            bail!("{path} is declared in global or system config, which --no-global leaves out");
+        }
+        bail!("no configured repo matched path: {path}");
     }
-    Ok(repos
-        .into_iter()
-        .filter(|repo| {
-            filters.iter().any(|filter| {
-                repo.path_raw == *filter || repo.path == crate::file::replace_path(filter)
-            })
-        })
-        .collect())
+    repos.retain(|repo| paths.iter().any(|path| is_at(repo, path)));
+    Ok(repos)
+}
+
+/// Whether `path` names `repo`, as written in config or expanded.
+fn is_at(repo: &RepoRequest, path: &str) -> bool {
+    repo.path_raw == path || repo.path == crate::file::replace_path(path)
 }
 
 impl BootstrapReposStatus {
     async fn run(self) -> Result<()> {
         mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
-        let repos = system::repos_from_config(&config);
+        let repos = configured_repos(&config, self.no_global);
         let mut any_missing = false;
         let mut rows: Vec<Vec<String>> = vec![];
         let mut json_entries = vec![];

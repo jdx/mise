@@ -15,6 +15,10 @@ Clone missing Git repositories and check out configured refs
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`-y --yes`** — Skip the confirmation prompt
 - **`--skip-dirty`** — Skip repositories with local changes instead of failing
+- **`--no-global`** — Skip repositories from global and system configs
+
+  A path that a project config declares too is kept, with the project's
+  settings.
 - **`-h --help`** — Print help
 
 ## Examples
@@ -29,6 +33,12 @@ Skip repositories with uncommitted changes
 
 ```
 mise bootstrap repos apply --skip-dirty
+```
+
+Leave out the repositories of your global config
+
+```
+mise bootstrap repos apply --no-global
 ```
 
 <!-- generated reference navigation -->
