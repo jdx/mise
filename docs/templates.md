@@ -368,10 +368,20 @@ the directory's name:
   in a directory called `fix`, Git numbers the next one with that name, and mise
   adds a hash to it.
 
+The hash has eight hexadecimal digits, so two of them are the same only by a very
+unlikely chance.
+
 `max_length` is the longest name, `40` by default and `16` at the least. The
 default leaves 23 characters for your prefix within the 63 bytes that Postgres
 keeps of a name. A longer name is cut and ends with the hash:
 <span v-pre>`{{ config_root | worktree_name(max_length=30) }}`</span>.
+
+The name is that of the checkout that holds the path, and `config_root` is the
+directory of the config file that the template is in. A
+[worktree inside the main checkout](/daemons/worktrees.html#worktrees-inside-the-main-checkout)
+also reads the main checkout's config, and a value it inherits from there has
+the name `main`. Commit the `mise.toml` with the template, so that each worktree
+has its own copy, rather than keeping it in `mise.local.toml` of the main checkout.
 
 A path below a checkout gives the name of the checkout, so give each project of
 a monorepo its own prefix. A directory outside a linked worktree gets `main`. So

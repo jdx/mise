@@ -298,5 +298,17 @@ mod tests {
         let slot = super::super::worktree_slot(&link.join("missing"));
         std::fs::create_dir(link.join("missing")).unwrap();
         assert_eq!(super::super::worktree_slot(&link.join("missing")), slot);
+
+        // `..` after a link is the parent of the directory the link names
+        let child = repo.base.join("fix_login/child");
+        std::fs::create_dir(&child).unwrap();
+        let alias = repo.base.join("alias");
+        std::os::unix::fs::symlink(&child, &alias).unwrap();
+        assert_eq!(name(&alias.join("../later")), hashed);
+        std::fs::create_dir(repo.base.join("fix_login/later")).unwrap();
+        assert_eq!(name(&alias.join("../later")), hashed);
+        // and after a missing directory it is the one holding that
+        assert_eq!(name(&alias.join("gone/../../gone")), hashed);
+        assert_eq!(name(&alias.join("gone/../../../gone")), "main");
     }
 }

@@ -1601,16 +1601,20 @@ fn resolve_checkout_path(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
     }
-    let Ok(path) = path.absolutize() else {
+    // Not `absolutize`, which drops a `..` together with the name before it:
+    // after a symlink, `..` is the parent of the directory the link names.
+    let Ok(path) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
     path.ancestors()
         .skip(1)
         .find_map(|existing| {
             let missing = path.strip_prefix(existing).ok()?;
-            Some(existing.canonicalize().ok()?.join(missing))
+            let resolved = existing.canonicalize().ok()?.join(missing);
+            // No links are left, so a `..` can go by its spelling now.
+            Some(resolved.absolutize().ok()?.to_path_buf())
         })
-        .unwrap_or_else(|| path.to_path_buf())
+        .unwrap_or(path)
 }
 
 /// The slot a canonical root hashes to, in `1..WORKTREE_SLOTS`. Two roots can
