@@ -9846,6 +9846,28 @@
       "type": "object",
       "description": "machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell)",
       "properties": {
+        "health": {
+          "type": "object",
+          "description": "Checks run only by `mise bootstrap health`",
+          "properties": {
+            "os_updates": {
+              "type": "boolean",
+              "description": "Warn about available updates in the local APT or macOS update list"
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "description": "A command to run when checking machine health",
+            "additionalProperties": false,
+            "properties": {
+              "run": {
+                "type": "string",
+                "description": "Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail."
+              }
+            },
+            "required": ["run"]
+          }
+        },
         "files": {
           "type": "object",
           "description": "Managed system files keyed by absolute target path",

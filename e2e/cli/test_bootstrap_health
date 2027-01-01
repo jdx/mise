@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+# No checks by default. Status and apply never run health commands.
+assert "mise bootstrap health --json" "[]"
+cat >mise.toml <<'TOML'
+[bootstrap.health]
+os_updates = false
+
+[bootstrap.health.database]
+run = "sh -c 'echo private; echo private >&2; touch checked; exit 1'"
+TOML
+mise bootstrap status --json >/dev/null
+mise bootstrap --skip tools
+assert_fail "test -e checked"
+assert_fail "mise bootstrap --dry-run health"
+assert_fail "test -e checked"
+
+code=0
+mise bootstrap health --json >report 2>errors || code=$?
+assert "echo $code" "1"
+assert "jq -r '.[0] | .name, .state' report" $'database\nwarn'
+assert_not_contains "cat report errors" "private"
+assert "test -e checked"
+
+cat >>mise.toml <<'TOML'
+
+[bootstrap.health.broken]
+run = "sh -c 'exit 2'"
+
+[bootstrap.health.alive]
+run = "true"
+TOML
+code=0
+mise bootstrap health -J >report || code=$?
+assert "echo $code" "2"
+assert "jq -r 'map(.state) | join(\",\")' report" "warn,fail,ok"
+assert_fail "mise bootstrap health" "broken"
+
+# No shell expansion, even if the argument contains metacharacters.
+cat >mise.toml <<'TOML'
+[bootstrap.health.literal]
+run = "echo hello; touch unexpected"
+TOML
+assert_contains "mise bootstrap health" "literal"
+assert_fail "test -e unexpected"
+
+# A local declaration replaces the same named check, leaving other checks alone.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[bootstrap.health.literal]
+run = "false"
+
+[bootstrap.health.other]
+run = "true"
+TOML
+assert "mise bootstrap health --json | jq -r 'map(.state) | join(\",\")'" "ok,ok"
+
+# A project cannot get a command run simply by being the current directory.
+mkdir untrusted
+cat >untrusted/mise.toml <<'TOML'
+[bootstrap.health.project]
+run = "touch ran"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+(cd untrusted && MISE_YES=0 mise bootstrap health) || true
+assert_fail "test -e untrusted/ran"
