@@ -30,6 +30,30 @@ fn is_skipped_resource(config: &Config, id: &ResourceId) -> Result<bool> {
     })
 }
 
+/// Put a managed path after the accounts that it names as its owner or in `acl`.
+#[cfg(windows)]
+fn add_windows_account_dependencies(
+    plan: &mut BootstrapPlan,
+    resource: &ResourceId,
+    state: super::managed_files::ManagedState,
+    owner: Option<&String>,
+    acl: Option<&super::managed_files::Acl>,
+    accounts: &super::accounts::AccountRequests,
+) -> Result<()> {
+    if state != super::managed_files::ManagedState::Present {
+        return Ok(());
+    }
+    for name in owner
+        .into_iter()
+        .chain(acl.into_iter().flatten().map(|(name, _)| name))
+    {
+        if let Some((super::accounts::AccountState::Present, account)) = accounts.named(name) {
+            plan.add_dependency(resource, account.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Build the resource plan currently supported by the provisioning engine.
 /// Other bootstrap sections will move into this graph as resource adapters land.
 ///
@@ -192,10 +216,20 @@ pub async fn plan(
         plan.add_account_dependencies(
             &ResourceId::new("directory", directory.path.to_string_lossy()),
             directory.state,
-            directory.owner.as_deref(),
+            // The accounts of Windows follow.
+            directory.owner.as_deref().filter(|_| !cfg!(windows)),
             directory.group.as_deref(),
             &user_states,
             &group_states,
+        )?;
+        #[cfg(windows)]
+        add_windows_account_dependencies(
+            &mut plan,
+            &ResourceId::new("directory", directory.path.to_string_lossy()),
+            directory.state,
+            directory.owner.as_ref(),
+            directory.acl.as_ref(),
+            &accounts,
         )?;
     }
     for directory in &directories {
@@ -222,10 +256,20 @@ pub async fn plan(
         plan.add_account_dependencies(
             &id,
             file.state,
-            file.owner.as_deref(),
+            // The accounts of Windows follow.
+            file.owner.as_deref().filter(|_| !cfg!(windows)),
             file.group.as_deref(),
             &user_states,
             &group_states,
+        )?;
+        #[cfg(windows)]
+        add_windows_account_dependencies(
+            &mut plan,
+            &id,
+            file.state,
+            file.owner.as_ref(),
+            file.acl.as_ref(),
+            &accounts,
         )?;
         if let Some((parent, parent_state)) = file
             .path

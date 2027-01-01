@@ -12760,10 +12760,10 @@
         },
         "groups": {
           "type": "object",
-          "description": "Linux groups that bootstrap creates or removes, keyed by group name",
+          "description": "local groups that bootstrap creates or removes, keyed by group name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux or macOS group that bootstrap creates, updates, or removes",
+            "description": "local group that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the group should exist",
@@ -12772,13 +12772,13 @@
               },
               "gid": {
                 "type": "integer",
-                "description": "numeric group ID; required to create a group on macOS",
+                "description": "numeric group ID; required to create a group on macOS, not on Windows",
                 "maximum": 4294967295,
                 "minimum": 0
               },
               "system": {
                 "type": "boolean",
-                "description": "create a system group",
+                "description": "create a system group; Linux only",
                 "default": false
               }
             },
@@ -12810,10 +12810,10 @@
         },
         "users": {
           "type": "object",
-          "description": "Linux users that bootstrap creates or removes, keyed by user name",
+          "description": "local users that bootstrap creates or removes, keyed by user name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux or macOS user that bootstrap creates, updates, or removes",
+            "description": "local user that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the user should exist",
@@ -12822,23 +12822,22 @@
               },
               "uid": {
                 "type": "integer",
-                "description": "numeric user ID; required to create a user on macOS",
+                "description": "numeric user ID; required to create a user on macOS, not on Windows",
                 "maximum": 4294967295,
                 "minimum": 0
               },
               "group": {
                 "type": "string",
-                "description": "primary group; required for a present user",
+                "description": "primary group; required for a present user on Linux and macOS, not on Windows",
                 "maxLength": 32,
                 "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
               },
               "groups": {
                 "type": "array",
-                "description": "supplementary groups",
+                "description": "supplementary groups; on Windows the local groups, by name or SID",
                 "items": {
                   "type": "string",
-                  "maxLength": 32,
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+                  "pattern": "^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\\$|[^\\\\/]*[^!-~][^\\\\/]*|S-1-[0-9-]+)$"
                 }
               },
               "exclusive_groups": {
@@ -12858,7 +12857,7 @@
               },
               "comment": {
                 "type": "string",
-                "description": "comment (GECOS) field, or RealName on macOS, without ':', CR or LF",
+                "description": "comment (GECOS) field, RealName on macOS, or full name on Windows, without ':', CR or LF",
                 "pattern": "^[^:\\r\\n]*$"
               },
               "system": {
@@ -12966,7 +12965,6 @@
                   "additionalProperties": true
                 },
                 "else": {
-                  "required": ["group"],
                   "properties": {
                     "remove_home": {
                       "const": false

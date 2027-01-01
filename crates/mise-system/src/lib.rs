@@ -60,10 +60,11 @@ use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
 pub mod account_tools;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod accounts;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[path = "accounts_unsupported.rs"]
+#[cfg_attr(windows, path = "accounts_windows.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    path = "accounts_unsupported.rs"
+)]
 pub mod accounts;
 mod apply_backup;
 pub mod bootstrap_user;
@@ -153,6 +154,8 @@ pub(crate) mod templating;
 pub mod tool_path;
 pub mod unapply;
 pub mod user_services;
+#[cfg(windows)]
+mod windows_accounts;
 #[cfg(windows)]
 mod windows_security;
 #[cfg(windows)]
