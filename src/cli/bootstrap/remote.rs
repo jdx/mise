@@ -962,13 +962,19 @@ impl BootstrapRemote {
                         let report = applied.await?;
                         let health = match check {
                             Some(check) if !dry_run => {
-                                system::remote_rollout::wait_healthy(
+                                let progress =
+                                    mise_ui::activity::Activity::start("Health check", None);
+                                let result = system::remote_rollout::wait_healthy(
                                     host,
                                     check,
                                     connect_timeout,
                                     batch_mode,
                                 )
-                                .await?
+                                .await?;
+                                if let Some(progress) = progress {
+                                    progress.finish(result.is_ok());
+                                }
+                                result
                             }
                             _ => Ok(()),
                         };

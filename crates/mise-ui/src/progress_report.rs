@@ -95,6 +95,11 @@ impl ProgressReport {
 }
 
 impl SingleReport for ProgressReport {
+    #[cfg(unix)]
+    fn retrying(&self) {
+        self.job.activity_message("retrying");
+    }
+
     fn println(&self, message: String) {
         let job = self.job.clone();
         print_unless_paused(move || job.println(&redact_output(&message)));

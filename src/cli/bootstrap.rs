@@ -1304,12 +1304,18 @@ impl Bootstrap {
                 } else {
                     info!("bootstrap: system services");
                 }
+                let activity = mise_ui::activity::Activity::start("System services", None);
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?;
+                )?
+                .on_complete(move |success| {
+                    if let Some(activity) = activity {
+                        activity.finish(success);
+                    }
+                });
             }
             let early = user_services
                 .iter()
@@ -2522,8 +2528,15 @@ async fn run_bootstrap_hooks(
         debug!("bootstrap: {phase} hooks disabled");
         return Ok(());
     }
+    let active = !dry_run && hooks.iter().any(|hook| hook.phase == phase);
+    let activity = active
+        .then(|| mise_ui::activity::Activity::start(&format!("{phase} hooks"), None))
+        .flatten();
     let result = hooks::run_phase(config, hooks, phase, dry_run, as_user::run_hook).await;
-    if !dry_run && hooks.iter().any(|hook| hook.phase == phase) {
+    if let Some(activity) = activity {
+        activity.finish(result.is_ok());
+    }
+    if active {
         // a hook may have installed a tool, which this mise did not see
         crate::toolset::install_state::reset_tools();
     }

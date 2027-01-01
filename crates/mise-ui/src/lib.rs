@@ -23,6 +23,8 @@ pub mod activity;
 pub mod ctrlc;
 pub mod install_progress;
 pub mod multi_progress_report;
+#[cfg(unix)]
+mod ordered_transfer;
 pub mod progress_report;
 pub mod prompt;
 pub mod resolve_progress;
@@ -64,3 +66,6 @@ mod test_harness {
         mise_util::deprecation::set_version(env!("CARGO_PKG_VERSION"));
     }
 }
+
+#[cfg(unix)]
+pub mod remote_progress;
