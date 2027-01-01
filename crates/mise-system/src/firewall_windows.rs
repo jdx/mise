@@ -430,13 +430,17 @@ impl WindowsRequest {
                     .filter(|rule| rule.allow && self.ssh.coverage(rule) != Coverage::No)
             };
             let profiles = allows().fold(0, |bits, rule| bits | rule.profiles) & blocking;
-            if self.ssh.may_use_edge() {
-                needed_from_edge |= allows()
+            // Traffic from a tunnel needs such a rule also where incoming traffic is allowed.
+            let from_edge = if self.ssh.may_use_edge() {
+                allows()
                     .filter(|rule| rule.edge_traversal)
                     .fold(0, |bits, rule| bits | rule.profiles)
-                    & blocking;
-            }
-            if profiles != 0 {
+                    & filtered
+            } else {
+                0
+            };
+            needed_from_edge |= from_edge;
+            if profiles | from_edge != 0 {
                 needed |= profiles;
                 lost.get_or_insert(declared);
             }
@@ -1287,6 +1291,16 @@ mod tests {
         assert!(!check(remove, &[&from_edge, &windows_own], &over_ipv6));
         assert!(check(remove, &[&from_edge, &other], &over_ipv6));
         assert!(check(widened, &[&from_edge], &ssh));
+        // also where the firewall allows incoming traffic by default
+        for (ssh, kept) in [(&over_ipv6, false), (&ssh, true)] {
+            let mut firewall = firewall(&[&from_edge]);
+            for profile in &mut firewall.profiles {
+                profile.allows_incoming = true;
+            }
+            let mut request = request(widened);
+            request.ssh = ssh.clone();
+            assert_eq!(request.check_lockout(&firewall).is_ok(), kept);
+        }
     }
 
     #[test]
