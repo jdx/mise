@@ -172,8 +172,8 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.packages.<key>.env` (`string | string[]`): mise environments in which this package is enabled.
 - `bootstrap.packages.<key>.adopt` (`boolean`): adopt an existing identical app artifact instead of replacing it (brew-cask and macos-app).
 - `bootstrap.packages.<key>.appdir` (`string`): brew-cask only: application directory for this cask and its cask dependencies; takes precedence over MISE_BREW_CASK_OPT_APPDIR.
-- `bootstrap.packages.<key>.url` (`string`): macos-app only: download URL for the app archive; {{version}} is replaced with the declared version.
-- `bootstrap.packages.<key>.sha256` (`string`): macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted.
+- `bootstrap.packages.<key>.url` (`string`): HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version).
+- `bootstrap.packages.<key>.sha256` (`string`): dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted.
 - `bootstrap.packages.<key>.artifact` (`string`): macos-app only: app bundle to install from the archive, e.g. Nuvio.app; required with url.
 - `bootstrap.packages.<key>.cask` (`string`): macos-app only: official Homebrew cask whose current version, download, checksum and app to install, e.g. figma; the cask must install only app bundles. Cannot be combined with url, sha256, artifact, or a version pin.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
