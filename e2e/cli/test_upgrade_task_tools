@@ -168,10 +168,41 @@ SH
 chmod +x .mise/tasks/covered
 rm -f .mise/tasks/script mise.lock
 mise install dummy@1.1.0
-assert_contains "mise outdated --include-task-tools tiny" "lazy"
+mise uninstall --all tiny
+assert_contains "mise outdated --include-task-tools" "[MISSING] (lazy)"
 mise upgrade --include-task-tools --bump dummy
 assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
 assert_contains "cat .mise/tasks/covered" '#MISE tools.dummy="1.1.0"'
+
+# A task that only has the version of its template in common with it keeps it to itself. Options
+# of one task don't stop the same version for another.
+cat >mise.toml <<'TOML'
+[task_templates.base]
+tools.dummy = "1.1.0"
+
+[tasks.own]
+extends = "base"
+run = "dummy"
+tools.dummy = "1.1.0"
+
+[tasks.options]
+run = "dummy"
+tools.dummy = { version = "1.1.0", os = ["linux", "macos"] }
+
+[tasks.fails]
+run = "dummy"
+tools.dummy = { version = "1", postinstall = "exit 1" }
+TOML
+rm -rf mise.lock .mise/tasks/covered
+mise uninstall --all dummy
+assert_fail_contains "mise upgrade --include-task-tools --bump dummy 2>&1" "Failed to install"
+assert "grep dummy mise.toml" 'tools.dummy = "1.1.0"
+run = "dummy"
+tools.dummy = "2.0.0"
+run = "dummy"
+tools.dummy = { version = "2.0.0", os = ["linux", "macos"] }
+run = "dummy"
+tools.dummy = { version = "1", postinstall = "exit 1" }'
 
 # A version mise can't write is left alone, and mise says so.
 cat >mise.toml <<'TOML'

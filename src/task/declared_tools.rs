@@ -190,7 +190,8 @@ fn find(
     let (candidates, templates) = candidates(task, config_files);
     let mut candidates = VecDeque::from(candidates);
     while let Some((file, table)) = candidates.pop_front() {
-        // What a table gets from its template counts as its own.
+        // What a table gets from its template comes right after the table itself, which is
+        // looked at below.
         if let Some(template) = files.read(&file).and_then(|text| template_of(text, &table)) {
             for file in templates.iter().rev() {
                 let table = Table::Config(vec!["task_templates".into(), template.clone()]);

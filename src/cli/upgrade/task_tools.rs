@@ -17,7 +17,7 @@ struct Rewrite {
     name: String,
     version: String,
     /// What has to be installed first.
-    installs: Option<(BackendArg, String)>,
+    installs: Option<(ToolRequest, String)>,
 }
 
 /// What to do to the tools of tasks.
@@ -165,10 +165,7 @@ impl Upgrade {
                     task: update.tool.task.clone(),
                     name: update.info.name.clone(),
                     version: update.info.tool_request.version(),
-                    installs: Some((
-                        update.info.tool_version.ba().clone(),
-                        update.info.latest.clone(),
-                    )),
+                    installs: Some((update.info.tool_request.clone(), update.info.latest.clone())),
                 });
             }
         }
@@ -233,7 +230,10 @@ impl Upgrade {
             let (pinned, installs) = match updates.iter().find(same) {
                 Some(update) => {
                     let latest = update.info.latest.clone();
-                    (latest.clone(), Some((resolved.ba().clone(), latest)))
+                    (
+                        latest.clone(),
+                        Some((update.info.tool_request.clone(), latest)),
+                    )
                 }
                 None if (resolved.backend())
                     .is_ok_and(|backend| backend.is_version_installed(config, resolved, true)) =>
@@ -338,6 +338,9 @@ impl Upgrade {
                 .await;
         MultiProgressReport::get().finish_progress();
         Self::print_summary(&outdated, &installed)?;
+        if let Some(LostPlatforms(lost)) = recorded.as_ref().err().and_then(|e| e.downcast_ref()) {
+            lost_builds.extend(lost.iter().cloned());
+        }
         if !lost_builds.is_empty() {
             return Err(LostTaskPlatforms(LostPlatforms(lost_builds)).into());
         }
@@ -379,16 +382,20 @@ impl Upgrade {
         replaced: Vec<(String, ToolVersion)>,
         installed: &[ToolVersion],
     ) -> Result<()> {
-        let was_installed = |ba: &BackendArg, version: &str| {
-            installed
-                .iter()
-                .any(|tv| tv.ba() == ba && tv.version == version)
+        // Requests such as `3` and `3.1.0` can have other options for the same version, and only
+        // one of them can have failed. Those for the same request share an install.
+        let was_installed = |request: &ToolRequest, version: &str| {
+            installed.iter().any(|tv| {
+                tv.ba() == request.ba().as_ref()
+                    && tv.version == version
+                    && tv.request.version() == request.version()
+            })
         };
         let mut errors = vec![];
         let mut written = false;
         for rewrite in unique_rewrites(&plan.rewrites) {
-            if let Some((ba, version)) = &rewrite.installs
-                && !was_installed(ba, version)
+            if let Some((request, version)) = &rewrite.installs
+                && !was_installed(request, version)
             {
                 continue;
             }

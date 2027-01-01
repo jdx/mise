@@ -307,11 +307,14 @@ struct Snapshot {
 }
 
 /// Keeps the tools of tasks that files in the repository at `root` declare, which are the only
-/// ones a pull request can change. `warn` says which are left out.
+/// ones a pull request can change, and not those in a submodule. `warn` says which are left out.
 pub(super) fn keep_in_repository(tools: &mut Vec<TaskTool>, root: &Path, warn: bool) {
     let root = canonical(root);
     tools.retain(|tool| {
-        let inside = canonical(tool.file()).starts_with(&root);
+        let file = canonical(tool.file());
+        // A submodule is a repository of its own.
+        let mut dirs = file.ancestors().skip(1).take_while(|dir| *dir != root);
+        let inside = file.starts_with(&root) && !dirs.any(|dir| dir.join(".git").exists());
         if !inside && warn {
             warn!(
                 "leaving {} of task {} as it is: {} is outside the repository",

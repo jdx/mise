@@ -1383,11 +1383,16 @@ run = "dummy"
 tools.dummy = "1.0.0"
 TOML
 cp ../shared.toml ../shared.before
+git init -q module
+sed 's/outside/module/' ../shared.toml >module/tasks.toml
+git -C module add tasks.toml
+git -C module -c user.name=Test -c user.email=test@example.com commit -qm init
+git -c protocol.file.allow=always submodule --quiet add ./module module 2>/dev/null || git add module
 cp mise.toml ../mise.toml.before
 cat >>mise.toml <<'TOML'
 
 [task_config]
-includes = [".mise/tasks", "../shared.toml"]
+includes = [".mise/tasks", "../shared.toml", "module/tasks.toml"]
 TOML
 sed 's/^\[upgrade_prs.groups.tasks\]$/[upgrade_prs.groups.first]\ntools = ["*"]\nbump = true\n\n&/' mise.toml >mise.toml.new
 mv mise.toml.new mise.toml
@@ -1398,6 +1403,7 @@ assert "mise upgrade --pr --dry-run --json --group tasks | jq -c '.[] | [.tools,
 assert_contains "mise upgrade --pr --group tasks 2>&1" "shared.toml is outside the repository"
 assert_contains "git -C \"$REMOTE\" show $tools_branch:mise.toml" 'tools.dummy = "2.0.0"'
 assert "cat ../shared.toml" "$(cat ../shared.before)"
+assert_contains "cat module/tasks.toml" 'dummy = "1.0.0"'
 cp ../mise.toml.before mise.toml
 git commit -qam "one group"
 
