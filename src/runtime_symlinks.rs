@@ -141,7 +141,7 @@ fn run_all_rebuilds<T>(
 fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
     if installs_dir
         .parent()
-        .is_some_and(|root| file::storage_paths_eq(root, &dirs::INSTALLS))
+        .is_some_and(|root| file::same_file(root, &dirs::INSTALLS))
     {
         return true;
     }
@@ -199,7 +199,7 @@ fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
                     && tool_dir
                         .parent()
                         .zip(dir.parent())
-                        .is_some_and(|(a, b)| file::storage_paths_eq(a, b))
+                        .is_some_and(|(a, b)| file::same_file(a, b))
             })
     })
 }
