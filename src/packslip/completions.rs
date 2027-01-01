@@ -117,6 +117,12 @@ pub async fn activate(
             }
         }
     }
+    // mise is available even in an empty toolset. Insert it before applying
+    // declarations so the usual `mise = false` opt-out still works.
+    let settings = Settings::get();
+    if settings.experimental_enabled(&mise_config::experimental::COMPLETIONS) {
+        commands.insert("mise".into());
+    }
     // What `[completions]` declares for a command replaces what the release ships for it.
     crate::tool_completions::select_commands(
         config,
@@ -126,12 +132,11 @@ pub async fn activate(
         session,
     )
     .await;
-    registration(
-        shell,
-        completion_shell,
-        &commands,
-        Settings::get().packslip.compinit,
-    )
+    // Avoid starting compinit in every experimental zsh session just for mise.
+    // The pending registration runs once the shell defines compdef.
+    let compinit =
+        settings.packslip.compinit && !(commands.len() == 1 && commands.contains("mise"));
+    registration(shell, completion_shell, &commands, compinit)
 }
 
 /// The shell variable activation saves a command's previous completion in before it
@@ -186,7 +191,7 @@ fn registration(
         output.push_str(if commands.is_empty() {
             "if typeset -f __mise_clear_completions >/dev/null && [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
         } else if !compinit {
-            "__mise_pending_completions() {\n(( $+functions[compdef] )) || return 0\nprecmd_functions=(\"${(@)precmd_functions:#__mise_pending_completions}\")\nif [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
+            "__mise_pending_completions() {\n(( $+functions[compdef] )) || return 0\ntypeset -ga precmd_functions\nprecmd_functions=(\"${(@)precmd_functions:#__mise_pending_completions}\")\nif [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
         } else {
             "if ! typeset -f compdef >/dev/null || [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
         });
