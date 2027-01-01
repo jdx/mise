@@ -6070,6 +6070,11 @@ Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`
 Defaults to the `lockfile_platforms` setting plus the current platform when
 that setting is configured, else the platforms already in the lockfile, else
 a common set for a new lockfile.
+
+`common` stands for that common set plus the current platform, whatever
+`lockfile_platforms` says. It can be combined with others, such as
+`common,windows-arm64`. Use it for the first lock of a shared project.
+Entries for platforms you don't name stay in the lockfile.
 """#
         arg <PLATFORM> delimiter=,
     }
@@ -6186,12 +6191,14 @@ request, mise.toml is updated to match.
     example "mise lock node python" help="Refresh only node and python"
     example "mise lock node@24.11.0" help="Lock an exact version; mise.toml keeps a request such as \"24\""
     example "mise lock --platform linux-x64" help="Lock only the linux-x64 platform"
+    example "mise lock --platform common" help="Lock the common platforms, whatever your lockfile_platforms setting lists"
     example "mise lock --dry-run" help="Show what would change"
     example "mise lock --bump" help="Re-resolve requests such as \"latest\" or \"24\" to the latest matching versions"
     example "mise lock --bump --dry-run --json" help="List available updates as JSON without writing"
     example "mise lock --minimum-release-age 2024-01-01" help="Lock versions released before 2024-01-01 for requests that are not exact"
     example "mise lock --local" help="Update mise.local.lock"
     example "mise lock --global" help="Update only the global lockfiles"
+    complete platform run="mise __complete_word__ --candidates platform --line={{ words | shell_join | shell_quote }}"
 }
 cmd ls help="List installed and active tool versions" effect=read {
     alias list

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+
+# `mise lock --platform common` locks the platforms a new lockfile gets by default,
+# although a personal global list names fewer.
+
+export MISE_LOCKFILE=1
+
+detect_platform
+
+common=(linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl macos-x64 macos-arm64 windows-x64)
+assert_common() {
+  local platform
+  for platform in "${common[@]}" "$MISE_PLATFORM"; do
+    assert_contains "cat $1" "platforms.$platform\""
+  done
+}
+
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<EOF2 >"$MISE_CONFIG_DIR/config.toml"
+[settings]
+lockfile_platforms = ["$MISE_PLATFORM"]
+EOF2
+cat <<EOF2 >mise.toml
+[tools]
+"aqua:jqlang/jq" = "1.7.1"
+EOF2
+
+# A plain first lock follows the global list
+mise lock
+assert_contains "cat mise.lock" "platforms.$MISE_PLATFORM\""
+assert_not_contains "cat mise.lock" "platforms.windows-x64"
+
+# An existing lockfile with fewer platforms gets the missing ones; --dry-run only lists them
+assert_contains "mise lock --platform common --dry-run 2>&1" "for windows-x64 (new platform)"
+assert_not_contains "cat mise.lock" "platforms.windows-x64"
+assert_fail_contains "mise lock --check --platform common 2>&1" 'run `mise lock --platform common`'
+mise lock --platform common
+assert_common mise.lock
+assert_succeed "mise lock --check --platform common"
+
+# A new lockfile gets them all, and later runs keep them
+rm mise.lock
+assert "mise lock --platform common --json | jq -r '.[].name'" "aqua:jqlang/jq"
+assert_common mise.lock
+mise lock
+assert_common mise.lock
+mise install
+assert_common mise.lock
+
+# Combined with another platform
+rm mise.lock
+mise lock "aqua:jqlang/jq" --platform common,linux-riscv64
+assert_common mise.lock
+assert_contains "cat mise.lock" 'platforms.linux-riscv64"'
+
+# Other recorded entries stay
+rm mise.lock
+mise lock --platform linux-riscv64
+mise lock --platform common
+assert_common mise.lock
+assert_contains "cat mise.lock" 'platforms.linux-riscv64"'
+
+# The common platforms are not named one by one, so no build for one of them is no warning
+cat <<EOF2 >mise.toml
+[tools]
+"http:linux-only" = { version = "1.0.0", platforms = { linux-x64 = { url = "https://example.com/tool.tar.gz", checksum = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" } } }
+EOF2
+rm mise.lock
+assert_not_contains "mise lock --platform common 2>&1" "is not available for"
+assert_contains "mise lock --platform common,windows-x64 2>&1" "is not available for windows-x64"
+
+# --local and --global
+cat <<EOF2 >mise.local.toml
+[tools]
+"aqua:jqlang/jq" = "1.7.1"
+EOF2
+mise lock --local --platform common
+assert_common mise.local.lock
+cat <<EOF2 >>"$MISE_CONFIG_DIR/config.toml"
+
+[tools]
+"aqua:jqlang/jq" = "1.7.1"
+EOF2
+mise lock --global --platform common
+assert_common "$MISE_CONFIG_DIR/mise.lock"
+
+# An unknown name fails before anything is written
+rm -f mise.lock
+assert_fail_contains "mise lock --platform all 2>&1" 'invalid `--platform` value `all`'
+assert_fail_contains "mise lock --platform common,all 2>&1" '`common` for the platforms a new lockfile gets by default'
+assert_fail "test -e mise.lock"

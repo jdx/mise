@@ -350,7 +350,7 @@ writes these keys for a new lockfile, plus the current platform's:
 `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `macos-x64`,
 `macos-arm64` and `windows-x64`. Choose others with
 [`lockfile_platforms`](/configuration/settings.html#lockfile_platforms) or
-`mise lock --platform`.
+`mise lock --platform`, which also accepts `common` for that default set.
 
 - On a musl Linux system, the current platform's key ends in `-musl`.
 - Bun adds `-baseline` on x64 CPUs without AVX2, such as `linux-x64-baseline`
