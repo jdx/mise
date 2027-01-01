@@ -276,12 +276,17 @@ fn disconnected_prompt_releases_terminal() -> Result<()> {
     let (_, name) = name.split_once("::").unwrap();
     let pty = nix::pty::openpty(None, None)?;
     let before = tcgetattr(&pty.slave)?;
-    let home = tempfile::tempdir()?;
     let mut child = Command::new(std::env::current_exe()?)
         .args(["--exact", name, "--nocapture"])
         .env_clear()
         .env("TERM", "xterm")
-        .env("HOME", home.path())
+        // Keep the harness slot and its initialized fixtures. Resetting
+        // them here would unlink the parent test process's working directory.
+        .env("__MISE_TEST_FIXTURES_READY", "1")
+        .envs(
+            std::env::var_os("NEXTEST_TEST_GLOBAL_SLOT")
+                .map(|slot| ("NEXTEST_TEST_GLOBAL_SLOT", slot)),
+        )
         .env(CHILD, "1")
         .stdin(Stdio::from(pty.slave.try_clone()?))
         .stderr(Stdio::from(pty.slave.try_clone()?))
@@ -309,6 +314,7 @@ fn disconnected_prompt_releases_terminal() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(std::env::current_dir()?.is_dir());
     assert!(String::from_utf8_lossy(&output).contains("Invitation"));
     assert_eq!(tcgetattr(&pty.slave)?, before);
     nix::fcntl::fcntl(
