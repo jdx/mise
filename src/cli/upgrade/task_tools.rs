@@ -338,7 +338,12 @@ impl Upgrade {
                 .await;
         MultiProgressReport::get().finish_progress();
         Self::print_summary(&outdated, &installed)?;
-        if let Some(LostPlatforms(lost)) = recorded.as_ref().err().and_then(|e| e.downcast_ref()) {
+        // An install that failed for another reason has to be reported.
+        let only_lost = errors.is_empty() || !lost_builds.is_empty();
+        if only_lost
+            && let Some(LostPlatforms(lost)) =
+                recorded.as_ref().err().and_then(|e| e.downcast_ref())
+        {
             lost_builds.extend(lost.iter().cloned());
         }
         if !lost_builds.is_empty() {
