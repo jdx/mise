@@ -565,13 +565,15 @@ jobs:
     permissions:
       actions: read
       contents: read
-    timeout-minutes: 3
+    # Bound the steps individually so a scan timeout cannot cancel downstream checks.
+    timeout-minutes: 10
     continue-on-error: true
     outputs:
       lint: ${{ steps.route.outputs.lint }}
       e2e: ${{ steps.route.outputs.e2e }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        timeout-minutes: 1
         with:
           persist-credentials: false
           sparse-checkout: scripts/linux_overflow.py

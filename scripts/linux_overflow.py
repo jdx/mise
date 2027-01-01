@@ -51,12 +51,16 @@ def route(number, now, fetch=api):
         for job in complete(page, "jobs"):
             if job["run_id"] != run_id:
                 raise ValueError("wrong run")
-            if job["status"] == "completed":
+            # Jobs blocked on dependencies may have no runner labels yet.
+            # Only queued and running jobs have reached runner selection.
+            if job["status"] in ("completed", "waiting", "pending", "requested"):
+                continue
+            if job["name"] not in ("trusted / lint", "trusted / e2e"):
                 continue
             if job["run_attempt"] != run["run_attempt"]:
                 raise ValueError("stale attempt")
-            if job["name"] not in ("trusted / lint", "trusted / e2e"):
-                continue
+            if job["status"] not in ("queued", "in_progress"):
+                raise ValueError("unknown job status")
             labels = job["labels"]
             if not isinstance(labels, list) or not labels:
                 raise ValueError("missing runner labels")
