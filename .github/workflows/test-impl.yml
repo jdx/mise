@@ -230,6 +230,12 @@ jobs:
           # Keep the run ids before counting: a status with no runs leaves an empty
           # line, which sorts first and would take one of the MAX_RUNS places.
           all_runs=$(printf '%s' "$listed" | sort -u | cut -f2 | grep -E '^[0-9]+$')
+          # A platform backlog can leave dozens of test runs open even when
+          # both Linux slots are idle. Expand the scan only when we can
+          # cover every run within 40 job-list requests (two-minute limit).
+          if [ "$BAMBOO" = true ] && [ "$(wc -l <<<"$all_runs")" -le 40 ]; then
+            MAX_RUNS=40
+          fi
           runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
           # Sampling the oldest runs works for wait times, but a newer run
           # may already be using a slot. Never infer free slots from a sample.
