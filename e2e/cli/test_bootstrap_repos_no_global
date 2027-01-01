@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+
+# --no-global leaves the repositories of global and system configs out of
+# `mise bootstrap repos apply`, `update`, `status` and `exec`.
+
+SRC="$PWD/source-repo"
+URL="file://$SRC"
+commit() {
+  echo "$1" >"$SRC/version.txt"
+  git -C "$SRC" add .
+  git -C "$SRC" -c user.email=test@example.com -c user.name="Test User" commit -q -m "$1"
+}
+mkdir -p "$SRC"
+git -C "$SRC" init -q -b main
+commit v1
+git -C "$SRC" tag v1
+
+export MISE_SYSTEM_CONFIG_DIR="$PWD/system"
+mkdir -p "$MISE_SYSTEM_CONFIG_DIR" ~/.config/mise project
+cat <<TOML >"$MISE_SYSTEM_CONFIG_DIR/config.toml"
+[bootstrap.repos]
+"~/system" = { url = "$URL" }
+TOML
+cat <<TOML >~/.config/mise/config.toml
+[bootstrap.repos]
+"~/personal" = { url = "$URL" }
+"~/both" = { url = "$URL" }
+TOML
+cd project || exit 1
+
+# a project without repositories is an empty list, not an error
+assert_contains "mise bootstrap repos status --no-global 2>&1" "nothing configured in [bootstrap.repos]"
+assert "mise bootstrap repos status --no-global --json | jq -c .repos" "[]"
+assert_succeed "mise bootstrap repos status --no-global --missing"
+assert "mise bootstrap repos apply --no-global --yes 2>&1" ""
+assert "mise bootstrap repos update --no-global --yes 2>&1" ""
+assert "mise bootstrap repos exec --no-global -- pwd 2>&1" ""
+
+cat <<TOML >mise.toml
+[bootstrap.repos]
+"repos/app" = { url = "$URL" }
+"~/both" = { url = "$URL", ref = "v1" }
+TOML
+
+# without the flag, every config counts
+assert "mise bootstrap repos status --json | jq -r '.repos[].path_raw' | sort | xargs" "repos/app ~/both ~/personal ~/system"
+
+# a path in both configs is kept, with the project's settings
+assert "mise bootstrap repos status --no-global --json | jq -r '.repos[] | .path_raw + \"=\" + (.ref // \"\")' | sort | xargs" "repos/app= ~/both=v1"
+assert_succeed "mise bootstrap repos apply --no-global --yes"
+assert "cat repos/app/version.txt ~/both/version.txt | xargs" "v1 v1"
+assert_directory_not_exists "$HOME/personal"
+assert_directory_not_exists "$HOME/system"
+
+# update and exec leave existing global checkouts alone
+assert_succeed "mise bootstrap repos apply --yes"
+assert_directory_exists "$HOME/personal"
+commit v2
+assert_succeed "mise bootstrap repos update --no-global --yes"
+assert "cat repos/app/version.txt ~/both/version.txt ~/personal/version.txt ~/system/version.txt | xargs" "v2 v1 v1 v1"
+assert "mise bootstrap repos exec --no-global -- cat version.txt | grep '^v' | sort | xargs" "v1 v2"
+
+# a named path has to come from the project
+for path in "~/personal" "$HOME/personal" "~/system"; do
+  for args in "update --no-global --yes '$path'" "exec --no-global '$path' -- pwd"; do
+    assert_fail "mise bootstrap repos $args" "$path is declared in global or system config, which --no-global leaves out"
+  done
+done
+assert_fail "mise bootstrap repos update --no-global --yes ~/absent" "no configured repo matched path"
+assert_succeed "mise bootstrap repos update --no-global --yes ~/both"
+assert_succeed "mise bootstrap repos update --yes ~/personal"
+assert "cat ~/personal/version.txt" "v2"
+
+# an override file is global config, though it outranks the project's
+cat <<TOML >~/.config/mise/config.override.toml
+[bootstrap.repos]
+"~/both" = { url = "$URL", ref = "main" }
+"~/override" = { url = "$URL" }
+TOML
+assert "mise bootstrap repos status --no-global --json | jq -r '.repos[] | .path_raw + \"=\" + (.ref // \"\")' | sort | xargs" "repos/app= ~/both=v1"

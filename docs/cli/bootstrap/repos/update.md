@@ -22,6 +22,11 @@ with a `ref` is checked out at that ref.
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`-y --yes`** — Skip the confirmation prompt
 - **`--skip-dirty`** — Skip repositories with local changes instead of failing
+- **`--no-global`** — Skip repositories from global and system configs
+
+  A path that a project config declares too is kept, with the project's
+  settings. Naming a path that only global or system config declares is an
+  error.
 - **`-h --help`** — Print help
 
 ## Examples
@@ -36,6 +41,12 @@ Update one repository
 
 ```
 mise bootstrap repos update ~/src/mise
+```
+
+Update only the project's repositories, as in a project task
+
+```
+mise bootstrap repos update --no-global --yes
 ```
 
 <!-- generated reference navigation -->

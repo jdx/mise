@@ -285,6 +285,25 @@ local config replaces the whole entry for that path.
 To leave an inherited repository alone instead of replacing it, set
 [`skip = true`](/bootstrap.html#skip).
 
+## Leave out global repositories {#no-global}
+
+A command run in a project also takes the repositories that your global config
+declares. Pass `--no-global` to `apply`, `update`, `status` or `exec` to leave
+out those from global and system configs, for example in a task that everyone
+working on the project runs:
+
+```toml
+[bootstrap.repos]
+"repos/app" = { url = "https://github.com/example/app.git" }
+
+[tasks.update-repos]
+run = "mise bootstrap repos update --no-global --yes"
+```
+
+A path that both your global config and the project declare is kept, with the
+project's settings. Passing `update` or `exec` a path that only global or system
+config declares is an error.
+
 ## Remove a repository
 
 mise never deletes a checkout. Deleting a declaration only stops mise from
@@ -310,6 +329,7 @@ mise bootstrap repos apply --skip-dirty      # skip checkouts with local changes
 mise bootstrap repos update                  # also fast-forward unpinned checkouts
 mise bootstrap repos update ~/src/project    # update one configured path
 mise bootstrap repos update --skip-dirty     # skip checkouts with local changes
+mise bootstrap repos update --no-global      # only the project's repositories
 ```
 
 `update` takes the same `--dry-run` and `--yes` flags. Paths passed to it must

@@ -22,8 +22,8 @@ changes and continue with the rest.
 ## Subcommands
 
 - [`mise bootstrap repos apply [FLAGS]`](/cli/bootstrap/repos/apply.html)
-- [`mise bootstrap repos exec [-c --continue-on-error] [-n --dry-run] [PATH]… <-- COMMAND>…`](/cli/bootstrap/repos/exec.html)
-- [`mise bootstrap repos status [-J --json] [--missing]`](/cli/bootstrap/repos/status.html)
+- [`mise bootstrap repos exec [FLAGS] [PATH]… <-- COMMAND>…`](/cli/bootstrap/repos/exec.html)
+- [`mise bootstrap repos status [FLAGS]`](/cli/bootstrap/repos/status.html)
 - [`mise bootstrap repos update [FLAGS] [PATH]…`](/cli/bootstrap/repos/update.html)
 
 <!-- generated reference navigation -->

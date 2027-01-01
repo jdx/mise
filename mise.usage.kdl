@@ -3019,9 +3019,18 @@ changes and continue with the rest.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --skip-dirty help="Skip repositories with local changes instead of failing"
+            flag --no-global help="Skip repositories from global and system configs" {
+                long_help #"""
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings.
+"""#
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap repos apply --dry-run" help="Preview cloning and checkout commands"
             example "mise bootstrap repos apply --skip-dirty" help="Skip repositories with uncommitted changes"
+            example "mise bootstrap repos apply --no-global" help="Leave out the repositories of your global config"
         }
         cmd exec help="Run a command in each configured Git repository" {
             long_help #"""
@@ -3034,6 +3043,15 @@ warning. Use `--continue-on-error` to visit the rest after a failure.
 """#
             flag "-c --continue-on-error" help="Continue running in other repositories after a command fails"
             flag "-n --dry-run" help="Print the commands that would run without running them"
+            flag --no-global help="Skip repositories from global and system configs" {
+                long_help #"""
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings. Naming a path that only global or system config declares is an
+error.
+"""#
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PATH]…" help="Run only in repositories at these paths, as written in config or expanded" required=#false var=#true
             arg "<-- COMMAND>…" help="Command and arguments to run in each repository" var=#true {
@@ -3046,6 +3064,14 @@ warning. Use `--continue-on-error` to visit the rest after a failure.
         cmd status help="Show the state of Git repositories from `[bootstrap.repos]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any repository differs from the config (all are still listed)"
+            flag --no-global help="Skip repositories from global and system configs" {
+                long_help #"""
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings.
+"""#
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap repos status" help="Show the state of configured Git repositories"
             example "mise bootstrap repos status --missing" help="Exit with status 1 if any repository differs"
@@ -3061,10 +3087,20 @@ with a `ref` is checked out at that ref.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --skip-dirty help="Skip repositories with local changes instead of failing"
+            flag --no-global help="Skip repositories from global and system configs" {
+                long_help #"""
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings. Naming a path that only global or system config declares is an
+error.
+"""#
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PATH]…" help="Only update repositories at these paths, as written in config or expanded (for example ~/src/mise)" required=#false var=#true
             example "mise bootstrap repos update --dry-run" help="Show the Git commands that would run"
             example "mise bootstrap repos update ~/src/mise" help="Update one repository"
+            example "mise bootstrap repos update --no-global --yes" help="Update only the project's repositories, as in a project task"
         }
     }
     cmd secrets subcommand_required=#true help="Inspect bootstrap secret inputs without revealing their values" effect=read {

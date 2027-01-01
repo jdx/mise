@@ -4246,6 +4246,12 @@ Skip the confirmation prompt
 \fB\-\-skip\-dirty\fR
 Skip repositories with local changes instead of failing
 .TP
+\fB\-\-no\-global\fR
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -4260,6 +4266,12 @@ Skip repositories with uncommitted changes
 .PP
 .RS 4
 mise bootstrap repos apply \-\-skip\-dirty
+.RE
+.PP
+Leave out the repositories of your global config
+.PP
+.RS 4
+mise bootstrap repos apply \-\-no\-global
 .RE
 .SH "MISE BOOTSTRAP REPOS EXEC"
 Run a command in each configured Git repository
@@ -4279,6 +4291,13 @@ Continue running in other repositories after a command fails
 .TP
 \fB\-n, \-\-dry\-run\fR
 Print the commands that would run without running them
+.TP
+\fB\-\-no\-global\fR
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings. Naming a path that only global or system config declares is an
+error.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -4323,6 +4342,12 @@ Output in JSON format
 \fB\-\-missing\fR
 Exit with status 1 if any repository differs from the config (all are still listed)
 .TP
+\fB\-\-no\-global\fR
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -4359,6 +4384,13 @@ Skip the confirmation prompt
 \fB\-\-skip\-dirty\fR
 Skip repositories with local changes instead of failing
 .TP
+\fB\-\-no\-global\fR
+Skip repositories from global and system configs
+
+A path that a project config declares too is kept, with the project's
+settings. Naming a path that only global or system config declares is an
+error.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -4378,6 +4410,12 @@ Update one repository
 .PP
 .RS 4
 mise bootstrap repos update ~/src/mise
+.RE
+.PP
+Update only the project's repositories, as in a project task
+.PP
+.RS 4
+mise bootstrap repos update \-\-no\-global \-\-yes
 .RE
 .SH "MISE BOOTSTRAP SECRETS"
 Inspect bootstrap secret inputs without revealing their values

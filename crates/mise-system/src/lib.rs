@@ -1820,9 +1820,22 @@ fn render_repo_str(config: &Config, config_path: &Path, path_raw: &str) -> Resul
 /// repo declaration for the same expanded path. Invalid entries warn and are
 /// skipped.
 pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
+    repos_from_config_files(config, config.config_files())
+}
+
+/// [`repos_from_config`] without the global, system and override config files,
+/// for `--no-global`. As for tools, a file is left out before the merge, so a
+/// path that a project config declares too keeps the project's declaration.
+pub fn project_repos_from_config(config: &Config) -> Vec<RepoRequest> {
+    let mut files = config.config_files();
+    files.retain(|_, cf| !crate::host::is_global_config(cf.get_path()));
+    repos_from_config_files(config, files)
+}
+
+fn repos_from_config_files(config: &Config, files: ConfigMap) -> Vec<RepoRequest> {
     let mut merged: IndexMap<PathBuf, RepoRequest> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
-    for cf in config.config_files().values().rev() {
+    for cf in files.values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
             for (path_raw, repo) in sys.repos {
                 // a skip names only a path, whatever its other keys hold
