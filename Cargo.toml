@@ -26,10 +26,6 @@ members = [
   "crates/mise-archive-list",
 ]
 
-# Drop this preview override when Demand publishes prompt control.
-[patch.crates-io]
-demand = { git = "https://github.com/jdx/demand", rev = "12252642879604ce47ce7ac2b4e54ae62ab7c4e6" }
-
 [package]
 name = "mise"
 version = "2026.12.23"
@@ -144,7 +140,7 @@ console = "0.16"
 contracts = "0.6"
 cvss = "3"
 dashmap = "6"
-demand = "2"
+demand = "2.5"
 deno_task_shell = "0.33"
 diffy = "0.5"
 mise-archive-list = { path = "crates/mise-archive-list", version = "0.1" }
