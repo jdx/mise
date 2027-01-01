@@ -23,7 +23,7 @@ use mise_util::path::PathExt;
 use mise_util::{dirs, file};
 use serde::{Deserialize, Serialize};
 
-use crate::dotfile_groups::{self, Claimed, RecordedPath, Removal, RemoveOpts};
+use crate::dotfile_groups::{self, Claimed, RecordedPath, Removal, RemoveOpts, is_gone};
 use crate::edits::EditRequest;
 use crate::files::{self, FileMode, FileRequest};
 use crate::host::BootstrapConfig;
@@ -220,10 +220,6 @@ pub(crate) fn forget_missing(req: &FileRequest) {
             req.target.display_user()
         );
     }
-}
-
-fn is_gone(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The copies that no active entry deploys now: those whose source was deleted, renamed or

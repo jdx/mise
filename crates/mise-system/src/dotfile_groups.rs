@@ -1560,6 +1560,14 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
     failed.map_or(Ok(removed), Err)
 }
 
+/// Whether nothing is at `path`. False when that cannot be told, as in a
+/// directory that cannot be read.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    path.symlink_metadata()
+        .is_err_and(|err| matches!(err.kind(), NotFound | NotADirectory))
+}
+
 /// What [`remove_paths`] did, also when it stopped early: a path that is gone
 /// must leave its record then too, or a later prune would take one the user
 /// makes there.
@@ -1584,7 +1592,7 @@ pub(crate) fn remove_paths(
     if failed.is_some() {
         kept = paths
             .iter()
-            .filter(|path| path.exists() && !removed.contains(&path.target))
+            .filter(|path| !is_gone(&path.target) && !removed.contains(&path.target))
             .cloned()
             .collect();
     }
@@ -1606,6 +1614,10 @@ fn remove_each(
     let created = crate::created_dirs::CreatedDirs::load();
     for path in paths {
         if !path.exists() {
+            // in a directory that cannot be read, it may still be there
+            if !is_gone(&path.target) && !path.is_replaced_link() {
+                kept.push(path.clone());
+            }
             continue;
         }
         if !path.safe_to_remove() {
@@ -2473,6 +2485,40 @@ mod tests {
             // a link is told from what it leads to, so a retired link to a live copy can go
             std::os::unix::fs::symlink(&deployed, dir.join("link"))?;
             assert!(!has(dir.join("link")));
+        }
+        Ok(())
+    }
+
+    /// A leftover in a directory that cannot be read stays recorded, so a prune finds it once the
+    /// directory can be read again.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_read_is_kept() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("locked");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("old"), "x")?;
+        let recorded = |target: PathBuf| RecordedPath {
+            target,
+            root: tmp.path().to_path_buf(),
+            link: None,
+            link_text: None,
+            digest: None,
+        };
+        let paths = [recorded(dir.join("old")), recorded(tmp.path().join("gone"))];
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))?;
+        let is_root = dir.join("old").symlink_metadata().is_ok();
+        let opts = RemoveOpts {
+            dry_run: false,
+            force: false,
+        };
+        let removal = (!is_root).then(|| remove_paths(&paths, None, &opts));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        if let Some(removal) = removal {
+            assert!(removal.failed.is_none());
+            assert!(removal.removed.is_empty());
+            assert_eq!(removal.kept, paths[..1]);
         }
         Ok(())
     }
