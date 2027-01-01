@@ -9,6 +9,7 @@ OWNER="$HOME/owner"
 SHARED="$OWNER/data/installs"
 mkdir -p "$OWNER/data/plugins" "$OWNER/config"
 ln -s "$MISE_DATA_DIR/plugins/dummy" "$OWNER/data/plugins/dummy"
+ln -s "$MISE_DATA_DIR/plugins/needs-dummy" "$OWNER/data/plugins/needs-dummy"
 cat >"$OWNER/config/config.toml" <<'TOML'
 [tools]
 dummy = "1.0.0"
@@ -77,6 +78,13 @@ assert_unchanged "mise uninstall"
 mise prune --yes
 assert_unchanged "mise prune"
 
+# It does not name the tool that this one depends on.
+mise install --shared "$SHARED" "needs-dummy[depends=dummy]@1.0.0"
+assert_directory_exists "$SHARED/needs-dummy/1.0.0"
+assert "readlink $SHARED/dummy/2" "./1.0.0"
+assert_fail "test -L $SHARED/dummy/latest"
+assert "readlink $SHARED/dummy/global" "./1.0.0"
+
 # A command that names the folder repairs the links of its tools there.
 mise install --shared "$SHARED" dummy@2.0.0
 assert "readlink $SHARED/dummy/latest" "./2.0.0"
@@ -118,6 +126,10 @@ MISE_INSTALL_LAYOUT=identity owner_mise install dummy@1.0.0 dummy@2.0.0
 before="$(contents)"
 MISE_INSTALL_LAYOUT=identity mise install tiny@1.1.0
 assert_unchanged "mise install with an identity layout folder"
+ln -s ./9.9.9 "$SHARED/tiny/9"
+before_tiny="$(contents | grep "^./tiny/")"
 mise uninstall dummy@2.0.0
+[[ $before_tiny == "$(contents | grep "^./tiny/")" ]] ||
+  fail "mise uninstall changed another tool in the shared folder"
 assert "readlink $SHARED/dummy/latest" "./1.0.0"
 assert_empty "find -L '$SHARED/dummy' -maxdepth 1 -type l"

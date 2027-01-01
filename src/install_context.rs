@@ -159,8 +159,8 @@ impl InstallDependencyContext {
         config: &Arc<Config>,
         request: &ToolRequest,
         dependency_override: Option<&ToolVersion>,
-        // Publish the dependencies' links, for an install that writes to these paths.
-        publish_links_for: Option<&[PathBuf]>,
+        // Publish the dependencies' links, also those in these tool dirs.
+        publish_links_in: Option<&[PathBuf]>,
     ) -> Result<Self> {
         let declarations = install_dependency_declarations(request);
         declarations.validate()?;
@@ -248,9 +248,9 @@ impl InstallDependencyContext {
         // All scheduled prerequisites have finished. Repair their links before
         // computing PATH, including on a retry where only the dependent is
         // missing. Read-only consumers of this context (e.g. lock) skip this.
-        if let Some(changed) = publish_links_for {
+        if let Some(named) = publish_links_in {
             for (_, dependency) in toolset.list_current_versions() {
-                crate::runtime_symlinks::publish_dependency_links(config, &dependency, changed)
+                crate::runtime_symlinks::publish_dependency_links(config, &dependency, named)
                     .wrap_err_with(|| {
                         format!("failed to publish runtime links for {dependency}")
                     })?;
@@ -295,6 +295,9 @@ pub struct InstallContext {
     /// Install with this version of a dependency, also in the tool's hooks, instead of the
     /// one the config selects.
     pub dependency_override: Option<ToolVersion>,
+    /// The dirs of the tools this command installs into an installs root that it names, as
+    /// `mise install --shared` does. Their version links are its to change.
+    pub named_tool_dirs: Arc<[PathBuf]>,
     /// One install context belongs to exactly one tool request, so this cache is
     /// intentionally unkeyed. Every caller must use that same request.
     pub dependency_context: OnceCell<InstallDependencyContext>,
@@ -302,19 +305,21 @@ pub struct InstallContext {
 
 impl InstallContext {
     /// Prepare a real install, after dry-run and already-installed checks.
-    pub(crate) async fn prepare_install_dependencies(&mut self, tv: &ToolVersion) -> Result<()> {
+    pub(crate) async fn prepare_install_dependencies(
+        &mut self,
+        request: &ToolRequest,
+    ) -> Result<()> {
         // pipx can resolve the interpreter before checking whether an install
         // is needed. That lookup was read-only and cached paths without links.
         // Rebuild the context now so the installer and its hooks see the links.
         self.dependency_context.take();
-        let changed = crate::runtime_symlinks::changed_by_install([tv]);
         self.dependency_context
             .get_or_try_init(|| {
                 InstallDependencyContext::resolve(
                     &self.config,
-                    &tv.request,
+                    request,
                     self.dependency_override.as_ref(),
-                    Some(&changed),
+                    Some(&self.named_tool_dirs),
                 )
             })
             .await?;

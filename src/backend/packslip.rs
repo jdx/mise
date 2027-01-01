@@ -4025,6 +4025,7 @@ mod tests {
             before_date: None,
             keep_unless_replaced: false,
             dependency_override: None,
+            named_tool_dirs: Default::default(),
             dependency_context: OnceCell::new(),
         }
     }

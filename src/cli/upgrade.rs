@@ -2550,7 +2550,7 @@ impl Upgrade {
                         None => mpr.add(&format!("uninstall {}", old_tv.style())),
                     };
                     // Once it is gone, a version from a shared dir is looked for elsewhere.
-                    let install_path = old_tv.install_path();
+                    let changed = runtime_symlinks::changed_by_removal(&old_tv.install_path());
                     let result = self
                         .uninstall_old_version(config, &old_tv, pr.as_ref())
                         .await;
@@ -2567,7 +2567,7 @@ impl Upgrade {
                         );
                     }
                     if result.is_ok() || info.is_removed() {
-                        removed_paths.push(install_path);
+                        removed_paths.extend(changed);
                         uninstalled.push(info);
                     }
                     match result {

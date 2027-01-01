@@ -900,6 +900,11 @@ impl Toolset {
         let preparations = Arc::new(crate::lockfile::generate::PreparationBatch::new(
             opts.mise_install,
         ));
+        let named_tool_dirs: Arc<[PathBuf]> = opts
+            .install_dir
+            .iter()
+            .flat_map(|root| versions.iter().map(|tr| root.join(tr.ba().tool_dir_name())))
+            .collect();
         // Track in-flight tools to recover from task panics
         let mut in_flight: HashMap<tokio::task::Id, ToolRequest> = HashMap::new();
 
@@ -959,9 +964,10 @@ impl Toolset {
 
                             let progress = install_progress.and_then(|p| p.start_tool(&tool_key(&tr)));
                             let preparations = preparations.clone();
+                            let named_tool_dirs = named_tool_dirs.clone();
                             let handle = jset.spawn(async move {
                                 let _permit = permit;
-                                let result = Self::install_single_tool(&config, &ts, &tr, &opts, progress.as_deref(), &preparations).await;
+                                let result = Self::install_single_tool(&config, &ts, &tr, &opts, progress.as_deref(), &preparations, &named_tool_dirs).await;
                                 if let Some(progress) = progress {
                                     let error = result.as_ref().err().map(|e| e.to_string());
                                     progress.complete(error.as_deref());
@@ -1037,6 +1043,7 @@ impl Toolset {
         opts: &Arc<InstallOptions>,
         tool_progress: Option<&dyn ToolProgress>,
         preparations: &crate::lockfile::generate::PreparationBatch,
+        named_tool_dirs: &Arc<[PathBuf]>,
     ) -> Result<ToolVersion> {
         let mpr = MultiProgressReport::get();
         let pre_resolve_backend = tr.backend()?;
@@ -1123,6 +1130,7 @@ impl Toolset {
             before_date,
             keep_unless_replaced: false,
             dependency_override: None,
+            named_tool_dirs: named_tool_dirs.clone(),
             dependency_context: OnceCell::new(),
         };
 

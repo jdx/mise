@@ -139,17 +139,23 @@ fn run_all_rebuilds<T>(
 fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
     !(is_system_installs_dir(installs_dir) && writable_by_us(installs_dir))
         && !any_within(changed, installs_dir)
-        && !lost_installation(installs_dir, changed)
 }
 
-/// Whether one of the `removed` paths was an identity-layout installation that a link in
-/// `installs_dir` still leads to. Those are beside the tool dirs instead of in them.
-fn lost_installation(installs_dir: &Path, removed: &[PathBuf]) -> bool {
-    removed.iter().any(|path| {
-        path.parent() == installs_dir.parent()
-            && crate::install_layout::resolver::dir_name_of(path).is_some()
-            && !path.exists()
-    }) && missing_symlinks_in_dir(installs_dir).is_ok_and(|missing| !missing.is_empty())
+/// What removing the installation at `install_path` changes, for the `changed` of a rebuild.
+/// Call it before the removal: an identity-layout installation is beside the tool dirs, so
+/// only its version links say which of them lose a version.
+pub fn changed_by_removal(install_path: &Path) -> Vec<PathBuf> {
+    use crate::install_layout::resolver;
+
+    let mut changed = vec![install_path.to_path_buf()];
+    if resolver::dir_name_of(install_path).is_some() {
+        changed.extend(
+            resolver::version_links(install_path)
+                .into_iter()
+                .map(|(link, _)| link),
+        );
+    }
+    changed
 }
 
 /// The install paths of `versions` that an install wrote to, for the `changed` of a
@@ -228,20 +234,18 @@ pub(crate) fn lock_version_links(dir: &Path) -> Result<fslock::LockFile> {
 /// still be writing into this directory, so leave pruning and replacement of
 /// real directories to the end-of-batch rebuild.
 ///
-/// `changed` is where the tool that needs `tv` is being installed. A dir in
-/// `shared_install_dirs` only gets links when that is in the same one, so when the command
-/// named it.
+/// A dir in `shared_install_dirs` only gets links when it is one of the `named` tool dirs,
+/// which the command installs into.
 pub(crate) fn publish_dependency_links(
     config: &Config,
     tv: &ToolVersion,
-    changed: &[PathBuf],
+    named: &[PathBuf],
 ) -> Result<()> {
     let backend = tv.backend()?;
     for dir in install_dirs_for(&backend) {
-        let installing_here = || dir.parent().is_some_and(|root| any_within(changed, root));
-        if !is_own_installs_dir(backend.ba(), &dir)
-            && !(writable_by_us(&dir) && (is_system_installs_dir(&dir) || installing_here()))
-        {
+        let may_link = is_own_installs_dir(backend.ba(), &dir)
+            || writable_by_us(&dir) && (is_system_installs_dir(&dir) || any_within(named, &dir));
+        if !may_link {
             continue;
         }
         let Some(target) = pin_target(&backend, tv, &dir) else {

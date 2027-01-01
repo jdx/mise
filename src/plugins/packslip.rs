@@ -155,6 +155,7 @@ pub(crate) async fn install(
         before_date: None,
         keep_unless_replaced: false,
         dependency_override: None,
+        named_tool_dirs: Default::default(),
         dependency_context: Default::default(),
     };
     pr.set_message(format!(
