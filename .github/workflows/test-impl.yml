@@ -59,6 +59,7 @@ jobs:
     outputs:
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
+      skip-freebsd: ${{ steps.capacity.outputs.skip-freebsd }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
@@ -113,6 +114,28 @@ jobs:
 
           if [ "$changed" -eq 1 ]; then
             echo "full-ci=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check Linux capacity window
+        id: capacity
+        if: >-
+          github.event_name == 'pull_request' && inputs.trusted &&
+          github.repository == 'jdx/mise' && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.base_ref == 'main' && github.head_ref != 'main' && github.head_ref != 'mise' &&
+          github.head_ref != 'release' && !startsWith(github.head_ref, 'release/') &&
+          steps.classify.outputs.full-ci == 'true'
+        env:
+          STARTED: ${{ vars.MISE_CI_CAPACITY_STARTED }}
+        run: |
+          # Only a Unix timestamp within the past hour can waive the optional check.
+          if [[ "$STARTED" =~ ^[1-9][0-9]{9}$ ]]; then
+            now=$(date +%s)
+            end=$((STARTED + 3600))
+            if (( STARTED <= now && now < end )); then
+              until_utc=$(date -u -d "@$end" '+%F %T UTC')
+              echo "Skipping optional check-freebsd to free Linux capacity. Window ends at $until_utc. All required checks still run." >> "$GITHUB_STEP_SUMMARY"
+              echo "skip-freebsd=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       # The RustSec advisory DB changes on its own, so `cargo deny check
@@ -760,7 +783,7 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     timeout-minutes: 60
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'true' && needs.classify-changes.outputs.skip-freebsd != 'true'
     env:
       MBX_DISABLE: "1"
     steps:
