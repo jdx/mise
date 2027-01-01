@@ -159,6 +159,9 @@ services:
       STGUIAPIKEY: ${SYNCTHING_API_KEY:?}
 ```
 
+When the secrets are in fnox, [`fnox_secrets`](#fnox-secrets) does the same
+without an entry for each one.
+
 `secrets` holds the names of the inputs, and each value goes in the variable that
 the input's `env` names. mise adds only the inputs that a project lists, and does
 not pass them to the container engine commands. A variable that is already in
@@ -169,7 +172,7 @@ mise reads the values whenever it inspects a project, including for `status`,
 compares. Changing a secret therefore shows up as an update. If a value is
 unavailable, those commands report the project as `unknown` or not inspected,
 and applying stops before it changes anything. Add `--prompt-secrets` to be
-asked for missing values.
+asked for missing values that do not come from fnox.
 
 mise keeps the values out of command lines, and redacts them in its own output and
 in what Compose prints when mise applies the project. With `sudo = true`
@@ -184,6 +187,38 @@ read it. To give a container a file instead, use Compose's own
 Other tools that need the values on disk, or running `docker compose` by hand,
 call for an environment file that a [`[bootstrap.files]`](/bootstrap/files.html)
 template writes with mode `0600`. Never put secret values in `mise.toml`.
+
+### Pass many fnox secrets {#fnox-secrets}
+
+List [fnox](https://fnox.jdx.dev/) secrets by name in `fnox_secrets`. Each name
+is both the fnox secret and the environment variable, and needs no
+`[bootstrap.secrets]` entry:
+
+```toml
+[bootstrap.compose.matrix]
+project_dir = "{{ config_root }}/stacks/matrix"
+fnox_secrets = ["POSTGRES_PASSWORD", "REGISTRATION_SECRET", "TURN_SECRET"]
+```
+
+mise runs `fnox get` for each one in `project_dir`, so fnox finds the
+`fnox.toml` there or above it. Set `fnox_dir` to start in another directory: a
+relative path starts at the config root, not at `project_dir`, and `~/` is your
+home directory. The values are read, redacted, and passed to Compose like those
+in `secrets`.
+
+- A variable that already has a value in mise's environment is used as it is,
+  without running fnox.
+- If fnox is not installed or has no value for a name, the project's secrets are
+  unavailable, as described above. `--prompt-secrets` does not ask for them.
+- A project cannot get the same variable from both `secrets` and `fnox_secrets`.
+- With [`mise bootstrap remote`](/bootstrap/remote.html), fnox runs on the host.
+  To use a value from your machine instead, declare that variable in
+  `[bootstrap.secrets]` and
+  [forward it](/bootstrap/secrets.html#forward-to-remote-hosts); `fnox_secrets`
+  then finds it in the host's environment.
+
+Use `[bootstrap.secrets]` for a secret that needs a prompt, another variable
+name, or a fnox profile.
 
 ## Use Podman or another engine {#engines-and-privileges}
 
@@ -235,7 +270,7 @@ project directory for a project config, or `MISE_GLOBAL_CONFIG_ROOT` (default
 mise from.
 
 Text values and lists of text are rendered, including entries in `files`,
-`env_files`, `secrets`, `command`, `services`, `profiles`, and `depends_on`. Fields with a
+`env_files`, `secrets`, `fnox_secrets`, `command`, `services`, `profiles`, and `depends_on`. Fields with a
 fixed set of values, such as `state`, `pull`, `build`, `recreate`, and
 `down_images`, must be written literally. A value without template syntax is
 used unchanged. `exec()` is not available, because `status`, `plan`,
@@ -309,6 +344,8 @@ run cannot show whether an image starts or passes its health check.
 | `files`                   | Compose files, passed with `--file`                                                                                            | Compose's own discovery                  |
 | `env_files`               | Interpolation files, passed with `--env-file`                                                                                  | `[]`                                     |
 | `secrets`                 | Names of [`[bootstrap.secrets]`](#secrets) inputs to set in Compose's environment                                              | `[]`                                     |
+| `fnox_secrets`            | Names of [fnox secrets](#fnox-secrets) to set in Compose's environment, each in the variable with the same name                | `[]`                                     |
+| `fnox_dir`                | Directory where fnox looks for `fnox.toml` for `fnox_secrets`, relative to the config root                                     | `project_dir`                            |
 | `profiles`                | Profiles, passed with `--profile`                                                                                              | `[]`                                     |
 | `services`                | Services to manage                                                                                                             | Every enabled service                    |
 | `oneshot`                 | Services that may stay exited after code 0; must also be in `services` when it is set                                          | `[]`                                     |

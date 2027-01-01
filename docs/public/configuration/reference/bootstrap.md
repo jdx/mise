@@ -136,6 +136,10 @@ is `success` or `failure`.
 - `bootstrap.compose.<key>.env_files` (`string[]`): environment file paths relative to project_dir unless absolute.
 - `bootstrap.compose.<key>.secrets` (`string[]`): names of [bootstrap.secrets] inputs that mise sets in the environment of this project's
 Compose commands, each in the variable its `env` names.
+- `bootstrap.compose.<key>.fnox_secrets` (`string[]`): fnox secrets that mise sets in the environment of this project's Compose commands, each in
+the variable with the same name; a variable that already has a value is used without fnox.
+- `bootstrap.compose.<key>.fnox_dir` (`string`): directory where fnox looks for `fnox.toml` for `fnox_secrets`, relative to the config root
+unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.compose.<key>.project_name` (`string`): optional Compose project name.
 - `bootstrap.compose.<key>.profiles` (`string[]`): Compose profiles to enable, passed with --profile.
 - `bootstrap.compose.<key>.services` (`string[]`): services to manage; defaults to every service the files and profiles enable.
@@ -839,6 +843,14 @@ database_password = "DATABASE_PASSWORD"
 [bootstrap.compose.app]
 project_dir = "/srv/app"
 secrets = ["database_password"]
+```
+
+### `bootstrap.compose.<key>.fnox_secrets`
+
+```toml
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+fnox_secrets = ["DATABASE_PASSWORD", "SESSION_KEY"]
 ```
 
 ### `bootstrap.plugins`

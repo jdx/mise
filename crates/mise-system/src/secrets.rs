@@ -317,6 +317,22 @@ impl SecretValues {
         Ok(rendered)
     }
 
+    /// Add inputs that another section declares, so that [`Self::resolve_names`] can read them.
+    /// Their names must not be valid in `[bootstrap.secrets]`.
+    pub(crate) fn declare(&self, declarations: &[SecretDeclaration]) -> Result<()> {
+        let mut resolution = self
+            .resolution
+            .lock()
+            .map_err(|_| jdx_err::err!("bootstrap secret resolver is unavailable"))?;
+        for declaration in declarations {
+            resolution
+                .declarations
+                .entry(declaration.name.clone())
+                .or_insert_with(|| declaration.clone());
+        }
+        Ok(())
+    }
+
     /// Read or prompt for `names`, the way `secret()` does.
     pub(crate) fn resolve_names(
         &self,
@@ -702,7 +718,7 @@ fn declaration_from_toml(
     })
 }
 
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut characters = name.chars();
     characters
         .next()

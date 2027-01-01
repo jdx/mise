@@ -10799,6 +10799,18 @@
                   "type": "string"
                 }
               },
+              "fnox_secrets": {
+                "type": "array",
+                "description": "fnox secrets that mise sets in the environment of this project's Compose commands, each in\nthe variable with the same name; a variable that already has a value is used without fnox",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "fnox_dir": {
+                "type": "string",
+                "description": "directory where fnox looks for `fnox.toml` for `fnox_secrets`, relative to the config root\nunless absolute or under `~/`; defaults to project_dir",
+                "minLength": 1
+              },
               "project_name": {
                 "type": "string",
                 "description": "optional Compose project name"

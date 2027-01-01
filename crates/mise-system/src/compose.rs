@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::host::{Config, ConfigMap};
 use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
-use crate::secrets::SecretValues;
+use crate::secrets::{FnoxSecret, SecretDeclaration, SecretValues};
 #[cfg(test)]
 use crate::templating::Templated;
 pub use mise_config::compose::{
@@ -48,11 +48,13 @@ pub struct ComposeRequest {
     inspection: Option<ComposeInspection>,
 }
 
-/// The `[bootstrap.secrets]` inputs a project's Compose commands get.
+/// The `[bootstrap.secrets]` inputs and `fnox_secrets` a project's Compose commands get.
 #[derive(Clone, Default)]
 struct ComposeSecrets {
     /// Input name to the environment variable it is set in.
     inputs: IndexMap<String, String>,
+    /// The inputs that come from `fnox_secrets`, which `[bootstrap.secrets]` does not declare.
+    fnox: Vec<SecretDeclaration>,
     /// The variables and their values, once [`inspect_requests`] has read them.
     env: Vec<(String, String)>,
     /// Why the values could not be read.
@@ -131,9 +133,11 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
     composed
         .into_iter()
         .map(|(name, (config, origin))| {
-            let inputs = secret_inputs(&name, &config.secrets, &secret_envs)?;
+            let mut inputs = secret_inputs(&name, &config.secrets, &secret_envs)?;
+            let fnox = fnox_inputs(&name, &config, &origin.config_root, &mut inputs)?;
             let mut request = ComposeRequest::from_toml_with_origin(name, config, Some(origin))?;
             request.secrets.inputs = inputs;
+            request.secrets.fnox = fnox;
             Ok(request)
         })
         .collect()
@@ -163,6 +167,57 @@ fn secret_inputs(
         inputs.insert(name.clone(), env.clone());
     }
     Ok(inputs)
+}
+
+/// An input for each key in a project's `fnox_secrets`, also added to `inputs`.
+fn fnox_inputs(
+    project: &str,
+    config: &ComposeTomlConfig,
+    config_root: &Path,
+    inputs: &mut IndexMap<String, String>,
+) -> Result<Vec<SecretDeclaration>> {
+    let dir = match config.fnox_dir.as_deref() {
+        Some(_) if config.fnox_secrets.is_empty() => {
+            bail!("bootstrap compose project '{project}' sets fnox_dir without fnox_secrets")
+        }
+        Some(dir) if dir.trim().is_empty() => {
+            bail!("bootstrap compose project '{project}' has an empty fnox_dir")
+        }
+        Some(dir) => config_root.join(mise_util::file::replace_path(dir)),
+        None => config.project_dir.clone(),
+    };
+    let mut declarations = vec![];
+    for key in dedupe(config.fnox_secrets.clone()) {
+        if !crate::secrets::valid_env_name(&key) {
+            bail!(
+                "bootstrap compose project '{project}' lists '{key}' in fnox_secrets, which is not a valid environment variable name; declare it in [bootstrap.secrets] with its own env"
+            );
+        }
+        if let Some((other, _)) = inputs.iter().find(|(_, used)| **used == key) {
+            bail!(
+                "bootstrap compose project '{project}' sets {key} from both fnox_secrets and secret '{other}'; remove one of them"
+            );
+        }
+        // `:` and `/` keep it apart from every name that [bootstrap.secrets] accepts
+        let name = format!("compose:{project}/{key}");
+        declarations.push(SecretDeclaration {
+            name,
+            env: key.clone(),
+            description: None,
+            allow_empty: false,
+            fnox: Some(FnoxSecret {
+                key,
+                profile: None,
+                dir: dir.clone(),
+            }),
+        });
+    }
+    inputs.extend(
+        declarations
+            .iter()
+            .map(|declaration| (declaration.name.clone(), declaration.env.clone())),
+    );
+    Ok(declarations)
 }
 
 /// Whether the declaration that wins for `name` sets `skip = true`.
@@ -229,6 +284,9 @@ pub fn preflight_secrets(
     secrets: &SecretValues,
     requests: &[ComposeRequest],
 ) -> Result<()> {
+    for request in requests {
+        secrets.declare(&request.secrets.fnox)?;
+    }
     let names: BTreeSet<String> = requests
         .iter()
         .flat_map(|request| request.secrets.inputs.keys().cloned())
@@ -463,6 +521,7 @@ impl ComposeRequest {
         if self.secrets.inputs.is_empty() {
             return Ok(());
         }
+        secrets.declare(&self.secrets.fnox)?;
         let values =
             secrets.resolve_names(config, &self.secrets.inputs.keys().cloned().collect())?;
         self.secrets.env = self
@@ -1375,6 +1434,8 @@ mod tests {
                 files: vec![PathBuf::from("compose.yaml")],
                 env_files: vec![],
                 secrets: vec![],
+                fnox_secrets: vec![],
+                fnox_dir: None,
                 project_name: Some("mise-cache".to_string()),
                 profiles: vec![],
                 services: vec![],
@@ -1692,6 +1753,58 @@ mod tests {
                 .unwrap_err()
                 .contains("both set in API_KEY")
         );
+    }
+
+    #[test]
+    fn fnox_secrets_are_inputs_named_after_their_variable() {
+        let root = std::env::temp_dir();
+        let project_dir = root.join("stacks/games");
+        let declare = |fnox: &str, inputs: &mut IndexMap<String, String>| {
+            let config: ComposeTomlConfig = toml::from_str(&format!(
+                "project_dir = {}\n{fnox}",
+                toml::Value::String(project_dir.to_string_lossy().to_string())
+            ))
+            .unwrap();
+            fnox_inputs("games", &config, &root, inputs).map_err(|error| error.to_string())
+        };
+        let mut inputs = IndexMap::from([("api_key".to_string(), "API_KEY".to_string())]);
+        let declared = declare(r#"fnox_secrets = ["ONE", "TWO", "ONE"]"#, &mut inputs).unwrap();
+        assert_eq!(
+            inputs.into_iter().collect::<Vec<_>>(),
+            [
+                ("api_key", "API_KEY"),
+                ("compose:games/ONE", "ONE"),
+                ("compose:games/TWO", "TWO"),
+            ]
+            .map(|(name, env)| (name.to_string(), env.to_string()))
+        );
+        let fnox = declared[0].fnox.as_ref().unwrap();
+        assert_eq!((fnox.key.as_str(), &fnox.dir), ("ONE", &project_dir));
+
+        let declared = declare(
+            "fnox_secrets = [\"ONE\"]\nfnox_dir = \"stacks/shared\"",
+            &mut IndexMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            declared[0].fnox.as_ref().unwrap().dir,
+            root.join("stacks/shared")
+        );
+
+        let error = |fnox: &str| {
+            let mut inputs = IndexMap::from([("api_key".to_string(), "API_KEY".to_string())]);
+            declare(fnox, &mut inputs).unwrap_err()
+        };
+        assert!(
+            error(r#"fnox_secrets = ["API_KEY"]"#)
+                .contains("sets API_KEY from both fnox_secrets and secret 'api_key'")
+        );
+        assert!(
+            error(r#"fnox_secrets = ["api-key"]"#)
+                .contains("not a valid environment variable name")
+        );
+        assert!(error(r#"fnox_dir = "stacks""#).contains("fnox_dir without fnox_secrets"));
+        assert!(error("fnox_secrets = [\"ONE\"]\nfnox_dir = \" \"").contains("empty fnox_dir"));
     }
 
     #[test]

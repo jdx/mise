@@ -74,6 +74,15 @@ pub struct ComposeTomlConfig {
     /// Compose commands, each in the variable its `env` names
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// fnox secrets that mise sets in the environment of this project's Compose commands, each in
+    /// the variable with the same name; a variable that already has a value is used without fnox
+    #[serde(default)]
+    pub fnox_secrets: Vec<String>,
+    /// directory where fnox looks for `fnox.toml` for `fnox_secrets`, relative to the config root
+    /// unless absolute or under `~/`; defaults to project_dir
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub fnox_dir: Option<String>,
     /// optional Compose project name
     #[serde(default)]
     pub project_name: Option<String>,
