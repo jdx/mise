@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+
+# These release archives ship documentation next to their executables (#18122).
+if [[ "$(uname -s)" == Linux ]]; then
+  for spec in act@0.2.99 helm@4.3.3 k9s@0.60.0 kyverno@1.20.0; do
+    tool="${spec%@*}"
+    mise install "$spec"
+    bins="$(mise where "$spec")/.mise-bins"
+    assert "mise x $spec -- which $tool" "$bins/$tool"
+    assert "mise bin-paths $spec" "$bins"
+    assert "test ! -e '$bins/LICENSE' && test ! -e '$bins/README.md'"
+  done
+fi
