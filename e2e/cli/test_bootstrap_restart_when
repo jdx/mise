@@ -173,9 +173,23 @@ if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
   assert_not_contains "$status --json" "$IDLE"
   assert_contains "$run 2>&1" "warning: a service restart is still pending"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
+
+  # No user manager is not evidence of a restart.
+  mv runtime/systemd runtime/away
+  assert_succeed "DBUS_SESSION_BUS_ADDRESS='' $run"
+  assert_contains "$status" "pending restarts: 1"
+  mv runtime/away runtime/systemd
+
+  # Exercise the same account subprocess protocol root uses, without
+  # requiring root or a real account's service manager.
+  tar -C fleet -cf config.tar mise.toml
+  part="__MISE_BOOTSTRAP_AS_USER='$(id -un)' mise bootstrap __as-user --part services --run held <'$PWD/config.tar'"
+  assert_succeed "$part && exit 1 || test \$? -eq 77"
+  assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
   touch "$IDLE"
   assert_succeed "$run"
   assert_succeed "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
   assert_not_contains "$status" "pending restarts"
   assert_contains "$run 2>&1" "up to date"
+  assert_succeed "$part"
 fi

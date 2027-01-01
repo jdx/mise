@@ -1643,34 +1643,40 @@ impl BootstrapPullRun {
         // a bootstrap that never started did nothing, so the last one that
         // did stays; the setup failure is the run's error
         let mut applied_version = None;
-        let mut pending = vec![];
         if spawned {
-            let (apply, held) = apply_record(
+            let apply = apply_record(
                 pin,
                 pinned_exe,
                 &commit,
                 apply_started,
                 version_before,
-                applied.as_ref().ok().map(|()| run_id.as_str()),
+                applied.as_ref().ok().map(|_| run_id.as_str()),
                 log,
             );
-            pending = held;
             applied_version = apply.mise_version.clone();
             state.last_apply = Some(apply);
         }
-        if let Err(error) = applied {
-            // counted from when the bootstrap stopped, not from when the run began
-            state.record_failure(&commit, pin.interval(), pull::now_secs());
-            // the files on disk stay those of the last good commit
-            if let Some(good) = state.good_commit.clone()
-                && let Err(err) = pull::check_out(paths, &good)
-            {
-                log.line(&format!(
-                    "could not restore the checkout to {good}: {err:#}"
-                ));
+        let report = match applied {
+            Ok(report) => report,
+            Err(error) => {
+                // counted from when the bootstrap stopped, not from when the run began
+                state.record_failure(&commit, pin.interval(), pull::now_secs());
+                // the files on disk stay those of the last good commit
+                if let Some(good) = state.good_commit.clone()
+                    && let Err(err) = pull::check_out(paths, &good)
+                {
+                    log.line(&format!(
+                        "could not restore the checkout to {good}: {err:#}"
+                    ));
+                }
+                return Err(failed(error));
             }
-            return Err(failed(error));
-        }
+        };
+        // An older pinned mise cannot confirm that a pending restart cleared.
+        let pending = match report {
+            Some(report) => report.pending_after(&state.pending_restarts),
+            None => state.pending_restarts.clone(),
+        };
         pull::mark_good(paths, &commit).map_err(failed)?;
         if !pending.is_empty() {
             if pending.iter().any(|id| state.pending_restarts.contains(id)) {
@@ -1861,7 +1867,7 @@ fn apply_record(
     version_before: Option<String>,
     succeeded: Option<&str>,
     log: &mut RunLog,
-) -> (ApplyRecord, Vec<String>) {
+) -> ApplyRecord {
     let finished = pull::now_secs();
     let mise_version = if pinned_exe {
         bootstrap_mise_version(pin, pinned_exe)
@@ -1877,26 +1883,23 @@ fn apply_record(
     };
     // only the record this run's bootstrap wrote: another bootstrap, by hand
     // or from another pull directory, may have finished meanwhile
-    let (steps, pending) = succeeded
+    let steps = succeeded
         .and_then(crate::system::last_applied::read_for_run)
-        .map(|record| (record.steps, record.pending_restarts))
+        .map(|record| record.steps)
         .unwrap_or_default();
-    (
-        ApplyRecord {
-            started_at: pull::rfc3339(started),
-            finished_at: pull::rfc3339(finished),
-            outcome: if succeeded.is_some() {
-                Outcome::Applied
-            } else {
-                Outcome::Failed
-            },
-            commit: commit.to_string(),
-            mise_version,
-            mise_updated_from,
-            steps,
+    ApplyRecord {
+        started_at: pull::rfc3339(started),
+        finished_at: pull::rfc3339(finished),
+        outcome: if succeeded.is_some() {
+            Outcome::Applied
+        } else {
+            Outcome::Failed
         },
-        pending,
-    )
+        commit: commit.to_string(),
+        mise_version,
+        mise_updated_from,
+        steps,
+    }
 }
 
 /// Nanoseconds since the epoch, to tell this run's bootstrap from others.
@@ -1948,7 +1951,12 @@ struct RunFailure {
 /// `how` says whether it self-updates and which executable runs it, the run
 /// ID that goes into the record the bootstrap writes, and the flag set once
 /// the bootstrap has started.
-fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>) -> Result<()> {
+fn run_bootstrap(
+    pin: &Pin,
+    paths: &Paths,
+    log: &mut RunLog,
+    how: Bootstrap<'_>,
+) -> Result<Option<super::restart_report::Report>> {
     let Bootstrap {
         self_update,
         pinned_exe,
@@ -1994,13 +2002,15 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>)
     }
     in_checkout(&mut command, pin, &checkout);
     command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    let result = tempfile::tempdir_in(&paths.dir)?;
+    command.env(super::restart_report::DIR, result.path());
     #[cfg(unix)]
     if let Some(progress) = &log.progress {
         progress.attach(&mut command);
     }
     run_logged(command, paths, log, "mise bootstrap", spawned)?;
     log.line("bootstrap finished");
-    Ok(())
+    super::restart_report::Report::read(result.path())
 }
 
 /// Runs `command` from the verified checkout, trusted, with the pinned

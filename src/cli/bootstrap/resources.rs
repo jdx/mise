@@ -1146,6 +1146,9 @@ pub(super) async fn apply_user_services(
         activity.finish(result.is_ok());
     }
     if let Some(reason) = result? {
+        for req in requests {
+            super::restart_report::unchecked(&format!("user services: {}", req.name));
+        }
         let message = format!(
             "user services: {} service(s) skipped ({reason})",
             requests.len()

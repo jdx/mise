@@ -12,7 +12,6 @@ use crate::system;
 use crate::system::last_applied::{LastApplied, Source, StepCounts};
 
 struct Captured {
-    pending_restarts: Vec<String>,
     steps: indexmap::IndexMap<String, StepCounts>,
     config_hash: String,
 }
@@ -34,7 +33,6 @@ pub(super) async fn capture_steps(
     // run it at all
     if skip.contains(&BootstrapPart::Files) || templates_may_run_commands(config) {
         *CAPTURED.lock().unwrap() = Some(Captured {
-            pending_restarts: vec![],
             steps: Default::default(),
             config_hash,
         });
@@ -77,26 +75,14 @@ pub(super) async fn capture_steps(
         debug!("bootstrap: no resource counts for the last-applied record: {error:#}");
         Default::default()
     });
-    *CAPTURED.lock().unwrap() = Some(Captured {
-        steps,
-        config_hash,
-        pending_restarts: vec![],
-    });
+    *CAPTURED.lock().unwrap() = Some(Captured { steps, config_hash });
 }
 
-pub(super) fn pending_restart(identity: &str) {
-    if let Some(captured) = CAPTURED.lock().unwrap().as_mut() {
-        captured
-            .pending_restarts
-            .push(blake3::hash(identity.as_bytes()).to_hex().to_string());
-    }
-}
-
-/// Report skipped restarts to the caller. Pull needs the record to retry
-/// them, so a failed write in that case must fail the apply.
-pub(super) async fn write(only: Vec<String>, skip: Vec<String>) -> jdx_err::Result<bool> {
+/// After a successful apply. A failure to write is a warning: the run
+/// itself succeeded.
+pub(super) async fn write(only: Vec<String>, skip: Vec<String>) {
     let Some(captured) = CAPTURED.lock().unwrap().take() else {
-        return Ok(false);
+        return;
     };
     // the dotfiles step can write config files and reload them; hash the
     // config the later steps applied, as it is now
@@ -115,14 +101,10 @@ pub(super) async fn write(only: Vec<String>, skip: Vec<String>) -> jdx_err::Resu
     record.source = Source::from_env();
     record.run_id = system::last_applied::run_id_from_env();
     record.steps = captured.steps;
-    record.pending_restarts = captured.pending_restarts;
-    let pending = !record.pending_restarts.is_empty();
     match system::last_applied::write(&record) {
         Ok(path) => debug!("bootstrap: recorded this run in {}", path.display()),
-        Err(error) if pending && record.run_id.is_some() => return Err(error),
         Err(error) => warn!("could not record this bootstrap run: {error:#}"),
     }
-    Ok(pending)
 }
 
 /// Whether rendering the config's templates could run a command: a config

@@ -1,0 +1,73 @@
+//! A pull owns a private directory for its child's restart result. The
+//! machine-wide last-applied record can be replaced by another bootstrap.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+
+use jdx_err::Result;
+
+pub(super) const DIR: &str = "__MISE_BOOTSTRAP_RESTART_DIR";
+const FILE: &str = "restarts.json";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Report {
+    pending: BTreeSet<String>,
+    unchecked: BTreeSet<String>,
+}
+
+static REPORT: LazyLock<Mutex<Report>> = LazyLock::new(Default::default);
+
+fn id(identity: &str) -> String {
+    blake3::hash(identity.as_bytes()).to_hex().to_string()
+}
+
+pub(super) fn pending(identity: &str) {
+    REPORT.lock().unwrap().pending.insert(id(identity));
+}
+
+pub(super) fn unchecked(identity: &str) {
+    REPORT.lock().unwrap().unchecked.insert(id(identity));
+}
+
+pub(super) fn finish() -> Result<()> {
+    let report = std::mem::take(&mut *REPORT.lock().unwrap());
+    if crate::system::bootstrap_user::running_as_user() {
+        // Only a status crosses from an account to root, never a file.
+        if !report.pending.is_empty() {
+            return Err(crate::request_exit(super::as_user::RESTART_PENDING));
+        }
+        if !report.unchecked.is_empty() {
+            return Err(crate::request_exit(super::as_user::RESTART_UNCHECKED));
+        }
+    } else if let Some(dir) = std::env::var_os(DIR)
+        && crate::system::last_applied::run_id_from_env().is_some()
+    {
+        serde_json::to_writer(File::create_new(Path::new(&dir).join(FILE))?, &report)?;
+    }
+    Ok(())
+}
+
+impl Report {
+    pub(super) fn read(dir: &Path) -> Result<Option<Self>> {
+        match File::open(dir.join(FILE)) {
+            Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+            // A pinned executable can predate restart reporting.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) fn pending_after(mut self, previous: &[String]) -> Vec<String> {
+        // An unavailable user manager says nothing about previously held
+        // restarts. Don't start retrying every service on a headless host.
+        self.pending.extend(
+            previous
+                .iter()
+                .filter(|id| self.unchecked.contains(*id))
+                .cloned(),
+        );
+        self.pending.into_iter().collect()
+    }
+}

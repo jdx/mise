@@ -29,6 +29,7 @@ const WAITING_EXIT_CODE: i32 = 76;
 /// An account's part succeeded but left a busy service on its old definition.
 /// Only signal the part, never send user-controlled output to root's record.
 pub(super) const RESTART_PENDING: i32 = 77;
+pub(super) const RESTART_UNCHECKED: i32 = 78;
 
 /// Set for the second dotfiles or services part of a root run, which applies
 /// what waits for the account's tools (`requires_tools`). The first one leaves
@@ -498,8 +499,8 @@ impl BootstrapAsUser {
                 Err(crate::request_exit(1))
             };
         };
-        if status.code() == Some(RESTART_PENDING) {
-            return Err(crate::request_exit(RESTART_PENDING));
+        if let Some(code @ (RESTART_PENDING | RESTART_UNCHECKED)) = status.code() {
+            return Err(crate::request_exit(code));
         }
         if status.code() == Some(DEFERRED_EXIT_CODE) {
             return Err(crate::request_exit(DEFERRED_EXIT_CODE));
@@ -555,6 +556,11 @@ pub(super) fn run_service_part(
     let Some(reason) = crate::system::user_services::unavailable_reason_for(user) else {
         return run_part(user, part, flags);
     };
+    super::restart_report::unchecked(&format!(
+        "user {}: {}",
+        user.name,
+        bootstrap_part_name(&part)
+    ));
     let what = match part {
         BootstrapPart::Systemd => format!("systemd: {count} unit(s)"),
         _ => format!("user services: {count} service(s)"),
@@ -591,7 +597,11 @@ pub(super) fn run_part_deferring(
     match run_part_status(user, part, flags)? {
         0 => Ok(None),
         RESTART_PENDING if can_restart => {
-            super::last_applied_record::pending_restart(&format!("user {}: {name}", user.name));
+            super::restart_report::pending(&format!("user {}: {name}", user.name));
+            Ok(None)
+        }
+        RESTART_UNCHECKED if can_restart => {
+            super::restart_report::unchecked(&format!("user {}: {name}", user.name));
             Ok(None)
         }
         DEFERRED_EXIT_CODE => Ok(Some(jdx_err::err!(
@@ -686,9 +696,16 @@ fn run_status(
     let written = writer
         .join()
         .unwrap_or_else(|_| Err(jdx_err::err!("copying the configuration panicked")));
-    let code = status
-        .code()
-        .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE, RESTART_PENDING].contains(code));
+    let code = status.code().filter(|code| {
+        [
+            0,
+            DEFERRED_EXIT_CODE,
+            WAITING_EXIT_CODE,
+            RESTART_PENDING,
+            RESTART_UNCHECKED,
+        ]
+        .contains(code)
+    });
     let Some(code) = code else {
         bail!("bootstrap {name} as {} failed with {status}", user.name);
     };
