@@ -711,6 +711,22 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
         {
             errors.push(format!("[upgrade_prs.groups.{name}] same_version needs one literal tool, one literal cargo package and breaking = \"together\""));
         }
+        if group.same_version {
+            for (other, pair) in groups {
+                if other == name || !pair.same_version {
+                    continue;
+                }
+                let shared_tool = group.tools.iter().any(|tool| pair.tools.contains(tool));
+                let shared_crate = group
+                    .providers
+                    .get("cargo")
+                    .zip(pair.providers.get("cargo"))
+                    .is_some_and(|(a, b)| a.iter().any(|package| b.contains(package)));
+                if shared_tool || shared_crate {
+                    errors.push(format!("[upgrade_prs.groups.{name}] same_version cannot share a tool or Cargo crate with group {other} in this directory"));
+                }
+            }
+        }
         if group.include_task_tools && group.tools.is_empty() {
             errors.push(format!(
                 "[upgrade_prs.groups.{name}] include_task_tools applies to tools, and this group takes none"
@@ -2870,8 +2886,7 @@ async fn publish_job(
     let mut other_paired_crates = ctx.paired_crates.clone();
     let same_version = group.same_version.then(|| {
         let package = group.providers["cargo"][0].clone();
-        // The owning pair already verifies this crate against its tool,
-        // even when a later group also names it.
+        // Only this group may move the crate. claim rejects overlapping pairs.
         other_paired_crates.remove(&package);
         (group.tools[0].clone(), package)
     });
@@ -3655,9 +3670,29 @@ mod tests {
         let ordinary = group(r#"cargo = ["lib"]"#);
         assert!(paired_crates(&[("root", &ordinary)]).is_empty());
         assert_eq!(
-            paired_crates(&[("first", &pair), ("second", &pair)]),
+            paired_crates(&[("first", &pair)]),
             BTreeSet::from(["lib".to_string()])
         );
+    }
+
+    #[test]
+    fn overlapping_pairs_fail_for_both_owners() {
+        let pair = group(
+            r#"tools = ["cli"]
+            cargo = ["lib"]
+            same_version = true"#,
+        );
+        for (tool, package) in [("other", "lib"), ("cli", "other")] {
+            let other = group(&format!(
+                r#"tools = ["{tool}"]
+                cargo = ["{package}"]
+                same_version = true"#
+            ));
+            let claims = claim(&[("first", &pair), ("second", &other)], &universe());
+            for owner in claims {
+                assert!(owner.error.unwrap().contains("cannot share"));
+            }
+        }
     }
 
     #[test]

@@ -362,6 +362,7 @@ same_version = true
 Use one literal tool name and one literal Cargo package, and leave `breaking`
 at `"together"`. Omit `include_task_tools` for a tool declared only in `[tools]`.
 The pair reserves the tool for both updates within its range and bumps.
+Each tool and crate can belong to only one such pair per directory.
 By default each side updates independently. With `same_version`, mise compares
 the resolved tool versions (ignoring a leading `v`) with `Cargo.lock` after updating.
 If either is missing, has multiple distinct versions or differs from the other,
