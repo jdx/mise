@@ -34,13 +34,15 @@ assert_succeed "mise dot sync"
 assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
 
 # an operation on the second machine saves an edit while the pull waits for
-# it; the edit waits for the pull to be waiting, so the order is not a race
+# it; the edit waits for the pull to be waiting, so the order is not a race.
+# The captured command marks when it started: a pending record alone does not
+# mean that the capture has taken its snapshot from before the command
 go="$PWD/go"
-b dot capture -- sh -c "while [ ! -e $go ]; do sleep 0.1; done; echo edited >$second/.other" >/dev/null 2>&1 &
+started="$PWD/started"
+b dot capture -- sh -c "touch $started; while [ ! -e $go ]; do sleep 0.1; done; echo edited >$second/.other" >/dev/null 2>&1 &
 capture=$!
-pending="$second/.local/state/mise/history/index/pending"
-for _ in $(seq 100); do
-  [ -n "$(ls -A "$pending" 2>/dev/null)" ] && break
+for _ in $(seq 300); do
+  [ -e "$started" ] && break
   sleep 0.1
 done
 pulled="$PWD/pull.out"
@@ -75,13 +77,15 @@ assert_succeed "mise dot sync"
 assert_contains "b dot sync 2>&1" "1 incoming change(s) pending"
 # its own output file: the first one already says that a pull waited
 pulled="$PWD/pull-take-remote.out"
-rm "$go"
-b dot capture -- sh -c "while [ ! -e $go ]; do sleep 0.1; done" >/dev/null 2>&1 &
+rm "$go" "$started"
+b dot capture -- sh -c "touch $started; while [ ! -e $go ]; do sleep 0.1; done" >/dev/null 2>&1 &
 capture=$!
-for _ in $(seq 100); do
-  [ -n "$(ls -A "$pending" 2>/dev/null)" ] && break
+for _ in $(seq 300); do
+  [ -e "$started" ] && break
   sleep 0.1
 done
+# only now: an edit that the capture's first snapshot already holds merges
+# cleanly before the pull plans, and --take-remote then refuses it
 printf '%s\n' local b c d e f g >"$second/.native"
 b dot pull --yes --take-remote "$second/.native" >"$pulled" 2>&1 &
 pull=$!
