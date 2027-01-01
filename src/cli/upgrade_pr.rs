@@ -347,7 +347,27 @@ impl Snapshot {
         } else {
             builder
         };
+        let check_pair = |ts: &crate::toolset::Toolset| -> Result<()> {
+            if let Some((tool, _)) = &opts.same_version {
+                for list in ts
+                    .versions
+                    .values()
+                    .filter(|list| list.backend.short == *tool)
+                {
+                    let expected = list
+                        .requests
+                        .iter()
+                        .filter(|request| request.is_os_supported())
+                        .count();
+                    if list.os_supported_versions().count() != expected {
+                        bail!("same_version could not resolve every request for {tool}");
+                    }
+                }
+            }
+            Ok(())
+        };
         let ts = builder.build(config).await?;
+        check_pair(&ts)?;
         let root = canonical(root);
         let in_root = |path: &Path| canonical(path).starts_with(&root);
         let mut snapshot = Self {
@@ -373,6 +393,7 @@ impl Snapshot {
                 .collect();
             let check = TaskCheck::new(config, tools, &defer_lazy).await?;
             for layer in &check.layers {
+                check_pair(layer)?;
                 let versions = layer.list_current_versions();
                 let names = versions.iter().map(|(_, tv)| tool_name(tv));
                 snapshot.task_tools.extend(names);

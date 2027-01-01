@@ -2590,6 +2590,12 @@ async fn plan_group(
             job.upgrades.extend(plan.upgrades)?;
         }
     }
+    // A security-only run may move the companion only when it is
+    // actually fixing the crate. Never open a tool-only security PR.
+    if ctx.security && group.same_version && !main.packages.is_empty() {
+        main.tools.clone_from(&claims.tools);
+        main.task_tools.clone_from(&claims.task_tools);
+    }
     let resolved = is_checked && !has_rest;
     if ctx.security && single_package(&main.packages).is_none() {
         main.title = Some(format!("Fix advisories in {name} dependencies"));
