@@ -2998,7 +2998,8 @@ fn packages_from_specs_with_config_files(
             snap_options.insert(name.clone(), options);
         }
         if mgr == "winget"
-            && let Some(options) = named_winget_options(&package_configs, &name)?
+            && let Some(options) =
+                named_winget_options(&package_configs, &name, &available_manager_names())?
         {
             winget_options.insert(name.clone(), options);
         }
@@ -3360,71 +3361,138 @@ fn configured_snap_options(
     }
 }
 
-/// The options of the `winget:<name>` entry, or `None` when no entry has that
-/// key. WinGet IDs are case-insensitive, so an entry that spells it another way
-/// counts when none spells it the same. Two of those must agree, as they must
-/// in a full apply.
-fn prefixed_winget_options(
-    package_configs: &IndexMap<String, PackageTomlConfig>,
-    name: &str,
-) -> jdx_err::Result<Option<Option<packages::winget::WingetOptions>>> {
-    let key = format!("winget:{name}");
-    if let Some(package) = package_configs.get(&key) {
-        return winget_options_for("winget", name, package).map(Some);
+/// An entry that declares a winget package.
+struct WingetEntry<'a> {
+    key: &'a str,
+    /// The package ID, as this entry spells it.
+    id: &'a str,
+    package: &'a PackageTomlConfig,
+}
+
+impl WingetEntry<'_> {
+    /// Whether a full apply would act on the entry instead of skipping it.
+    fn applies(&self) -> bool {
+        self.package.is_os_supported()
+            && self
+                .package
+                .is_env_supported(crate::host::mise_env_with_auto())
+            && self
+                .package
+                .winget_options()
+                .is_none_or(|options| options.validate(self.id).is_ok())
     }
+}
+
+/// The `winget:` entries for `name`, in any case: WinGet IDs ignore it.
+fn prefixed_winget_entries<'a>(
+    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+    name: &str,
+) -> Vec<WingetEntry<'a>> {
+    let wanted = format!("winget:{name}");
+    package_configs
+        .iter()
+        .filter(|(key, _)| is_same_package(key, &wanted))
+        .filter_map(|(key, package)| {
+            let (_, id) = key.split_once(':')?;
+            Some(WingetEntry { key, id, package })
+        })
+        .collect()
+}
+
+/// The unprefixed entries for `name` that use winget when the managers in
+/// `available` are there. As in a full apply, the ones that install the package
+/// go before the ones that remove it.
+fn unprefixed_winget_entries<'a>(
+    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+    name: &str,
+    available: &[String],
+) -> Vec<WingetEntry<'a>> {
     let mut entries = package_configs
         .iter()
-        .filter(|(spec, _)| is_same_package(spec, &key));
-    let Some((first, package)) = entries.next() else {
-        return Ok(None);
+        .filter(|(key, _)| !key.contains(':'))
+        .map(|(key, package)| WingetEntry {
+            key,
+            id: package.name_for("winget").unwrap_or(key),
+            package,
+        })
+        .filter(|entry| entry.id.eq_ignore_ascii_case(name))
+        .filter(|entry| {
+            resolve_unprefixed(entry.key, entry.package, available)
+                .is_ok_and(|(manager, _)| manager == "winget")
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.package.desired() == packages::PackageDesiredState::Absent);
+    entries
+}
+
+/// Reject entries for one package that set different options.
+fn check_winget_entries_agree<'a>(
+    entries: impl IntoIterator<Item = &'a WingetEntry<'a>>,
+) -> jdx_err::Result<()> {
+    let mut entries = entries.into_iter();
+    let Some(first) = entries.next() else {
+        return Ok(());
     };
-    if let Some((other, _)) =
-        entries.find(|(_, other)| other.winget_options() != package.winget_options())
+    if let Some(other) =
+        entries.find(|other| other.package.winget_options() != first.package.winget_options())
     {
         bail!(
-            "'{first}' and '{other}' in [bootstrap.packages] name the same package but set a different scope, installer_type or override; declare it once"
+            "'{}' and '{}' in [bootstrap.packages] name the same package but set a different scope, installer_type or override; declare it once",
+            first.key,
+            other.key
         );
     }
-    winget_options_for("winget", name, package).map(Some)
+    Ok(())
 }
 
 /// The options that a full apply would use for `winget:<name>`, for a package
-/// named on the command line. An unprefixed entry counts when no prefixed one
-/// does. Of several, the first one that a full apply would not skip wins, and
-/// one that installs the package goes before one that removes it.
+/// named on the command line. Like a full apply, it skips entries that do not
+/// apply here, lets an earlier entry with the same spelling win, and rejects
+/// other spellings that disagree. Naming a package also installs one whose
+/// entries all do not apply here, so then those count.
 fn named_winget_options(
     package_configs: &IndexMap<String, PackageTomlConfig>,
     name: &str,
+    available: &[String],
 ) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
-    if let Some(options) = prefixed_winget_options(package_configs, name)? {
-        return Ok(options);
+    let mut entries = prefixed_winget_entries(package_configs, name);
+    entries.extend(unprefixed_winget_entries(package_configs, name, available));
+    let mut applied: Vec<&WingetEntry> = vec![];
+    for entry in entries.iter().filter(|entry| entry.applies()) {
+        if !applied.iter().any(|earlier| earlier.id == entry.id) {
+            applied.push(entry);
+        }
     }
-    let entry = package_configs
-        .iter()
-        .filter(|(key, package)| {
-            !key.contains(':')
-                && package
-                    .name_for("winget")
-                    .unwrap_or(key)
-                    .eq_ignore_ascii_case(name)
-        })
-        .map(|(_, package)| package)
-        .min_by_key(|package| {
-            let valid = package
-                .winget_options()
-                .is_none_or(|options| options.validate(name).is_ok());
-            let active = package.is_os_supported()
-                && package.is_env_supported(crate::host::mise_env_with_auto());
-            (
-                !valid,
-                !active,
-                package.desired() == packages::PackageDesiredState::Absent,
-            )
-        });
+    check_winget_entries_agree(applied.iter().copied())?;
+    let entry = applied
+        .first()
+        .copied()
+        .or_else(|| entries.iter().find(|entry| entry.id == name))
+        .or_else(|| entries.first());
     match entry {
-        Some(package) => winget_options_for("winget", name, package),
+        Some(entry) => winget_options_for("winget", name, entry.package),
         None => Ok(None),
     }
+}
+
+/// The options of the entry that `use` updates in the file it writes: the one
+/// with the same spelling, or else the first. Other spellings in that file must
+/// agree with it, or the next full apply would fail.
+fn written_winget_options(
+    declared: &IndexMap<String, PackageTomlConfig>,
+    name: &str,
+) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
+    let entries = prefixed_winget_entries(declared, name);
+    let Some(written) = entries
+        .iter()
+        .find(|entry| entry.id == name)
+        .or_else(|| entries.first())
+    else {
+        return Ok(None);
+    };
+    let others = entries.iter().filter(|entry| entry.applies());
+    check_winget_entries_agree(std::iter::once(written).chain(others))?;
+    winget_options_for("winget", name, written.package)
 }
 
 /// The `[bootstrap.packages]` table written in the config file at `path`, or
@@ -3484,7 +3552,7 @@ pub fn attach_entry_options(
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "winget") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
-            if let Some(options) = prefixed_winget_options(declared, &request.name)?.flatten() {
+            if let Some(options) = written_winget_options(declared, &request.name)? {
                 packages.insert(request.name.clone(), options);
             }
         }
@@ -4266,13 +4334,13 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
                 if packages["example.tool"] == wanted["Example.Tool"]
         ));
         // and if the entry has no manager prefix
-        let specs = ["winget:Example.Bare".to_string()];
-        let bare = packages_from_specs_with_config_files(&specs, &files)?;
-        assert!(matches!(
-            &bare[0].options,
-            ManagerPackageOptions::Winget { packages }
-                if packages["Example.Bare"].scope.as_deref() == Some("user")
-        ));
+        let available = ["winget".to_string()];
+        let bare = named_winget_options(
+            &package_configs_from_config_files(&files),
+            "Example.Bare",
+            &available,
+        )?;
+        assert_eq!(bare.unwrap().scope.as_deref(), Some("user"));
         let specs = ["winget:Example.Typo".to_string()];
         assert!(packages_from_specs_with_config_files(&specs, &files).is_err());
 
@@ -4291,15 +4359,18 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
     #[test]
     fn a_named_winget_package_uses_the_entry_a_full_apply_would() -> Result<()> {
         let other_os = if cfg!(windows) { "linux" } else { "windows" };
-        let scope = |entries: &str, name: &str| -> Result<Option<String>> {
-            let toml = format!(
-                "[bootstrap.packages]\n{}",
-                entries.replace("OTHER", other_os)
-            );
-            let (_dir, files) = config_map_from_toml(&[("mise.toml", &toml)])?;
-            let declared = package_configs_from_config_files(&files);
-            Ok(named_winget_options(&declared, name)?.and_then(|options| options.scope))
-        };
+        let scope =
+            |entries: &str, name: &str| -> Result<Option<String>> {
+                let toml = format!(
+                    "[bootstrap.packages]\n{}",
+                    entries.replace("OTHER", other_os)
+                );
+                let (_dir, files) = config_map_from_toml(&[("mise.toml", &toml)])?;
+                let declared = package_configs_from_config_files(&files);
+                let available = ["winget".to_string()];
+                Ok(named_winget_options(&declared, name, &available)?
+                    .and_then(|options| options.scope))
+            };
         let names = "names = { winget = \"Git.Git\" }";
 
         // an entry without options is still the one that counts
@@ -4330,7 +4401,21 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         let disagree = "\"winget:Git.Git\" = { scope = \"user\" }\n\"winget:GIT.Git\" = { scope = \"machine\" }\n";
         let error = scope(disagree, "git.git").unwrap_err().to_string();
         assert!(error.contains("'winget:GIT.Git'"), "{error}");
-        assert_eq!(scope(disagree, "Git.Git")?.as_deref(), Some("user"));
+        assert!(scope(disagree, "Git.Git").is_err());
+        let bare_disagree = "a = { names = { winget = \"git.git\" } }\nb = { names = { winget = \"Git.Git\" }, scope = \"user\" }\n";
+        assert!(scope(bare_disagree, "Git.Git").is_err());
+        for skipped in ["scope = \"system\"", "scope = \"machine\", os = \"OTHER\""] {
+            let entries = format!(
+                "\"winget:GIT.Git\" = {{ {skipped} }}\n\"winget:Git.Git\" = {{ scope = \"user\" }}\n"
+            );
+            for name in ["git.git", "Git.Git", "GIT.Git"] {
+                assert_eq!(scope(&entries, name)?.as_deref(), Some("user"), "{entries}");
+            }
+        }
+
+        // naming a package installs it even if its only entry is for another OS
+        let elsewhere = "\"winget:Git.Git\" = { scope = \"user\", os = \"OTHER\" }\n";
+        assert_eq!(scope(elsewhere, "Git.Git")?.as_deref(), Some("user"));
 
         // `use` attaches the options after the requests are resolved
         let (_dir, files) =
