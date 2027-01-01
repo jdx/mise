@@ -96,6 +96,9 @@ export const commands: { [key: string]: Command } = {
           apply: {
             hide: false,
           },
+          run: {
+            hide: false,
+          },
           status: {
             hide: false,
           },

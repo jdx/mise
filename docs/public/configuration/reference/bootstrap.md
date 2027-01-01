@@ -144,7 +144,7 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.compose.<key>.profiles` (`string[]`): Compose profiles to enable, passed with --profile.
 - `bootstrap.compose.<key>.services` (`string[]`): services to manage; defaults to every service the files and profiles enable.
 - `bootstrap.compose.<key>.oneshot` (`string[]`): services that run once and count as converged after exiting with code 0; when services is set, they must be listed there too.
-- `bootstrap.compose.<key>.state` (`string`): running (compose up), stopped (compose stop, keeping containers and data), or absent (compose down). Choices: `"running"`, `"stopped"`, `"absent"`. Default: `"running"`.
+- `bootstrap.compose.<key>.state` (`string`): running (compose up), stopped (compose stop, keeping containers and data), absent (compose down), or unchanged, with which mise bootstrap leaves the project alone and only mise bootstrap compose run uses it. Choices: `"running"`, `"stopped"`, `"absent"`, `"unchanged"`. Default: `"running"`.
 - `bootstrap.compose.<key>.pull` (`string`): image pull policy passed to compose up as --pull. Choices: `"always"`, `"missing"`, `"never"`. Default: `"missing"`.
 - `bootstrap.compose.<key>.build` (`string`): auto lets Compose decide, always passes --build, never passes --no-build. Choices: `"auto"`, `"always"`, `"never"`. Default: `"auto"`.
 - `bootstrap.compose.<key>.recreate` (`string`): auto lets Compose decide, always passes --force-recreate, never passes --no-recreate. Choices: `"auto"`, `"always"`, `"never"`. Default: `"auto"`.

@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# `mise bootstrap compose run` runs a Compose command with a project's declared settings and
+# secrets on this terminal, and `state = "unchanged"` keeps every other command off the project.
+mkdir -p bin stacks/household
+compose="$PWD/fake-compose"
+
+cat >"$compose" <<EOF
+#!/bin/sh
+echo "\$*" >>"$PWD/args.log"
+for arg in "\$@"; do
+  shift
+  case "\$arg" in
+  logs)
+    echo "key \$API_KEY"
+    echo "warning \$API_KEY" >&2
+    ;;
+  dump) printf 'a\\377\\000b %s https://user:pass@example.com\\r\\nend' "\$API_KEY" ;;
+  input) cat ;;
+  prompt)
+    printf 'Password: '
+    read -r answer
+    echo "got \$answer"
+    ;;
+  order) for i in 1 2 3 4 5 6 7 8 9; do echo "out \$i"; echo "err \$i" >&2; done ;;
+  fail) exit 42 ;;
+  killed) kill -TERM \$\$ ;;
+  endless) while echo "\$API_KEY"; do :; done ;;
+  follow)
+    echo "started \$\$"
+    # longer than a test may take, so it never ends by itself
+    exec sleep 1000
+    ;;
+  tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY progress=\${CLX_PROGRESS_FD-none}" ;;
+  ansi) echo "ansi \${COMPOSE_ANSI-unset}" ;;
+  esac
+done
+EOF
+
+write_config() {
+  cat >mise.toml <<EOF
+[bootstrap.secrets]
+api_key = "API_KEY"
+
+[bootstrap.compose.household]
+project_dir = "{{ config_root }}/stacks/household"
+project_name = "home"
+files = ["compose.yaml"]
+env_files = [".env"]
+profiles = ["extra"]
+command = ["sh", "$compose"]
+$1
+EOF
+}
+
+# the declared settings come first, whatever the state is
+project="--project-directory $PWD/stacks/household --project-name home --file $PWD/stacks/household/compose.yaml --env-file $PWD/stacks/household/.env --profile extra"
+for state in running stopped absent unchanged; do
+  rm -f args.log
+  write_config "state = \"$state\""
+  assert_succeed "mise bootstrap compose run household -- exec -it grocy sh -c 'echo hi'"
+  assert "cat args.log" "$project exec -it grocy sh -c echo hi"
+done
+assert "mise bootstrap compose run household -- ansi" "ansi unset"
+
+# the exit code and stdin are Compose's
+run_status() {
+  local status=0
+  mise bootstrap compose run household -- "$1" || status=$?
+  echo "$status"
+}
+export -f run_status
+assert "run_status fail" "42"
+assert "echo typed | mise bootstrap compose run household -- input" "typed"
+
+assert_fail "mise bootstrap compose run typo -- ps" "no bootstrap compose project 'typo'; configured projects: household"
+assert_fail "mise bootstrap compose run household"
+assert_fail "mise bootstrap --dry-run compose run household -- ps" "has no dry run"
+
+# mise does nothing to an unchanged project, and does not read its secrets
+rm -f args.log
+unset API_KEY
+write_config 'state = "unchanged"
+secrets = ["api_key"]'
+assert_contains "mise bootstrap compose status" "unchanged"
+assert_succeed "mise bootstrap compose status --missing"
+assert_contains "mise bootstrap plan" "compose:household"
+assert_succeed "mise bootstrap compose apply --yes"
+assert_succeed "mise bootstrap compose apply --dry-run --yes"
+assert_succeed "mise bootstrap --only compose --yes"
+assert_fail "test -e args.log"
+
+# running a command needs them
+assert_fail "mise bootstrap compose run household -- logs" "api_key (API_KEY)"
+assert_fail "test -e args.log"
+
+# off a terminal they are redacted, and nothing else is changed
+export API_KEY=sensitive-value
+mise bootstrap compose run household -- logs >out.log 2>err.log
+assert "cat out.log" "key [redacted]"
+assert "cat err.log" "warning [redacted]"
+mise bootstrap compose run household -- dump >actual
+printf 'a\377\000b [redacted] https://user:pass@example.com\r\nend' >expected
+assert_succeed "cmp actual expected"
+assert "run_status fail" "42"
+assert "run_status killed" "143"
+assert "echo typed | mise bootstrap compose run household -- input" "typed"
+assert_not_contains "cat args.log" "sensitive-value"
+# the command ends when nothing reads its output
+assert "mise bootstrap compose run household -- endless | head -n 1" "[redacted]"
+
+# a signal sent to mise alone ends the command too
+stop_with() {
+  local status=0 pid=""
+  : >follow.log
+  mise bootstrap compose run household -- follow >follow.log &
+  for _ in $(seq 100); do
+    pid="$(sed -n 's/^started //p' follow.log)"
+    if [[ -n $pid ]]; then break; fi
+    sleep 0.1
+  done
+  kill "-$1" $!
+  wait $! || status=$?
+  assert "echo $status" "$2"
+  assert "echo ${pid:-none}; kill -0 ${pid:-1} 2>/dev/null && echo running || echo gone" "$pid
+gone"
+}
+stop_with TERM 143
+stop_with HUP 129
+# only Linux can tell this SIGINT from a Ctrl-C that reached the command already
+if [[ "$(uname)" == Linux ]]; then
+  stop_with INT 130
+fi
+
+# output joined in one file stays in order
+mise bootstrap compose run household -- order >joined.log 2>&1
+assert "cat joined.log" "$(for i in 1 2 3 4 5 6 7 8 9; do printf 'out %s\nerr %s\n' "$i" "$i"; done)"
+
+# a prompt without a newline is shown before it is answered
+mkfifo answers
+mise bootstrap compose run household -- prompt <answers >prompt.log &
+exec 3>answers
+for _ in $(seq 100); do
+  if grep -q 'Password: ' prompt.log; then break; fi
+  sleep 0.1
+done
+assert "cat prompt.log" "Password: "
+echo hunter >&3
+exec 3>&-
+wait $!
+assert "cat prompt.log" "Password: got hunter"
+
+# output that can't be written is an error
+if [[ -e /dev/full ]]; then
+  assert_fail "(mise bootstrap compose run household -- logs >/dev/full)" "failed to write the output"
+fi
+
+# on a terminal the command has it to itself
+python3 - >tty.log <<'PY'
+import os
+import pty
+import sys
+
+# what would keep mise from showing its own progress on a terminal
+for name in ("CI", "MISE_CI", "MISE_CLX", "MISE_RAW", "MISE_QUIET", "MISE_VERBOSE", "MISE_DEBUG", "MISE_TRACE", "MISE_LOG_LEVEL"):
+    os.environ.pop(name, None)
+os.environ["TERM"] = "xterm-256color"
+status = pty.spawn(
+    ["mise", "bootstrap", "compose", "run", "household", "--", "tty"],
+)
+sys.exit(os.waitstatus_to_exitcode(status))
+PY
+assert_contains "cat tty.log" "terminal sensitive-value progress=none"
+
+# with sudo the values are named on its command line, and stdin stays the command's
+cat >bin/sudo <<EOF
+#!/bin/sh
+echo "\$*" >>"$PWD/sudo.log"
+keep=
+while true; do
+  case "\$1" in
+  --preserve-env=API_KEY) keep="API_KEY=\$API_KEY"; shift ;;
+  -n | -A) shift ;;
+  *) break ;;
+  esac
+done
+# sudo resets the environment
+exec env -i PATH="\$PATH" \$keep "\$@"
+EOF
+chmod +x bin/sudo
+export PATH="$PWD/bin:$PATH"
+write_config 'sudo = true
+secrets = ["api_key"]'
+assert "mise bootstrap compose run household -- logs 2>/dev/null" "key [redacted]"
+assert "echo typed | mise bootstrap compose run household -- input" "typed"
+if [[ "$(id -u)" != 0 ]]; then
+  assert_contains "cat sudo.log" "--preserve-env=API_KEY"
+  assert_not_contains "cat sudo.log" "sensitive-value"
+fi

@@ -7,8 +7,8 @@
 //! suspends the progress display while it owns the terminal, and can be
 //! disabled entirely with `system_packages.sudo = false`.
 
-use std::io::{BufRead, Write};
-use std::process::{Child, Command, Output, Stdio};
+use std::io::{BufRead, IsTerminal, Write};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 use jdx_err::bail;
 
@@ -719,6 +719,181 @@ pub fn run_with_private_env(
     Ok(())
 }
 
+/// The argv that runs `program args...` elevated with the variables `names` of the
+/// elevator's own environment, so the values are on no command line and stdin stays
+/// free for the program.
+fn argv_keeping_env(elevator: &str, mut argv: Vec<String>, names: &[&str]) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(argv);
+    }
+    let options = if is_sudo(elevator) {
+        vec![format!("--preserve-env={}", names.join(","))]
+    } else if noninteractive_flag(elevator) == Some("--no-ask-password") {
+        names
+            .iter()
+            .map(|name| format!("--setenv={name}"))
+            .collect()
+    } else {
+        bail!(
+            "{elevator} cannot pass secrets to a command on a terminal. Set system_packages.elevate_with to sudo or run0, or re-run this mise command as root"
+        );
+    };
+    argv.splice(1..1, options);
+    Ok(argv)
+}
+
+/// Run `program args...`, elevated if `elevate` is set, with the terminal and stdin
+/// of this process, and return its status. `secrets` are variables whose values must
+/// be registered for redaction: they are redacted in stdout and stderr where those
+/// are not a terminal. On a terminal the program has it to itself, so nothing can be.
+///
+/// On Unix the program replaces this process when there is nothing to redact.
+pub fn run_on_terminal(
+    program: &str,
+    args: &[String],
+    secrets: &[(String, String)],
+    elevate: bool,
+) -> Result<ExitStatus> {
+    let argv = if elevate && !runs_unelevated() {
+        const HINT: &str = "Re-run this mise command as root.";
+        let elevator = elevator();
+        check_elevation(&elevator, HINT, HINT, true)?;
+        let names = secrets
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        argv_keeping_env(&elevator, argv(program, args), &names)?
+    } else {
+        std::iter::once(program.to_string())
+            .chain(args.iter().cloned())
+            .collect()
+    };
+    log::debug!("$ {}", argv.join(" "));
+    let _progress_pause = pause_progress_for_child();
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .envs(secrets.iter().map(|(key, value)| (key, value)));
+    let redact_stdout = !secrets.is_empty() && !std::io::stdout().is_terminal();
+    let redact_stderr = !secrets.is_empty() && !std::io::stderr().is_terminal();
+    #[cfg(unix)]
+    if !redact_stdout && !redact_stderr {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        bail!("failed to run {}: {error}", argv[0]);
+    }
+    // mise waits for the program when a signal asks it to stop, and passes the signal on
+    #[cfg(unix)]
+    let _program = mise_util::wind_down::program();
+    #[cfg(unix)]
+    if mise_util::wind_down::requested() {
+        bail!("interrupted before {program} started");
+    }
+    // Ctrl-C reaches the program too: wait for how it ends
+    crate::ctrlc::exit_on_ctrl_c(false);
+    // one pipe for `>log 2>&1`, so what the program writes stays in order
+    let shared = if redact_stdout && redact_stderr && mise_util::output::same_destination() {
+        let (reader, writer) = std::io::pipe()?;
+        command.stdout(writer.try_clone()?).stderr(writer);
+        Some(reader)
+    } else {
+        if redact_stdout {
+            command.stdout(Stdio::piped());
+        }
+        if redact_stderr {
+            command.stderr(Stdio::piped());
+        }
+        None
+    };
+    let mut child = command.spawn()?;
+    // for a SIGINT that is sent to mise alone
+    let _tracked = mise_util::cmd::RunningPidGuard::new(Some(child.id()));
+    // it holds the writing end of the shared pipe
+    drop(command);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (status, copied) = std::thread::scope(|scope| {
+        let copies = [
+            shared.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
+            stdout.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
+            stderr.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stderr()))),
+        ];
+        let status = wait_passing_termination(&mut child, program);
+        let copied = copies
+            .into_iter()
+            .flatten()
+            .try_for_each(|copy| copy.join().expect("copying output does not panic"));
+        (status, copied)
+    });
+    let status = status?;
+    if status.success()
+        && let Err(error) = copied
+    {
+        bail!("failed to write the output of {program}: {error}");
+    }
+    Ok(status)
+}
+
+/// Wait for `child`, and pass on a SIGTERM or SIGHUP that mise gets.
+#[cfg(unix)]
+fn wait_passing_termination(
+    child: &mut std::process::Child,
+    program: &str,
+) -> std::io::Result<ExitStatus> {
+    let mut passed = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if !passed
+            && let Some(signal) = mise_util::wind_down::termination_signal()
+                .and_then(|signal| nix::sys::signal::Signal::try_from(signal).ok())
+        {
+            passed = true;
+            // not reaped yet, so the PID is still its own
+            let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+            if let Err(error) = nix::sys::signal::kill(pid, signal) {
+                // such as sudo, which runs as root
+                log::warn!("failed to pass {signal} on to {program}: {error}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_passing_termination(
+    child: &mut std::process::Child,
+    _program: &str,
+) -> std::io::Result<ExitStatus> {
+    child.wait()
+}
+
+/// Copy `from` to `to` as it arrives with registered secrets redacted and every other
+/// byte as it is, such as a database dump. Stops when nothing takes the output, so
+/// the program sees a closed pipe as it would without mise.
+fn copy_redacted_bytes(mut from: impl std::io::Read, mut to: impl Write) -> std::io::Result<()> {
+    let mut redactor = mise_util::redactions::StreamRedactor::default();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match from.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        let output = if read == 0 {
+            redactor.finish()
+        } else {
+            redactor.push(&chunk[..read])
+        };
+        match to.write_all(&output).and_then(|()| to.flush()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            written => written?,
+        }
+        if read == 0 {
+            return Ok(());
+        }
+    }
+}
+
 /// Like [`output`], for `envs` that hold secrets. See [`run_with_private_env`].
 pub fn output_with_private_env(
     program: &str,
@@ -1117,6 +1292,25 @@ mod tests {
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
         );
+    }
+
+    #[test]
+    fn secrets_are_named_and_not_written_on_the_elevated_command_line() {
+        let argv = |elevator: &str, names: &[&str]| {
+            let command = ["-n", "docker", "compose"].map(str::to_string);
+            let argv = std::iter::once(elevator.to_string()).chain(command);
+            argv_keeping_env(elevator, argv.collect(), names).map(|argv| argv.join(" "))
+        };
+        assert_eq!(
+            argv("/usr/bin/sudo", &["ONE", "TWO"]).unwrap(),
+            "/usr/bin/sudo --preserve-env=ONE,TWO -n docker compose"
+        );
+        assert_eq!(
+            argv("run0", &["ONE", "TWO"]).unwrap(),
+            "run0 --setenv=ONE --setenv=TWO -n docker compose"
+        );
+        assert!(argv("doas", &["ONE"]).is_err());
+        assert_eq!(argv("doas", &[]).unwrap(), "doas -n docker compose");
     }
 
     #[cfg(unix)]

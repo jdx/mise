@@ -506,6 +506,10 @@ struct BootstrapFirewallStatus {
     example(
         "mise bootstrap compose apply --dry-run",
         help = "Show what would change"
+    ),
+    example(
+        "mise bootstrap compose run app -- logs -f",
+        help = "Run a Compose command for one project"
     )
 )]
 pub(super) struct BootstrapCompose {
@@ -516,6 +520,7 @@ pub(super) struct BootstrapCompose {
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapComposeCommands {
     Apply(BootstrapComposeApply),
+    Run(BootstrapComposeRun),
     Status(BootstrapComposeStatus),
 }
 
@@ -539,6 +544,37 @@ struct BootstrapComposeApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
+}
+
+/// Run a Compose command for one project from `[bootstrap.compose]`
+///
+/// Runs Compose with the project's `project_dir`, `project_name`, `files`,
+/// `env_files`, `profiles`, `command`, `sudo`, and secrets, whatever its `state`
+/// is, and exits with Compose's status. The command gets this terminal. Secrets
+/// are redacted in output that goes to a file or pipe, and not on a terminal.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap compose run app -- logs -f web",
+        help = "Follow the logs of one service"
+    ),
+    example(
+        "mise bootstrap compose run app -- exec -it web sh",
+        help = "Open a shell in a running container"
+    )
+)]
+struct BootstrapComposeRun {
+    /// Name of the project in `[bootstrap.compose]`
+    project: String,
+
+    /// Compose command and its arguments
+    #[usage(double_dash = "required", required = true)]
+    args: Vec<String>,
 
     /// Prompt securely for missing bootstrap secret inputs
     #[usage(long)]
@@ -1239,6 +1275,7 @@ impl BootstrapCompose {
     pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
         match &mut self.command {
             BootstrapComposeCommands::Apply(cmd) => cmd.dry_run = true,
+            BootstrapComposeCommands::Run(_) => super::no_dry_run("bootstrap compose run")?,
             BootstrapComposeCommands::Status(_) => {}
         }
         Ok(())
@@ -1247,6 +1284,7 @@ impl BootstrapCompose {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapComposeCommands::Apply(command) => command.run().await,
+            BootstrapComposeCommands::Run(command) => command.run().await,
             BootstrapComposeCommands::Status(command) => command.run().await,
         }
     }
@@ -1266,6 +1304,30 @@ impl BootstrapComposeApply {
         }
         system::compose::inspect_requests(&config, &secrets, &mut requests);
         system::compose::apply(&requests, self.dry_run, self.yes)
+    }
+}
+
+impl BootstrapComposeRun {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        // off this task, so that mise still handles signals while the command runs
+        let status = tokio::task::spawn_blocking(move || {
+            system::compose::run(&config, &secrets, &self.project, &self.args)
+        })
+        .await??;
+        if status.success() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        let code = status
+            .code()
+            .or(signal.map(|signal| 128 + signal))
+            .unwrap_or(1);
+        Err(crate::request_exit(code))
     }
 }
 

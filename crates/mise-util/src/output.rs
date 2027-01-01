@@ -172,7 +172,7 @@ fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<()> {
 /// Whether stdout and stderr lead to the same terminal, pipe or file, and write
 /// to it alike: with `>log 2>>log` only one of them appends.
 #[cfg(unix)]
-pub(crate) fn same_destination() -> bool {
+pub fn same_destination() -> bool {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::sys::stat::fstat;
     let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
@@ -194,7 +194,7 @@ pub(crate) fn same_destination() -> bool {
 /// `is_terminal` does, waits for a blocked write to it, so stderr would stall
 /// with stdout.
 #[cfg(windows)]
-fn same_destination() -> bool {
+pub fn same_destination() -> bool {
     same_object(std::io::stdout().as_handle(), std::io::stderr().as_handle())
 }
 

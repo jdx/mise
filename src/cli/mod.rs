@@ -1205,7 +1205,7 @@ pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
             },
             Event::Command(command)
                 if label == Some("mise bootstrap")
-                    && matches!(command.name, "status" | "pull" | "plan" | "ls") =>
+                    && matches!(command.name, "status" | "pull" | "plan" | "ls" | "run") =>
             {
                 return None;
             }

@@ -191,6 +191,9 @@ Manage Docker Compose projects from `[bootstrap.compose]`
 \fBbootstrap compose apply\fR
 Apply Docker Compose projects from `[bootstrap.compose]`
 .TP
+\fBbootstrap compose run\fR
+Run a Compose command for one project from `[bootstrap.compose]`
+.TP
 \fBbootstrap compose status\fR
 Show the state of Docker Compose projects from `[bootstrap.compose]`
 .TP
@@ -2085,6 +2088,12 @@ Show what would change
 .RS 4
 mise bootstrap compose apply \-\-dry\-run
 .RE
+.PP
+Run a Compose command for one project
+.PP
+.RS 4
+mise bootstrap compose run app \-\- logs \-f
+.RE
 .SH "MISE BOOTSTRAP COMPOSE APPLY"
 Apply Docker Compose projects from `[bootstrap.compose]`
 .PP
@@ -2116,6 +2125,45 @@ Apply Docker Compose projects without prompting
 .PP
 .RS 4
 mise bootstrap compose apply \-\-yes
+.RE
+.SH "MISE BOOTSTRAP COMPOSE RUN"
+Run a Compose command for one project from `[bootstrap.compose]`
+
+Runs Compose with the project's `project_dir`, `project_name`, `files`,
+`env_files`, `profiles`, `command`, `sudo`, and secrets, whatever its `state`
+is, and exits with Compose's status. The command gets this terminal. Secrets
+are redacted in output that goes to a file or pipe, and not on a terminal.
+.PP
+\fBUsage:\fR mise bootstrap compose run [OPTIONS] <PROJECT> <ARGS> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-prompt\-secrets\fR
+Prompt securely for missing bootstrap secret inputs
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PROJECT>\fR
+Name of the project in `[bootstrap.compose]`
+.TP
+\fB<ARGS>\fR
+Compose command and its arguments
+\fBExamples:\fR
+.PP
+Follow the logs of one service
+.PP
+.RS 4
+mise bootstrap compose run app \-\- logs \-f web
+.RE
+.PP
+Open a shell in a running container
+.PP
+.RS 4
+mise bootstrap compose run app \-\- exec \-it web sh
 .RE
 .SH "MISE BOOTSTRAP COMPOSE STATUS"
 Show the state of Docker Compose projects from `[bootstrap.compose]`

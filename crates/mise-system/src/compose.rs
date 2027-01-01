@@ -1,7 +1,7 @@
 use crate::templating::TemplatedExt;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 
 use indexmap::{IndexMap, IndexSet};
 use jdx_err::{Result, bail, err};
@@ -301,11 +301,16 @@ pub fn preflight_secrets(
     secrets: &SecretValues,
     requests: &[ComposeRequest],
 ) -> Result<()> {
-    for request in requests {
+    // a run does nothing to an unchanged project, so it can go without its secrets
+    let requests = || {
+        requests
+            .iter()
+            .filter(|request| request.state != ComposeState::Unchanged)
+    };
+    for request in requests() {
         secrets.declare(&request.secrets.fnox)?;
     }
-    let names: BTreeSet<String> = requests
-        .iter()
+    let names: BTreeSet<String> = requests()
         .flat_map(|request| request.secrets.inputs.keys().cloned())
         .collect();
     if !names.is_empty() {
@@ -315,9 +320,13 @@ pub fn preflight_secrets(
 }
 
 /// Compose needs a project's secrets to inspect it, since they are part of the
-/// model that it hashes. A project whose secrets are unavailable is unknown.
+/// model that it hashes. A project whose secrets are unavailable is unknown, and
+/// an unchanged one is not inspected.
 pub fn inspect_requests(config: &Config, secrets: &SecretValues, requests: &mut [ComposeRequest]) {
     for request in requests {
+        if request.state == ComposeState::Unchanged {
+            continue;
+        }
         request.secrets.unavailable = request
             .read_secrets(config, secrets)
             .err()
@@ -331,6 +340,35 @@ pub fn inspect_requests(config: &Config, secrets: &SecretValues, requests: &mut 
         };
         request.inspection = Some(inspection);
     }
+}
+
+/// Run Compose with `args` for the project `name`, on this terminal and whatever
+/// the project's `state` is. On Unix this replaces the current process when none
+/// of the output has to be redacted.
+pub fn run(
+    config: &Config,
+    secrets: &SecretValues,
+    name: &str,
+    args: &[String],
+) -> Result<ExitStatus> {
+    let mut requests = prepare_requests_from_config(config)?;
+    let Some(request) = requests.iter_mut().find(|request| request.name == name) else {
+        let names = requests
+            .iter()
+            .map(|request| request.name.as_str())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            bail!("no bootstrap compose projects configured");
+        }
+        bail!(
+            "no bootstrap compose project '{name}'; configured projects: {}",
+            names.join(", ")
+        );
+    };
+    request.read_secrets(config, secrets)?;
+    let (program, mut command_args) = request.compose_command()?;
+    command_args.extend(args.iter().cloned());
+    crate::sudo::run_on_terminal(&program, &command_args, &request.secrets.env, request.sudo)
 }
 
 pub fn plans(requests: &[ComposeRequest], dependency_changed: bool) -> Vec<ResourcePlan> {
@@ -561,6 +599,14 @@ impl ComposeRequest {
     pub(crate) fn plan(&self) -> ResourcePlan {
         let id = ResourceId::new("compose", &self.name);
         let desired = self.desired();
+        if self.state == ComposeState::Unchanged {
+            return self.with_origin(ResourcePlan::new(
+                id,
+                "not checked",
+                desired,
+                ResourceAction::Noop,
+            ));
+        }
         let Some(inspection) = &self.inspection else {
             return self.with_origin(ResourcePlan::new(
                 id,
@@ -618,6 +664,7 @@ impl ComposeRequest {
                         ResourceAction::Noop
                     }
                     ComposeState::Absent => ResourceAction::Remove,
+                    ComposeState::Unchanged => ResourceAction::Noop,
                 };
                 ResourcePlan::new(
                     id,
@@ -815,6 +862,7 @@ impl ComposeRequest {
             .to_lowercase(),
             ComposeState::Stopped => format!("stopped{}", selected_suffix(&self.services)),
             ComposeState::Absent => format!("absent{}", selected_suffix(&self.services)),
+            ComposeState::Unchanged => "unchanged".to_string(),
         }
     }
 
@@ -1011,6 +1059,7 @@ impl ComposeRequest {
                 }
                 args
             }
+            ComposeState::Unchanged => unreachable!("mise does nothing to an unchanged project"),
         };
         // `compose down` is project-scoped and does not accept service names.
         // Validation rejects that ambiguous configuration, but keep command
@@ -1828,6 +1877,17 @@ mod tests {
         );
         assert!(error(r#"fnox_dir = "stacks""#).contains("fnox_dir without fnox_secrets"));
         assert!(error("fnox_secrets = [\"ONE\"]\nfnox_dir = \" \"").contains("empty fnox_dir"));
+    }
+
+    #[test]
+    fn an_unchanged_project_is_never_changed() {
+        let request = request(ComposeState::Unchanged);
+        let plan = request.plan_with_dependency_change(true);
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(plan.desired, "unchanged");
+        // not inspected, which stops a run for any other project
+        apply(std::slice::from_ref(&request), false, true).unwrap();
+        apply(&[request], true, true).unwrap();
     }
 
     #[test]

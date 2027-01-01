@@ -1036,6 +1036,22 @@ machine.
             example "mise bootstrap compose apply --dry-run" help="Preview Docker Compose project changes"
             example "mise bootstrap compose apply --yes" help="Apply Docker Compose projects without prompting"
         }
+        cmd run help="Run a Compose command for one project from `[bootstrap.compose]`" {
+            long_help #"""
+Run a Compose command for one project from `[bootstrap.compose]`
+
+Runs Compose with the project's `project_dir`, `project_name`, `files`,
+`env_files`, `profiles`, `command`, `sudo`, and secrets, whatever its `state`
+is, and exits with Compose's status. The command gets this terminal. Secrets
+are redacted in output that goes to a file or pipe, and not on a terminal.
+"""#
+            flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg <PROJECT> help="Name of the project in `[bootstrap.compose]`"
+            arg "<-- ARGS>…" help="Compose command and its arguments" var=#true
+            example "mise bootstrap compose run app -- logs -f web" help="Follow the logs of one service"
+            example "mise bootstrap compose run app -- exec -it web sh" help="Open a shell in a running container"
+        }
         cmd status help="Show the state of Docker Compose projects from `[bootstrap.compose]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any Compose project differs from the config (all are still listed)"
@@ -1046,6 +1062,7 @@ machine.
         }
         example "mise bootstrap compose status" help="Show the state of every declared project"
         example "mise bootstrap compose apply --dry-run" help="Show what would change"
+        example "mise bootstrap compose run app -- logs -f" help="Run a Compose command for one project"
     }
     cmd dotfiles hide=#true subcommand_required=#true help="Deploy, track, and sync dotfiles" effect=read {
         long_help #"""
