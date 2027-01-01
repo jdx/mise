@@ -883,7 +883,20 @@ pub async fn apply(
         "user services",
         gated,
         dry_run,
-        |(request, restart)| async move { apply_one(&request, restart, dry_run).await },
+        async |(request, restart)| {
+            if restart != Restart::StopOnly
+                && request.state != ServiceState::Absent
+                && !request.requires_paths.is_empty()
+                && request.systemd_request()?.stage_if_waiting(dry_run)?
+            {
+                waiting.push(request.name.clone());
+                if !request.start() {
+                    systemd::stop_only(&request.systemd_request()?.unit, dry_run).await?;
+                }
+                return Ok(());
+            }
+            apply_one(&request, restart, dry_run).await
+        },
     )
     .await?;
     if !dry_run {

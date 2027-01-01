@@ -64,6 +64,8 @@ enum ServiceInspection {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ServiceAction {
+    #[serde(skip)]
+    requires_paths: Vec<String>,
     /// the `[bootstrap.services]` entry it applies; not sent to the helper
     #[serde(skip)]
     name: String,
@@ -187,10 +189,12 @@ pub fn select_pending(
 /// mise before splitting them off from adopted user units.
 pub(crate) fn share_required_paths(
     declarations: &mut IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>,
+    units: &mut [crate::systemd::SystemdRequest],
 ) {
-    if declarations
-        .values()
-        .all(|(service, _)| service.requires_paths.is_empty())
+    if units.iter().all(|unit| unit.requires_paths.is_empty())
+        && declarations
+            .values()
+            .all(|(service, _)| service.requires_paths.is_empty())
     {
         return;
     }
@@ -223,17 +227,27 @@ pub(crate) fn share_required_paths(
         (user, unit)
     };
 
-    let mut paths = std::collections::HashMap::new();
+    let mut system_paths = IndexMap::new();
+    let mut user_paths = IndexMap::new();
     for (name, (service, _)) in declarations.iter() {
         if !service.requires_paths.is_empty() {
+            let (user, unit) = key(name, service);
+            let paths = if user {
+                &mut user_paths
+            } else {
+                &mut system_paths
+            };
             paths
-                .entry(key(name, service))
+                .entry(unit)
                 .or_insert_with(indexmap::IndexSet::new)
                 .extend(service.requires_paths.iter().cloned());
         }
     }
+    crate::systemd::inherit_required_paths(&mut user_paths, units);
     for (name, (service, _)) in declarations {
-        if let Some(required) = paths.get(&key(name, service)) {
+        let (user, unit) = key(name, service);
+        let paths = if user { &user_paths } else { &system_paths };
+        if let Some(required) = paths.get(&unit) {
             service.requires_paths = required.iter().cloned().collect();
         }
     }
@@ -491,6 +505,7 @@ impl ServiceRequest {
                 Ok(None)
             }
             ResourceAction::Noop | ResourceAction::Update => Ok(Some(ServiceAction {
+                requires_paths: self.requires_paths.clone(),
                 name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
@@ -503,6 +518,7 @@ impl ServiceRequest {
                 active: self.is_active(),
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
+                requires_paths: self.requires_paths.clone(),
                 name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
@@ -840,6 +856,16 @@ fn scoped(user: bool, args: Vec<String>) -> Vec<String> {
 }
 
 impl crate::service_apply::Action for ServiceAction {
+    fn ready(&self) -> Result<bool> {
+        if self.state == ServiceState::Running
+            && let Some(path) = crate::systemd::missing_path(&self.requires_paths)?
+        {
+            miseprintln!("services: {} waits for {path}", self.unit);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1172,6 +1198,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let action = ServiceAction {
+            requires_paths: vec![],
             name: String::new(),
             unit: "gnome-keyring-daemon.service".to_string(),
             state: ServiceState::Running,
@@ -1515,6 +1542,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
     #[test]
     fn orders_mask_and_unmask_actions_safely() {
         let masked = ServiceAction {
+            requires_paths: vec![],
             name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Stopped,
@@ -1535,6 +1563,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
             ]
         );
         let running = ServiceAction {
+            requires_paths: vec![],
             name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Running,

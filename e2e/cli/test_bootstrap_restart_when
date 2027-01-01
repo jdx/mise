@@ -97,6 +97,19 @@ assert_contains "mise bootstrap linux systemd-units apply --yes --force-restart 
 assert_succeed "grep -qx 'restart dev.mise.worker.service' $STATE/log"
 assert_succeed "grep -q 'sleep 4' $UNITS/dev.mise.worker.service"
 
+# Registration may disappear while a busy worker drains.
+touch "$STATE/registered"
+cat <<TOML >mise.toml
+[bootstrap.linux.systemd.units.worker]
+exec_start = "/bin/sleep 5"
+requires_paths = ["$STATE/registered"]
+restart_when = { run = "rm -f $STATE/registered", timeout = "1s" }
+TOML
+rm -f "$STATE/log"
+assert_contains "mise bootstrap linux systemd-units apply --yes 2>&1" "waits for $STATE/registered"
+assert_fail "grep -q 'restart dev.mise.worker.service' $STATE/log"
+assert_succeed "grep -q 'sleep 4' $UNITS/dev.mise.worker.service"
+
 # Removing a running unit stops it, so it waits the same way.
 cat <<TOML >mise.toml
 [bootstrap.linux.systemd.units.worker]

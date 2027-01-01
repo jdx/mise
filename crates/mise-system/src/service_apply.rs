@@ -22,6 +22,10 @@ pub(crate) trait Action: Send + 'static {
     fn notified(&self) -> bool;
     /// Whether it is made without asking, because of a managed file.
     fn dependency_changed(&self) -> bool;
+    /// Recheck prerequisites after a potentially long restart gate.
+    fn ready(&self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// The manager and the service that an action changes.
@@ -147,6 +151,9 @@ pub(crate) fn run<A: Action>(
                     gated,
                     false,
                     |action| {
+                        if !action.ready()? {
+                            return Ok(());
+                        }
                         let done = action.notified().then(|| action.name().to_string());
                         apply_now(vec![action])?;
                         if let Some(name) = done {

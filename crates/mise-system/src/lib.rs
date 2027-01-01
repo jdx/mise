@@ -2507,7 +2507,19 @@ fn merge_trackpad_defaults(
 ///
 /// Unit names union global -> local; a more local config replaces the full
 /// unit declaration from a global config. Invalid entries warn and are skipped.
-pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
+pub fn systemd_from_config(config: &Config) -> Result<Vec<SystemdRequest>> {
+    let units = raw_systemd_units(config);
+    #[cfg(target_os = "linux")]
+    if !units.is_empty() {
+        let mut units = units;
+        let mut services = services_common::raw_declarations(config)?;
+        services::share_required_paths(&mut services, &mut units);
+        return Ok(units);
+    }
+    Ok(units)
+}
+
+fn raw_systemd_units(config: &Config) -> Vec<SystemdRequest> {
     let mut merged: IndexMap<String, (Templated<SystemdTomlConfig>, PathBuf)> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for (path, cf) in config.config_files().iter().rev() {
@@ -2540,7 +2552,6 @@ pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
             Err(err) => warn!("[bootstrap.linux.systemd.units]: {err}"),
         }
     }
-    systemd::inherit_timer_paths(&mut out);
     out
 }
 

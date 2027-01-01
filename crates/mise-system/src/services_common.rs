@@ -203,6 +203,28 @@ pub fn user_service_names(config: &Config) -> Result<Vec<String>> {
 pub(crate) fn compose_declarations(
     config: &Config,
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
+    let declarations = raw_declarations(config)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut declarations = declarations;
+        let mut units = if declarations
+            .values()
+            .any(|(service, _)| service.scope() == ServiceScope::User)
+        {
+            crate::raw_systemd_units(config)
+        } else {
+            vec![]
+        };
+        crate::services::share_required_paths(&mut declarations, &mut units);
+        Ok(declarations)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(declarations)
+}
+
+pub(crate) fn raw_declarations(
+    config: &Config,
+) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
     let mut composed: IndexMap<String, (ServiceTomlConfig, ResourceOrigin)> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         for (name, declaration) in services_from_config_files(&config_files) {
@@ -222,8 +244,6 @@ pub(crate) fn compose_declarations(
             composed.insert(name, declaration);
         }
     }
-    #[cfg(target_os = "linux")]
-    crate::services::share_required_paths(&mut composed);
     Ok(composed)
 }
 

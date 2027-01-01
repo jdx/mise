@@ -463,6 +463,11 @@ defers enabling, starting, or restarting the service. Once all paths exist, run
 check each path.
 
 This also works for [systemd user services](/bootstrap/systemd.html).
+Declarations for the same unit share prerequisites. A user timer targeting a
+waiting service also waits, as do managed units that pull it in through
+`wants`, `requires`, or `binds_to`. An ordering rule such as `after` can still
+apply independently.
+
 The check applies when mise would enable or start a service. It does not watch for
 changes, stop an already running service, or prevent starts outside mise.
 

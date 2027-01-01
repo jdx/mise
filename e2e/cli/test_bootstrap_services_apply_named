@@ -256,3 +256,14 @@ requires_paths = ["$STATE/pending"]
 scope = "user"
 EOF
 assert_contains "mise bootstrap services apply --dry-run" "dev.mise.runner.timer waits for $STATE/pending"
+
+# A user unit managed by both sections must also wait when applied by name.
+cat <<EOF >mise.toml
+[bootstrap.linux.systemd.units.sync]
+exec_start = "/bin/true"
+requires_paths = ["$STATE/sync-ready"]
+
+[bootstrap.services."dev.mise.sync.service"]
+scope = "user"
+EOF
+assert_contains "mise bootstrap services apply dev.mise.sync.service --dry-run" "waits for $STATE/sync-ready"

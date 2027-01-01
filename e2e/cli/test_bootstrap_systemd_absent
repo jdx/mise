@@ -238,3 +238,37 @@ exec_start = "/bin/true"
 requires_paths = ["relative"]
 EOF
 assert_contains "mise bootstrap linux systemd-units apply --dry-run 2>&1" "must be an absolute path"
+
+# Timers and transitive dependencies can also start a user service defined
+# in the other section. Ordering alone must not block unrelated units.
+cat <<EOF >mise.toml
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/true"
+requires_paths = ["$STATE/agent-ready"]
+
+[bootstrap.linux.systemd.units.agent-timer]
+unit = "agent"
+on_boot_sec = "5m"
+
+[bootstrap.linux.systemd.units.client]
+exec_start = "/bin/true"
+requires = ["dev.mise.agent.service"]
+
+[bootstrap.linux.systemd.units.frontend]
+exec_start = "/bin/true"
+wants = ["dev.mise.client.service"]
+
+[bootstrap.linux.systemd.units.other]
+exec_start = "/bin/true"
+after = ["dev.mise.agent.service"]
+EOF
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_fail "test -e $STATE/active/dev.mise.agent-timer.timer"
+assert_fail "test -e $STATE/active/dev.mise.client.service"
+assert_fail "test -e $STATE/active/dev.mise.frontend.service"
+assert_succeed "test -e $STATE/active/dev.mise.other.service"
+touch "$STATE/agent-ready"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -e $STATE/active/dev.mise.agent-timer.timer"
+assert_succeed "test -e $STATE/active/dev.mise.frontend.service"

@@ -1631,7 +1631,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Systemd) {
             debug!("bootstrap: systemd user services skipped");
         } else {
-            let units = system::systemd_from_config(&config);
+            let units = system::systemd_from_config(&config)?;
             if units.is_empty() {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
             } else if !cfg!(target_os = "linux") {

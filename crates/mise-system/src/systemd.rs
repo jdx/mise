@@ -485,26 +485,59 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
     Ok(out)
 }
 
-/// Attach the target service's prerequisites before status filtering can
-/// discard it. A timer may fire immediately when started after its deadline.
-pub(crate) fn inherit_timer_paths(units: &mut [SystemdRequest]) {
-    let paths = units
-        .iter()
-        .filter(|req| {
-            req.kind == SystemdUnitKind::Service
-                && !req.is_absent()
-                && !req.requires_paths.is_empty()
-        })
-        .map(|req| (req.unit.clone(), req.requires_paths.clone()))
-        .collect::<IndexMap<_, _>>();
-    for timer in units
-        .iter_mut()
-        .filter(|req| req.kind == SystemdUnitKind::Timer)
-    {
-        if let Some(target) = &timer.timer_unit
-            && let Some(required) = paths.get(&resolve_timer_unit(target))
+/// Follow only dependencies that can activate another unit. Ordering alone
+/// (After/Before) must not defer an unrelated service. Do this before status
+/// filtering, while the target of an already-installed timer is still known.
+#[cfg(target_os = "linux")]
+pub(crate) fn inherit_required_paths(
+    paths: &mut IndexMap<String, IndexSet<String>>,
+    units: &mut [SystemdRequest],
+) {
+    let mut dependents: IndexMap<String, Vec<String>> = IndexMap::new();
+    for req in units.iter().filter(|req| !req.is_absent()) {
+        if !req.requires_paths.is_empty() {
+            paths
+                .entry(req.unit.clone())
+                .or_default()
+                .extend(req.requires_paths.iter().cloned());
+        }
+        for target in req
+            .wants
+            .iter()
+            .chain(&req.requires)
+            .chain(&req.binds_to)
+            .flat_map(|s| s.split_whitespace())
         {
-            timer.requires_paths.clone_from(required);
+            dependents
+                .entry(target.to_owned())
+                .or_default()
+                .push(req.unit.clone());
+        }
+        if let Some(target) = &req.timer_unit {
+            dependents
+                .entry(resolve_timer_unit(target))
+                .or_default()
+                .push(req.unit.clone());
+        }
+    }
+    // Each path is added once per unit, even for cycles.
+    let mut queue = paths.keys().cloned().collect::<Vec<_>>();
+    while let Some(unit) = queue.pop() {
+        if let Some(dependents) = dependents.get(&unit) {
+            let required = paths[&unit].clone();
+            for dependent in dependents {
+                let entry = paths.entry(dependent.clone()).or_default();
+                let before = entry.len();
+                entry.extend(required.iter().cloned());
+                if entry.len() > before {
+                    queue.push(dependent.clone());
+                }
+            }
+        }
+    }
+    for req in units {
+        if let Some(required) = paths.get(&req.unit) {
+            req.requires_paths = required.iter().cloned().collect();
         }
     }
 }
@@ -570,19 +603,21 @@ pub async fn apply(
         }
     }
     apply_now(&now, dry_run).await?;
-    let mut outcome = crate::restart_gate::apply_when_ready(
-        "systemd",
-        gated,
-        dry_run,
-        |(req, stop)| async move {
+    let mut outcome =
+        crate::restart_gate::apply_when_ready("systemd", gated, dry_run, async |(req, stop)| {
             if stop {
                 stop_only(&req.unit, dry_run).await
+            } else if req.stage_if_waiting(dry_run)? {
+                waiting.push(req.to_string());
+                if !req.start {
+                    stop_only(&req.unit, dry_run).await?;
+                }
+                Ok(())
             } else {
                 apply_now(&[req], dry_run).await
             }
-        },
-    )
-    .await?;
+        })
+        .await?;
     outcome.held.extend(waiting);
     Ok(outcome)
 }

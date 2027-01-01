@@ -16,7 +16,6 @@
 //! and succeeds. `--force-restart` (or `MISE_BOOTSTRAP_FORCE_RESTART=1`)
 //! restarts every entry without running its check.
 
-use std::future::Future;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -515,15 +514,14 @@ impl<T> Waiter<T> {
 /// error from `apply` or a timed-out check fails the call only after the
 /// other entries are applied, returning the first error from `apply` if
 /// there was one.
-pub async fn apply_when_ready<T, F, Fut>(
+pub async fn apply_when_ready<T, F>(
     section: &str,
     items: Vec<Gated<T>>,
     dry_run: bool,
     mut apply: F,
 ) -> Result<Outcome>
 where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    F: AsyncFnMut(T) -> Result<()>,
 {
     let mut waiter = Waiter::new(section, items, dry_run, start_check);
     loop {
