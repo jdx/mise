@@ -44,7 +44,16 @@ pub(super) fn claim() -> Result<Option<File>> {
     }
     match File::create_new(Path::new(&dir).join(FILE)) {
         Ok(file) => Ok(Some(file)),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        // A hook can outlive pull and inherit a directory already removed.
+        // The owning pull checks its directory again when reading the result.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -70,7 +79,7 @@ impl Report {
         match File::open(dir.join(FILE)) {
             Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
             // A pinned executable can predate restart reporting.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => Ok(None),
             Err(err) => Err(err.into()),
         }
     }

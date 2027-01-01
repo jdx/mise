@@ -207,4 +207,8 @@ TOML
   echo reserved >outer/restarts.json
   assert_succeed "__MISE_BOOTSTRAP_RESTART_DIR='$PWD/outer' __MISE_BOOTSTRAP_RUN_ID=outer mise bootstrap --only files --yes"
   assert "cat outer/restarts.json" "reserved"
+  # A background hook can run again after pull removes its result directory.
+  mv outer finished
+  assert_succeed "__MISE_BOOTSTRAP_RESTART_DIR='$PWD/outer' __MISE_BOOTSTRAP_RUN_ID=outer mise bootstrap --only files --yes"
+  assert_fail "test -e outer"
 fi
