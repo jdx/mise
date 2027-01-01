@@ -22,9 +22,9 @@ use crate::windows_service_manager::{
 
 pub use super::services_common::*;
 
-/// The services that the config declares, by their name in lower case, with the entry's name and
-/// check.
-type Declared = HashMap<String, (String, Option<RestartWhen>)>;
+/// The `restart_when` checks that the config declares, by the service's name in lower case, each
+/// with the name of its entry. Entries that differ in case name one service.
+type Checks = HashMap<String, Vec<(String, RestartWhen)>>;
 
 const USER_UNIT: &str = "managing an existing systemd user unit is only supported on Linux; set `command` to define a user service";
 
@@ -39,9 +39,9 @@ pub struct ServiceRequest {
     existing_user_unit: bool,
     origin: Option<ResourceOrigin>,
     restart_when: Option<RestartWhen>,
-    /// Every declared service, also those that are not applied: a restart of this one can
-    /// restart them too.
-    declared: Arc<Declared>,
+    /// The checks of every entry, also those that are not applied: a restart of this service can
+    /// restart theirs too.
+    declared_checks: Arc<Checks>,
     inspection: Option<Inspection>,
 }
 
@@ -156,21 +156,19 @@ pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceReque
 }
 
 fn know_each_other(requests: &mut [ServiceRequest]) {
-    let mut declared = Declared::new();
+    let mut checks = Checks::new();
     for request in requests
         .iter()
         .filter(|request| !request.existing_user_unit)
     {
-        let (_, check) = declared
-            .entry(request.unit())
-            .or_insert_with(|| (request.name.clone(), None));
-        if check.is_none() {
-            *check = request.restart_when.clone();
+        if let Some(check) = &request.restart_when {
+            let of_service = checks.entry(request.unit()).or_default();
+            of_service.push((request.name.clone(), check.clone()));
         }
     }
-    let declared = Arc::new(declared);
+    let checks = Arc::new(checks);
     for request in requests {
-        request.declared = declared.clone();
+        request.declared_checks = checks.clone();
     }
 }
 
@@ -265,7 +263,7 @@ impl ServiceRequest {
             existing_user_unit,
             origin,
             restart_when,
-            declared: Arc::default(),
+            declared_checks: Arc::default(),
             inspection: None,
         })
     }
@@ -349,19 +347,8 @@ impl ServiceRequest {
             .flatten()
     }
 
-    /// As [`Self::blocked_by`], leaving out the services that the config declares: they may
-    /// change before this one does.
-    fn blocked_for_good<'a>(&self, service: &'a Snapshot, notified: bool) -> Option<&'a str> {
-        self.blocked_by(service, notified)?;
-        service
-            .disabled_dependents
-            .iter()
-            .find(|name| !self.declared.contains_key(&name.to_lowercase()))
-            .map(String::as_str)
-    }
-
-    /// The different checks to wait for before the change, with the entry that sets each: that
-    /// of this service, and those of the services that stop with it.
+    /// The different checks to wait for before the change, with the entry that sets each: those
+    /// of this service, and of the services that stop with it.
     fn checks(&self, service: &Snapshot, notified: bool) -> Vec<(&str, &RestartWhen)> {
         if !self.interrupts(service, notified) {
             return vec![];
@@ -374,14 +361,16 @@ impl ServiceRequest {
             self.operation(service, notified),
             Some(Operation::Stop | Operation::Restart)
         );
-        let others = service
+        let declared = service
             .dependents
             .iter()
             .filter(|_| stops)
-            .filter_map(|name| self.declared.get(&name.to_lowercase()))
-            .filter_map(|(name, check)| Some((name.as_str(), check.as_ref()?)));
+            .chain([&self.name])
+            .filter_map(|name| self.declared_checks.get(&name.to_lowercase()))
+            .flatten()
+            .map(|(name, check)| (name.as_str(), check));
         let mut checks: Vec<(&str, &RestartWhen)> = vec![];
-        for (name, check) in own.into_iter().chain(others) {
+        for (name, check) in own.into_iter().chain(declared) {
             if !checks.iter().any(|(_, other)| *other == check) {
                 checks.push((name, check));
             }
@@ -413,7 +402,7 @@ impl ServiceRequest {
                 false,
             ),
             Some(Inspection::Present { service, .. })
-                if let Some(name) = self.blocked_for_good(service, notified) =>
+                if let Some(name) = self.blocked_by(service, notified) =>
             {
                 (
                     format!(
@@ -945,6 +934,17 @@ mod tests {
             .desired;
         assert!(desired.contains("; a restart waits "), "{desired}");
 
+        // Another entry for the same service, with a check of its own.
+        let mut entries = [
+            request.clone(),
+            try_request("worker", CHECK).unwrap(),
+            try_request("WORKER", "restart_when = { run = \"exit 2\" }").unwrap(),
+        ];
+        know_each_other(&mut entries);
+        assert_eq!(entries[0].checks(&needed, true).len(), 2);
+        let running = service(RunState::Running, StartType::Automatic);
+        assert_eq!(entries[1].checks(&running, true).len(), 2);
+
         // A reload stops nothing.
         let reloading = Snapshot {
             reloads: true,
@@ -985,12 +985,6 @@ mod tests {
         assert_eq!(request("").refusal(&needed, false, &[], false), None);
         let stop = request("state = \"stopped\"");
         assert_eq!(stop.refusal(&needed, false, &[], false), None);
-
-        // One that the config declares may be enabled by the time of the restart.
-        let mut requests = [request(""), try_request("Worker", "").unwrap()];
-        know_each_other(&mut requests);
-        let plan = inspected(requests[0].clone(), needed).plan(true);
-        assert_eq!(plan.action, ResourceAction::Update);
     }
 
     #[test]

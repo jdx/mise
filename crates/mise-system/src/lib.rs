@@ -133,13 +133,11 @@ pub mod secrets;
 #[cfg(any(target_os = "linux", windows))]
 mod service_apply;
 pub mod service_exec;
-#[cfg(target_os = "linux")]
-pub mod services;
-#[cfg(windows)]
-#[path = "services_windows.rs"]
-pub mod services;
-#[cfg(not(any(target_os = "linux", windows)))]
-#[path = "services_unsupported.rs"]
+#[cfg_attr(windows, path = "services_windows.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", windows)),
+    path = "services_unsupported.rs"
+)]
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
