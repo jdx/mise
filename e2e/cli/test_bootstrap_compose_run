@@ -26,7 +26,7 @@ for arg in "\$@"; do
   killed) kill -TERM \$\$ ;;
   endless) while echo "\$API_KEY"; do :; done ;;
   follow)
-    echo started
+    echo "started \$\$"
     exec sleep 60
     ;;
   tty) test -t 0 && test -t 1 && test -t 2 && echo "terminal \$API_KEY" ;;
@@ -109,27 +109,25 @@ assert "mise bootstrap compose run household -- endless | head -n 1" "[redacted]
 
 # a signal sent to mise alone ends the command too
 stop_with() {
-  local status=0
+  local status=0 pid=""
   : >follow.log
   mise bootstrap compose run household -- follow >follow.log &
   for _ in $(seq 100); do
-    if grep -q started follow.log; then break; fi
+    pid="$(sed -n 's/^started //p' follow.log)"
+    if [[ -n $pid ]]; then break; fi
     sleep 0.1
   done
   kill "-$1" $!
   wait $! || status=$?
-  echo "$status" >follow.status
+  assert "echo $status" "$2"
+  assert "echo ${pid:-none}; kill -0 ${pid:-1} 2>/dev/null && echo running || echo gone" "$pid
+gone"
 }
-SECONDS=0
-stop_with TERM
-assert "cat follow.status" "143"
+stop_with TERM 143
+stop_with HUP 129
 # only Linux can tell this SIGINT from a Ctrl-C that reached the command already
 if [[ "$(uname)" == Linux ]]; then
-  stop_with INT
-  assert "cat follow.status" "130"
-fi
-if ((SECONDS >= 50)); then
-  fail "the command was not stopped"
+  stop_with INT 130
 fi
 
 # output joined in one file stays in order

@@ -782,6 +782,13 @@ pub fn run_on_terminal(
         let error = command.exec();
         bail!("failed to run {}: {error}", argv[0]);
     }
+    // mise waits for the program when a signal asks it to stop, and passes the signal on
+    #[cfg(unix)]
+    let _program = mise_util::wind_down::program();
+    #[cfg(unix)]
+    if mise_util::wind_down::requested() {
+        bail!("interrupted before {program} started");
+    }
     // Ctrl-C reaches the program too: wait for how it ends
     crate::ctrlc::exit_on_ctrl_c(false);
     // one pipe for `>log 2>&1`, so what the program writes stays in order
@@ -799,29 +806,66 @@ pub fn run_on_terminal(
         None
     };
     let mut child = command.spawn()?;
-    // a signal sent to mise alone is passed on
+    // for a SIGINT that is sent to mise alone
     let _tracked = mise_util::cmd::RunningPidGuard::new(Some(child.id()));
     // it holds the writing end of the shared pipe
     drop(command);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let copied = std::thread::scope(|scope| {
+    let (status, copied) = std::thread::scope(|scope| {
         let copies = [
             shared.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
             stdout.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stdout()))),
             stderr.map(|from| scope.spawn(|| copy_redacted_bytes(from, std::io::stderr()))),
         ];
-        copies
+        let status = wait_passing_termination(&mut child, program);
+        let copied = copies
             .into_iter()
             .flatten()
-            .try_for_each(|copy| copy.join().expect("copying output does not panic"))
+            .try_for_each(|copy| copy.join().expect("copying output does not panic"));
+        (status, copied)
     });
-    let status = child.wait()?;
+    let status = status?;
     if status.success()
         && let Err(error) = copied
     {
         bail!("failed to write the output of {program}: {error}");
     }
     Ok(status)
+}
+
+/// Wait for `child`, and pass on a SIGTERM or SIGHUP that mise gets.
+#[cfg(unix)]
+fn wait_passing_termination(
+    child: &mut std::process::Child,
+    program: &str,
+) -> std::io::Result<ExitStatus> {
+    let mut passed = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if !passed
+            && let Some(signal) = mise_util::wind_down::termination_signal()
+                .and_then(|signal| nix::sys::signal::Signal::try_from(signal).ok())
+        {
+            passed = true;
+            // not reaped yet, so the PID is still its own
+            let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+            if let Err(error) = nix::sys::signal::kill(pid, signal) {
+                // such as sudo, which runs as root
+                log::warn!("failed to pass {signal} on to {program}: {error}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_passing_termination(
+    child: &mut std::process::Child,
+    _program: &str,
+) -> std::io::Result<ExitStatus> {
+    child.wait()
 }
 
 /// Copy `from` to `to` as it arrives with registered secrets redacted and every other
