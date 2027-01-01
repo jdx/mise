@@ -295,15 +295,21 @@ impl MachinePath {
 
     /// Adds the directory at the end, unless it is there. The rest stays as it is.
     fn add(&mut self, entry: &str, expand: impl Fn(&str) -> String) -> bool {
-        if self.lists(entry, expand) {
+        if self.lists(entry, &expand) {
             return false;
+        }
+        if has_reference(entry) && !self.expands {
+            // Entries with a name start to work too, and one can be this directory.
+            self.expands = true;
+            if self.lists(entry, &expand) {
+                return true;
+            }
         }
         self.value.truncate(self.value.trim_end_matches(';').len());
         if !self.value.is_empty() {
             self.value.push(';');
         }
         self.value.push_str(entry);
-        self.expands |= has_reference(entry);
         true
     }
 }
@@ -357,33 +363,50 @@ const SAME_FOR_EVERYONE: &[&str] = &[
     "SystemRoot",
 ];
 
-/// The text with each `%NAME%` that `lookup` knows replaced. Others stay as they are.
+/// The value of a variable, and whether Windows replaces the names in it.
 #[cfg(any(windows, test))]
-fn expand_with(text: &str, lookup: &impl Fn(&str) -> Option<String>, depth: usize) -> String {
-    let mut expanded = String::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once('%') {
-        expanded.push_str(before);
-        let value = after
-            .split_once('%')
-            .and_then(|(name, after)| Some((lookup(name)?, after)));
-        match value {
-            Some((value, after)) => {
-                // a value can name other variables, or by mistake itself
-                if depth > 0 {
-                    expanded.push_str(&expand_with(&value, lookup, depth - 1));
-                } else {
-                    expanded.push_str(&value);
+struct Value {
+    text: String,
+    expands: bool,
+}
+
+/// The text with each `%NAME%` that `lookup` knows replaced. Others stay as they are, and so does
+/// what is left once the text is longer than Windows allows, as when variables name each other.
+#[cfg(any(windows, test))]
+fn expand_with(text: &str, lookup: &impl Fn(&str) -> Option<Value>) -> String {
+    fn replace(
+        text: &str,
+        lookup: &impl Fn(&str) -> Option<Value>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> String {
+        let mut expanded = String::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('%') {
+            expanded.push_str(before);
+            let value = after.split_once('%').and_then(|(name, after)| {
+                let value = lookup(name)?;
+                *budget = budget.checked_sub(value.text.len() + 1)?;
+                Some((value, after))
+            });
+            match value {
+                Some((value, after)) => {
+                    if value.expands && depth > 0 {
+                        expanded.push_str(&replace(&value.text, lookup, depth - 1, budget));
+                    } else {
+                        expanded.push_str(&value.text);
+                    }
+                    rest = after;
                 }
-                rest = after;
-            }
-            None => {
-                expanded.push('%');
-                rest = after;
+                None => {
+                    expanded.push('%');
+                    rest = after;
+                }
             }
         }
+        expanded + rest
     }
-    expanded + rest
+    replace(text, lookup, 5, &mut 32_767)
 }
 
 /// The entries of a `Path`. A semicolon between quotes belongs to an entry.
@@ -440,19 +463,35 @@ pub fn plans(environment: &Environment) -> Vec<ResourcePlan> {
 #[cfg(windows)]
 fn expand(environment: &Environment, text: &str) -> String {
     let lookup = |name: &str| {
-        if let Some(declared) = environment.variable(name) {
-            return declared.clone();
+        match environment.variable(name) {
+            Some(Some(text)) => {
+                return Some(Value {
+                    text: text.clone(),
+                    expands: has_reference(text),
+                });
+            }
+            // Windows still sets its own names
+            Some(None) => {}
+            None => {
+                if let Ok(Stored::Text { value, expands }) = registry::read(name) {
+                    return Some(Value {
+                        text: value,
+                        expands,
+                    });
+                }
+            }
         }
-        if let Ok(Stored::Text { value, .. }) = registry::read(name) {
-            return Some(value);
-        }
-        SAME_FOR_EVERYONE
+        let text = SAME_FOR_EVERYONE
             .iter()
             .any(|other| same_name(other, name))
             .then(|| std::env::var(name).ok())
-            .flatten()
+            .flatten()?;
+        Some(Value {
+            text,
+            expands: false,
+        })
     };
-    expand_with(text, &lookup, 5)
+    expand_with(text, &lookup)
 }
 
 /// Makes the machine match, or with `dry_run` only says what would change.
@@ -691,6 +730,14 @@ mod registry {
             let system = expand(r"%SystemRoot%\System32");
             assert!(!system.contains('%'));
             assert!(path.lists(&system, expand));
+            let environment = super::super::Environment {
+                variables: vec![("SystemRoot".to_string(), None)],
+                ..Default::default()
+            };
+            assert_eq!(
+                super::super::expand(&environment, r"%SystemRoot%\System32"),
+                system
+            );
             assert_eq!(read("MISE_NO_SUCH_VARIABLE").unwrap(), Stored::Missing);
         }
     }
@@ -729,13 +776,18 @@ mod tests {
     }
 
     fn expand(text: &str) -> String {
-        let lookup = |name: &str| match name {
-            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
-            "SDK" => Some(r"%ProgramFiles%\sdk".to_string()),
-            "LOOP" => Some("%LOOP%".to_string()),
-            _ => None,
+        let lookup = |name: &str| {
+            let (text, expands) = match name {
+                "ProgramFiles" => (r"C:\Program Files".to_string(), false),
+                "SDK" => (r"%ProgramFiles%\sdk".to_string(), true),
+                "LITERAL" => (r"%ProgramFiles%\sdk".to_string(), false),
+                "LOOP" => ("%LOOP%".to_string(), true),
+                "MANY" => ("%MANY%".repeat(1000), true),
+                _ => return None,
+            };
+            Some(Value { text, expands })
         };
-        expand_with(text, &lookup, 5)
+        expand_with(text, &lookup)
     }
 
     fn path(value: &str, expands: bool) -> MachinePath {
@@ -751,11 +803,13 @@ mod tests {
             (r"%SDK%\bin;%NOPE%\x", r"C:\Program Files\sdk\bin;%NOPE%\x"),
             ("100%", "100%"),
             ("%NOPE%SDK%", r"%NOPEC:\Program Files\sdk"),
+            (r"%LITERAL%\bin", r"%ProgramFiles%\sdk\bin"),
             ("%LOOP%", "%LOOP%"),
             ("", ""),
         ] {
             assert_eq!(expand(text), expected, "{text}");
         }
+        assert!(expand(&"%MANY%".repeat(100)).len() < 40_000);
     }
 
     #[test]
@@ -784,10 +838,12 @@ mod tests {
         let mut path = path(r"C:\a;%ProgramFiles%\b", false);
         assert!(path.lists(r"C:\A", expand));
         assert!(!path.lists(r"C:\Program Files\b", expand));
+        // the entry that is there works once the type changes
         assert!(path.add(r"%ProgramFiles%\b", expand));
-        // from now on it does
         assert!(path.expands);
+        assert_eq!(path.value, r"C:\a;%ProgramFiles%\b");
         assert!(path.lists(r"C:\Program Files\b", expand));
+        assert!(!path.add(r"%ProgramFiles%\b", expand));
     }
 
     #[test]
