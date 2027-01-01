@@ -604,6 +604,7 @@ config_roots = ["service-root"]
                 $out = mise bootstrap packages status --missing 2>&1 | Out-String
                 $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
                 $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+                $LASTEXITCODE | Should -Be 0 -Because $shown
                 ($plan.resources | Where-Object { $_.id.kind -eq 'package' }).action | Should -Be 'noop' -Because $shown
                 $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
                 $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"

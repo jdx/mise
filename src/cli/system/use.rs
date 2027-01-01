@@ -103,7 +103,10 @@ impl SystemUse {
             let version = request.version.clone().unwrap_or_else(|| "latest".into());
             // the same package twice: the last version wins, in the config
             // entry and the install request alike
-            match entries.iter_mut().find(|(k, _)| k == &key) {
+            match entries
+                .iter_mut()
+                .find(|(k, _)| system::is_same_package(k, &key))
+            {
                 Some(entry) => entry.1 = version,
                 None => entries.push((key, version)),
             }
@@ -137,6 +140,16 @@ impl SystemUse {
         // its own entry is what keeps snap options.
         let declared = system::declared_packages_in_file(&path)?;
         system::attach_snap_options(&declared, &mut mgrs)?;
+        // update an entry of the file under the spelling that it has there
+        for (key, _) in &mut entries {
+            if !declared.contains_key(key)
+                && let Some(existing) = declared
+                    .keys()
+                    .find(|existing| system::is_same_package(existing, key))
+            {
+                key.clone_from(existing);
+            }
+        }
         if self.dry_run {
             for (key, version) in &entries {
                 miseprintln!("{}: \"{key}\" = \"{version}\"", display_path(&path));
@@ -236,9 +249,11 @@ impl SystemUse {
             }
             if let Some(bootstrap) = cf.bootstrap_config() {
                 for spec in bootstrap.packages.keys() {
-                    if requested.contains(spec) {
-                        paths.insert(path.clone());
-                        existing.insert(spec.clone());
+                    for requested in &requested {
+                        if system::is_same_package(spec, requested) {
+                            paths.insert(path.clone());
+                            existing.insert(requested.clone());
+                        }
                     }
                 }
             }

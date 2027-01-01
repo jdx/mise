@@ -580,9 +580,14 @@ fn resolve_unprefixed(
 /// anyway. mas uses numeric ADAM IDs only.
 pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
     let (written, rest) = parse_spec(spec)?;
-    // `brew_cask:` follows the rules of `brew-cask:`. The result keeps the spelling, which an
-    // entry in the config may have too.
-    let mgr = canonical_manager_name(written.clone(), &all_manager_names());
+    // `brew_cask:` follows the rules of `brew-cask:`, also where mise has no such manager. The
+    // result keeps the spelling.
+    let hyphenated = written.replace('_', "-");
+    let mgr = if ["brew-cask", "windows-capability"].contains(&hyphenated.as_str()) {
+        hyphenated
+    } else {
+        written.clone()
+    };
     let rest = normalize_use_spec_package_name(&mgr, &rest)?;
     validate_package_name(&mgr, rest)?;
     if is_opaque_package_manager(&mgr) {
@@ -3512,6 +3517,17 @@ fn canonical_manager_name(mgr: String, known: &[String]) -> String {
         .unwrap_or(mgr)
 }
 
+/// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
+/// `brew-cask:firefox` do.
+pub fn is_same_package(a: &str, b: &str) -> bool {
+    match (a.split_once(':'), b.split_once(':')) {
+        (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
+            a_name == b_name && a_mgr.replace('_', "-") == b_mgr.replace('_', "-")
+        }
+        _ => a == b,
+    }
+}
+
 fn resolve_managers(
     by_mgr: IndexMap<String, Vec<PackageRequest>>,
     mut manager_options: IndexMap<String, ManagerPackageOptions>,
@@ -5521,6 +5537,15 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             prune_declarations_from_config_files(&config_files, &ConfigMap::default(), &["brew"])?;
         assert_eq!(declared.take("brew")[0].name, "profile-only");
         Ok(())
+    }
+
+    #[test]
+    fn same_package_under_two_spellings_of_the_manager() {
+        assert!(is_same_package("brew_cask:firefox", "brew-cask:firefox"));
+        assert!(!is_same_package("brew_cask:fire_fox", "brew-cask:fire-fox"));
+        assert!(!is_same_package("brew:firefox", "brew-cask:firefox"));
+        assert!(is_same_package("curl", "curl"));
+        assert!(!is_same_package("curl", "apt:curl"));
     }
 
     #[test]
