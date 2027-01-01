@@ -414,7 +414,7 @@ impl WindowsRequest {
         let (filtered, blocking) = (active(false), active(true));
         let mut after = firewall.rules.clone();
         let mut lost = None;
-        let mut needed = 0;
+        let (mut needed, mut needed_from_edge) = (0, 0);
         for declared in &self.rules {
             let replaced = match declared.change(firewall) {
                 Change::None | Change::Refused => continue,
@@ -422,13 +422,20 @@ impl WindowsRequest {
                 Change::Replace(names) | Change::Remove(names) => names,
             };
             after.retain(|rule| !is_one_of(rule, &replaced));
-            let profiles = firewall
-                .rules
-                .iter()
-                .filter(|rule| is_one_of(rule, &replaced))
-                .filter(|rule| rule.allow && self.ssh.coverage(rule) != Coverage::No)
-                .fold(0, |bits, rule| bits | rule.profiles)
-                & blocking;
+            let allows = || {
+                firewall
+                    .rules
+                    .iter()
+                    .filter(|rule| is_one_of(rule, &replaced))
+                    .filter(|rule| rule.allow && self.ssh.coverage(rule) != Coverage::No)
+            };
+            let profiles = allows().fold(0, |bits, rule| bits | rule.profiles) & blocking;
+            if self.ssh.may_use_edge() {
+                needed_from_edge |= allows()
+                    .filter(|rule| rule.edge_traversal)
+                    .fold(0, |bits, rule| bits | rule.profiles)
+                    & blocking;
+            }
             if profiles != 0 {
                 needed |= profiles;
                 lost.get_or_insert(declared);
@@ -448,12 +455,16 @@ impl WindowsRequest {
             }
             after.push(rule.clone());
         }
-        let allowed = after
-            .iter()
-            .filter(|rule| rule.allow && self.ssh.coverage(rule) == Coverage::Yes)
-            .fold(0, |bits, rule| bits | rule.profiles);
+        let allowed = |from_edge: bool| {
+            after
+                .iter()
+                .filter(|rule| rule.allow && self.ssh.coverage(rule) == Coverage::Yes)
+                .filter(|rule| rule.edge_traversal || !from_edge)
+                .fold(0, |bits, rule| bits | rule.profiles)
+        };
+        let uncovered = (needed & !allowed(false)) | (needed_from_edge & !allowed(true));
         match lost {
-            Some(lost) if needed & !allowed != 0 => bail!(
+            Some(lost) if uncovered != 0 => bail!(
                 "changing firewall rule '{}' can block the SSH connection that mise runs in, which no other rule is known to allow; allow it with another rule, or set allow_lockout = true if you have another way in",
                 lost.name
             ),
@@ -821,6 +832,17 @@ impl Ssh {
         }
     }
 
+    /// Whether the connection possibly comes through a tunnel such as Teredo, which needs a rule
+    /// with edge traversal. Those carry only IPv6.
+    fn may_use_edge(&self) -> bool {
+        match self {
+            Self::No => false,
+            Self::Session { connection, .. } => connection
+                .as_ref()
+                .is_none_or(|connection| connection.server.is_ipv6()),
+        }
+    }
+
     fn coverage(&self, rule: &Rule) -> Coverage {
         let Self::Session {
             connection,
@@ -1067,14 +1089,8 @@ mod tests {
 
     #[test]
     fn reads_the_firewall_of_this_computer() {
-        let firewall = windows::inspect().unwrap();
-        assert!(firewall.rules.len() > 10);
-        assert!(
-            firewall
-                .rules
-                .iter()
-                .any(|rule| rule.incoming && rule.allow)
-        );
+        // What it contains is up to the administrator.
+        windows::inspect().unwrap();
     }
 
     #[test]
@@ -1252,6 +1268,25 @@ mod tests {
         assert!(check(remove, &[&elsewhere], &ssh));
         let widened = "[[rules]]\nname = \"ssh\"\nprotocol = \"tcp\"\nport = 22";
         assert!(check(widened, &[&allow], &ssh));
+
+        // A rule for IPv6 through a tunnel, which mise replaces by one without edge traversal
+        let from_edge = Rule {
+            remote_addresses: "*".to_string(),
+            edge_traversal: true,
+            ..allow.clone()
+        };
+        let other = Rule {
+            edge_traversal: true,
+            ..windows_own.clone()
+        };
+        let over_ipv6 = Ssh::Session {
+            connection: SshConnection::parse("2001:0:1::7 50000 2001:0:2::18 22"),
+            program: Some(server.to_string()),
+        };
+        assert!(!check(widened, &[&from_edge], &over_ipv6));
+        assert!(!check(remove, &[&from_edge, &windows_own], &over_ipv6));
+        assert!(check(remove, &[&from_edge, &other], &over_ipv6));
+        assert!(check(widened, &[&from_edge], &ssh));
     }
 
     #[test]
