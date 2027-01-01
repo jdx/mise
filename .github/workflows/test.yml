@@ -24,8 +24,8 @@ concurrency:
 permissions: {}
 
 jobs:
-  trusted:
-    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
+  ci:
+    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || ((github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
     permissions:
       contents: read
       actions: read
@@ -37,33 +37,21 @@ jobs:
       FORGEJO_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.FORGEJO_TOKEN || '' }}
       MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
 
-  untrusted:
-    if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}
-    permissions:
-      contents: read
-      actions: read
-    uses: $/.github/workflows/test-impl.yml
-    with:
-      trusted: false
-
   test-ci:
     name: test-ci
     # Runs even after a cancellation: this check is required, and GitHub counts a skipped
     # one as passed, so auto-merge would merge without the results.
     if: ${{ always() }}
     permissions: {}
-    needs: [trusted, untrusted]
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Check selected workflow result
+      - name: Require a successful CI run
         env:
-          TRUSTED_RESULT: ${{ needs.trusted.result }}
-          UNTRUSTED_RESULT: ${{ needs.untrusted.result }}
+          RESULT: ${{ needs.ci.result }}
         run: |
-          if [[ "$TRUSTED_RESULT" == success && "$UNTRUSTED_RESULT" == skipped ]] ||
-             [[ "$TRUSTED_RESULT" == skipped && "$UNTRUSTED_RESULT" == success ]]; then
-            exit 0
+          if [[ "$RESULT" != success ]]; then
+            echo "::error::CI was $RESULT. Pull requests must come from this repository and an allowed account."
+            exit 1
           fi
-          echo "trusted=$TRUSTED_RESULT untrusted=$UNTRUSTED_RESULT"
-          exit 1
