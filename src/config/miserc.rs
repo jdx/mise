@@ -204,6 +204,7 @@ pub(crate) fn dirs_selecting_other_configs(dir: &Path) -> Vec<PathBuf> {
             let selected = settings_in(dir).unwrap_or_default();
             global().is_none_or(|global| {
                 environments(&selected) != environments(global)
+                    || selected.env_conf_d != global.env_conf_d
                     || selected.override_config_filenames != global.override_config_filenames
                     || selected.override_tool_versions_filenames
                         != global.override_tool_versions_filenames
@@ -225,6 +226,27 @@ pub(crate) fn get_auto_env() -> Option<bool> {
 /// Get the env_conf_d value from miserc, if set.
 pub(crate) fn get_env_conf_d() -> Option<bool> {
     get().env_conf_d
+}
+
+/// Whether the project selects this name. Only used for routing after trust has
+/// been checked independently. A project cannot choose what a trust grant covers.
+pub(crate) fn selects_config_file(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(settings) = settings_in(dir) else {
+        return false;
+    };
+    settings
+        .override_config_filenames
+        .into_iter()
+        .chain(settings.override_tool_versions_filenames)
+        .flatten()
+        .any(|pattern| {
+            super::discovery::config_glob(dir, &pattern)
+                .iter()
+                .any(|p| p == path)
+        })
 }
 
 /// The env_conf_d value a run from `dir` would read from miserc files, which

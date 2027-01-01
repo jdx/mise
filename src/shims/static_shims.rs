@@ -988,6 +988,18 @@ fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<Pr
         && !crate::config::has_own_config_filename(path)
         && !is_version(path)
     {
+        // A custom name can be selected by the project's miserc. Never treat its
+        // contents as config here. Only route an independently trusted file.
+        if config_file::is_path_trusted(path)
+            && !config_path_is_ignored(path, false)
+            && !is_global(path)
+            && miserc::selects_config_file(path)
+        {
+            projects.push(ProjectUse {
+                any: true,
+                ..ProjectUse::at(path)
+            });
+        }
         return;
     }
     let mut filenames = crate::config::DEFAULT_CONFIG_FILENAMES.clone();

@@ -132,7 +132,15 @@ echo '[tools]
 jq = "2.0.0"' >renamed/deps.toml
 mise trust renamed
 runs renamed 2.0.0
-rm -r renamed
+mv renamed named-custom
+mise trust named-custom/deps.toml
+runs named-custom 2.0.0
+rm -r named-custom
+mkdir fragments
+echo 'env_conf_d = true' >fragments/.miserc.toml
+mise trust fragments
+assert_succeed "grep -q /fragments/ '$shim_dir/which-one'"
+rm -r fragments
 
 mkdir existing
 touch existing/mise.toml
