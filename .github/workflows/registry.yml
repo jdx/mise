@@ -16,7 +16,7 @@ concurrency:
 permissions: {}
 
 jobs:
-  ci:
+  maintainer:
     if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || ((github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
     permissions:
       contents: read
@@ -27,21 +27,40 @@ jobs:
     secrets:
       MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
 
+  # Dependency automation still needs GitHub-hosted jobs without secrets.
+  hosted:
+    if: >-
+      (github.event_name != 'pull_request' && github.actor != 'jdx' && github.actor != 'mise-en-dev') || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+        (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+        github.event.pull_request.user.login == 'jdx-aube-lock[bot]'
+      )
+    permissions:
+      contents: read
+    uses: $/.github/workflows/registry-impl.yml
+    with:
+      trusted: false
+
   registry-ci:
     name: registry-ci
     # Runs even after a cancellation: this check is required, and GitHub counts a skipped
     # one as passed, so auto-merge would merge without the results.
     if: ${{ always() }}
     permissions: {}
-    needs: ci
+    needs: [maintainer, hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Require a successful CI run
+      - name: Check selected workflow result
         env:
-          RESULT: ${{ needs.ci.result }}
+          MAINTAINER_RESULT: ${{ needs.maintainer.result }}
+          HOSTED_RESULT: ${{ needs.hosted.result }}
         run: |
-          if [[ "$RESULT" != success ]]; then
-            echo "::error::CI was $RESULT. Pull requests must come from this repository and an allowed account."
-            exit 1
+          if [[ "$MAINTAINER_RESULT" == success && "$HOSTED_RESULT" == skipped ]] ||
+             [[ "$MAINTAINER_RESULT" == skipped && "$HOSTED_RESULT" == success ]]; then
+            exit 0
           fi
+          echo "maintainer=$MAINTAINER_RESULT hosted=$HOSTED_RESULT"
+          exit 1
