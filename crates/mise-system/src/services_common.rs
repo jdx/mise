@@ -222,6 +222,8 @@ pub(crate) fn compose_declarations(
             composed.insert(name, declaration);
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::services::share_required_paths(&mut composed);
     Ok(composed)
 }
 

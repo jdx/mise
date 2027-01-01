@@ -223,6 +223,7 @@ assert_succeed "mise bootstrap linux systemd-units apply --yes"
 assert_succeed "test -e $STATE/enabled/dev.mise.runner.service"
 assert_succeed "test -e $STATE/active/dev.mise.runner.service"
 
+# schema: invalid
 cat <<'EOF' >mise.toml
 [bootstrap.linux.systemd.units.runner]
 exec_start = "/bin/true"

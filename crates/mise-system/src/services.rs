@@ -182,6 +182,40 @@ pub fn select_pending(
         .collect()
 }
 
+/// A second declaration for the same unit must not start it before the
+/// first declaration's prerequisites exist. Include user units defined by
+/// mise before splitting them off from adopted user units.
+pub(crate) fn share_required_paths(
+    declarations: &mut IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>,
+) {
+    fn key(name: &str, service: &ServiceTomlConfig) -> (bool, String) {
+        let user = service.scope() == ServiceScope::User;
+        let unit = if user && !service.adopts_existing_unit() {
+            format!("dev.mise.{name}.service")
+        } else {
+            effective_unit(name).into_owned()
+        };
+        (user, unit)
+    }
+
+    let mut paths = std::collections::HashMap::new();
+    for (name, (service, _)) in declarations.iter() {
+        if !service.requires_paths.is_empty() {
+            paths
+                .entry(key(name, service))
+                .or_insert_with(indexmap::IndexSet::new)
+                .extend(service.requires_paths.iter().cloned());
+        }
+    }
+    if !paths.is_empty() {
+        for (name, (service, _)) in declarations {
+            if let Some(required) = paths.get(&key(name, service)) {
+                service.requires_paths = required.iter().cloned().collect();
+            }
+        }
+    }
+}
+
 /// The unit `systemctl` acts on when given `unit`: a name with no unit type
 /// is a service, so `dev.mise.agent` is `dev.mise.agent.service`.
 fn effective_unit(unit: &str) -> std::borrow::Cow<'_, str> {
@@ -342,7 +376,7 @@ impl ServiceRequest {
     }
 
     fn waiting_for(&self) -> Result<Option<&str>> {
-        if self.state != ServiceState::Running {
+        if self.state != ServiceState::Running && !self.enabled {
             return Ok(None);
         }
         crate::systemd::missing_path(&self.requires_paths)

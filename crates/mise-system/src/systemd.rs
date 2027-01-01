@@ -142,7 +142,7 @@ pub(crate) fn missing_path(paths: &[String]) -> Result<Option<&str>> {
 
 impl SystemdRequest {
     pub(crate) fn stage_if_waiting(&self, dry_run: bool) -> Result<bool> {
-        if self.is_absent() || !self.start {
+        if self.is_absent() || (!self.start && self.wanted_by.is_empty()) {
             return Ok(false);
         }
         if let Some(path) = missing_path(&self.requires_paths)? {

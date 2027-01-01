@@ -463,7 +463,7 @@ defers enabling, starting, or restarting the service. Once all paths exist, run
 check each path.
 
 This also works for [systemd user services](/bootstrap/systemd.html).
-The check applies when mise would start a service. It does not watch for
+The check applies when mise would enable or start a service. It does not watch for
 changes, stop an already running service, or prevent starts outside mise.
 
 ## Restart only when it is safe {#restart-when}

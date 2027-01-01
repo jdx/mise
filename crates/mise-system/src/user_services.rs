@@ -854,7 +854,8 @@ pub async fn apply(
     let mut gated = vec![];
     let mut waiting = vec![];
     for (request, restart) in targets {
-        if !request.requires_paths.is_empty()
+        if request.state != ServiceState::Absent
+            && !request.requires_paths.is_empty()
             && request.systemd_request()?.stage_if_waiting(dry_run)?
         {
             waiting.push(request.name);

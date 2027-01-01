@@ -205,3 +205,26 @@ cat <<EOF >mise.toml
 requires_paths = ["$STATE/pending"]
 EOF
 assert_contains "mise bootstrap services apply unregistered-runner --dry-run" "waits for $STATE/pending"
+
+# A second declaration for the same unit shares the prerequisite, including
+# when the first declaration only requests enablement at boot.
+cat <<EOF >mise.toml
+[bootstrap.services.runner]
+state = "stopped"
+enabled = true
+requires_paths = ["$STATE/pending"]
+
+[bootstrap.services."runner.service"]
+EOF
+assert "mise bootstrap services apply --dry-run | grep -c 'runner.service waits for'" "2"
+
+# Removal still works after the registration file disappears.
+cat <<EOF >mise.toml
+[bootstrap.services.runner]
+scope = "user"
+command = "/bin/sleep 302"
+state = "absent"
+requires_paths = ["$STATE/pending"]
+EOF
+assert_succeed "mise bootstrap services apply runner --yes"
+assert_fail "test -f $UNITS/dev.mise.runner.service"
