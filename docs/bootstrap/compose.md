@@ -201,7 +201,8 @@ fnox_secrets = ["POSTGRES_PASSWORD", "REGISTRATION_SECRET", "TURN_SECRET"]
 ```
 
 mise runs `fnox get` for each one in `project_dir`, so fnox finds the
-`fnox.toml` there or above it. Set `fnox_dir` to start in another directory: a
+`fnox.toml` there or above it. mise reads the values before a full `mise bootstrap`
+changes anything, so a `fnox.toml` that the same run writes is too late. Set `fnox_dir` to start in another directory: a
 relative path starts at the config root, not at `project_dir`, and `~/` is your
 home directory. The values are read, redacted, and passed to Compose like those
 in `secrets`.
