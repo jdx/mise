@@ -1,5 +1,8 @@
 backends = [
-  { full = "packslip:github.com/jdx/hk", min_version = "1.58.1", options = { workflow = "release.yml" } },
+  { full = "packslip:github.com/jdx/hk", min_version = "1.58.1", options = { workflow = [
+    "release.yml@refs/heads/main",
+    "release.yml",
+  ] } },
   "aqua:jdx/hk",
 ]
 bins = ["hk"]
