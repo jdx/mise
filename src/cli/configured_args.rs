@@ -124,7 +124,7 @@ impl ConfiguredArgs {
 
 /// The names `configured` has for the tool `wanted` means. The same name wins over
 /// another name of the same backend: aliases of one backend are separate tools.
-fn matching_names(configured: &[&BackendArg], wanted: &BackendArg) -> Vec<String> {
+pub(super) fn matching_names(configured: &[&BackendArg], wanted: &BackendArg) -> Vec<String> {
     if configured.contains(&wanted) {
         return vec![wanted.short.clone()];
     }

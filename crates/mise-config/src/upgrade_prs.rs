@@ -183,6 +183,9 @@ pub struct UpgradePrGroup {
     /// globs of tools this group leaves to a later group
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// also take the tools that tasks declare in their own `tools`, by the same `tools` and `exclude_tools`, as `mise upgrade --include-task-tools` does. A task's tool is upgraded by itself, and with bump or pin its new version is written where the task declares it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_task_tools: bool,
     /// the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: "daily", a day such as "monday", or a list of days; overrides upgrade_prs.schedule
     pub schedule: Option<Schedule>,
     /// whether the group takes security fixes on the days its schedule leaves out; overrides upgrade_prs.security

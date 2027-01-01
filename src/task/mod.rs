@@ -25,6 +25,7 @@ pub(crate) type FailedTasks = Arc<std::sync::Mutex<Vec<(Task, Option<i32>)>>>;
 
 pub mod builtin_shell;
 mod decl;
+pub mod declared_tools;
 mod depends;
 mod deps;
 mod file_task;

@@ -153,6 +153,29 @@ with `mise upgrade --pr --dry-run` (experimental). Already using Renovate
 or Dependabot? [Compare one update group](/dev-tools/update-migration.html#pilot)
 before switching.
 
+### Tools that only tasks use {#upgrade-task-tools}
+
+`mise outdated` and `mise upgrade` leave out the tools that tasks declare in their own
+[`tools`](/tasks/task-configuration.html#tools). Add `--include-task-tools` to
+check and upgrade them as well:
+
+```sh
+mise outdated --include-task-tools       # each task's tool on a row of its own
+mise upgrade --include-task-tools        # within each task's request
+mise upgrade --include-task-tools --bump # also write newer requests
+```
+
+A task's tool is separate from the same tool in `[tools]` and in other tasks:
+each moves within its own request, and a version that something else still asks
+for stays installed. `--bump` writes the new version where the task declares it,
+in `mise.toml`, an included task file, a template the task
+[extends](/tasks/templates.html), or the header of a script. mise leaves a
+version that comes from a template expression or a remote task file as it is,
+and says so.
+
+The flag can't be combined with `--interactive`, `--vulnerable`, `--inactive`
+or `--monorepo`, nor with a version on the command line, such as `jq@1.8`.
+
 ## Automatic tool updates {#automatic-tool-updates}
 
 A tool in your global config (`~/.config/mise/config.toml`) can keep itself up

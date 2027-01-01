@@ -25,9 +25,11 @@ use jdx_err::{Result, WrapErr, bail, err};
 use crate::backend::ABackend;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
+use crate::task::declared_tools;
+use crate::toolset::{ConfigScope, ResolveOptions, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
+use super::task_updates::TaskCheck;
 
 mod api;
 mod closed;
@@ -222,6 +224,8 @@ pub(super) struct PrOptions {
     /// Whether tools are upgraded. Without them, only the files the
     /// dependency updates own go into the pull request.
     pub tools: bool,
+    /// Whether those tasks declare are upgraded as well.
+    pub task_tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
     /// The run no longer plans this branch's update: a branch without an
     /// open pull request is left as it is.
@@ -296,6 +300,10 @@ struct Snapshot {
     /// The config the versions were resolved from.
     config: Arc<Config>,
     items: Vec<(ABackend, ToolVersion)>,
+    /// The files where tasks declare tools, when those are upgraded too.
+    task_files: BTreeSet<PathBuf>,
+    /// The names of those tools, as they are shown.
+    task_tools: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -306,6 +314,8 @@ impl Snapshot {
             return Ok(Self {
                 config: config.clone(),
                 items: vec![],
+                task_files: Default::default(),
+                task_tools: Default::default(),
             });
         }
         let builder = ToolsetBuilder::new().with_scope(opts.scope());
@@ -316,19 +326,37 @@ impl Snapshot {
         };
         let ts = builder.build(config).await?;
         let root = canonical(root);
-        Ok(Self {
+        let in_root = |path: &Path| canonical(path).starts_with(&root);
+        let mut snapshot = Self {
             config: config.clone(),
             items: ts
                 .list_current_versions()
                 .into_iter()
-                .filter(|(_, tv)| {
-                    tv.request
-                        .source()
-                        .path()
-                        .is_some_and(|path| canonical(path).starts_with(&root))
-                })
+                .filter(|(_, tv)| tv.request.source().path().is_some_and(in_root))
                 .collect(),
-        })
+            task_files: Default::default(),
+            task_tools: Default::default(),
+        };
+        if opts.task_tools {
+            let mut tools = declared_tools::task_tools(config, opts.scope()).await?;
+            tools.retain(|tool| in_root(tool.file()));
+            let defer_lazy = ResolveOptions {
+                defer_missing_lazy_tools: opts.defer_lazy,
+                defer_missing_lazy_online: opts.defer_lazy,
+                ..Default::default()
+            };
+            snapshot.task_files = (tools.iter())
+                .map(|tool| tool.file().to_path_buf())
+                .collect();
+            let check = TaskCheck::new(config, tools, &defer_lazy).await?;
+            for layer in &check.layers {
+                let versions = layer.list_current_versions();
+                let names = versions.iter().map(|(_, tv)| tool_name(tv));
+                snapshot.task_tools.extend(names);
+                snapshot.items.extend(versions);
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Each tool's versions, keyed by the name shown for it.
@@ -345,7 +373,7 @@ impl Snapshot {
 
     /// The config files, version files and lockfiles the tools come from.
     fn source_paths(&self, config: &Config) -> BTreeSet<PathBuf> {
-        let mut paths = BTreeSet::new();
+        let mut paths = self.task_files.clone();
         for (_, tv) in &self.items {
             let source = tv.request.source();
             if let Some(path) = source.path() {
@@ -2518,6 +2546,7 @@ impl SavedFiles {
 /// The tools whose versions differ between the two snapshots. A version in
 /// both is unchanged; nothing here decides which version is newer.
 fn tool_changes(before: &Snapshot, after: &Snapshot) -> Vec<ToolChange> {
+    let task_tools = &after.task_tools;
     let before = before.versions();
     let after = after.versions();
     let names = before
@@ -2533,7 +2562,11 @@ fn tool_changes(before: &Snapshot, after: &Snapshot) -> Vec<ToolChange> {
             let old = before.get(&name).unwrap_or(&empty);
             let new = after.get(&name).unwrap_or(&empty);
             let from = old.difference(new).cloned().collect_vec();
-            let to = new.difference(old).cloned().collect_vec();
+            let mut to = new.difference(old).cloned().collect_vec();
+            // A task can move to the version that another place has already.
+            if to.is_empty() && !from.is_empty() && task_tools.contains(&name) {
+                to = new.iter().cloned().collect();
+            }
             (!from.is_empty() || !to.is_empty()).then(|| ToolChange {
                 name,
                 release_urls: vec![None; to.len()],

@@ -557,6 +557,9 @@ Run `mise install --include-task-tools` to install the tools of every task in
 the current scope without running any task. Use it to prepare CI caches or
 container images; add `--monorepo` to include every configured monorepo root.
 
+`mise outdated` and `mise upgrade` also take `--include-task-tools`, to check and
+[upgrade the tools of tasks](/dev-tools/#upgrade-task-tools).
+
 ### `enable_tools`
 
 Type: `string[]`.

@@ -1323,3 +1323,67 @@ git push -q -f "$REMOTE" HEAD:main
 mise upgrade --pr --group family >/dev/null
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 assert_empty "git status --porcelain"
+
+# include_task_tools also takes the tools that tasks declare, each to the version
+# its own request allows, and writes a bump where the task has it.
+mkdir -p .mise/tasks
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "2.0.0"
+
+[tasks.old]
+run = "dummy"
+tools.dummy = "1.0.0"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+TOML
+cat >.mise/tasks/script <<'SH'
+#!/usr/bin/env bash
+#MISE tools={dummy="1.1.0"}
+dummy
+SH
+chmod +x .mise/tasks/script
+rm mise.lock
+mise trust -q
+mise install --include-task-tools
+mise lock
+git add -A
+git commit -qm "tools in tasks"
+git push -q -f "$REMOTE" HEAD:main
+tools_branch=mise/upgrade-tasks
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.tools, .task_tools]'" '[["dummy"],null]'
+cat >>mise.toml <<'TOML'
+include_task_tools = true
+TOML
+sed 's/groups.tools/groups.tasks/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "include them"
+git push -q -f "$REMOTE" HEAD:main
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.tools, .task_tools]'" '[["dummy"],["dummy"]]'
+assert_contains "mise upgrade --pr --dry-run" "tool dummy (in tasks)"
+assert_contains "mise upgrade --pr" "https://github.example/acme/app/pull/"
+assert "git -C \"$REMOTE\" diff --name-only main $tools_branch" ".mise/tasks/script
+mise.lock
+mise.toml"
+assert_contains "git -C \"$REMOTE\" show $tools_branch:mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "git -C \"$REMOTE\" show $tools_branch:.mise/tasks/script" '#MISE tools={dummy="2.0.0"}'
+assert_not_contains "git -C \"$REMOTE\" show $tools_branch:mise.lock" 'version = "1'
+assert_contains "git -C \"$REMOTE\" ls-tree $tools_branch .mise/tasks/script" "100755"
+assert "git -C \"$REMOTE\" log -1 --format=%s $tools_branch" "chore(deps): upgrade dummy to 2.0.0"
+assert_contains "cat .mise/tasks/script" 'dummy="1.1.0"'
+assert_empty "git status --porcelain"
+
+# Without groups, the flag does it for the single pull request, which lists the files of
+# tasks with the others.
+sed '/upgrade_prs/,$d' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "no groups"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "mise upgrade --pr --bump --include-task-tools --pr-branch mise/single" "https://github.example/acme/app/pull/"
+assert "git -C \"$REMOTE\" diff --name-only main mise/single" ".mise/tasks/script
+mise.lock
+mise.toml"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/single" "dummy: 1.0.0, 1.1.0 -> 2.0.0"
+assert_empty "git status --porcelain"
