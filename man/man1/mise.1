@@ -4829,6 +4829,18 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-repo\fR \fI<OWNER/REPO>\fR
+Fetch this GitHub repository, skipping the source questions
+.TP
+\fB\-\-branch\fR \fI<REF>\fR
+Fetch this branch or tag instead of the default branch
+.TP
+\fB\-\-local\fR
+Receive a local snapshot, skipping the source questions
+.TP
+\fB\-\-plan\fR
+Print both computers' commands as JSON without pairing. Use with \-\-repo or \-\-local.
+.TP
 \fB\-\-internet\fR
 Use iroh's public relays to connect across networks with a pasted invitation
 .TP

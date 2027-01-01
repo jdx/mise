@@ -18,6 +18,21 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+pub(super) fn server_url(endpoint: &str) -> Result<url::Url> {
+    let url = url::Url::parse(endpoint)?;
+    if !(url.scheme() == "wss"
+        || (url.scheme() == "ws" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("use a wss:// relay URL without credentials or query parameters");
+    }
+    Ok(url)
+}
+
 pub(super) async fn exchange(
     endpoint: &str,
     invitation: &str,
@@ -33,17 +48,7 @@ pub(super) async fn exchange(
     {
         bail!("invalid invitation");
     }
-    let mut url = url::Url::parse(endpoint)?;
-    if !(url.scheme() == "wss"
-        || (url.scheme() == "ws" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        bail!("use a wss:// relay URL without credentials or query parameters");
-    }
+    let mut url = server_url(endpoint)?;
     let role = if setup { "setup" } else { "offer" };
     url.set_path(&format!("/v1/{role}/{invitation}"));
     let cfg = WebSocketConfig::default()
@@ -105,9 +110,10 @@ pub(super) async fn exchange(
         {
             bail!("invalid hosted relay");
         }
-        super::confirm(&format!(
-            "Use the fallback relay {relay} supplied by the rendezvous service?"
-        ))
+        super::confirm(
+            &format!("Use the fallback relay {relay} supplied by the rendezvous service?"),
+            network.deadline,
+        )
         .await?;
         let token: String = message(&mut ws, true).await?;
         if token.is_empty()

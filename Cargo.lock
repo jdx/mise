@@ -3068,8 +3068,7 @@ dependencies = [
 [[package]]
 name = "demand"
 version = "2.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5949076392f55ddd4a5dd9e72260313d0917a8c25c80493d11e25ab5ac1d7b"
+source = "git+https://github.com/jdx/demand?rev=a769248e681e92e6fc2a41f42f1843ec02a10f0d#a769248e681e92e6fc2a41f42f1843ec02a10f0d"
 dependencies = [
  "console",
  "fuzzy-matcher",
