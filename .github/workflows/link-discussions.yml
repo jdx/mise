@@ -23,4 +23,4 @@ jobs:
       issues: read
       pull-requests: read
       discussions: write
-    uses: jdx/workflows/.github/workflows/link-discussions.yml@74bd01f69ec83a67b1c2b29c2c788bce276bec87 # v1.7.0
+    uses: jdx/workflows/.github/workflows/link-discussions.yml@v1
