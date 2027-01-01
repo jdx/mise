@@ -576,7 +576,7 @@ config_roots = ["service-root"]
 
         # Changes the computer, so only where it is thrown away afterwards.
         It 'removes and adds a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            $before = (Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State
+            $before = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
             foreach ($state in 'absent', 'present', 'absent', 'present') {
                 @"
 [bootstrap.packages]
@@ -584,8 +584,14 @@ config_roots = ["service-root"]
 "@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
                 $out = mise bootstrap packages apply --yes 2>&1 | Out-String
                 $LASTEXITCODE | Should -Be 0 -Because "$before, $state`: $out"
-                $expected = if ($state -eq 'present') { 'Installed' } else { 'NotPresent' }
-                (Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State | Should -Be $expected
+                # Windows can leave the last part of a change for the next restart.
+                $expected = if ($state -eq 'present') { 'Installed', 'InstallPending' } else { 'NotPresent', 'UninstallPending' }
+                $actual = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
+                $actual | Should -BeIn $expected -Because "$before, $state`: $out"
+                if ($actual -like '*Pending' -and $actual -ne $before) {
+                    $out | Should -BeLike '*needs a restart to finish*'
+                }
+                $before = $actual
                 $out = mise bootstrap packages status --missing 2>&1 | Out-String
                 $LASTEXITCODE | Should -Be 0 -Because $out
             }
