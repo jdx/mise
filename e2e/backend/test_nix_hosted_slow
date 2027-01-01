@@ -125,7 +125,7 @@ for shard in state/nix-index/*/shards-*; do
   echo damaged >>"$shard"
 done
 assert_fail_contains "$locked" "and the saved one can't be used"
-assert_fail_contains "$locked" "index object SHA-256 mismatch"
+assert_fail_contains "$locked" "is damaged. mise replaces it when it can reach nix.jdx.dev"
 assert_fail_contains "$locked" "can't reach nix.jdx.dev"
 # Nor is a state folder that others can write to only a problem of the network.
 chmod o+w state
