@@ -79,6 +79,23 @@ pub(super) fn read_app_version(app: &Path) -> Result<AppVersion> {
     })
 }
 
+/// Whether live bundle metadata shows that the app is at or past the cask's
+/// current version. [`app_version_outdated`] is false for that and also when
+/// the versions cannot be compared.
+pub(super) fn app_version_reached(current: &str, short: Option<&str>, build: Option<&str>) -> bool {
+    let candidates = current.trim_end_matches(',').split(',');
+    let combined = short
+        .zip(build)
+        .map(|(short, build)| format!("{short}-{build}"));
+    let live = [short, build, combined.as_deref()];
+    let equal = candidates.clone().any(|candidate| {
+        let mut live = live.iter().flatten();
+        live.any(|live| compare_app_versions(live, candidate) == Some(Equal))
+    });
+    let tap_short = candidates.clone().next().unwrap_or(current);
+    equal || short.and_then(|short| compare_app_versions(short, tap_short)) == Some(Greater)
+}
+
 /// Assesses live bundle metadata against the cask's current version using
 /// Homebrew's short, build, combined, and comma-separated version rules.
 ///

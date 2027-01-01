@@ -155,3 +155,18 @@ touch "$HOME/snapd-down"
 : >"$HOME/snap-log"
 assert_fail_contains "mise bootstrap packages apply --yes snap:jq" "cannot communicate with server"
 assert_succeed "test ! -s '$HOME/snap-log'"
+
+# status still lists the other managers, and fails
+cat >"$HOME/snap-bin/flatpak" <<'SH'
+#!/bin/sh
+printf 'org.example.App\t1.0\n'
+SH
+chmod +x "$HOME/snap-bin/flatpak"
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"flatpak-user:org.example.App" = "latest"
+"snap:jq" = "latest"
+TOML
+assert_fail_contains "mise bootstrap packages status" "cannot communicate with server"
+assert_contains "mise bootstrap packages status 2>&1 || true" "org.example.App"
+assert "(mise bootstrap packages status --json 2>/dev/null || true) | jq -r '[.\"flatpak-user\".packages[0].state, .snap.packages[0].state] | join(\" \")'" "installed error"

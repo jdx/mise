@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{PackageUpdate, UpdateState};
 use jdx_err::Result;
 use mise_util::cmd::CmdLineRunner;
 
@@ -137,12 +139,18 @@ async fn foreign_packages() -> Result<String> {
 /// `pacman -Qm`, with what it printed to stderr. pacman succeeds when a sync
 /// database is missing or broken, and only says so there.
 pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
-    let args = ["-Qm"];
+    query_foreign_packages_in(&[]).await
+}
+
+/// Like [`query_foreign_packages`], with options that choose the databases.
+pub(super) async fn query_foreign_packages_in(options: &[&str]) -> Result<(String, String)> {
+    let args = [&["-Qm"], options].concat();
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -155,6 +163,60 @@ pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
         bail!("pacman -Qm failed: {}", stderr.trim());
     }
     Ok((stdout.into_owned(), stderr.into_owned()))
+}
+
+const AUR_RPC: &str = "https://aur.archlinux.org/rpc/v5/info";
+
+/// Names in one request, which keeps its URL under the AUR's length limit.
+const AUR_RPC_NAMES: usize = 100;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AurPackage {
+    name: String,
+    version: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AurInfo {
+    #[serde(default)]
+    results: Vec<AurPackage>,
+    /// set instead of results when the AUR refuses a request
+    error: Option<String>,
+}
+
+/// The versions the AUR has of `names`, without those it does not know.
+async fn aur_versions(names: &[&str]) -> Result<HashMap<String, String>> {
+    let mut versions = HashMap::new();
+    for names in names.chunks(AUR_RPC_NAMES) {
+        let url = url::Url::parse_with_params(AUR_RPC, names.iter().map(|name| ("arg[]", name)))?;
+        let info: AurInfo = mise_util::http::HTTP_FETCH.json(url).await?;
+        if let Some(error) = info.error {
+            bail!("the AUR refused the request: {error}");
+        }
+        versions.extend(info.results.into_iter().map(|pkg| (pkg.name, pkg.version)));
+    }
+    Ok(versions)
+}
+
+/// A package built from a repository's newest commit. Its version in the AUR
+/// is from the last time someone edited the recipe.
+fn is_vcs_package(name: &str) -> bool {
+    ["-git", "-svn", "-hg", "-bzr", "-cvs", "-darcs", "-fossil"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// `newer` says whether `available` is newer than the installed version.
+fn aur_update(name: &str, available: Option<&String>, newer: bool) -> PackageUpdate {
+    match available {
+        None => PackageUpdate::unknown("not in the AUR"),
+        Some(available) if newer => PackageUpdate::outdated(available),
+        Some(_) if is_vcs_package(name) => {
+            PackageUpdate::unknown("built from the newest source, which the AUR has no version of")
+        }
+        Some(available) => PackageUpdate::new(UpdateState::Current, available),
+    }
 }
 
 #[async_trait(?Send)]
@@ -192,6 +254,41 @@ impl SystemPackageManager for AurManager {
 
     fn supports_version_pins(&self) -> bool {
         false
+    }
+
+    /// Asks the AUR itself: yay and paru use one exit code for "no updates"
+    /// and "could not ask".
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let requests = installed
+            .iter()
+            .map(|status| status.request.clone())
+            .collect::<Vec<_>>();
+        let names = resolve_foreign_packages(&requests)
+            .await?
+            .into_iter()
+            .map(|package| {
+                package
+                    .installed_name
+                    .unwrap_or(package.status.request.name)
+            })
+            .collect::<Vec<_>>();
+        let versions = aur_versions(&names.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+        let mut answers = vec![];
+        for (status, name) in installed.iter().zip(&names) {
+            let available = versions.get(name);
+            let newer = match (available, status.state.installed_version()) {
+                (Some(available), Some(installed)) => {
+                    super::pacman::version_is_newer(available, installed).await?
+                }
+                _ => false,
+            };
+            answers.push(aur_update(name, available, newer));
+        }
+        Ok(answers)
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -404,5 +501,51 @@ mod tests {
                 version: "2.0-1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn updates_do_not_guess_about_packages_without_a_version() {
+        let update = |name: &str, available: Option<&str>| {
+            let available = available.map(str::to_string);
+            let newer = available.as_deref() > Some("2.0-1");
+            aur_update(name, available.as_ref(), newer)
+        };
+        assert_eq!(
+            update("yay", Some("3.0-1")),
+            PackageUpdate::outdated("3.0-1")
+        );
+        // the last one was built here before the AUR had it
+        for available in ["2.0-1", "1.0-1"] {
+            assert_eq!(
+                update("yay", Some(available)),
+                PackageUpdate::new(UpdateState::Current, available)
+            );
+        }
+        assert_eq!(
+            update("yay", None),
+            PackageUpdate::unknown("not in the AUR")
+        );
+        assert!(matches!(
+            update("neovim-git", Some("1.0-1")).state,
+            UpdateState::Unknown(_)
+        ));
+        assert_eq!(
+            update("neovim-git", Some("3.0-1")),
+            PackageUpdate::outdated("3.0-1")
+        );
+    }
+
+    #[test]
+    fn aur_answers_are_parsed() {
+        let info: AurInfo = serde_json::from_str(
+            r#"{"resultcount":1,"results":[{"Name":"yay","Version":"13.1.1-1"}],"type":"multiinfo"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.results[0].name, "yay");
+        assert_eq!(info.results[0].version, "13.1.1-1");
+        let info: AurInfo =
+            serde_json::from_str(r#"{"error":"Too many package results.","type":"error"}"#)
+                .unwrap();
+        assert!(info.results.is_empty() && info.error.is_some());
     }
 }

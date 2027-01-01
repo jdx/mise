@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 
 use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
+use crate::updates::{self, PackageUpdate};
 use jdx_err::Result;
 
 #[derive(Clone, Copy)]
@@ -96,6 +98,53 @@ async fn run_flatpak(args: &[String], action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Match `flatpak remote-ls` to the installed refs. `installed_refs` has
+/// `application, ref, origin` rows, `updates` has `ref, version` rows and
+/// `offered` has `ref, origin` rows. A ref that its remote no longer has, or
+/// that came from a bundle, has nothing to compare with. flatpak updates to a
+/// commit, so an update may carry the version that is installed, or none.
+fn parse_updates(
+    installed_refs: &str,
+    updates: &str,
+    offered: &str,
+    installed: &[PackageStatus],
+) -> Vec<PackageUpdate> {
+    // only `remote-ls` says what kind of ref it is
+    let bare = |name: &'_ str| -> String {
+        let name = name.trim();
+        let bare = name.strip_prefix("app/");
+        let bare = bare.or_else(|| name.strip_prefix("runtime/"));
+        bare.unwrap_or(name).to_string()
+    };
+    let rows = |output: &str| -> Vec<(String, String)> {
+        let split = |line: &str| {
+            let (name, value) = line.split_once('\t').unwrap_or((line, ""));
+            (bare(name), value.trim().to_string())
+        };
+        output.lines().map(split).collect()
+    };
+    let updates = rows(updates).into_iter().collect::<HashMap<_, _>>();
+    let offered = rows(offered).into_iter().collect::<HashSet<_>>();
+    installed
+        .iter()
+        .map(|status| {
+            let refs = installed_refs
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(application, _)| *application == status.request.name)
+                .flat_map(|(_, row)| rows(row))
+                .collect::<Vec<_>>();
+            if let Some(version) = refs.iter().find_map(|(name, _)| updates.get(name)) {
+                PackageUpdate::outdated(version)
+            } else if !refs.is_empty() && refs.iter().all(|row| offered.contains(row)) {
+                PackageUpdate::current(status)
+            } else {
+                PackageUpdate::unknown("not in a configured flatpak remote")
+            }
+        })
+        .collect()
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for FlatpakManager {
     fn name(&self) -> &str {
@@ -130,6 +179,7 @@ impl SystemPackageManager for FlatpakManager {
         let output = tokio::process::Command::new("flatpak")
             .args(args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -142,6 +192,25 @@ impl SystemPackageManager for FlatpakManager {
             &String::from_utf8_lossy(&output.stdout),
             pkgs,
         ))
+    }
+
+    /// Asks the remotes, which needs no privileges for a system installation
+    /// either.
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        let scope = self.scope_arg();
+        let list = ["list", scope, "--columns=application,ref,origin"];
+        let list = updates::query_stdout("flatpak", &list).await?;
+        // without --all, refs that reached their end of life are left out
+        let remote = ["remote-ls", scope, "--all"];
+        let pending = [&remote[..], &["--updates", "--columns=ref,version"]].concat();
+        let pending = updates::query_stdout("flatpak", &pending).await?;
+        let offered = [&remote[..], &["--columns=ref,origin"]].concat();
+        let offered = updates::query_stdout("flatpak", &offered).await?;
+        Ok(parse_updates(&list, &pending, &offered, installed))
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -269,6 +338,42 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "flatpak cannot upgrade a pinned version ('org.mozilla.firefox@128.0')"
+        );
+    }
+
+    #[test]
+    fn updates_need_a_configured_remote() {
+        use crate::updates::testing::installed;
+        let packages = [
+            installed("org.gnome.Calculator", "50.0"),
+            installed("org.mozilla.firefox", "128.0"),
+            installed("org.example.NoVersion", "unknown"),
+            installed("org.example.Bundle", "1.0"),
+            installed("org.example.Dropped", "1.0"),
+        ];
+        let list = "org.gnome.Calculator\torg.gnome.Calculator/x86_64/stable\tflathub\n\
+             org.mozilla.firefox\torg.mozilla.firefox/x86_64/stable\tflathub\n\
+             org.example.NoVersion\torg.example.NoVersion/x86_64/stable\tflathub\n\
+             org.example.Bundle\torg.example.Bundle/x86_64/stable\tbundle-origin\n\
+             org.example.Dropped\torg.example.Dropped/x86_64/old\tflathub\n";
+        let updates = "app/org.gnome.Calculator/x86_64/stable\t51.0\n\
+             app/org.example.NoVersion/x86_64/stable\n\
+             app/org.mozilla.firefox/x86_64/beta\t129.0\n";
+        let offered = "app/org.gnome.Calculator/x86_64/stable\tflathub\n\
+             app/org.mozilla.firefox/x86_64/stable\tflathub\n\
+             app/org.example.NoVersion/x86_64/stable\tflathub\n\
+             app/org.example.Bundle/x86_64/stable\tflathub\n\
+             app/org.example.Dropped/x86_64/stable\tflathub\n";
+        let unknown = PackageUpdate::unknown("not in a configured flatpak remote");
+        assert_eq!(
+            parse_updates(list, updates, offered, &packages),
+            [
+                PackageUpdate::outdated("51.0"),
+                PackageUpdate::current(&packages[1]),
+                PackageUpdate::outdated(""),
+                unknown.clone(),
+                unknown,
+            ]
         );
     }
 }

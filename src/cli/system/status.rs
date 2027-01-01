@@ -3,7 +3,8 @@ use serde_json::json;
 
 use crate::config::Config;
 use crate::system;
-use crate::system::packages::{PackageDesiredState, PackageState, PackageStatus};
+use crate::system::driver;
+use crate::system::packages::{PackageDesiredState, PackageRequest, PackageState, PackageStatus};
 use crate::ui::table::MiseTable;
 
 /// Show the state of packages from `[bootstrap.packages]`
@@ -47,6 +48,7 @@ impl SystemStatus {
         let config = Config::get().await?;
         let (mgrs, unresolved) = system::packages_and_unresolved_from_config(&config)?;
         let mut any_missing = false;
+        let mut failures = vec![];
         let mut rows: Vec<Vec<String>> = vec![];
         let mut json_out = serde_json::Map::new();
         for mp in mgrs {
@@ -92,7 +94,14 @@ impl SystemStatus {
             let statuses = mp
                 .manager
                 .installed_with_options(&mp.requests, &mp.options)
-                .await?;
+                .await
+                .unwrap_or_else(|err| {
+                    // one manager that fails must not hide the others: its
+                    // packages are errors, and the run still fails at the end
+                    let statuses = unresolved_statuses(&mp.requests, &err);
+                    failures.push((name.to_string(), err));
+                    statuses
+                });
             let mut json_pkgs = vec![];
             for s in statuses {
                 let auto_updates = s.state.auto_updates();
@@ -175,7 +184,7 @@ impl SystemStatus {
                         } else {
                             reason.map_or_else(
                                 || state.to_string(),
-                                |reason| format!("{state} ({reason})"),
+                                |reason| format!("{state} ({})", super::one_line(reason)),
                             )
                         },
                     ]);
@@ -235,11 +244,26 @@ impl SystemStatus {
                 table.print()?;
             }
         }
+        driver::combine_failures(failures)?;
         if self.missing && any_missing {
             return Err(crate::request_exit(1));
         }
         Ok(())
     }
+}
+
+/// Every request of a manager whose query failed, as unresolved.
+fn unresolved_statuses(requests: &[PackageRequest], err: &jdx_err::Report) -> Vec<PackageStatus> {
+    requests
+        .iter()
+        .map(|request| PackageStatus {
+            request: request.clone(),
+            state: PackageState::Unresolved {
+                reason: format!("{err:#}"),
+            },
+            display_name: None,
+        })
+        .collect()
 }
 
 /// Completion candidates for `bootstrap packages upgrade` and `apply`: the configured packages
@@ -273,7 +297,6 @@ fn package_label(status: &PackageStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::packages::PackageRequest;
 
     fn status(name: &str, version: Option<&str>, display_name: Option<&str>) -> PackageStatus {
         PackageStatus {

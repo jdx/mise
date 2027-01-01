@@ -100,6 +100,7 @@ pub mod macos_firewall;
 pub mod managed_files;
 mod merge_records;
 pub mod on_change;
+pub mod outdated;
 mod package_config;
 pub use mise_system_packages as packages;
 #[cfg(unix)]

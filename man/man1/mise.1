@@ -308,6 +308,9 @@ Print the configured `nix:` packages as a NixOS module
 \fBbootstrap packages import\fR
 Record installed Homebrew formulae in `[bootstrap.packages]`
 .TP
+\fBbootstrap packages outdated\fR
+List packages from `[bootstrap.packages]` that have an update
+.TP
 \fBbootstrap packages prune\fR
 Uninstall packages that no config declares
 .TP
@@ -2820,8 +2823,8 @@ Declare packages as `"manager:package" = "version"`. `apply` installs what
 is missing and removes what is declared absent, `use` adds an entry and
 installs it, and `upgrade` updates configured packages that are installed.
 `prune` uninstalls Homebrew formulae, casks, or package plugin packages that
-no config declares. `import` records installed Homebrew formulae, and
-`status` shows what differs from the config. See
+no config declares. `import` records installed Homebrew formulae, `status`
+shows what differs from the config, and `outdated` lists available updates. See
 https://mise.jdx.dev/bootstrap/packages/ for each package manager.
 .PP
 \fBUsage:\fR mise bootstrap packages [OPTIONS] <COMMAND>
@@ -3087,6 +3090,45 @@ Write to the global config
 .PP
 .RS 4
 mise bootstrap packages import \-g
+.RE
+.SH "MISE BOOTSTRAP PACKAGES OUTDATED"
+List packages from `[bootstrap.packages]` that have an update
+
+Compares each installed package with the version its manager offers, by the
+manager's own rules. It installs and upgrades nothing, and never uses sudo.
+
+Some managers answer from a package index on this machine, which can be old:
+this command does not refresh it. Packages of plugins, and of managers mise
+can't ask yet, are listed as `unknown`. A manager that fails does not hide
+the others: its packages are listed as `error`.
+
+Packages that are up to date are only in the JSON output. Packages that are
+not installed are in neither; see `mise bootstrap packages status` for those.
+See https://mise.jdx.dev/bootstrap/packages/#list\-available\-updates for what
+each manager is asked.
+.PP
+\fBUsage:\fR mise bootstrap packages outdated [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+List configured packages with an update
+.PP
+.RS 4
+mise bootstrap packages outdated
+.RE
+.PP
+Print every installed configured package as JSON, up to date or not
+.PP
+.RS 4
+mise bootstrap packages outdated \-\-json
 .RE
 .SH "MISE BOOTSTRAP PACKAGES PRUNE"
 Uninstall packages that no config declares

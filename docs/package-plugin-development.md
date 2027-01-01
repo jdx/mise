@@ -148,6 +148,9 @@ then `PackageInstall` with the ones reported missing or at another version, then
 ones. The commands pass extension names in the `EXTENSION` environment variable
 rather than splicing them into the command line.
 
+There is no hook for available updates yet: `mise bootstrap packages outdated`
+lists the installed packages of a plugin as `unknown`.
+
 ## mise.plugin.toml {#mise-plugin-toml}
 
 The `[package-manager]` table describes the manager:

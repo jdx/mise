@@ -76,6 +76,8 @@ assert_contains "mise bootstrap packages status" "missing"
 assert "mise bootstrap packages apply --yes" ""
 assert "cat $HOME/.fake-packages/extension" "1.0"
 assert_contains "mise bootstrap packages status" "installed"
+# plugins can't say whether there is an update
+assert "mise bootstrap packages outdated --json | jq -c '.fake.packages[] | [.package, .installed_version, .state]'" '["extension","1.0","unknown"]'
 assert "mise bootstrap packages apply --yes" ""
 
 cat >mise.toml <<'EOF'

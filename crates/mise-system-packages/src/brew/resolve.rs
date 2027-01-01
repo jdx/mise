@@ -579,17 +579,34 @@ pub(super) async fn resolve_closure_with_taps(
     }
     let roots = roots
         .iter()
-        .map(|req| {
-            let tap_name = api::tap_name(&req.name)
-                .or_else(|| req.tap_url.as_deref().and_then(api::tap_name_from_url));
-            let tap_url = req
-                .tap_url
-                .clone()
-                .or_else(|| tap_name.as_ref().and_then(|tap| tap_urls.get(tap).cloned()));
-            FormulaKey::new(req.name.clone(), tap_name, tap_url)
-        })
+        .map(|req| root_key(req, &tap_urls))
         .collect::<Vec<_>>();
     resolve_closure(&roots, &tap_urls, formula_options, ruby, purpose).await
+}
+
+fn root_key(req: &PackageRequest, tap_urls: &BTreeMap<String, String>) -> FormulaKey {
+    let tap_name = api::tap_name(&req.name)
+        .or_else(|| req.tap_url.as_deref().and_then(api::tap_name_from_url));
+    let tap_url = req
+        .tap_url
+        .clone()
+        .or_else(|| tap_name.as_ref().and_then(|tap| tap_urls.get(tap).cloned()));
+    FormulaKey::new(req.name.clone(), tap_name, tap_url)
+}
+
+/// The formula a request names, as its tap defines it now, without its
+/// dependencies. A tap whose definition needs a Ruby that is not on this
+/// machine is an error: asking installs nothing.
+pub(super) async fn current_formula(
+    req: &PackageRequest,
+    tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
+) -> Result<Formula> {
+    let key = root_key(req, tap_urls);
+    let ruby = MetadataRuby::Available;
+    fetch_validated_formula(&key, true, ruby, tap_urls, formula_options)
+        .await
+        .map(|fetched| fetched.formula)
 }
 
 /// Resolve the runtime closure of `roots` into install order (dependencies

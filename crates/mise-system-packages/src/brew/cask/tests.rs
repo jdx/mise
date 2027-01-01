@@ -11185,7 +11185,7 @@ fn brew_cask_auto_update_appdir_relocation_checks_old_owned_bundle() -> Result<(
             Some("1.0.0"),
             InstallMode::Upgrade
         )?,
-        Some("skipped: installed app is current, newer, or incomparable"),
+        Some("skipped: installed app is current or newer"),
         "a newer or equal old owned bundle must still block relocation"
     );
     Ok(())
@@ -13737,4 +13737,53 @@ fn expanding_home_keeps_longer_variable_names() {
         None,
     );
     assert_eq!(value, format!("{home}/a $HOMEBREW_LIBRARY/Taps {home}"));
+}
+
+#[test]
+fn an_update_is_what_upgrade_would_do() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = trusted_tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    write_test_app_receipt(&test_cask("example", "1.0.0"), "Example.app")?;
+    let update = |version: &str, auto_updates: bool| -> Result<UpdateState> {
+        let mut cask = test_cask("example", version);
+        cask.auto_updates = auto_updates;
+        cask.artifacts = vec![serde_json::json!({
+            "app": ["Example.app", {"target": "$HOMEBREW_PREFIX/Applications/Example.app"}]
+        })];
+        let update = cask_update(&cask)?;
+        let available = (version != "latest").then_some(version);
+        assert_eq!(update.available.as_deref(), available);
+        Ok(update.state)
+    };
+    assert_eq!(update("1.0.0", false)?, UpdateState::Current);
+    assert_eq!(update("2.0.0", false)?, UpdateState::Outdated);
+    assert!(matches!(update("latest", false)?, UpdateState::Unknown(_)));
+
+    // the app has no Info.plist, so nobody can say what it updated itself to
+    assert!(matches!(update("2.0.0", true)?, UpdateState::Unknown(_)));
+    let contents = tmp.path().join("Applications/Example.app/Contents");
+    file::create_dir_all(&contents)?;
+    let live = |version: &str| -> Result<()> {
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String(version.into()),
+        );
+        plist::Value::Dictionary(info).to_file_xml(contents.join("Info.plist"))?;
+        Ok(())
+    };
+    live("1.0.0")?;
+    assert_eq!(update("2.0.0", true)?, UpdateState::Outdated);
+    for updated_itself in ["2.0.0", "2.1.0"] {
+        live(updated_itself)?;
+        assert_eq!(update("2.0.0", true)?, UpdateState::Current);
+    }
+
+    // Homebrew's own casks are left to it
+    let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
+    assert_eq!(update("1.0.0", false)?, UpdateState::Current);
+    assert!(matches!(update("2.0.0", false)?, UpdateState::Held(_)));
+    Ok(())
 }
