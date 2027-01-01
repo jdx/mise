@@ -63,27 +63,28 @@ A `manager:` prefix names the manager for a key; a key without one picks a
 manager for you, see [Unprefixed packages](#unprefixed-packages). Each manager's page covers its
 prerequisites, package names, and the commands mise runs.
 
-| Manager                                                     | Runs on                                           | Version pins                                        | `state = "absent"` | Import, prune                             |
-| ----------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
-| [`apk`](/bootstrap/packages/apk.html)                       | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
-| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives; Termux           | Yes                                                 | Yes                | Prune                                     |
-| [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | Prune                                     |
-| [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
-| [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
-| [`choco`](/bootstrap/packages/choco.html)                   | Windows with Chocolatey; run elevated             | Yes                                                 | No                 | No                                        |
-| [`dnf`](/bootstrap/packages/dnf.html)                       | Fedora, RHEL, and derivatives                     | Yes                                                 | Atomic hosts only  | Prune                                     |
-| [`flatpak`](/bootstrap/packages/flatpak.html)               | Linux with `flatpak`; system-wide installation    | No                                                  | No                 | No                                        |
-| [`flatpak-user`](/bootstrap/packages/flatpak.html)          | Linux with `flatpak`; per-user installation       | No                                                  | No                 | No                                        |
-| [`macos-app`](/bootstrap/packages/macos-app.html)           | macOS                                             | Required                                            | No                 | No                                        |
-| [`macports`](/bootstrap/packages/macports.html)             | macOS with MacPorts                               | No                                                  | Yes                | No                                        |
-| [`mas`](/bootstrap/packages/mas.html)                       | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
-| [`nix`](/bootstrap/packages/nix.html)                       | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
-| [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | Prune                                     |
-| [`scoop`](/bootstrap/packages/scoop.html)                   | Windows with Scoop                                | Yes; `upgrade` skips pinned entries                 | Yes                | No                                        |
-| [`snap`](/bootstrap/packages/snap.html)                     | Linux with `snap`                                 | No; set a `channel` instead                         | Yes                | No                                        |
-| [`winget`](/bootstrap/packages/winget.html)                 | Windows with WinGet                               | Yes                                                 | No                 | No                                        |
-| [`zypper`](/bootstrap/packages/zypper.html)                 | openSUSE and SUSE Linux Enterprise                | Yes                                                 | Yes                | No                                        |
-| [Package manager plugins](/bootstrap/packages/plugins.html) | Set by each plugin                                | Set by each plugin                                  | No                 | Prune, when the plugin supports uninstall |
+| Manager                                                             | Runs on                                           | Version pins                                        | `state = "absent"` | Import, prune                             |
+| ------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
+| [`apk`](/bootstrap/packages/apk.html)                               | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
+| [`apt`](/bootstrap/packages/apt.html)                               | Debian, Ubuntu, and derivatives; Termux           | Yes                                                 | Yes                | Prune                                     |
+| [`aur`](/bootstrap/packages/aur.html)                               | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | Prune                                     |
+| [`brew`](/bootstrap/packages/brew.html)                             | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
+| [`brew-cask`](/bootstrap/packages/brew-cask.html)                   | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
+| [`choco`](/bootstrap/packages/choco.html)                           | Windows with Chocolatey; run elevated             | Yes                                                 | No                 | No                                        |
+| [`dnf`](/bootstrap/packages/dnf.html)                               | Fedora, RHEL, and derivatives                     | Yes                                                 | Atomic hosts only  | Prune                                     |
+| [`flatpak`](/bootstrap/packages/flatpak.html)                       | Linux with `flatpak`; system-wide installation    | No                                                  | No                 | No                                        |
+| [`flatpak-user`](/bootstrap/packages/flatpak.html)                  | Linux with `flatpak`; per-user installation       | No                                                  | No                 | No                                        |
+| [`macos-app`](/bootstrap/packages/macos-app.html)                   | macOS                                             | Required                                            | No                 | No                                        |
+| [`macports`](/bootstrap/packages/macports.html)                     | macOS with MacPorts                               | No                                                  | Yes                | No                                        |
+| [`mas`](/bootstrap/packages/mas.html)                               | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
+| [`nix`](/bootstrap/packages/nix.html)                               | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
+| [`pacman`](/bootstrap/packages/pacman.html)                         | Arch-based Linux                                  | No                                                  | Yes                | Prune                                     |
+| [`scoop`](/bootstrap/packages/scoop.html)                           | Windows with Scoop                                | Yes; `upgrade` skips pinned entries                 | Yes                | No                                        |
+| [`snap`](/bootstrap/packages/snap.html)                             | Linux with `snap`                                 | No; set a `channel` instead                         | Yes                | No                                        |
+| [`windows-capability`](/bootstrap/packages/windows-capability.html) | Windows; run elevated                             | No; the full name holds the version                 | Yes                | No                                        |
+| [`winget`](/bootstrap/packages/winget.html)                         | Windows with WinGet                               | Yes                                                 | No                 | No                                        |
+| [`zypper`](/bootstrap/packages/zypper.html)                         | openSUSE and SUSE Linux Enterprise                | Yes                                                 | Yes                | No                                        |
+| [Package manager plugins](/bootstrap/packages/plugins.html)         | Set by each plugin                                | Set by each plugin                                  | No                 | Prune, when the plugin supports uninstall |
 
 ## Declare packages
 
@@ -240,7 +241,7 @@ manager with `--manager` is an error.
 
 ## Remove packages {#remove-a-package-declaratively}
 
-`apt`, `macports`, `pacman`, `scoop`, `snap`, and `zypper` remove a package
+`apt`, `macports`, `pacman`, `scoop`, `snap`, `windows-capability`, and `zypper` remove a package
 declared with `state = "absent"`. So does `dnf` on a
 [Fedora Atomic host](/bootstrap/packages/dnf.html#fedora-atomic-hosts) that
 layers packages.
@@ -275,7 +276,7 @@ package plugin, and the entry is ignored. This keeps a config readable by mise
 versions that do not have that manager yet.
 
 If two active entries name the same package with different spellings and
-disagree on version or state, mise reports an error. WinGet IDs, Chocolatey IDs,
+disagree on version or state, mise reports an error. WinGet IDs, Chocolatey IDs, Windows capability names,
 MacPorts port names, and Scoop app names are case-insensitive, and Scoop ignores
 the bucket prefix, so `scoop:Git` and `scoop:extras/git` are the same app. Spell
 the key the same way in every file so the normal override applies. Entries
@@ -328,7 +329,7 @@ prompt but does not supply a sudo password.
 `--update` refreshes the manager's package metadata first, for example with
 `apt-get update`, `apk add --update-cache`, `dnf install --refresh`,
 `pacman -Sy`, `port sync` (before installing), `zypper refresh`, `scoop update`, or `winget source update`.
-`brew`, `brew-cask`, `choco`, `macos-app`, `flatpak`, `mas`, and `snap` ignore it.
+`brew`, `brew-cask`, `choco`, `macos-app`, `flatpak`, `mas`, `snap`, and `windows-capability` ignore it.
 
 Packages named on the command line, such as `apt:curl`, are installed without
 being recorded in a config file, and an unavailable manager is an error.
@@ -407,8 +408,8 @@ refresh it, but `upgrade` does and can find more:
 | `flatpak`, `flatpak-user` | The configured remotes                                                                                                                                                    |
 | `snap`                    | The Snap Store, for the channel each snap tracks                                                                                                                          |
 
-Packages of `choco`, `macos-app`, `macports`, `mas`, `nix`, `scoop`, `winget`
-and [package plugins](/bootstrap/packages/plugins.html) are always `unknown`.
+Packages of `choco`, `macos-app`, `macports`, `mas`, `nix`, `scoop`,
+`windows-capability`, `winget` and [package plugins](/bootstrap/packages/plugins.html) are always `unknown`.
 
 ### Upgrade installed packages
 
@@ -526,8 +527,8 @@ Other managers handle privileges differently:
   ([brew](/bootstrap/packages/brew.html#the-prefix)). Casks may need it for
   pkg installers and some install steps
   ([brew-cask](/bootstrap/packages/brew-cask.html#supported-artifacts)).
-- `nix`, `mas`, `scoop`, `winget`, and `choco` never use sudo. A Windows installer can
-  still raise its own UAC prompt, and `choco` needs an elevated terminal.
+- `nix`, `mas`, `scoop`, `winget`, `choco`, and `windows-capability` never use sudo. A Windows installer can
+  still raise its own UAC prompt, and `choco` and `windows-capability` need an elevated terminal.
 - Package plugins never use sudo and must not elevate themselves.
 
 ## Use in CI {#ci-usage}

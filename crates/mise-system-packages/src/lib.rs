@@ -1,4 +1,4 @@
-//! Host package managers (apk, apt, aur, brew, brew-cask, choco, flatpak, flatpak-user, macos-app, macports, mas, scoop, snap, winget, zypper) for the `[bootstrap.packages]` config section.
+//! Host package managers (apk, apt, aur, brew, brew-cask, choco, flatpak, flatpak-user, macos-app, macports, mas, scoop, snap, windows-capability, winget, zypper) for the `[bootstrap.packages]` config section.
 //!
 //! These are host-owned, unversioned packages — deliberately separate from
 //! the `Backend` system, which manages per-project, version-pinned dev tools.
@@ -36,6 +36,7 @@ pub mod pacman_prune;
 pub(crate) mod scoop;
 pub mod snap;
 pub mod updates;
+pub mod windows_capability;
 pub(crate) mod winget;
 pub(crate) mod zypper;
 
@@ -522,6 +523,7 @@ pub fn builtin_managers() -> Vec<Arc<dyn SystemPackageManager>> {
         Arc::new(pacman::PacmanManager::new()),
         Arc::new(scoop::ScoopManager::new()),
         Arc::new(snap::SnapManager),
+        Arc::new(windows_capability::WindowsCapabilityManager),
         Arc::new(winget::WingetManager::new()),
         Arc::new(zypper::ZypperManager),
     ]

@@ -791,6 +791,58 @@ config_roots = ["service-root"]
         $out | Should -BeLike '*choco*mise-does-not-exist-0123456789*missing*'
     }
 
+    Context 'Windows capabilities' {
+        It 'reads the state and plans without changing anything' {
+            @"
+[bootstrap.packages]
+"windows-capability:mise.DoesNotExist" = "latest"
+"windows-capability:mise.DoesNotExist.Either~~~nl-NL~0.0.1.0" = { state = "absent" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+            $out = mise bootstrap packages status 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*windows-capability*mise.DoesNotExist*missing*'
+
+            $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -BeLike '*dism /Online /Add-Capability /CapabilityName:mise.DoesNotExist /NoRestart*'
+            $out | Should -Not -BeLike '*Remove-Capability*'
+        }
+
+        # Changes the computer, so only where it is thrown away afterwards. Adding one again is left
+        # out: Windows downloads it, which took twelve minutes.
+        It 'removes a capability' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+            $before = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
+            @"
+[bootstrap.packages]
+"windows-capability:openssh.server" = { state = "absent" }
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+            $out = mise bootstrap packages apply --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$before`: $out"
+            $actual = "$((Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0).State)"
+            $shown = "$before -> $actual"
+            Write-Host "capability: $shown"
+            # Windows can leave the last part of a change for the next restart.
+            $actual | Should -BeIn 'NotPresent', 'UninstallPending' -Because "$shown`: $out"
+            if ($actual -eq 'UninstallPending' -and $actual -ne $before) {
+                $out | Should -BeLike '*needs a restart to finish*'
+                # what mise looks at when DISM fails
+                Test-Path "$servicing\RebootPending" | Should -BeTrue
+            }
+
+            # A change that waits for a restart counts as done, and is not made again.
+            $out = mise bootstrap packages status --missing 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+            $plan = mise bootstrap plan --json 2>$null | ConvertFrom-Json
+            $LASTEXITCODE | Should -Be 0 -Because $shown
+            ($plan.resources | Where-Object { $_.id.kind -eq 'package' }).action | Should -Be 'noop' -Because $shown
+            $out = mise bootstrap packages apply --dry-run --yes 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because "$shown`: $out"
+            $out | Should -Not -BeLike '*dism*' -Because $shown
+        }
+    }
+
     It 'passes Chocolatey version pins without interpreting them' -Skip:(-not $script:ChocoReady) {
         @"
 [bootstrap.packages]

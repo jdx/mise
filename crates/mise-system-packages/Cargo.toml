@@ -50,6 +50,9 @@ nix = { version = "0.32", features = [
 plist = "1"
 unicase = "2"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 indoc = "2"
 mockito = "1"

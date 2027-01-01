@@ -35,3 +35,18 @@ if ! command -v pacman >/dev/null; then
   assert_succeed "mise bootstrap packages use --yes pacman:ripgrep"
   assert_contains "cat mise.toml" '"pacman:ripgrep" = "latest"'
 fi
+
+# the two spellings of a manager follow the same rules and share an entry
+assert_fail "mise bootstrap packages use --dry-run windows_capability:OpenSSH.Server@1" "is not the name of a Windows capability"
+cat >mise.toml <<'EOF'
+[bootstrap.packages]
+"windows-capability:OpenSSH.Server" = { state = "absent" }
+EOF
+assert_contains "mise bootstrap packages use --dry-run windows_capability:OpenSSH.Server" '"windows-capability:OpenSSH.Server" = "latest"'
+assert_succeed "mise bootstrap packages use --no-install windows_capability:OpenSSH.Server"
+assert_contains "cat mise.toml" '"windows-capability:OpenSSH.Server" = { state = "present", version = "latest" }'
+assert_not_contains "cat mise.toml" "windows_capability"
+# also when one command has both
+rm mise.toml
+assert_succeed "mise bootstrap packages use --no-install flatpak_user:org.gnome.Maps@1 flatpak-user:org.gnome.Maps@2"
+assert "grep org.gnome.Maps mise.toml" '"flatpak_user:org.gnome.Maps" = "2"'

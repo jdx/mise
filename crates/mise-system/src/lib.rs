@@ -600,12 +600,20 @@ fn resolve_unprefixed(
 /// mechanism), and bottles/casks can't be installed at a pinned version
 /// anyway. mas uses numeric ADAM IDs only.
 pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
-    let (mgr, rest) = parse_spec(spec)?;
+    let (written, rest) = parse_spec(spec)?;
+    // `brew_cask:` follows the rules of `brew-cask:`, also where mise has no such manager. The
+    // result keeps the spelling.
+    let hyphenated = written.replace('_', "-");
+    let mgr = if ["brew-cask", "windows-capability"].contains(&hyphenated.as_str()) {
+        hyphenated
+    } else {
+        written.clone()
+    };
     let rest = normalize_use_spec_package_name(&mgr, &rest)?;
     validate_package_name(&mgr, rest)?;
     if is_opaque_package_manager(&mgr) {
         return Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: rest.to_string(),
                 version: None,
@@ -622,7 +630,7 @@ pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
     };
     match rest[group_prefix.len()..].rsplit_once('@') {
         Some((name, version)) if !name.is_empty() && !version.is_empty() => Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: format!("{group_prefix}{name}"),
                 version: (version != "latest").then(|| version.to_string()),
@@ -634,7 +642,7 @@ pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
             bail!("invalid system package spec '{spec}': expected '<manager>:<package>[@version]'")
         }
         None => Ok((
-            mgr,
+            written,
             PackageRequest {
                 name: rest.to_string(),
                 version: None,
@@ -3120,7 +3128,7 @@ fn is_opaque_package_manager(mgr: &str) -> bool {
 }
 
 fn normalize_use_spec_package_name<'a>(mgr: &str, name: &'a str) -> jdx_err::Result<&'a str> {
-    if mgr == "mas"
+    if ["mas", "windows-capability"].contains(&mgr)
         && let Some(name) = name.strip_suffix("@latest")
     {
         if name.is_empty() {
@@ -3140,6 +3148,9 @@ fn validate_package_name(mgr: &str, name: &str) -> jdx_err::Result<()> {
     }
     if mgr == "snap" {
         packages::snap::validate_name(name)?;
+    }
+    if mgr == "windows-capability" {
+        packages::windows_capability::validate_name(name)?;
     }
     if mgr == "macports" {
         // `use` passes `name@version`; the version is split off later
@@ -3525,6 +3536,22 @@ fn canonical_manager_name(mgr: String, known: &[String]) -> String {
         .find(|name| name.replace('_', "-") == id)
         .cloned()
         .unwrap_or(mgr)
+}
+
+/// Whether two names are spellings of one manager, as `brew_cask` and `brew-cask` are.
+pub fn is_same_manager(a: &str, b: &str) -> bool {
+    a.replace('_', "-") == b.replace('_', "-")
+}
+
+/// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
+/// `brew-cask:firefox` do.
+pub fn is_same_package(a: &str, b: &str) -> bool {
+    match (a.split_once(':'), b.split_once(':')) {
+        (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
+            a_name == b_name && is_same_manager(a_mgr, b_mgr)
+        }
+        _ => a == b,
+    }
 }
 
 fn resolve_managers(
@@ -5551,6 +5578,15 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     }
 
     #[test]
+    fn same_package_under_two_spellings_of_the_manager() {
+        assert!(is_same_package("brew_cask:firefox", "brew-cask:firefox"));
+        assert!(!is_same_package("brew_cask:fire_fox", "brew-cask:fire-fox"));
+        assert!(!is_same_package("brew:firefox", "brew-cask:firefox"));
+        assert!(is_same_package("curl", "curl"));
+        assert!(!is_same_package("curl", "apt:curl"));
+    }
+
+    #[test]
     fn test_parse_use_spec() {
         let (mgr, req) = parse_use_spec("apt:curl").unwrap();
         assert_eq!(
@@ -5609,6 +5645,25 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 
         assert!(parse_use_spec("mas:com.example.App").is_err());
         assert!(parse_use_spec("mas:497799835@1").is_err());
+
+        for spec in [
+            "windows-capability:OpenSSH.Server",
+            "windows-capability:OpenSSH.Server@latest",
+            "windows_capability:OpenSSH.Server@latest",
+        ] {
+            let (mgr, req) = parse_use_spec(spec).unwrap();
+            assert!(spec.starts_with(&format!("{mgr}:")));
+            assert_eq!(req.name, "OpenSSH.Server");
+            assert_eq!(req.version, None);
+        }
+        for mgr in ["windows-capability", "windows_capability"] {
+            assert!(parse_use_spec(&format!("{mgr}:OpenSSH.Server@0.0.1.0")).is_err());
+        }
+        let (mgr, req) = parse_use_spec("brew_cask:temurin@17").unwrap();
+        assert_eq!(
+            (mgr.as_str(), req.name.as_str()),
+            ("brew_cask", "temurin@17")
+        );
 
         assert!(parse_use_spec("apt:curl@").is_err());
         assert!(parse_use_spec("noprefix").is_err());
