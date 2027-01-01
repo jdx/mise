@@ -48,6 +48,10 @@ end, and `%ProgramFiles%\LLVM\bin` is the same as `C:\Program Files\LLVM\bin`. I
 never removes or reorders entries, so take one out by hand when you no longer
 want it. The directories of all config files add up.
 
+A variable that an entry names should have a value without names of its own.
+Windows may not replace those in `Path`, so give `SDK` the value `C:\sdk` rather
+than `%SystemDrive%\sdk` when `path` has `%SDK%\bin`.
+
 A directory must be absolute or start with a variable, and it does not have to
 exist. Give only directories that other accounts cannot write to. Otherwise they
 can put a program there that an administrator later runs.
