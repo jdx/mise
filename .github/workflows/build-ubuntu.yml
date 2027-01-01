@@ -25,7 +25,8 @@ env:
 
 jobs:
   local-build:
-    if: inputs.trusted && inputs.bamboo && github.event_name == 'pull_request'
+    # A partial rerun may reuse a classification made before a drain.
+    if: inputs.trusted && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
     runs-on: jdx-linux-trusted-v1
     timeout-minutes: 60
     env:
