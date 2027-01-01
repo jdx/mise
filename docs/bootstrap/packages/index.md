@@ -156,10 +156,13 @@ to change the order; the list names the only managers an unprefixed key may use.
 | `url`, `sha256`, `artifact` | macos-app                             | The download to install; see [Declare a download](/bootstrap/packages/macos-app.html#declare-a-download).                                                                                                                          |
 | `channel`                   | snap                                  | Channel to install from and track, such as `"22/stable"`; see [Channels](/bootstrap/packages/snap.html#channels).                                                                                                                  |
 | `classic`                   | snap                                  | Install with classic confinement; see [Classic confinement](/bootstrap/packages/snap.html#classic-confinement).                                                                                                                    |
+| `scope`                     | winget                                | `"user"` or `"machine"`; see [Scope](/bootstrap/packages/winget.html#scope).                                                                                                                                                       |
+| `installer_type`            | winget                                | Which type of installer to use; see [Installer type](/bootstrap/packages/winget.html#installer-type).                                                                                                                              |
+| `override`                  | winget                                | Arguments for the package's own installer; see [Installer arguments](/bootstrap/packages/winget.html#installer-arguments).                                                                                                         |
 
 mise warns about and ignores `adopt`, `appdir`, `url`, `sha256`, `artifact`,
-`channel`, and `classic` on managers that do not use them. Any other key makes the config file fail to
-parse.
+`channel`, `classic`, `scope`, `installer_type`, and `override` on managers that do
+not use them. Any other key makes the config file fail to parse.
 
 ### Version pins
 

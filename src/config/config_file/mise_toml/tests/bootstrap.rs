@@ -426,6 +426,9 @@ async fn test_update_bootstrap_package_preserves_options() {
                     cask: None,
                     channel: None,
                     classic: None,
+                    scope: None,
+                    installer_type: None,
+                    override_args: None,
                     names: Default::default(),
                 },
             ));
@@ -451,6 +454,9 @@ async fn test_update_bootstrap_package_preserves_options() {
                     cask: None,
                     channel: None,
                     classic: None,
+                    scope: None,
+                    installer_type: None,
+                    override_args: None,
                     names: Default::default(),
                 },
             ));
