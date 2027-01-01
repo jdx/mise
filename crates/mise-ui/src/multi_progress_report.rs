@@ -20,6 +20,36 @@ pub struct MultiProgressReport {
     header_job: Mutex<Option<Arc<progress::ProgressJob>>>,
 }
 
+/// Only the outer batch owns the shared counter. A cask may install its
+/// formula dependencies through a nested Brew batch.
+#[must_use]
+#[derive(Default)]
+pub struct InstallBatch<'a> {
+    owner: Option<&'a MultiProgressReport>,
+}
+
+impl InstallBatch<'_> {
+    pub fn advance(&self, n: usize) {
+        if let Some(report) = self.owner {
+            report.footer_inc(n);
+        }
+    }
+
+    pub fn finish(mut self, success: bool) {
+        if let Some(report) = self.owner.take() {
+            report.footer_finish(success);
+        }
+    }
+}
+
+impl Drop for InstallBatch<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.owner {
+            report.footer_finish(false);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ProgressPauseState {
     count: usize,
@@ -161,10 +191,14 @@ impl MultiProgressReport {
         // Prefer text output in known CI environments even when stderr looks interactive:
         // CI systems often allocate a PTY for colors, then strip cursor controls into
         // thousands of spinner-frame log rows.
+        #[cfg(unix)]
+        let attached = progress::pipe::attached();
+        #[cfg(not(unix))]
+        let attached = false;
         let use_progress_ui = !settings.raw
             && !settings.quiet
             && !settings.verbose
-            && (force_progress || (has_stderr && !ci));
+            && (attached || force_progress || (has_stderr && !ci));
         if !use_progress_ui {
             progress::set_output(ProgressOutput::Text);
         }
@@ -272,6 +306,36 @@ impl MultiProgressReport {
         self.use_progress_ui
     }
 
+    /// Keep fast cache hits silent. A slow lookup gets a transient spinner
+    /// or a single log line. Hide only this job, even on cancellation.
+    pub async fn during_lookup<T>(
+        prefix: &str,
+        message: String,
+        dry_run: bool,
+        lookup: impl Future<Output = T>,
+    ) -> T {
+        if dry_run {
+            return lookup.await;
+        }
+        tokio::pin!(lookup);
+        tokio::select! {
+            biased;
+            result = &mut lookup => return result,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        struct Row(Box<dyn SingleReport>);
+        impl Drop for Row {
+            fn drop(&mut self) {
+                // Clear the frame synchronously so the next line of
+                // subprocess output cannot be erased by a late redraw.
+                print_above_progress(|| self.0.abandon());
+            }
+        }
+        let row = Row(Self::get().add(prefix));
+        row.0.set_message(message);
+        lookup.await
+    }
+
     pub fn add(&self, prefix: &str) -> Box<dyn SingleReport> {
         self.add_with_options(prefix, false)
     }
@@ -317,29 +381,24 @@ impl MultiProgressReport {
         }
     }
 
-    pub fn init_footer(&self, dry_run: bool, _message: &str, total_count: usize) {
-        // Only create header once - check if already initialized
-        if self.header_job.lock().unwrap().is_some() {
-            return;
-        }
+    pub(crate) fn has_active_footer(&self) -> bool {
+        *self.total_count.lock().unwrap() != 0
+    }
 
-        // Set total count for progress tracking
-        *self.total_count.lock().unwrap() = total_count;
+    pub fn init_footer(&self, manager: Option<&str>, total_count: usize) -> InstallBatch<'_> {
+        // Even a single cask without a visible header owns the display
+        // until its dependencies and its own install have finished.
+        let mut total = self.total_count.lock().unwrap();
+        if *total != 0 || total_count == 0 {
+            return InstallBatch::default();
+        }
+        *total = total_count;
+        drop(total);
         progress_trace!("init_footer: total_count={}", total_count);
-
-        // Don't show header when there's only 1 tool - individual progress bar is sufficient
-        if total_count <= 1 {
-            return;
-        }
-
-        // Don't show header in quiet mode
-        if self.quiet {
-            return;
-        }
 
         // Create header job showing overall progress (only in progress UI mode)
         // Left-aligned, colored header with "mise VERSION by @jdx" and cur/total count
-        if self.use_progress_ui && !dry_run {
+        if total_count > 1 && self.use_progress_ui {
             use crate::style;
 
             // Build colored header text parts
@@ -348,11 +407,19 @@ impl MultiProgressReport {
             let by_text = format!("{}", style::edim("by @jdx"));
 
             // Template showing: "mise VERSION by @jdx                  [cur/total]"
-            let header_body = "{{ mise }} {{ version }} {{ by | flex_fill }} {{ progress }}";
+            let header_body = if manager.is_some() {
+                "{{ mise }} {{ manager | flex_fill }} {{ progress_bar(width=20) }} {{ progress }}"
+            } else {
+                "{{ mise }} {{ version }} {{ by | flex_fill }} {{ progress }}"
+            };
 
-            let job = ProgressJobBuilder::new()
+            let builder = ProgressJobBuilder::new();
+            #[cfg(unix)]
+            let builder = builder.activity(manager.unwrap_or("Tools"));
+            let job = builder
                 .body(header_body)
                 .prop("mise", &mise_text)
+                .prop("manager", manager.unwrap_or_default())
                 .prop("version", &version_text)
                 .prop("by", &by_text)
                 .prop("progress", &format!("[0/{}]", total_count))
@@ -361,9 +428,10 @@ impl MultiProgressReport {
                 .start();
             *self.header_job.lock().unwrap() = Some(job);
         }
+        InstallBatch { owner: Some(self) }
     }
 
-    pub fn footer_inc(&self, n: usize) {
+    fn footer_inc(&self, n: usize) {
         if n == 0 {
             return;
         }
@@ -382,12 +450,19 @@ impl MultiProgressReport {
         }
     }
 
-    pub fn footer_finish(&self) {
+    fn footer_finish(&self, success: bool) {
         let total = *self.total_count.lock().unwrap();
         let completed = *self.completed_count.lock().unwrap();
 
         progress_trace!("footer_finish: completed={}, total={}", completed, total);
 
+        if let Some(job) = self.header_job.lock().unwrap().take() {
+            job.set_status(if success {
+                progress::ProgressStatus::Done
+            } else {
+                progress::ProgressStatus::Failed
+            });
+        }
         self.finish_progress();
     }
 
@@ -420,6 +495,57 @@ impl MultiProgressReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_tool_error_releases_the_footer_for_the_next_install() {
+        let report = MultiProgressReport::new();
+        {
+            let tools = report.init_footer(None, 1);
+            tools.advance(1);
+            // Return without finish(), as on a failed pre-install hook.
+        }
+        let packages = report.init_footer(Some("brew"), 3);
+        packages.advance(1);
+        assert_eq!(*report.total_count.lock().unwrap(), 3);
+        assert_eq!(*report.completed_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn nested_formula_batches_leave_cask_counts_alone() {
+        let report = Arc::new(MultiProgressReport::new());
+        for count in [1, 2] {
+            let casks = report.init_footer(Some("cask"), count);
+            // A Brew source build can install Ruby through the toolset.
+            let tools = std::iter::once(("ruby".to_string(), "ruby".to_string()));
+            assert!(crate::install_progress::install_progress(&report, tools).is_none());
+            let ruby = report.init_footer(None, 1);
+            ruby.advance(1);
+            ruby.finish(true);
+            let deps = report.init_footer(Some("brew"), 2);
+            deps.advance(1);
+            deps.advance(1);
+            deps.finish(true);
+            assert_eq!(*report.total_count.lock().unwrap(), count);
+            assert_eq!(*report.completed_count.lock().unwrap(), 0);
+            for _ in 0..count {
+                casks.advance(1);
+            }
+            assert_eq!(*report.completed_count.lock().unwrap(), count);
+            casks.finish(true);
+            assert_eq!(*report.total_count.lock().unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_keeps_the_original_result_after_the_spinner_starts() {
+        let result =
+            MultiProgressReport::during_lookup("brew", "checking packages".into(), false, async {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                Err::<(), _>("lookup failed")
+            })
+            .await;
+        assert_eq!(result, Err("lookup failed"));
+    }
 
     #[tokio::test]
     async fn test_multi_progress_report() {

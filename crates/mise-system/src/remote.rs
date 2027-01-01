@@ -1171,7 +1171,30 @@ async fn run_staged(
         Some(last_applied(session, &mise).await)
     };
     info!("{}: running mise bootstrap", session.host.name);
-    let result = session.status_async(&argv, true).await;
+    let started = std::time::Instant::now();
+    let command = session.status_async(&argv, true);
+    // A single interactive SSH session owns the terminal, including any
+    // prompts and progress bars. Only write updates between plain log lines.
+    let result =
+        if !options.dry_run && (session.prefix.is_some() || !console::user_attended_stderr()) {
+            with_elapsed_updates(command, std::time::Duration::from_secs(60), || {
+                info!(
+                    "{}: still running mise bootstrap ({})",
+                    session.host.name,
+                    super::remote_fleet::format_duration(started.elapsed())
+                );
+            })
+            .await
+        } else {
+            command.await
+        };
+    if result.is_ok() && !options.dry_run {
+        info!(
+            "{}: mise bootstrap finished in {}",
+            session.host.name,
+            super::remote_fleet::format_duration(started.elapsed())
+        );
+    }
     if options.relay.is_some() {
         info!(
             "borrowed GitHub access has ended; future private updates require remote credentials or another relay-enabled session"
@@ -1187,6 +1210,21 @@ async fn run_staged(
         ),
         None => None,
     })
+}
+
+async fn with_elapsed_updates<T>(
+    command: impl Future<Output = T>,
+    interval: std::time::Duration,
+    mut update: impl FnMut(),
+) -> T {
+    tokio::pin!(command);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut command => return result,
+            _ = tokio::time::sleep(interval) => update(),
+        }
+    }
 }
 
 /// The host's last-applied record as JSON (`null` when it has none yet), or
@@ -3888,6 +3926,33 @@ fn dedupe_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn elapsed_updates_do_not_restart_the_command_or_hide_failure() {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut send = Some(send);
+        let mut updates = 0;
+        let result = with_elapsed_updates(
+            async {
+                recv.await.unwrap();
+                Err::<(), _>("ssh failed")
+            },
+            std::time::Duration::ZERO,
+            || {
+                updates += 1;
+                if updates == 2 {
+                    send.take().unwrap().send(()).unwrap();
+                }
+            },
+        )
+        .await;
+        assert_eq!(updates, 2);
+        assert_eq!(result, Err("ssh failed"));
+        with_elapsed_updates(async {}, std::time::Duration::ZERO, || {
+            panic!("fast command")
+        })
+        .await;
+    }
 
     #[test]
     fn login_shell_path_takes_the_last_marked_lines() {

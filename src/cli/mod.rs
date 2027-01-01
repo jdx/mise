@@ -1177,6 +1177,76 @@ fn cd_flag(args: &[String]) -> Option<PathBuf> {
     cd
 }
 
+/// Decide whether to start the supervisor before creating a runtime.
+/// Use the same command tree and task-argument escaping as the real parse:
+/// a task's own `--silent` must not silence mise.
+#[cfg(unix)]
+pub(crate) fn progress_label(args: &[String]) -> Option<&'static str> {
+    use usage_rs::Event;
+
+    let cmd = Cli::command();
+    let args = escape_task_args(cmd, &preprocess_args_for_naked_run(cmd, args));
+    let argv = args
+        .iter()
+        .skip(1)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let mut parser = usage_rs::Parser::new(cmd, &argv);
+    let mut label = None;
+    let mut quiet = None;
+    let mut hidden_output = None;
+    while let Some(event) = parser.next_event() {
+        match event.ok()? {
+            Event::Command(command) if label.is_none() => match command.name {
+                "run" => label = Some("mise run"),
+                "bootstrap" => label = Some("mise bootstrap"),
+                _ => return None,
+            },
+            // With a separator, `mise TASK -- ARGS` binds the task on
+            // the root command instead of inserting a run subcommand.
+            Event::Arg { value, .. } if label.is_none() => {
+                if parser.double_dash_seen() || matches!(value, b"help" | b"-h" | b"--help") {
+                    return None;
+                }
+                label = Some("mise run");
+            }
+            Event::Flag { flag, value, .. } => {
+                let names = flag.longs();
+                // CLI values override environment defaults. Global logging
+                // flags override one another, independently of task style.
+                if names.contains("output") {
+                    hidden_output = Some(matches!(value, Some(b"silent" | b"quiet")));
+                } else if names.contains("quiet") || names.contains("silent") {
+                    quiet = Some(true);
+                } else if ["verbose", "debug", "trace", "log-level"]
+                    .iter()
+                    .any(|&name| names.contains(name))
+                {
+                    quiet = Some(false);
+                } else if names.contains("raw")
+                    || names.contains("help")
+                    || names.contains("version")
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let label = label?;
+    let run = label == "mise run";
+    let quiet = quiet.unwrap_or_else(|| {
+        crate::env::var_is_true("MISE_QUIET") || (run && crate::env::var_is_true("MISE_SILENT"))
+    });
+    let hidden_output = hidden_output.unwrap_or_else(|| {
+        run && matches!(
+            std::env::var("MISE_TASK_OUTPUT").as_deref(),
+            Ok("silent" | "quiet")
+        )
+    });
+    (!quiet && !hidden_output).then_some(label)
+}
+
 /// Recognize the query path before configuration loading, even when query arguments are invalid.
 /// Parser events distinguish command names from flag values and task or exec payloads.
 fn is_packages_where_query(args: &[String]) -> bool {

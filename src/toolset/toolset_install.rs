@@ -28,7 +28,7 @@ use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::tool_source::ToolSource;
 use crate::toolset::tool_version::{ResolveOptions, ToolVersion};
 use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progress};
-use crate::ui::multi_progress_report::MultiProgressReport;
+use crate::ui::multi_progress_report::{InstallBatch, MultiProgressReport};
 use crate::{backend, config, env, hooks, runtime_symlinks, shims};
 
 /// The options of `request` that can change where its commands are found, such as `bin_path`,
@@ -440,11 +440,6 @@ impl Toolset {
 
         // Initialize a footer for the entire install session once (before batching)
         let mpr = MultiProgressReport::get();
-        let footer_reason = if opts.dry_run {
-            format!("{} (dry-run)", opts.reason)
-        } else {
-            opts.reason.clone()
-        };
         let lookup = std::mem::take(&mut *self.lookup.lock().unwrap());
         let mut install_progress = progress.or_else(|| {
             let progress = (!opts.raw && !opts.dry_run)
@@ -461,9 +456,11 @@ impl Toolset {
         {
             progress.hide_success_summary();
         }
-        if install_progress.is_none() {
-            mpr.init_footer(opts.dry_run, &footer_reason, versions.len());
-        }
+        let footer = if opts.dry_run || install_progress.is_some() {
+            InstallBatch::default()
+        } else {
+            mpr.init_footer(None, versions.len())
+        };
 
         let preinstall_ts = if opts.dry_run {
             None
@@ -511,7 +508,7 @@ impl Toolset {
 
         // Build dependency graph and install using Kahn's algorithm
         let (installed, failed, attempted_failures) = self
-            .install_with_deps(config, versions, opts, install_progress.as_deref())
+            .install_with_deps(config, versions, opts, install_progress.as_deref(), &footer)
             .await;
         // Capture the completed installation itself before config reload, floating-link
         // rebuilds, or a caller's later config write can change what a second lookup sees.
@@ -538,7 +535,7 @@ impl Toolset {
         // Update footer for errors found before install tasks are spawned.
         let pre_install_error_count = disabled_backend_errors.len() + plugin_errors.len();
         if pre_install_error_count > 0 {
-            mpr.footer_inc(pre_install_error_count);
+            footer.advance(pre_install_error_count);
         }
 
         // Combine plugin errors with installation failures
@@ -636,8 +633,9 @@ impl Toolset {
         }
 
         // Finish the global footer before running hooks so output isn't masked
-        if !opts.dry_run {
-            mpr.footer_finish();
+        footer.finish(all_failed.is_empty());
+        if install_progress.is_some() && !opts.dry_run {
+            mpr.finish_progress();
         }
 
         if opts.dry_run {
@@ -834,6 +832,7 @@ impl Toolset {
         versions: Vec<ToolRequest>,
         opts: &InstallOptions,
         install_progress: Option<&dyn InstallProgress>,
+        footer: &InstallBatch<'_>,
     ) -> (
         Vec<ToolVersion>,
         Vec<(ToolRequest, jdx_err::Error)>,
@@ -910,22 +909,19 @@ impl Toolset {
 
                 // Handle completed installations first (higher priority)
                 Some(result) = jset.join_next() => {
-                    let mpr = MultiProgressReport::get();
+                    footer.advance(1);
                     match result {
                         Ok((tr, Ok(tv))) => {
-                            mpr.footer_inc(1);
                             installed.push(tv);
                             tool_deps.lock().await.complete_success(&tr);
                         }
                         Ok((tr, Err(e))) => {
-                            mpr.footer_inc(1);
                             attempted_failures.push(tr.clone());
                             failed.push((tr.clone(), e));
                             tool_deps.lock().await.complete_failure(&tr);
                         }
                         Err(e) => {
                             // Task panicked - try to recover the tool request from in_flight tracking
-                            mpr.footer_inc(1);
                             if let Some(tr) = in_flight.remove(&e.id()) {
                                 attempted_failures.push(tr.clone());
                                 failed.push((tr.clone(), jdx_err::err!("Installation task panicked: {e:#}")));
@@ -946,7 +942,7 @@ impl Toolset {
                                 Ok(p) => p,
                                 Err(e) => {
                                     // Mark as failed and notify tool_deps so dependents are blocked
-                                    MultiProgressReport::get().footer_inc(1);
+                                    footer.advance(1);
                                     failed.push((tr.clone(), jdx_err::err!("Failed to acquire semaphore: {}", e)));
                                     tool_deps.lock().await.complete_failure(&tr);
                                     continue;
@@ -984,21 +980,18 @@ impl Toolset {
 
         // Wait for all remaining tasks to complete
         while let Some(result) = jset.join_next().await {
-            let mpr = MultiProgressReport::get();
+            footer.advance(1);
             match result {
                 Ok((tr, Ok(tv))) => {
-                    mpr.footer_inc(1);
                     installed.push(tv);
                     tool_deps.lock().await.complete_success(&tr);
                 }
                 Ok((tr, Err(e))) => {
-                    mpr.footer_inc(1);
                     attempted_failures.push(tr.clone());
                     failed.push((tr.clone(), e));
                     tool_deps.lock().await.complete_failure(&tr);
                 }
                 Err(e) => {
-                    mpr.footer_inc(1);
                     if let Some(tr) = in_flight.remove(&e.id()) {
                         attempted_failures.push(tr.clone());
                         failed.push((
@@ -1021,7 +1014,7 @@ impl Toolset {
                 tr.clone(),
                 jdx_err::err!("Skipped due to failed dependency"),
             ));
-            MultiProgressReport::get().footer_inc(1);
+            footer.advance(1);
         }
 
         // Sort installed versions by original request order to preserve user's intended ordering

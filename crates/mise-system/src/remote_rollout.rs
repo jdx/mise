@@ -248,6 +248,7 @@ where
 {
     let batches = batches(names.len(), batch_size);
     let total = batches.len();
+    let fleet = mise_ui::activity::Activity::start("Fleet", Some(names.len()));
     let mut outcomes = Vec::with_capacity(names.len());
     let mut stopped_after = None;
     for (number, batch) in batches.into_iter().enumerate() {
@@ -260,12 +261,30 @@ where
             }));
             continue;
         }
+        if total > 1 {
+            info!(
+                "bootstrap remote batch [{}/{total}]: {}",
+                number + 1,
+                names[batch.clone()].join(", ")
+            );
+        }
         let start = batch.start;
         let schedule = Schedule {
             parallel: batch.len(),
             max_failures: None,
         };
-        let ran = run_hosts(&names[batch], schedule, &fatal, |index| job(start + index)).await?;
+        if let Some(fleet) = &fleet {
+            fleet.message(format!("batch {}/{total}", number + 1));
+        }
+        let ran = run_hosts(&names[batch], schedule, &fatal, |index| {
+            mise_ui::activity::Activity::track(
+                fleet.as_ref(),
+                &names[start + index],
+                job(start + index),
+                |result| result.as_ref().is_ok_and(|checked| checked.health.is_ok()),
+            )
+        })
+        .await?;
         let mut failed = false;
         for outcome in ran {
             let outcome = match outcome.report {
@@ -291,6 +310,9 @@ where
         if failed && !keep_going {
             stopped_after = Some(number + 1);
         }
+    }
+    if let Some(fleet) = fleet {
+        fleet.finish(outcomes.iter().all(|host| host.result == HostResult::Ok));
     }
     Ok(Rolled {
         outcomes,

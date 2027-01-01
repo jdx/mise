@@ -42,6 +42,11 @@ remove from the host's last-applied record (the same record
 dotfiles, tools, or the `bootstrap` task, and shows `-` for a failed host, a
 dry run, or a host whose mise writes no such record.
 
+For a rolling apply with several batches, mise names the hosts as each batch
+starts. With prefixed output or no terminal, mise reports elapsed time once
+a minute while each remote bootstrap command runs. The time printed when
+the command succeeds excludes setup and health checks.
+
 With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
 connections never ask for a key passphrase or a new host key on your terminal
 at once: use `ssh-agent`, and connect to each host once beforehand (a run

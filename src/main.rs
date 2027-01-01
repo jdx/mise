@@ -68,6 +68,47 @@ fn raise_nofile_limit() {
     }
 }
 
+/// The supervisor owns signals and redraws. Start it before creating the
+/// runtime, only for explicit invocations and only at the top of a tree.
+#[cfg(unix)]
+fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
+    use clx::execution::{Format, Host, protocol};
+    if protocol::attach()
+        || std::env::var_os("MISE_CLX").is_none()
+        || !args
+            .first()
+            .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
+        || clx::progress::is_disabled()
+    {
+        return Ok(None);
+    }
+    let Some(label) = cli::progress_label(args) else {
+        return Ok(None);
+    };
+    let format = match std::env::var("MISE_CLX").as_deref() {
+        Ok("auto" | "1") => Format::detect(),
+        Ok("agent") => Format::Agent,
+        Ok("terminal") => Format::Terminal,
+        Ok("ci") => Format::Ci,
+        Ok("jsonl") => Format::Jsonl,
+        Ok("0" | "off" | "") => return Ok(None),
+        _ => {
+            return Err(std::io::Error::other(
+                "MISE_CLX expects auto, terminal, ci, agent, jsonl or off",
+            ));
+        }
+    };
+    let mut host = Host::new(label).format(format);
+    if let Some(path) = std::env::var_os("MISE_CLX_EVENTS") {
+        host = host.events(path);
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(std::env::args_os().skip(1))
+        .env_remove("MISE_CLX")
+        .env_remove("MISE_CLX_EVENTS");
+    host.run(cmd).map(Some)
+}
+
 fn main() -> ExitCode {
     #[cfg(all(nix_store, target_os = "linux"))]
     if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
@@ -112,6 +153,15 @@ fn main() -> ExitCode {
         mise::exit::exit_with_windows_status(code as u32);
         #[cfg(not(windows))]
         return exit::status(code);
+    }
+    #[cfg(unix)]
+    match progress_host(&early_args) {
+        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("mise: cannot start progress display: {err}");
+            return ExitCode::FAILURE;
+        }
     }
     install_panic_hook();
     // While this is the only thread, and before anything below can start a command.
