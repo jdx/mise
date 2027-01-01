@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+
+# `mise dot status --json` says whether a target was edited since mise last
+# wrote it, in agreement with what an apply marks and warns about.
+since() {
+  mise dot status --json "$1" | jq -r '.files[] | [.state, .since_last_write] | join(",")'
+}
+export -f since
+
+echo one >src
+echo 'name={{ "one" }}' >tmpl
+cat <<EOT >mise.toml
+[dotfiles]
+"~/.copied" = { source = "src", mode = "copy" }
+"~/.rendered" = { source = "tmpl", mode = "template" }
+"~/.linked" = { source = "src", mode = "symlink" }
+EOT
+
+# Nothing is there yet.
+assert "since ~/.copied" "missing,unknown"
+assert "since ~/.rendered" "missing,unknown"
+
+assert_succeed "mise dot apply --yes"
+assert "since ~/.copied" "applied,unchanged"
+assert "since ~/.rendered" "applied,unchanged"
+# Other modes do not have the field.
+assert "mise dot status --json ~/.linked | jq '.files[0] | has(\"since_last_write\")'" "false"
+
+# A new source over an untouched target is a normal update.
+echo two >src
+echo 'name={{ "two" }}' >tmpl
+assert "since ~/.copied" "differs,unchanged"
+assert "since ~/.rendered" "differs,unchanged"
+assert_not_contains "mise dot apply --dry-run 2>&1" "edited since"
+
+# An edited target is told apart, whether or not the source changed too.
+echo secret-edit >>"$HOME/.copied"
+echo secret-edit >>"$HOME/.rendered"
+assert "since ~/.copied" "differs,edited"
+assert "since ~/.rendered" "differs,edited"
+assert_contains "mise dot apply --dry-run 2>&1" ".copied (edited since mise last wrote it)"
+assert_not_contains "mise dot status --json 2>&1" "secret-edit"
+# Reading the status does not change the answer.
+assert "since ~/.copied" "differs,edited"
+
+# An edit that already matches the source or the render loses nothing.
+echo two >"$HOME/.copied"
+echo 'name=two' >"$HOME/.rendered"
+assert "since ~/.copied" "applied,unchanged"
+assert "since ~/.rendered" "applied,unchanged"
+
+# An apply that finds nothing to write records them, so the next source is an
+# ordinary update.
+assert_succeed "mise dot apply --yes"
+echo three >src
+echo 'name={{ "three" }}' >tmpl
+assert "since ~/.copied" "differs,unchanged"
+assert "since ~/.rendered" "differs,unchanged"
+
+# Only the content counts: one that matches but has other permissions holds no
+# edit, and an apply does not warn about one.
+echo four >src
+echo four >"$HOME/.copied"
+echo 'name={{ "four" }}' >tmpl
+echo 'name=four' >"$HOME/.rendered"
+chmod 644 src tmpl
+chmod 600 "$HOME/.copied" "$HOME/.rendered"
+assert "since ~/.copied" "differs,unchanged"
+assert "since ~/.rendered" "differs,unchanged"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+
+# An edit is still one while the source is gone.
+echo mine >"$HOME/.copied"
+mv src src.bak
+assert "since ~/.copied" "source_missing,edited"
+mv src.bak src
+
+# A link in place of the file is not a file mise can compare.
+rm "$HOME/.copied" "$HOME/.rendered"
+echo elsewhere >other
+ln -s "$PWD/other" "$HOME/.copied"
+ln -s "$PWD/other" "$HOME/.rendered"
+assert "since ~/.copied" "differs,unknown"
+assert "since ~/.rendered" "differs,unknown"
+
+# Targets that predate their entries have no record, and neither do the files
+# of a directory copy outside a group.
+echo "hand written" >"$HOME/.old-copy"
+echo "hand written" >"$HOME/.old-template"
+mkdir tree
+echo a >tree/a.conf
+cat <<EOT >mise.toml
+[dotfiles]
+"~/.old-copy" = { source = "src", mode = "copy" }
+"~/.old-template" = { source = "tmpl", mode = "template" }
+"~/tree" = { source = "tree", mode = "copy" }
+"~/.seeded" = { source = "src", mode = "copy", create_if_missing = true }
+"~/.seeded-template" = { source = "tmpl", mode = "template", create_if_missing = true }
+EOT
+assert "since ~/.old-copy" "differs,unknown"
+assert "since ~/.old-template" "differs,unknown"
+assert_succeed "mise dot apply --yes"
+assert "since ~/.old-copy" "applied,unchanged"
+assert "since ~/.old-template" "applied,unchanged"
+assert "since ~/tree" "applied,unknown"
+
+# An entry that only seeds its target leaves the edit alone, so it is applied.
+echo mine >"$HOME/.seeded"
+echo mine >"$HOME/.seeded-template"
+assert "since ~/.seeded" "applied,edited"
+assert_succeed "mise dot apply --yes"
+assert "since ~/.seeded" "applied,edited"
+assert "since ~/.seeded-template" "applied,edited"
+
+# The files of a dotfile group have records: one answer for a directory, or for
+# the part of it that is named.
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/etc/tree"
+echo a >"$DOTS/etc/tree/a.conf"
+echo b >"$DOTS/etc/tree/b.conf"
+ln -s a.conf "$DOTS/etc/tree/link.conf"
+echo one >"$DOTS/etc/one.conf"
+cat <<EOT >mise.toml
+[dotfile_groups.etc]
+root = "etc"
+mode = "copy"
+entries."~/etc-copy" = { source = "tree" }
+entries."~/one.conf" = { source = "one.conf" }
+EOT
+assert "since ~/etc-copy" "missing,unknown"
+assert_succeed "mise dot apply --yes"
+assert "since ~/etc-copy" "applied,unchanged"
+echo a2 >"$DOTS/etc/tree/a.conf"
+echo one2 >"$DOTS/etc/one.conf"
+assert "since ~/etc-copy" "differs,unchanged"
+assert "since ~/one.conf" "differs,unchanged"
+echo local >>"$HOME/etc-copy/b.conf"
+echo local >>"$HOME/one.conf"
+assert "since ~/etc-copy" "differs,edited"
+assert "since ~/etc-copy/a.conf" "differs,unchanged"
+assert "since ~/etc-copy/b.conf" "differs,edited"
+assert "since ~/one.conf" "differs,edited"
+assert_contains "mise dot apply --dry-run 2>&1" "1 edited since mise last wrote them"
+
+# A file that cannot be read is not taken for an unchanged one.
+echo b >"$HOME/etc-copy/b.conf"
+assert "since ~/etc-copy" "differs,unchanged"
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 "$HOME/etc-copy/b.conf"
+  assert "since ~/etc-copy" "differs,unknown"
+  chmod 644 "$HOME/etc-copy/b.conf"
+fi
+
+# Without its source directory there is nothing to compare, or to apply.
+mv "$DOTS/etc/tree" "$DOTS/etc/tree.bak"
+assert "since ~/etc-copy" "source_missing,unknown"
+mv "$DOTS/etc/tree.bak" "$DOTS/etc/tree"
+
+# A link counts by its text, also when the group has only links.
+mkdir -p "$DOTS/links/tree"
+ln -s one "$DOTS/links/tree/link"
+cat <<EOT >>mise.toml
+
+[dotfile_groups.links]
+root = "links"
+mode = "copy"
+entries."~/links" = { source = "tree" }
+EOT
+assert_succeed "mise dot apply --yes ~/links"
+assert "since ~/links" "applied,unchanged"
+ln -sfn two "$DOTS/links/tree/link"
+assert "since ~/links" "differs,unchanged"
+ln -sfn mine "$HOME/links/link"
+assert "since ~/links" "differs,unknown"
+rm "$DOTS/links/tree/link" "$HOME/links/link"
+echo file >"$DOTS/links/tree/link"
+echo mine >"$HOME/links/link"
+assert "since ~/links" "differs,unknown"
+echo file >"$HOME/links/link"
+assert "since ~/links" "applied,unchanged"
+
+# An apply that puts a link in place of an edited file loses the edit, even if
+# the link leads to the same content.
+assert_succeed "mise dot apply --yes ~/links"
+echo elsewhere >"$DOTS/links/tree/other"
+ln -sfn other "$DOTS/links/tree/link"
+echo elsewhere >"$HOME/links/link"
+assert "since ~/links" "differs,edited"
+
+# A file the group did not deploy has no record.
+echo new >"$DOTS/etc/tree/new.conf"
+echo mine >"$HOME/etc-copy/new.conf"
+assert "since ~/etc-copy" "differs,unknown"
+
+# A target that cannot be read is applied by its mode alone. An apply does not
+# record the new source for it, since the target may still hold the old one.
+if [[ $(id -u) != 0 ]]; then
+  echo one >secret-src
+  echo 'v={{ "one" }}' >secret-tmpl
+  cat <<EOT >mise.toml
+[dotfiles]
+"~/.secret" = { source = "secret-src", mode = "copy", permissions = "0200" }
+"~/.secret-template" = { source = "secret-tmpl", mode = "template", permissions = "0200" }
+EOT
+  assert_succeed "mise dot apply --yes"
+  assert "since ~/.secret" "applied,unknown"
+  echo two >secret-src
+  echo 'v={{ "two" }}' >secret-tmpl
+  assert_succeed "mise dot apply --yes"
+  chmod 600 "$HOME/.secret" "$HOME/.secret-template"
+  assert "cat $HOME/.secret" "one"
+  assert "since ~/.secret" "differs,unchanged"
+  assert "since ~/.secret-template" "differs,unchanged"
+fi
+
+# A file seen through a link that an apply replaces is not the target, so it is
+# no edit of it, and the apply leaves it alone.
+echo 'v={{ "one" }}' >deep-tmpl
+mkdir -p linktree "$HOME/outside"
+ln -s "$HOME/outside" linktree/sub
+write_deep_template() {
+  cat <<EOT >mise.toml
+[dotfiles]
+"~/dest/sub/file" = { source = "deep-tmpl", mode = "template" }
+EOT
+}
+write_deep_template
+assert_succeed "mise dot apply --yes"
+rm -r "$HOME/dest"
+cat <<EOT >mise.toml
+[dotfiles]
+"~/dest" = { source = "linktree", mode = "copy" }
+EOT
+assert_succeed "mise dot apply --yes"
+echo unrelated >"$HOME/outside/file"
+write_deep_template
+assert "since ~/dest/sub/file" "differs,unknown"
+assert_not_contains "mise dot apply --yes 2>&1" "was edited since"
+assert "cat $HOME/outside/file" "unrelated"
+assert "since ~/dest/sub/file" "applied,unchanged"
