@@ -529,6 +529,7 @@ export const values: Record<string, string> = {
     "compose.<key>.project_dir": '"/srv/app"',
     "compose.<key>.files": '["compose.yaml", "compose.prod.yaml"]',
     "compose.<key>.env_files": '[".env"]',
+    "compose.<key>.fnox_dir": '"stacks/app"',
     "compose.<key>.project_name": '"app"',
     "compose.<key>.profiles": '["dev"]',
     "compose.<key>.services": '["web", "db", "migrate"]',

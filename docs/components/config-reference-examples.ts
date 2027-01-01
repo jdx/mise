@@ -1825,6 +1825,11 @@ database_password = "DATABASE_PASSWORD"
 project_dir = "/srv/app"
 secrets = ["database_password"]
 `,
+  "bootstrap.compose.<key>.fnox_secrets": toml`
+[bootstrap.compose.app]
+project_dir = "/srv/app"
+fnox_secrets = ["DATABASE_PASSWORD", "SESSION_KEY"]
+`,
   "bootstrap.repeat": toml`
 [bootstrap.repeat.runners]
 for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"

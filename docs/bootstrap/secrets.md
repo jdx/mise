@@ -112,6 +112,10 @@ project_dir = "/opt/app"
 secrets = ["database_password"]
 ```
 
+A project that only needs values from fnox can list them in
+[`fnox_secrets`](/bootstrap/compose.html#fnox-secrets) instead, without an entry
+for each in `[bootstrap.secrets]`.
+
 Unlike templates, a project needs its inputs for `status` and `plan` too. A full
 `mise bootstrap` resolves them before it changes anything.
 
