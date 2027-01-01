@@ -44,10 +44,13 @@ pub(super) async fn capture_steps(
     let mut plan = system::resources::plan(
         config,
         secrets,
-        !skip.contains(&BootstrapPart::Firewall),
-        !skip.contains(&BootstrapPart::Settings),
-        !skip.contains(&BootstrapPart::Compose),
-        false,
+        system::resources::PlanParts {
+            firewall: !skip.contains(&BootstrapPart::Firewall),
+            host: !skip.contains(&BootstrapPart::Settings),
+            windows_environment: !skip.contains(&BootstrapPart::WindowsEnvironment),
+            compose: !skip.contains(&BootstrapPart::Compose),
+            on_change: false,
+        },
         system::managed_files::PlannedPrincipals::CheckedByFilesStep,
     )
     .await;

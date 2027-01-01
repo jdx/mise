@@ -1014,10 +1014,14 @@ impl Bootstrap {
             let plan = system::resources::plan(
                 &config,
                 &secrets,
-                !skip.contains(&BootstrapPart::Firewall),
-                !skip.contains(&BootstrapPart::Settings) && !in_user_part,
-                true,
-                false,
+                system::resources::PlanParts {
+                    firewall: !skip.contains(&BootstrapPart::Firewall),
+                    host: !skip.contains(&BootstrapPart::Settings) && !in_user_part,
+                    windows_environment: !skip.contains(&BootstrapPart::WindowsEnvironment)
+                        && !in_user_part,
+                    compose: true,
+                    on_change: false,
+                },
                 system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;

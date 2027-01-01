@@ -262,39 +262,128 @@ fn variable_plan(name: &str, desired: Option<&str>, stored: &io::Result<Stored>)
     )
 }
 
+/// The `Path` of the machine, and how Windows reads it.
 #[cfg(any(windows, test))]
-fn path_plan(
-    entry: &str,
-    stored: &io::Result<Stored>,
-    expand: impl Fn(&str) -> String,
-) -> ResourcePlan {
-    let (current, action) = match stored {
-        Ok(Stored::Text { value, .. }) if lists(value, entry, expand) => {
-            ("present".to_string(), ResourceAction::Noop)
-        }
-        Ok(Stored::Text { .. }) => ("missing".to_string(), ResourceAction::Create),
-        // Every Windows has a Path. Writing a new one over what mise cannot read would break it.
-        Ok(other) => (
-            format!("unknown (the Path of this machine is {})", other.describe()),
-            ResourceAction::Unknown,
-        ),
-        Err(error) => (format!("unknown ({error})"), ResourceAction::Unknown),
-    };
-    ResourcePlan::new(
-        ResourceId::new(PATH_ENTRY, entry),
-        current,
-        "present",
-        action,
-    )
+#[derive(Clone, Debug)]
+struct MachinePath {
+    value: String,
+    expands: bool,
 }
 
-/// Whether this `Path` has the directory, as written or once its variables are replaced.
 #[cfg(any(windows, test))]
-fn lists(path: &str, entry: &str, expand: impl Fn(&str) -> String) -> bool {
-    split_path(path).any(|other| {
-        comparable(other) == comparable(entry)
-            || comparable(&expand(other)) == comparable(&expand(entry))
-    })
+impl MachinePath {
+    fn from_stored(stored: Stored) -> Result<Self> {
+        match stored {
+            Stored::Text { value, expands } => Ok(Self { value, expands }),
+            // Every Windows has a Path. Writing a new one over what mise cannot read would break it.
+            other => bail!("the Path of this machine is {}", other.describe()),
+        }
+    }
+
+    /// Whether the directory is in it. Windows replaces names only when the type of the value
+    /// says so, and otherwise an entry with one leads nowhere.
+    fn lists(&self, entry: &str, expand: impl Fn(&str) -> String) -> bool {
+        let entry = comparable(&expand(entry));
+        split_path(&self.value).any(|other| {
+            if self.expands {
+                comparable(&expand(other)) == entry
+            } else {
+                !has_reference(other) && comparable(other) == entry
+            }
+        })
+    }
+
+    /// Adds the directory at the end, unless it is there. The rest stays as it is.
+    fn add(&mut self, entry: &str, expand: impl Fn(&str) -> String) -> bool {
+        if self.lists(entry, expand) {
+            return false;
+        }
+        self.value.truncate(self.value.trim_end_matches(';').len());
+        if !self.value.is_empty() {
+            self.value.push(';');
+        }
+        self.value.push_str(entry);
+        self.expands |= has_reference(entry);
+        true
+    }
+}
+
+/// One plan for each entry. An entry that names the directory of an earlier one adds nothing.
+#[cfg(any(windows, test))]
+fn path_plans(
+    entries: &[String],
+    stored: Result<Stored>,
+    expand: impl Fn(&str) -> String,
+) -> Vec<ResourcePlan> {
+    let mut path = stored.and_then(MachinePath::from_stored);
+    entries
+        .iter()
+        .map(|entry| {
+            let (current, action) = match &mut path {
+                Ok(path) => {
+                    if path.add(entry, &expand) {
+                        ("missing".to_string(), ResourceAction::Create)
+                    } else {
+                        ("present".to_string(), ResourceAction::Noop)
+                    }
+                }
+                Err(error) => (format!("unknown ({error})"), ResourceAction::Unknown),
+            };
+            ResourcePlan::new(
+                ResourceId::new(PATH_ENTRY, entry),
+                current,
+                "present",
+                action,
+            )
+        })
+        .collect()
+}
+
+/// Names that Windows sets to the same value for every account without keeping them with the
+/// variables of the machine.
+#[cfg(any(windows, test))]
+const SAME_FOR_EVERYONE: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "COMPUTERNAME",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PUBLIC",
+    "SystemDrive",
+    "SystemRoot",
+];
+
+/// The text with each `%NAME%` that `lookup` knows replaced. Others stay as they are.
+#[cfg(any(windows, test))]
+fn expand_with(text: &str, lookup: &impl Fn(&str) -> Option<String>, depth: usize) -> String {
+    let mut expanded = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        expanded.push_str(before);
+        let value = after
+            .split_once('%')
+            .and_then(|(name, after)| Some((lookup(name)?, after)));
+        match value {
+            Some((value, after)) => {
+                // a value can name other variables, or by mistake itself
+                if depth > 0 {
+                    expanded.push_str(&expand_with(&value, lookup, depth - 1));
+                } else {
+                    expanded.push_str(&value);
+                }
+                rest = after;
+            }
+            None => {
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded + rest
 }
 
 /// The entries of a `Path`. A semicolon between quotes belongs to an entry.
@@ -319,19 +408,6 @@ fn comparable(entry: &str) -> String {
         .to_lowercase()
 }
 
-/// This `Path` with the entries at its end. The rest stays as it is.
-#[cfg(any(windows, test))]
-fn with_entries(path: &str, entries: &[&str]) -> String {
-    let mut path = path.trim_end_matches(';').to_string();
-    for entry in entries {
-        if !path.is_empty() {
-            path.push(';');
-        }
-        path.push_str(entry);
-    }
-    path
-}
-
 /// How each declared variable and `Path` entry compares with the machine. Changes nothing.
 #[cfg(not(windows))]
 pub fn plans(_environment: &Environment) -> Vec<ResourcePlan> {
@@ -346,19 +422,37 @@ pub fn plans(environment: &Environment) -> Vec<ResourcePlan> {
         .map(|(name, value)| variable_plan(name, value.as_deref(), &registry::read(name)))
         .collect::<Vec<_>>();
     if !environment.path.is_empty() {
-        let stored = registry::read("Path");
-        plans.extend(
-            environment
-                .path
-                .iter()
-                .map(|entry| path_plan(entry, &stored, registry::expand)),
-        );
+        plans.extend(path_plans(
+            &environment.path,
+            registry::read("Path").map_err(Into::into),
+            |text| expand(environment, text),
+        ));
     }
     let elevated = crate::windows_security::is_elevated();
     for plan in &mut plans {
         plan.needs_sudo = plan.action.is_change() && !elevated;
     }
     plans
+}
+
+/// The text as an account without variables of its own gets it once the config is applied. The
+/// variables of this process can differ from those of the machine, so they do not count.
+#[cfg(windows)]
+fn expand(environment: &Environment, text: &str) -> String {
+    let lookup = |name: &str| {
+        if let Some(declared) = environment.variable(name) {
+            return declared.clone();
+        }
+        if let Ok(Stored::Text { value, .. }) = registry::read(name) {
+            return Some(value);
+        }
+        SAME_FOR_EVERYONE
+            .iter()
+            .any(|other| same_name(other, name))
+            .then(|| std::env::var(name).ok())
+            .flatten()
+    };
+    expand_with(text, &lookup, 5)
 }
 
 /// Makes the machine match, or with `dry_run` only says what would change.
@@ -443,22 +537,17 @@ fn write(environment: &Environment, plans: &[ResourcePlan]) -> Result<()> {
     }
     // Read again, so that what an installer added in the meantime stays.
     let stored = registry::read("Path").map_err(|error| err!("cannot read Path: {error}"))?;
-    let Stored::Text { value, expands } = stored else {
-        bail!("the Path of this machine is {}", stored.describe());
-    };
-    let missing = environment
-        .path
-        .iter()
-        .map(String::as_str)
-        .filter(|entry| !lists(&value, entry, registry::expand))
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
+    let mut path = MachinePath::from_stored(stored)?;
+    let mut changed = false;
+    for entry in &environment.path {
+        changed |= path.add(entry, |text| expand(environment, text));
+    }
+    if !changed {
         return Ok(());
     }
-    let path = with_entries(&value, &missing);
-    check_length("Path", &path)?;
-    let expands = expands || missing.iter().any(|entry| has_reference(entry));
-    registry::write("Path", &path, expands).map_err(|error| err!("cannot change Path: {error}"))
+    check_length("Path", &path.value)?;
+    registry::write("Path", &path.value, path.expands)
+        .map_err(|error| err!("cannot change Path: {error}"))
 }
 
 #[cfg(windows)]
@@ -468,7 +557,6 @@ mod registry {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY, RegDeleteKeyValueW,
         RegGetValueW, RegSetKeyValueW,
@@ -564,23 +652,6 @@ mod registry {
         result(unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()) })
     }
 
-    /// The text with the variables of this process in it. Unknown ones stay as they are.
-    pub(super) fn expand(text: &str) -> String {
-        let Ok(source) = wide(OsStr::new(text)) else {
-            return text.to_string();
-        };
-        // SAFETY: the text is NUL-terminated, and no buffer only asks for the size
-        let length = unsafe { ExpandEnvironmentStringsW(source.as_ptr(), null_mut(), 0) };
-        let mut buffer = vec![0u16; length as usize];
-        // SAFETY: the buffer has the given length
-        let written =
-            unsafe { ExpandEnvironmentStringsW(source.as_ptr(), buffer.as_mut_ptr(), length) };
-        if written == 0 || written > length {
-            return text.to_string();
-        }
-        String::from_utf16_lossy(&buffer[..written as usize - 1])
-    }
-
     /// Tells the desktop, so that the programs it starts from now on get the new environment.
     pub(super) fn announce() {
         let Ok(what) = wide(OsStr::new("Environment")) else {
@@ -614,19 +685,13 @@ mod registry {
 
         #[test]
         fn reads_the_environment_of_this_machine() {
-            let Stored::Text { value, .. } = read("pAtH").unwrap() else {
-                panic!("no Path");
-            };
+            let environment = super::super::Environment::default();
+            let expand = |text: &str| super::super::expand(&environment, text);
+            let path = super::super::MachinePath::from_stored(read("pAtH").unwrap()).unwrap();
             let system = expand(r"%SystemRoot%\System32");
             assert!(!system.contains('%'));
-            assert!(super::super::lists(&value, &system, expand));
+            assert!(path.lists(&system, expand));
             assert_eq!(read("MISE_NO_SUCH_VARIABLE").unwrap(), Stored::Missing);
-        }
-
-        #[test]
-        fn leaves_unknown_variables_in_the_text() {
-            assert_eq!(expand("%MISE_NO_SUCH_VARIABLE%"), "%MISE_NO_SUCH_VARIABLE%");
-            assert_eq!(expand(""), "");
         }
     }
 }
@@ -663,34 +728,101 @@ mod tests {
         }
     }
 
+    fn expand(text: &str) -> String {
+        let lookup = |name: &str| match name {
+            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
+            "SDK" => Some(r"%ProgramFiles%\sdk".to_string()),
+            "LOOP" => Some("%LOOP%".to_string()),
+            _ => None,
+        };
+        expand_with(text, &lookup, 5)
+    }
+
+    fn path(value: &str, expands: bool) -> MachinePath {
+        MachinePath {
+            value: value.to_string(),
+            expands,
+        }
+    }
+
+    #[test]
+    fn replaces_names() {
+        for (text, expected) in [
+            (r"%SDK%\bin;%NOPE%\x", r"C:\Program Files\sdk\bin;%NOPE%\x"),
+            ("100%", "100%"),
+            ("%NOPE%SDK%", r"%NOPEC:\Program Files\sdk"),
+            ("%LOOP%", "%LOOP%"),
+            ("", ""),
+        ] {
+            assert_eq!(expand(text), expected, "{text}");
+        }
+    }
+
     #[test]
     fn finds_entries_of_the_path() {
-        let path = r#"C:\Windows;;"C:\a;b\";%ProgramFiles%\Git\cmd;C:\Tools\"#;
-        let expand = |text: &str| text.replace("%ProgramFiles%", r"C:\Program Files");
-        let action = |entry| path_plan(entry, &text(path, true), expand).action;
+        let path = path(
+            r#"C:\Windows;;"C:\a;b\";%ProgramFiles%\Git\cmd;C:\Tools\;%NOPE%\x"#,
+            true,
+        );
         for entry in [
             r"c:\windows",
             "C:/Tools",
             r"C:\Tools\",
             r"%ProgramFiles%\Git\cmd",
             r"C:\Program Files\Git\cmd\",
+            r"%nope%\x",
         ] {
-            assert_eq!(action(entry), ResourceAction::Noop, "{entry}");
+            assert!(path.lists(entry, expand), "{entry}");
         }
         for entry in [r"C:\Tool", r"C:\a", r"b\", r"C:\Windows\System32"] {
-            assert_eq!(action(entry), ResourceAction::Create, "{entry}");
-        }
-        // never replaced by one with only the declared entries
-        for stored in [Ok(Stored::Missing), Ok(Stored::Other)] {
-            let plan = path_plan(r"C:\Tools", &stored, expand);
-            assert_eq!(plan.action, ResourceAction::Unknown);
+            assert!(!path.lists(entry, expand), "{entry}");
         }
     }
 
     #[test]
+    fn names_in_a_path_that_does_not_expand_lead_nowhere() {
+        let mut path = path(r"C:\a;%ProgramFiles%\b", false);
+        assert!(path.lists(r"C:\A", expand));
+        assert!(!path.lists(r"C:\Program Files\b", expand));
+        assert!(path.add(r"%ProgramFiles%\b", expand));
+        // from now on it does
+        assert!(path.expands);
+        assert!(path.lists(r"C:\Program Files\b", expand));
+    }
+
+    #[test]
     fn adds_entries_at_the_end() {
-        assert_eq!(with_entries(r"C:\a;;C:\b;", &["C:\\c"]), r"C:\a;;C:\b;C:\c");
-        assert_eq!(with_entries("", &["C:\\c", "C:\\d"]), r"C:\c;C:\d");
+        let mut machine = path(r"C:\a;;C:\b;", false);
+        assert!(!machine.add(r"c:\B\", expand));
+        assert!(machine.add(r"C:\c", expand));
+        assert_eq!(machine.value, r"C:\a;;C:\b;C:\c");
+        assert!(!machine.expands);
+        let mut empty = path("", true);
+        empty.add(r"C:\c", expand);
+        assert_eq!(empty.value, r"C:\c");
+    }
+
+    #[test]
+    fn plans_each_directory_once() {
+        let entries = [
+            r"%ProgramFiles%\LLVM",
+            r"C:\Program Files\LLVM",
+            r"C:\Windows",
+        ]
+        .map(str::to_string);
+        let actions = |stored| {
+            path_plans(&entries, stored, expand)
+                .iter()
+                .map(|plan| plan.action)
+                .collect::<Vec<_>>()
+        };
+        use ResourceAction::*;
+        let stored = text(r"C:\Windows", true).map_err(Into::into);
+        assert_eq!(actions(stored), [Create, Noop, Noop]);
+        // never replaced by one with only the declared entries
+        for stored in [Ok(Stored::Missing), Ok(Stored::Other)] {
+            assert_eq!(actions(stored), [Unknown; 3]);
+        }
     }
 
     #[test]

@@ -54,26 +54,39 @@ fn add_windows_account_dependencies(
     Ok(())
 }
 
+/// What [`plan`] covers besides the parts that it always covers.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanParts {
+    /// The firewall. Inspecting it needs elevation.
+    pub firewall: bool,
+    /// `[bootstrap.settings.host]`.
+    pub host: bool,
+    /// `[bootstrap.windows.environment]`.
+    pub windows_environment: bool,
+    /// The state of Compose projects, which takes calls to Compose and the secrets of the projects.
+    /// Without it they are in the plan uninspected.
+    pub compose: bool,
+    /// The `on_change` commands that files and directories have due. Off when hooks are disabled.
+    pub on_change: bool,
+}
+
 /// Build the resource plan currently supported by the provisioning engine.
 /// Other bootstrap sections will move into this graph as resource adapters land.
 ///
-/// `include_firewall = false` leaves the firewall out of the graph entirely,
-/// so a run that skips it never inspects it (which needs elevation).
-/// `include_host = false` leaves out `[bootstrap.settings.host]`, which a run
-/// that skips settings never reads.
-/// `inspect_compose = false` leaves Compose projects uninspected, so a run
-/// that skips them neither calls Compose nor reads their secrets.
-/// `include_on_change = false` leaves out the `on_change` commands that files
-/// and directories have due, as when hooks are disabled.
+/// `parts` leaves out what a run skips, so that the run never reads or inspects it.
 pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
-    include_firewall: bool,
-    include_host: bool,
-    inspect_compose: bool,
-    include_on_change: bool,
+    parts: PlanParts,
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
+    let PlanParts {
+        firewall: include_firewall,
+        host: include_host,
+        windows_environment: include_windows_environment,
+        compose: inspect_compose,
+        on_change: include_on_change,
+    } = parts;
     let mut plan = BootstrapPlan::default();
     // `[bootstrap.settings.host]` runs first. A value mise cannot read or set plans as unknown.
     if include_host {
@@ -302,11 +315,6 @@ pub async fn plan(
         })
         .collect::<Vec<_>>();
     plan.add_file_phase_ordering(&builtin_packages)?;
-    for variable in
-        super::windows_environment::plans(&super::windows_environment::from_config(config)?)
-    {
-        plan.insert(variable)?;
-    }
     let service_dependencies = plan
         .ids()
         .filter(|id| match id.kind.as_str() {
@@ -317,9 +325,25 @@ pub async fn plan(
         })
         .cloned()
         .collect::<Vec<_>>();
+    let mut environment = vec![];
+    if include_windows_environment {
+        for resource in
+            super::windows_environment::plans(&super::windows_environment::from_config(config)?)
+        {
+            let id = resource.id.clone();
+            plan.insert(resource)?;
+            for predecessor in service_dependencies.iter().chain(&on_change) {
+                plan.add_ordering(&id, predecessor.clone())?;
+            }
+            environment.push(id);
+        }
+    }
     for resource in super::services::plans_with_notifications(&services, &notified_services) {
         let id = resource.id.clone();
         plan.insert(resource)?;
+        for variable in &environment {
+            plan.add_ordering(&id, variable.clone())?;
+        }
         for dependency in &service_dependencies {
             plan.add_dependency(&id, dependency.clone())?;
         }
@@ -332,8 +356,8 @@ pub async fn plan(
         let resource = status.plan();
         let id = resource.id.clone();
         plan.insert(resource)?;
-        for command in &on_change {
-            plan.add_ordering(&id, command.clone())?;
+        for predecessor in on_change.iter().chain(&environment) {
+            plan.add_ordering(&id, predecessor.clone())?;
         }
     }
     let firewall = if include_firewall {
