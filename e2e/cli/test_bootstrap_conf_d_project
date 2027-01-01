@@ -32,6 +32,15 @@ assert_fail "MISE_YES=0 mise --cd project bootstrap --only packages </dev/null" 
 assert_fail 'test -e "$MISE_DATA_DIR/conf-d/installed.json"'
 assert_fail "MISE_SAFE=1 $run" "safe mode"
 assert_fail "MISE_PARANOID=1 $run" "full commit SHA"
+for dir in .mise mise .config/mise; do
+  mkdir -p "project/$dir/conf.d/tools"
+  echo '[env]' >"project/$dir/conf.d/tools/mise.toml"
+  assert_fail "$run" "conf.d folder conflicts"
+  rm -r "project/$dir/conf.d/tools"
+done
+# A plain project-root conf.d directory is not a mise folder root.
+mkdir -p project/conf.d/tools
+echo '[env]' >project/conf.d/tools/mise.toml
 assert_succeed "$run"
 assert "mise --cd project run --skip-tools greet" "hello"
 assert_contains "mise --cd project env -s bash" "/conf.d/tools"

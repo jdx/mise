@@ -370,6 +370,10 @@ pub(in crate::cli) fn folder_state() -> Result<crate::system::remote::FolderStat
     })
 }
 
+// The project folder roots in config::filenames. A bare conf.d at
+// the project root is unrelated unless this is the global config dir.
+const PROJECT_FOLDERS: [&str; 3] = [".mise/conf.d", "mise/conf.d", ".config/mise/conf.d"];
+
 struct Request {
     owner: PathBuf,
     declarations: Declarations,
@@ -413,13 +417,21 @@ impl Request {
             }
             verify(&f.path(&self.owner, name), &f.digest)?;
         }
-        for name in self.declarations.keys() {
-            let path = self.owner.join("conf.d").join(name);
-            if path.try_exists()? || path.is_symlink() {
-                bail!(
-                    "conf.d folder conflicts with existing path {}",
-                    path.display()
-                )
+        let (root, folders): (&Path, &[&str]) = if self.global {
+            (&self.owner, &["conf.d"])
+        } else {
+            (self.owner.parent().unwrap(), &PROJECT_FOLDERS)
+        };
+        for folder in folders {
+            let dir = root.join(folder);
+            for name in self.declarations.keys() {
+                let path = dir.join(name);
+                if path.try_exists()? || path.is_symlink() {
+                    bail!(
+                        "conf.d folder conflicts with existing path {}",
+                        path.display()
+                    )
+                }
             }
         }
         Ok(())

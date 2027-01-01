@@ -136,14 +136,16 @@ impl ProjectExcludes {
     // and the names under which the host would see the imported files.
     fn check_tree(&self, root: &Path, name: &str, source: &str) -> Result<()> {
         let git = git::parse(source)?;
-        let mount = Path::new(".mise/conf.d").join(name);
+        let mounts = super::PROJECT_FOLDERS.map(|folder| Path::new(folder).join(name));
         let mut entries = 0;
         for item in walkdir::WalkDir::new(root) {
             entries += 1;
             let item = item?;
             let relative = item.path().strip_prefix(root)?;
             if excluded_path(&self.globs, &Path::new(&git.path).join(relative))
-                || excluded_path(&self.globs, &mount.join(relative))
+                || mounts
+                    .iter()
+                    .any(|mount| excluded_path(&self.globs, &mount.join(relative)))
                 || excluded_path(&self.globs, relative)
             {
                 bail!(

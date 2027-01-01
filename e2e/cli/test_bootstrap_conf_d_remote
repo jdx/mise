@@ -74,6 +74,8 @@ run="mise bootstrap remote --host test --source source --remote-env laptop --rem
 # Exclusions must also protect imported folders and declarations.
 assert_fail_contains "$run --dry-run --exclude profile" "incomplete snapshot"
 assert_fail_contains "$run --dry-run --exclude .mise/conf.d/editor" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude mise/conf.d/editor" "incomplete snapshot"
+assert_fail_contains "$run --dry-run --exclude .config/mise/conf.d/editor/profile" "incomplete snapshot"
 assert_fail_contains "$run --dry-run --exclude ./editor/profile" "incomplete snapshot"
 echo "[conf.d]
 private = 'git::file://$PWD/missing.git//private'" >source/.miserc.local.toml
