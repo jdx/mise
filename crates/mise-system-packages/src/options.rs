@@ -46,6 +46,11 @@ pub enum ManagerPackageOptions {
     Snap {
         packages: BTreeMap<String, super::snap::SnapOptions>,
     },
+    /// `scope`, `installer_type` and `override`, keyed by package ID. Packages
+    /// without any of them are absent.
+    Winget {
+        packages: super::winget::WingetPackages,
+    },
 }
 
 /// The name formula options are keyed by: `homebrew/core/jq` and `jq` are one

@@ -1110,6 +1110,7 @@ fn package_requests_collecting(
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
     let mut snap_options = BTreeMap::new();
+    let mut winget_options = BTreeMap::new();
     let available_managers = std::cell::LazyCell::new(available_manager_names);
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     // (manager, package) pairs an unprefixed key declared
@@ -1153,6 +1154,13 @@ fn package_requests_collecting(
                         continue;
                     }
                 };
+                let incoming_winget = match winget_options_for(&mgr, &name, &package) {
+                    Ok(options) => options,
+                    Err(err) => {
+                        warn!("[bootstrap.packages]: {err}");
+                        continue;
+                    }
+                };
                 let is_bare = !spec.contains(':');
                 if is_bare && skipped_specs.contains(&(mgr.clone(), name.clone())) {
                     debug!("[bootstrap.packages]: '{spec}' is skipped as {mgr}:{name}");
@@ -1166,7 +1174,8 @@ fn package_requests_collecting(
                     if let Some(existing) = existing {
                         let same = existing.version == version
                             && existing.desired == package.desired()
-                            && snap_options.get(&name) == incoming_snap.as_ref();
+                            && snap_options.get(&name) == incoming_snap.as_ref()
+                            && winget_options.get(&name) == incoming_winget.as_ref();
                         if same {
                             debug!("[bootstrap.packages]: '{spec}' repeats {mgr}:{name}");
                         } else if bare_origin.contains(&key) {
@@ -1310,6 +1319,9 @@ fn package_requests_collecting(
                 if let Some(options) = incoming_snap {
                     snap_options.insert(name.clone(), options);
                 }
+                if let Some(options) = incoming_winget {
+                    winget_options.insert(name.clone(), options);
+                }
                 by_mgr.entry(mgr).or_default().push(PackageRequest {
                     name,
                     version,
@@ -1360,6 +1372,7 @@ fn package_requests_collecting(
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
+    insert_winget_options(winget_options, &mut options);
     (by_mgr, options)
 }
 
@@ -1437,6 +1450,18 @@ fn insert_snap_options(
 ) {
     if !packages.is_empty() {
         options.insert("snap".to_string(), ManagerPackageOptions::Snap { packages });
+    }
+}
+
+fn insert_winget_options(
+    packages: packages::winget::WingetPackages,
+    options: &mut IndexMap<String, ManagerPackageOptions>,
+) {
+    if !packages.is_empty() {
+        options.insert(
+            "winget".to_string(),
+            ManagerPackageOptions::Winget { packages },
+        );
     }
 }
 
@@ -2919,6 +2944,7 @@ fn packages_from_specs_with_config_files(
         package_configs.insert(spec, package);
     }
     let mut snap_options = BTreeMap::new();
+    let mut winget_options = BTreeMap::new();
     #[cfg(unix)]
     let mut cask_adopt = BTreeSet::new();
     #[cfg(unix)]
@@ -2970,6 +2996,11 @@ fn packages_from_specs_with_config_files(
             && let Some(options) = configured_snap_options(&package_configs, &name)?
         {
             snap_options.insert(name.clone(), options);
+        }
+        if mgr == "winget"
+            && let Some(options) = configured_winget_options(&package_configs, &name)?
+        {
+            winget_options.insert(name.clone(), options);
         }
         // An explicit `macos-app:<name>` still needs its declaration, which
         // only the config carries. Without it there is no URL to install from,
@@ -3099,6 +3130,7 @@ fn packages_from_specs_with_config_files(
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
+    insert_winget_options(winget_options, &mut options);
     resolve_managers(by_mgr, options, &brew_taps, ResolveOpts { strict: true })
 }
 
@@ -3180,6 +3212,27 @@ fn snap_options_for(
     if let Some(channel) = &options.channel {
         packages::snap::validate_channel(name, channel)?;
     }
+    Ok(Some(options))
+}
+
+/// The winget options on a `[bootstrap.packages]` entry, checked. Options on
+/// another manager's entry warn and are ignored. A bad value is an error, since
+/// installing without it could put the package in the wrong place.
+fn winget_options_for(
+    mgr: &str,
+    name: &str,
+    package: &PackageTomlConfig,
+) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
+    let Some(options) = package.winget_options() else {
+        return Ok(None);
+    };
+    if mgr != "winget" {
+        warn!(
+            "[bootstrap.packages]: scope, installer_type and override are only supported for winget entries; ignoring them for '{mgr}:{name}'"
+        );
+        return Ok(None);
+    }
+    options.validate(name)?;
     Ok(Some(options))
 }
 
@@ -3307,6 +3360,17 @@ fn configured_snap_options(
     }
 }
 
+/// The checked winget options that the config declares for `winget:<name>`.
+fn configured_winget_options(
+    package_configs: &IndexMap<String, PackageTomlConfig>,
+    name: &str,
+) -> jdx_err::Result<Option<packages::winget::WingetOptions>> {
+    match package_configs.get(&format!("winget:{name}")) {
+        Some(configured) => winget_options_for("winget", name, configured),
+        None => Ok(None),
+    }
+}
+
 /// The `[bootstrap.packages]` table written in the config file at `path`, or
 /// an empty one when the file does not exist.
 ///
@@ -3338,15 +3402,15 @@ pub fn declared_packages_in_file(
     Ok(file.bootstrap.packages)
 }
 
-/// Give the snap entries of `mgrs` the `channel` and `classic` options of the
-/// entry `use` writes, for `use`, which builds its requests without the config.
+/// Give the snap and winget entries of `mgrs` the options of the entry `use`
+/// writes, for `use`, which builds its requests without the config.
 /// `declared` is the `[bootstrap.packages]` table of the file `use` writes.
 ///
 /// `use` keeps a table entry's options when that file already declares the
-/// snap and writes a plain `"latest"` entry otherwise, so the options come
+/// package and writes a plain `"latest"` entry otherwise, so the options come
 /// from the file's own declaration and nothing else. Inheriting from other
 /// configs would install with options the written entry does not carry.
-pub fn attach_snap_options(
+pub fn attach_entry_options(
     declared: &IndexMap<String, PackageTomlConfig>,
     mgrs: &mut [ManagerPackages],
 ) -> jdx_err::Result<()> {
@@ -3359,6 +3423,17 @@ pub fn attach_snap_options(
         }
         if !packages.is_empty() {
             mp.options = ManagerPackageOptions::Snap { packages };
+        }
+    }
+    for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "winget") {
+        let mut packages = BTreeMap::new();
+        for request in &mp.requests {
+            if let Some(options) = configured_winget_options(declared, &request.name)? {
+                packages.insert(request.name.clone(), options);
+            }
+        }
+        if !packages.is_empty() {
+            mp.options = ManagerPackageOptions::Winget { packages };
         }
     }
     Ok(())
@@ -3667,9 +3742,7 @@ fn resolve_managers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::host::ConfigFileView;
-    #[cfg(unix)]
     use std::sync::Arc;
 
     fn tv(s: &str) -> toml::Value {
@@ -3799,7 +3872,6 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         );
     }
 
-    #[cfg(unix)]
     fn config_map_from_toml(files: &[(&str, &str)]) -> Result<(tempfile::TempDir, ConfigMap)> {
         let tmp = tempfile::tempdir()?;
         let mut config_files = ConfigMap::default();
@@ -4073,6 +4145,64 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, cask = \"figma\" }\n",
         )])?;
         assert!(packages_from_specs_with_config_files(&specs, &files).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn winget_options_reach_the_manager_and_bad_ones_skip_the_entry() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+[bootstrap.packages]
+"winget:Example.Plain" = "latest"
+"winget:Example.Tool" = { scope = "machine", installer_type = "exe", override = "--quiet --wait" }
+"winget:Example.Typo" = { scope = "system" }
+"scoop:example" = { scope = "user" }
+"#,
+        )])?;
+        let wanted = packages::winget::WingetPackages::from([(
+            "Example.Tool".to_string(),
+            packages::winget::WingetOptions {
+                scope: Some("machine".to_string()),
+                installer_type: Some("exe".to_string()),
+                override_args: Some("--quiet --wait".to_string()),
+            },
+        )]);
+
+        let (by_mgr, options) = package_requests_from_config_files(&files, &IndexMap::new(), true);
+        let names = |mgr: &str| {
+            by_mgr[mgr]
+                .iter()
+                .map(|request| request.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("winget"), ["Example.Plain", "Example.Tool"]);
+        assert_eq!(names("scoop"), ["example"]);
+        assert!(matches!(
+            options.get("winget"),
+            Some(ManagerPackageOptions::Winget { packages }) if *packages == wanted
+        ));
+        assert!(!options.contains_key("scoop"));
+
+        // a package named on the command line gets the options of its entry
+        let specs = ["winget:Example.Tool".to_string()];
+        let managers = packages_from_specs_with_config_files(&specs, &files)?;
+        assert!(matches!(
+            &managers[0].options,
+            ManagerPackageOptions::Winget { packages } if *packages == wanted
+        ));
+        let specs = ["winget:Example.Typo".to_string()];
+        assert!(packages_from_specs_with_config_files(&specs, &files).is_err());
+
+        // and so does one that `use` installs
+        let declared = package_configs_from_config_files(&files);
+        let mut managers = managers;
+        managers[0].options = ManagerPackageOptions::None;
+        attach_entry_options(&declared, &mut managers)?;
+        assert!(matches!(
+            &managers[0].options,
+            ManagerPackageOptions::Winget { packages } if *packages == wanted
+        ));
         Ok(())
     }
 
@@ -5537,6 +5667,9 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             cask: None,
             channel: None,
             classic: None,
+            scope: None,
+            installer_type: None,
+            override_args: None,
             names: Default::default(),
         }));
 

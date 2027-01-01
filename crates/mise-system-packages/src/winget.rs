@@ -1,15 +1,75 @@
+use std::collections::BTreeMap;
 use std::process::Stdio;
 
 use async_trait::async_trait;
 use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
 use jdx_err::Result;
 
 // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND. WinGet returns the HRESULT as
 // a signed process exit code on Windows.
 const NO_APPLICATIONS_FOUND: i32 = -1_978_335_212;
 const UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189;
+
+/// What `winget --scope` takes.
+const SCOPES: [&str; 2] = ["user", "machine"];
+
+/// What `winget --installer-type` takes.
+const INSTALLER_TYPES: [&str; 12] = [
+    "appx", "burn", "exe", "font", "inno", "msi", "msix", "msstore", "nullsoft", "portable", "wix",
+    "zip",
+];
+
+/// Per-package options from a table-form `[bootstrap.packages]` entry, named
+/// after the winget flags they become.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WingetOptions {
+    /// Install for the current user or for the whole machine.
+    pub scope: Option<String>,
+    /// Which of the package's installers to use.
+    pub installer_type: Option<String>,
+    /// Arguments for the installer, in place of the ones winget would pass.
+    pub override_args: Option<String>,
+}
+
+impl WingetOptions {
+    /// Check the values, so a misspelled one is reported where the entry is
+    /// read rather than when winget runs.
+    pub fn validate(&self, name: &str) -> jdx_err::Result<()> {
+        if let Some(scope) = &self.scope
+            && !SCOPES.contains(&scope.as_str())
+        {
+            bail!("winget:{name}: invalid scope '{scope}'; use \"user\" or \"machine\"");
+        }
+        if let Some(installer_type) = &self.installer_type
+            && !INSTALLER_TYPES.contains(&installer_type.as_str())
+        {
+            bail!(
+                "winget:{name}: invalid installer_type '{installer_type}'; use one of {}",
+                INSTALLER_TYPES.join(", ")
+            );
+        }
+        if let Some(args) = &self.override_args
+            && args.trim().is_empty()
+        {
+            bail!("winget:{name}: override must not be empty");
+        }
+        Ok(())
+    }
+}
+
+/// The options declared for a package, if it has any.
+fn winget_options<'a>(options: &'a ManagerPackageOptions, name: &str) -> Option<&'a WingetOptions> {
+    match options {
+        ManagerPackageOptions::Winget { packages } => packages.get(name),
+        _ => None,
+    }
+}
+
+/// Options keyed by package ID, as [`ManagerPackageOptions::Winget`] holds them.
+pub type WingetPackages = BTreeMap<String, WingetOptions>;
 
 /// Windows Package Manager via winget.
 pub(crate) struct WingetManager {}
@@ -41,27 +101,28 @@ fn source_update_args() -> Vec<String> {
 
 /// Builds a query that accepts source agreements before a mutating operation.
 fn accept_source_agreements_args(request: &PackageRequest) -> Vec<String> {
-    let mut args = list_args(request);
+    let mut args = list_args(request, None);
     args.insert(args.len() - 1, "--accept-source-agreements".to_string());
     args
 }
 
-/// Builds a side-effect-free exact-ID installed-state query.
-fn list_args(request: &PackageRequest) -> Vec<String> {
-    [
-        "list",
-        "--id",
-        request.name.as_str(),
-        "--exact",
-        "--disable-interactivity",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+/// Builds a side-effect-free exact-ID installed-state query. With a declared
+/// scope, a package installed only in the other one does not match.
+fn list_args(request: &PackageRequest, options: Option<&WingetOptions>) -> Vec<String> {
+    let mut args = vec!["list", "--id", request.name.as_str(), "--exact"];
+    if let Some(scope) = options.and_then(|options| options.scope.as_deref()) {
+        args.extend(["--scope", scope]);
+    }
+    args.push("--disable-interactivity");
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// Builds exact-ID install or upgrade arguments for a package request.
-fn package_args(command: &str, request: &PackageRequest) -> Vec<String> {
+fn package_args(
+    command: &str,
+    request: &PackageRequest,
+    options: Option<&WingetOptions>,
+) -> Vec<String> {
     let mut args = vec![
         command.to_string(),
         "--id".to_string(),
@@ -70,6 +131,17 @@ fn package_args(command: &str, request: &PackageRequest) -> Vec<String> {
     ];
     if let Some(version) = &request.version {
         args.extend(["--version".to_string(), version.clone()]);
+    }
+    if let Some(options) = options {
+        for (flag, value) in [
+            ("--scope", &options.scope),
+            ("--installer-type", &options.installer_type),
+            ("--override", &options.override_args),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value.clone()]);
+            }
+        }
     }
     args.extend([
         "--silent".to_string(),
@@ -150,8 +222,11 @@ fn query_state(
 }
 
 /// Queries one package without accepting agreements or changing WinGet state.
-async fn query_package(request: &PackageRequest) -> Result<PackageStatus> {
-    let args = list_args(request);
+async fn query_package(
+    request: &PackageRequest,
+    options: Option<&WingetOptions>,
+) -> Result<PackageStatus> {
+    let args = list_args(request, options);
     debug!("$ winget {}", args.join(" "));
     let output = tokio::process::Command::new("winget")
         .args(args)
@@ -178,7 +253,7 @@ fn command_succeeded(code: Option<i32>, accepted_exit_codes: &[i32]) -> bool {
 
 /// Runs WinGet and accepts only zero plus explicitly allowed no-op codes.
 async fn run_winget(args: &[String], action: &str, accepted_exit_codes: &[i32]) -> Result<()> {
-    debug!("$ winget {}", args.join(" "));
+    debug!("$ winget {}", shell_words::join(args));
     let status = tokio::process::Command::new("winget")
         .args(args)
         .stdin(Stdio::null())
@@ -197,12 +272,13 @@ async fn run_packages(
     command: &str,
     pkgs: &[PackageRequest],
     dry_run: bool,
+    options: &ManagerPackageOptions,
     accepted_exit_codes: &[i32],
 ) -> Result<()> {
     for pkg in pkgs {
-        let args = package_args(command, pkg);
+        let args = package_args(command, pkg, winget_options(options, &pkg.name));
         if dry_run {
-            miseprintln!("winget {}", args.join(" "));
+            miseprintln!("winget {}", shell_words::join(&args));
         } else {
             run_winget(
                 &args,
@@ -240,9 +316,19 @@ impl SystemPackageManager for WingetManager {
     }
 
     async fn installed(&self, pkgs: &[PackageRequest]) -> Result<Vec<PackageStatus>> {
+        self.installed_with_options(pkgs, &ManagerPackageOptions::None)
+            .await
+    }
+
+    async fn installed_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageStatus>> {
         let mut statuses = Vec::with_capacity(pkgs.len());
         for pkg in pkgs {
-            statuses.push(query_package(pkg).await?);
+            let options = winget_options(manager_options, &pkg.name);
+            statuses.push(query_package(pkg, options).await?);
         }
         Ok(statuses)
     }
@@ -267,17 +353,46 @@ impl SystemPackageManager for WingetManager {
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        self.install_with_options(pkgs, opts, &ManagerPackageOptions::None)
+            .await
+    }
+
+    async fn install_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<()> {
         if opts.update && !pkgs.is_empty() {
             self.refresh(opts.dry_run).await?;
         }
-        run_packages("install", pkgs, opts.dry_run, &[]).await
+        run_packages("install", pkgs, opts.dry_run, manager_options, &[]).await
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        self.upgrade_with_options(pkgs, opts, &ManagerPackageOptions::None)
+            .await
+    }
+
+    /// An upgrade runs the package's installer again, so it gets the same
+    /// options as the install.
+    async fn upgrade_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<()> {
         if !pkgs.is_empty() {
             self.refresh(opts.dry_run).await?;
         }
-        run_packages("upgrade", pkgs, opts.dry_run, &[UPDATE_NOT_APPLICABLE]).await
+        run_packages(
+            "upgrade",
+            pkgs,
+            opts.dry_run,
+            manager_options,
+            &[UPDATE_NOT_APPLICABLE],
+        )
+        .await
     }
 }
 
@@ -361,7 +476,7 @@ mod tests {
     #[test]
     fn builds_exact_non_interactive_install_args_with_pin() {
         assert_eq!(
-            package_args("install", &req("Example.Tool", Some("1.2.3"))),
+            package_args("install", &req("Example.Tool", Some("1.2.3")), None),
             vec![
                 "install",
                 "--id",
@@ -380,7 +495,7 @@ mod tests {
     #[test]
     fn list_is_non_interactive_without_accepting_agreements() {
         assert_eq!(
-            list_args(&req("Example.Tool", None)),
+            list_args(&req("Example.Tool", None), None),
             vec![
                 "list",
                 "--id",
@@ -388,6 +503,96 @@ mod tests {
                 "--exact",
                 "--disable-interactivity",
             ]
+        );
+    }
+
+    fn options(scope: &str, installer_type: &str, override_args: &str) -> WingetOptions {
+        let value = |value: &str| (!value.is_empty()).then(|| value.to_string());
+        WingetOptions {
+            scope: value(scope),
+            installer_type: value(installer_type),
+            override_args: value(override_args),
+        }
+    }
+
+    #[test]
+    fn options_become_the_flags_of_install_and_upgrade() {
+        let options = options("machine", "exe", "--quiet --add \"A B\"");
+        for command in ["install", "upgrade"] {
+            let args = package_args(command, &req("Example.Tool", Some("1.2.3")), Some(&options));
+            assert_eq!(
+                args[4..13],
+                [
+                    "--version",
+                    "1.2.3",
+                    "--scope",
+                    "machine",
+                    "--installer-type",
+                    "exe",
+                    "--override",
+                    "--quiet --add \"A B\"",
+                    "--silent",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_scope_narrows_the_installed_query() {
+        let request = req("Example.Tool", None);
+        assert_eq!(
+            list_args(&request, Some(&options("machine", "exe", "/S"))),
+            [
+                "list",
+                "--id",
+                "Example.Tool",
+                "--exact",
+                "--scope",
+                "machine",
+                "--disable-interactivity",
+            ]
+        );
+        assert_eq!(
+            list_args(&request, Some(&options("", "exe", "/S"))),
+            list_args(&request, None)
+        );
+    }
+
+    #[test]
+    fn options_are_looked_up_by_package() {
+        let wanted = options("user", "", "");
+        let manager_options = ManagerPackageOptions::Winget {
+            packages: WingetPackages::from([("Example.Tool".to_string(), wanted.clone())]),
+        };
+        assert_eq!(
+            winget_options(&manager_options, "Example.Tool"),
+            Some(&wanted)
+        );
+        assert_eq!(winget_options(&manager_options, "Example.Other"), None);
+    }
+
+    #[test]
+    fn rejects_values_that_winget_would_not_take() {
+        let error = |options: WingetOptions| options.validate("Example.Tool").unwrap_err();
+        for valid in ["user", "machine"] {
+            options(valid, "wix", "/S")
+                .validate("Example.Tool")
+                .unwrap();
+        }
+        assert!(
+            error(options("system", "", ""))
+                .to_string()
+                .contains("winget:Example.Tool: invalid scope 'system'")
+        );
+        assert!(
+            error(options("", "setup", ""))
+                .to_string()
+                .contains("invalid installer_type 'setup'; use one of appx, burn")
+        );
+        assert!(
+            error(options("", "", " "))
+                .to_string()
+                .contains("override must not be empty")
         );
     }
 
@@ -416,7 +621,7 @@ mod tests {
 
     #[test]
     fn builds_upgrade_args_without_latest_as_a_literal_version() {
-        let args = package_args("upgrade", &req("Example.Tool", None));
+        let args = package_args("upgrade", &req("Example.Tool", None), None);
         assert_eq!(
             args,
             vec![

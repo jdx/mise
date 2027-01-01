@@ -391,6 +391,9 @@ mod tests {
             cask: None,
             channel: None,
             classic: None,
+            scope: None,
+            installer_type: None,
+            override_args: None,
             names: Default::default(),
         }));
         assert_eq!(
@@ -413,6 +416,9 @@ mod tests {
             cask: None,
             channel: None,
             classic: None,
+            scope: None,
+            installer_type: None,
+            override_args: None,
             names: Default::default(),
         }));
         assert_eq!(
@@ -435,6 +441,9 @@ mod tests {
             cask: None,
             channel: None,
             classic: None,
+            scope: None,
+            installer_type: None,
+            override_args: None,
             names: Default::default(),
         }));
         assert_eq!(

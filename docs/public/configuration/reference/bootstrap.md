@@ -178,6 +178,9 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.packages.<key>.cask` (`string`): macos-app only: official Homebrew cask whose current version, download, checksum and app to install, e.g. figma; the cask must install only app bundles. Cannot be combined with url, sha256, artifact, or a version pin.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
 - `bootstrap.packages.<key>.classic` (`boolean`): snap only: install with classic confinement.
+- `bootstrap.packages.<key>.scope` (`string`): winget only: install for the current user or for the whole machine; a package installed only in the other scope counts as missing. Choices: `"user"`, `"machine"`.
+- `bootstrap.packages.<key>.installer_type` (`string`): winget only: which of the package's installers to use, when it has several types. Choices: `"appx"`, `"burn"`, `"exe"`, `"font"`, `"inno"`, `"msi"`, `"msix"`, `"msstore"`, `"nullsoft"`, `"portable"`, `"wix"`, `"zip"`.
+- `bootstrap.packages.<key>.override` (`string`): winget only: arguments passed to the installer instead of the ones winget would pass, including those that make it silent.
 - `bootstrap.packages.<key>.options` (`string[]`): brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source.
 - `bootstrap.packages.<key>.state` (`string`): desired package state; apt, macports, pacman, scoop, snap, windows-capability, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.packages.<key>.names` (`table`): package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name.
