@@ -99,7 +99,9 @@ pub fn from_config(config: &Config) -> Result<Environment> {
                     path.display()
                 )
             };
-            for (name, value) in bootstrap.windows.environment.variables {
+            let variables = bootstrap.windows.environment.variables;
+            validate_names(variables.keys()).map_err(invalid)?;
+            for (name, value) in variables {
                 if root.variable(&name).is_some() {
                     continue;
                 }
@@ -148,6 +150,18 @@ fn variable_value(value: WindowsEnvironmentValue) -> Option<String> {
         WindowsEnvironmentValue::Boolean(true) => Some("true".to_string()),
         WindowsEnvironmentValue::Boolean(false) => None,
     }
+}
+
+/// One file must not name a variable twice, which TOML allows in another case.
+#[cfg(any(windows, test))]
+fn validate_names<'a>(names: impl Iterator<Item = &'a String>) -> Result<()> {
+    let mut seen = std::collections::HashMap::new();
+    for name in names {
+        if let Some(other) = seen.insert(name.to_lowercase(), name) {
+            bail!("{other} and {name} are the same variable");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(windows, test))]
@@ -232,7 +246,14 @@ impl Stored {
 
 #[cfg(any(windows, test))]
 fn has_reference(value: &str) -> bool {
-    value.contains('%')
+    // the text between two percent signs, so not that of `C:\100%`
+    let mut names = value.split('%').skip(1).peekable();
+    while let Some(name) = names.next() {
+        if !name.is_empty() && names.peek().is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(any(windows, test))]
@@ -325,15 +346,18 @@ fn path_plans(
     entries
         .iter()
         .map(|entry| {
-            let (current, action) = match &mut path {
-                Ok(path) => {
-                    if path.add(entry, &expand) {
-                        ("missing".to_string(), ResourceAction::Create)
-                    } else {
-                        ("present".to_string(), ResourceAction::Noop)
-                    }
-                }
-                Err(error) => (format!("unknown ({error})"), ResourceAction::Unknown),
+            let added = path.as_mut().is_ok_and(|path| path.add(entry, &expand));
+            // before anything is written
+            if added
+                && let Ok(new) = &path
+                && let Err(error) = check_length("Path", &new.value)
+            {
+                path = Err(error);
+            }
+            let (current, action) = match (&path, added) {
+                (Err(error), _) => (format!("unknown ({error})"), ResourceAction::Unknown),
+                (Ok(_), true) => ("missing".to_string(), ResourceAction::Create),
+                (Ok(_), false) => ("present".to_string(), ResourceAction::Noop),
             };
             ResourcePlan::new(
                 ResourceId::new(PATH_ENTRY, entry),
@@ -522,7 +546,7 @@ pub fn apply(environment: &Environment, dry_run: bool) -> Result<()> {
             ResourceAction::Unknown if dry_run => {
                 warn!("windows-environment: {what} is {}", plan.current)
             }
-            ResourceAction::Unknown => bail!("cannot read {what}: {}", plan.current),
+            ResourceAction::Unknown => bail!("cannot change {what}: {}", plan.current),
             _ => info!(
                 "windows-environment: {}{what}: {} -> {}",
                 if dry_run { "would change " } else { "" },
@@ -740,14 +764,17 @@ mod registry {
             let system = expand(r"%SystemRoot%\System32");
             assert!(!system.contains('%'));
             assert!(path.lists(&system, expand));
-            let environment = super::super::Environment {
-                variables: vec![("SystemRoot".to_string(), None)],
-                ..Default::default()
-            };
-            assert_eq!(
-                super::super::expand(&environment, r"%SystemRoot%\System32"),
-                system
-            );
+            // Without a value of the machine, removing it leaves the one that Windows sets.
+            if read("SystemRoot").unwrap() == Stored::Missing {
+                let environment = super::super::Environment {
+                    variables: vec![("SystemRoot".to_string(), None)],
+                    ..Default::default()
+                };
+                assert_eq!(
+                    super::super::expand(&environment, r"%SystemRoot%\System32"),
+                    system
+                );
+            }
             assert_eq!(read("MISE_NO_SUCH_VARIABLE").unwrap(), Stored::Missing);
         }
     }
@@ -892,6 +919,8 @@ mod tests {
         use ResourceAction::*;
         let stored = text(r"C:\Windows", true).map_err(Into::into);
         assert_eq!(actions(stored), [Create, Noop, Noop]);
+        let stored = text(&"a".repeat(MAX_VALUE - 5), true).map_err(Into::into);
+        assert_eq!(actions(stored), [Unknown; 3]);
         // never replaced by one with only the declared entries
         for stored in [Ok(Stored::Missing), Ok(Stored::Other)] {
             assert_eq!(actions(stored), [Unknown; 3]);
@@ -928,6 +957,27 @@ mod tests {
         for entry in ["", "tools", r"\tools", "C:tools", r"C:\a;C:\b", "\"C:\\a\""] {
             assert!(validate_path_entry(entry).is_err(), "{entry:?}");
         }
+    }
+
+    #[test]
+    fn a_percent_sign_alone_is_no_reference() {
+        for (value, expected) in [
+            (r"%SDK%\bin", true),
+            (r"C:\a%b%", true),
+            ("%%SDK%", true),
+            (r"C:\100%", false),
+            ("a%%b", false),
+            ("", false),
+        ] {
+            assert_eq!(has_reference(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_variable_in_two_cases() {
+        let names = |names: [&str; 2]| validate_names(names.map(str::to_string).iter());
+        assert!(names(["JAVA_HOME", "Java_Home"]).is_err());
+        assert!(names(["JAVA_HOME", "JAVA_HOME2"]).is_ok());
     }
 
     #[test]
