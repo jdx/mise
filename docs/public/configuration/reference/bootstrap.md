@@ -652,6 +652,16 @@ url = "https://github.com/me/dotfiles.git"
 node = "24"
 ```
 
+### `bootstrap.health`
+
+```toml
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
+```
+
 ### `bootstrap.files`
 
 ```toml
