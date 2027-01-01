@@ -81,6 +81,9 @@ skills visible, add these lines to the file you chose:
 ```
 
 Adjust the directory and list each generated link by name.
+If default sync also created `.claude/skills` as a symlink to `.agents/skills`,
+you can add `/.claude/skills` too. Check your other worktrees first. That rule
+also hides an untracked directory of handwritten skills at the same path.
 
 ## Choose a skill directory {#choose-a-skill-directory}
 
