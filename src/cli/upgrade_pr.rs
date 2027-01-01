@@ -1743,11 +1743,12 @@ where
         }
         // A tools-only change may have no planned Cargo update. In
         // that case use the same root as provider discovery.
-        let lock = opts
+        let cargo = opts
             .upgrades
             .locks
             .iter()
-            .find(|lock| lock.lockfile.ends_with("Cargo.lock"))
+            .find(|lock| lock.lockfile.ends_with("Cargo.lock"));
+        let lock = cargo
             .map(|lock| lock.lockfile.clone())
             .unwrap_or_else(|| PathBuf::from("Cargo.lock"));
         if !lock.symlink_metadata()?.is_file() {
@@ -1760,6 +1761,16 @@ where
             .map(|(_, tv)| tv.version.as_str());
         let contents = std::fs::read_to_string(&lock)?;
         check_same_version(tool, versions, package, &contents)?;
+        // A pinned dependency can stay vulnerable even after a successful
+        // cargo update. Do not publish a tool-only change as a security fix.
+        if opts.label == Some("security") {
+            let cargo = cargo.ok_or_else(|| err!("no Cargo update to verify for {package}"))?;
+            if !cargo.is_fixed_in(package, &contents).await? {
+                bail!(
+                    "the Cargo update did not fix the advisory for {package}, so no paired pull request was opened"
+                );
+            }
+        }
         // Preserve the resolver's original check when it also verified age.
         verified_cargo.get_or_insert((lock, contents));
     }
