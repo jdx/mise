@@ -395,10 +395,15 @@ automation. Set `MISE_BOOTSTRAP_PULL_DIR` to monitor a custom pull directory.
 None of this includes the bootstrap's output, secret inputs, or environment
 values. Those stay in `pull.log`.
 
-`status` needs no root: the pin, the state, and the last-applied record are
-readable by every user. The log and the checkout are root's only, because a
-bootstrap's output and configuration can contain secrets. So is the run lock,
-so no other user can hold it and stop the runs. `--json` prints the
+On Windows, run `mise bootstrap pull status` in an Administrator terminal
+for a scheduled installation. Only SYSTEM and Administrators can read its
+pull directory.
+
+On macOS and Linux, every user can read the pin, state and last-applied
+record with `status`. Only root can read the log and checkout, which can
+contain secrets, or hold the run lock.
+
+`--json` prints the
 pin, `state.json`, and `last-applied.json` together, with the last apply as
 `state.last_apply`.
 

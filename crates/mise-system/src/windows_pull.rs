@@ -120,11 +120,36 @@ pub fn check_executable(path: &Path) -> Result<()> {
     check_admin_path(path)
 }
 
+/// Allow an administrator and SYSTEM to use each other's checkout, for
+/// this command only. Never add an exception for a user-writable tree.
+pub(super) fn trust_repository(command: &mut std::process::Command, path: &Path) -> Result<()> {
+    super::check_repository(path)?;
+    let path = path.to_string_lossy().replace('\\', "/");
+    command.args(["-c", &format!("safe.directory={path}")]);
+    Ok(())
+}
+
 /// Git for Windows ships its own verifier alongside cmd/git.exe. Prefer
 /// it: the Windows inbox OpenSSH can hang reading Git's verification pipe.
-pub(super) fn git_ssh_keygen(git: &Path) -> Option<PathBuf> {
-    let verifier = git.parent()?.parent()?.join(r"usr\bin\ssh-keygen.exe");
-    check_executable(&verifier).ok().map(|()| verifier)
+/// Git can also launch its bundled ssh before any signature is verified.
+pub(super) fn git_ssh_keygen(git: &Path) -> Result<Option<PathBuf>> {
+    let Some(root) = git.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let bin = root.join(r"usr\bin");
+    let check = |name: &str| -> Result<Option<PathBuf>> {
+        let path = bin.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(_) => {
+                check_executable(&path)?;
+                Ok(Some(path))
+            }
+        }
+    };
+    check("ssh.exe")?;
+    check("ssh-keygen.exe")
 }
 
 /// Keep the definition inside the protected directory until schtasks
@@ -134,4 +159,18 @@ pub fn definition(dir: &Path, xml: &str) -> Result<tempfile::NamedTempFile> {
     let mut file = tempfile::Builder::new().suffix(".xml").tempfile_in(dir)?;
     file.write_all(&crate::scheduled_tasks::encode_xml(xml))?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_bundled_verifier_allows_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let git = root.path().join(r"cmd\git.exe");
+        assert!(git_ssh_keygen(&git).unwrap().is_none());
+        std::fs::create_dir_all(root.path().join(r"usr\bin\ssh-keygen.exe")).unwrap();
+        assert!(git_ssh_keygen(&git).is_err());
+    }
 }

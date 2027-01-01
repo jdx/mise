@@ -1006,7 +1006,7 @@ const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 /// A service-manager command that finished within [`STOP_DEADLINE`].
 struct Finished {
     status: std::process::ExitStatus,
-    stderr: String,
+    output: String,
 }
 
 /// Runs a service-manager command, killing it after [`STOP_DEADLINE`]. Not
@@ -1014,20 +1014,20 @@ struct Finished {
 fn run_bounded(program: &str, args: &[&str]) -> Result<Finished> {
     use std::io::Read;
     debug!("bootstrap pull: {program} {}", args.join(" "));
+    // Different service managers use different streams for diagnostics.
+    // Drain both while the process runs so a full pipe cannot stall it.
+    let (mut output, writer) = std::io::pipe()?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
         .spawn()
         .wrap_err_with(|| format!("running {program}"))?;
-    let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.read_to_string(&mut text);
-        }
-        text
+        let mut bytes = Vec::new();
+        let _ = output.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let deadline = std::time::Instant::now() + STOP_DEADLINE;
     let status = loop {
@@ -1047,7 +1047,7 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<Finished> {
     };
     Ok(Finished {
         status,
-        stderr: reader.join().unwrap_or_default(),
+        output: reader.join().unwrap_or_default(),
     })
 }
 
@@ -1107,7 +1107,7 @@ fn launchd_bootout() -> Result<()> {
         bail!(
             "launchctl bootout {target} failed ({}): {}",
             finished.status,
-            finished.stderr.trim()
+            finished.output.trim()
         );
     }
     bail!("{target} is still loaded after launchctl bootout")
@@ -1215,7 +1215,7 @@ impl BootstrapPullUninstall {
                         "systemctl {} failed ({}): {}",
                         args.join(" "),
                         finished.status,
-                        finished.stderr.trim()
+                        finished.output.trim()
                     )
                 }
                 Err(err) => format!("{err:#}"),
@@ -2242,6 +2242,21 @@ impl BootstrapPullStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_failure_keeps_both_output_streams() {
+        #[cfg(windows)]
+        let result = run_bounded(
+            "cmd.exe",
+            &["/d", "/c", "echo first & echo second 1>&2 & exit /b 1"],
+        );
+        #[cfg(unix)]
+        let result = run_bounded("sh", &["-c", "echo first; echo second >&2; exit 1"]);
+        let finished = result.unwrap();
+        assert!(!finished.status.success());
+        assert!(finished.output.contains("first"));
+        assert!(finished.output.contains("second"));
+    }
 
     fn pinned() -> Pin {
         Pin {

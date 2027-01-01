@@ -1,6 +1,6 @@
 Describe 'bootstrap pull' {
     BeforeAll {
-        $script:dir = Join-Path $env:ProgramData "mise pull & test $([guid]::NewGuid())"
+        $script:dir = Join-Path $env:ProgramData "bootstrap pull & test $([guid]::NewGuid())"
         $script:key = Join-Path $TestDrive 'ops'
         $script:signers = Join-Path $TestDrive 'allowed_signers'
         ssh-keygen -q -t ed25519 -N '' -f $key
@@ -51,6 +51,10 @@ Describe 'bootstrap pull' {
             $status = mise bootstrap pull status --dir $dir --json | ConvertFrom-Json
             $status.service[0] | Should -Match 'mise-bootstrap-pull-'
             $status.state.good_commit | Should -Be $good -Because (Get-Content (Join-Path $dir 'pull.log') -Raw)
+            # A manual run must reuse the task's checkout even when Git sees
+            # the owner as SYSTEM instead of the Administrators group.
+            icacls (Join-Path $dir 'checkout') /setowner '*S-1-5-18' /T | Out-Null
+            $LASTEXITCODE | Should -Be 0
             git -C $repo commit --allow-empty --no-gpg-sign -qm unsigned
             $LASTEXITCODE | Should -Be 0
             mise bootstrap pull run --dir $dir 2>&1 | Out-Null

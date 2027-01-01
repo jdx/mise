@@ -21,7 +21,7 @@ fn schtasks(args: &[&str]) -> Result<bool> {
             "schtasks {} failed ({}): {}",
             args.join(" "),
             finished.status,
-            finished.stderr.trim()
+            finished.output.trim()
         ),
     }
 }

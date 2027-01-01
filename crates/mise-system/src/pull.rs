@@ -1124,7 +1124,11 @@ pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
     let Some(repo) = local_repository_path(&pin.repository)? else {
         return Ok(());
     };
-    check_root_only_path(&repo)?;
+    check_repository(&repo)
+}
+
+fn check_repository(repo: &Path) -> Result<()> {
+    check_root_only_path(repo)?;
     let dot_git = repo.join(".git");
     let git_dir = match std::fs::symlink_metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => dot_git,
@@ -1132,7 +1136,8 @@ pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
             "refusing {}: it points to a Git directory elsewhere; pin a plain or bare repository",
             dot_git.display()
         ),
-        Err(_) => repo,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => repo.to_path_buf(),
+        Err(e) => return Err(e.into()),
     };
     check_root_only_path(&git_dir)?;
     for name in ["config", "config.worktree", "commondir"] {
@@ -1261,7 +1266,7 @@ fn find_tools() -> Result<Tools> {
     };
     let git = find("git")?;
     #[cfg(windows)]
-    let ssh_keygen = windows::git_ssh_keygen(&git).map_or_else(|| find("ssh-keygen"), Ok)?;
+    let ssh_keygen = windows::git_ssh_keygen(&git)?.map_or_else(|| find("ssh-keygen"), Ok)?;
     #[cfg(unix)]
     let ssh_keygen = find("ssh-keygen")?;
     Ok(Tools {
@@ -1322,6 +1327,12 @@ fn git(checkout: &Path) -> Result<Command> {
     let tools = tools()?;
     let mut command = Command::new(&tools.git);
     mise_util::git::sanitize_git_command(&mut command);
+    #[cfg(windows)]
+    if is_privileged()? {
+        // SYSTEM and an elevated operator can alternate runs. Only exempt
+        // this ACL-checked checkout from Git's same-owner check.
+        windows::trust_repository(&mut command, checkout)?;
+    }
     if let Some(path) = &tools.path {
         command.env("PATH", path);
     }
@@ -1424,6 +1435,12 @@ pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
 /// Fetches the pinned ref from the pinned URL and returns the commit it names.
 pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
     let mut command = git(&paths.checkout())?;
+    #[cfg(windows)]
+    if is_privileged()?
+        && let Some(source) = local_repository_path(&pin.repository)?
+    {
+        windows::trust_repository(&mut command, &source)?;
+    }
     command.args([
         "fetch",
         "--quiet",
@@ -1474,6 +1491,8 @@ pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
     let ssh_program = format!("gpg.ssh.program={}", tools()?.ssh_keygen.display());
     #[cfg(windows)]
     let ssh_program = ssh_program.replace('\\', "/");
+    #[cfg(windows)]
+    let signers = signers.replace('\\', "/");
     let configure = |command: &mut Command| {
         command
             .args(["-c", "gpg.format=ssh"])
