@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -1443,6 +1444,32 @@ impl DepsEngine {
         }
     }
 
+    /// The program to spawn for `cmd`.
+    ///
+    /// On Windows, std only appends `.exe` to a bare name, so `yarn` never finds the
+    /// `yarn.cmd` that npm installs and the spawn fails with "program not found".
+    /// Resolve the name on the PATH the command runs with instead, and keep the bare
+    /// name when nothing there can be spawned, so a missing program fails as before.
+    /// Unix finds the name on the child's PATH by itself.
+    fn spawn_program(cmd: &super::DepsCommand, toolset_env: &BTreeMap<String, String>) -> OsString {
+        let is_bare_name = Path::new(&cmd.program).components().count() == 1;
+        // An inline command's program is the configured shell, not a provider's tool.
+        if cfg!(windows) && !cmd.inline && is_bare_name {
+            let path = runtimes::command_path(cmd, toolset_env);
+            let dirs = std::env::split_paths(&path)
+                // A PATH with no directories splits into one empty entry, which would be
+                // looked up in mise's own working directory.
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect::<Vec<_>>();
+            // Keep mise's own directories: a `[wrappers]` command leads this PATH and has
+            // to win here as it does when the OS looks the name up.
+            if let Some(program) = crate::file::which_spawnable_in(&cmd.program, &dirs) {
+                return program.into_os_string();
+            }
+        }
+        OsString::from(&cmd.program)
+    }
+
     /// The process for `cmd` with the environment its provider runs under.
     fn command_runner<'a>(
         cmd: &super::DepsCommand,
@@ -1458,7 +1485,11 @@ impl DepsEngine {
         // cmd.args is [shell flags.., run]; route the run body through
         // cmd_body_args so an inner-quoted command survives `cmd /c` on Windows.
         // On Unix / non-cmd shells this is byte-identical to .args(&cmd.args).
-        let mut runner = CmdLineRunner::new(&cmd.program);
+        let program = Self::spawn_program(cmd, toolset_env);
+        let reenters_mise = Path::new(&program)
+            .parent()
+            .is_some_and(crate::file::is_mise_dispatch_dir);
+        let mut runner = CmdLineRunner::new(program);
         runner = match cmd.args.split_last() {
             Some((body, flags)) => runner.cmd_body_args(flags, body),
             None => runner,
@@ -1476,6 +1507,12 @@ impl DepsEngine {
         // Apply toolset environment (includes PATH with installed tools)
         for (k, v) in toolset_env {
             runner = runner.env(k, v);
+        }
+        // A command wrapper or shim on Windows runs `mise x -- <name>`. This provider is still
+        // stale there, so checking auto providers again would start this same command, which
+        // the shim refuses as recursive.
+        if reenters_mise {
+            runner = runner.env("MISE_DEPS_AUTO", "false");
         }
 
         // Apply command-specific environment (can override toolset env).
@@ -1563,6 +1600,107 @@ impl DepsEngine {
 mod tests {
     use super::*;
     use crate::deps::rule::DepsProviderConfig;
+
+    /// Not a real tool's name, so nothing else on the machine can answer to it.
+    const TOOL: &str = "mise-deps-fixture";
+
+    fn install_with_tool(dir: &Path) -> crate::deps::DepsCommand {
+        crate::deps::DepsCommand {
+            inline: false,
+            program: TOOL.to_string(),
+            args: vec!["install".to_string()],
+            env: BTreeMap::new(),
+            cwd: Some(dir.to_path_buf()),
+            description: format!("{TOOL} install"),
+        }
+    }
+
+    /// https://github.com/jdx/mise/discussions/8710
+    #[cfg(windows)]
+    #[test]
+    fn execute_command_runs_a_program_that_is_only_a_cmd_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // What npm installs: a shebang script Windows cannot start, next to the .cmd.
+        std::fs::write(bin.join(TOOL), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(
+            bin.join(format!("{TOOL}.cmd")),
+            "@echo off\r\n> \"%~dp0ran.txt\" echo %*\r\n",
+        )
+        .unwrap();
+        let env = BTreeMap::from([(
+            crate::env::PATH_KEY.to_string(),
+            bin.to_string_lossy().to_string(),
+        )]);
+
+        // The bare name alone is not enough, which is why it has to be resolved.
+        let err = std::process::Command::new(TOOL)
+            .arg("install")
+            .env_clear()
+            .envs(&env)
+            .status()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let cmd = install_with_tool(tmp.path());
+        DepsEngine::execute_command(&cmd, &env, &BTreeSet::new(), None, None, None).unwrap();
+        let ran = std::fs::read_to_string(bin.join("ran.txt")).unwrap();
+        assert_eq!(ran.trim(), "install");
+    }
+
+    #[test]
+    fn spawn_program_keeps_a_name_it_cannot_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([(
+            crate::env::PATH_KEY.to_string(),
+            tmp.path().to_string_lossy().to_string(),
+        )]);
+        let cmd = install_with_tool(tmp.path());
+        assert_eq!(DepsEngine::spawn_program(&cmd, &env), TOOL);
+    }
+
+    /// An empty PATH entry, such as a trailing `;`, is not the project directory on
+    /// Windows, so a file in the project cannot stand in for the tool.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_program_ignores_an_empty_path_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(tmp.path().join(format!("{TOOL}.cmd")), "").unwrap();
+        let env = BTreeMap::from([(
+            crate::env::PATH_KEY.to_string(),
+            format!(";{};", bin.display()),
+        )]);
+        let cmd = install_with_tool(tmp.path());
+        assert_eq!(DepsEngine::spawn_program(&cmd, &env), TOOL);
+
+        let tool = bin.join(format!("{TOOL}.cmd"));
+        std::fs::write(&tool, "").unwrap();
+        assert!(crate::file::paths_eq(
+            Path::new(&DepsEngine::spawn_program(&cmd, &env)),
+            &tool
+        ));
+    }
+
+    /// A PATH of only empty entries has no directories to search, so mise's own working
+    /// directory is not searched either.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_program_does_not_search_the_working_directory() {
+        let file = tempfile::Builder::new()
+            .prefix("mise-deps-")
+            .suffix(".cmd")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file.path().file_stem().unwrap().to_str().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = install_with_tool(tmp.path());
+        cmd.program = name.to_string();
+        let env = BTreeMap::from([(crate::env::PATH_KEY.to_string(), ";".to_string())]);
+        assert_eq!(DepsEngine::spawn_program(&cmd, &env), name);
+    }
 
     fn ruby(path: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("ruby".to_string(), path.to_string())])
