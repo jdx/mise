@@ -423,12 +423,18 @@ fn split_path(path: &str) -> impl Iterator<Item = &str> {
 /// A directory in the form in which equal ones are the same text.
 #[cfg(any(windows, test))]
 fn comparable(entry: &str) -> String {
-    entry
+    let entry = entry
         .replace('"', "")
         .replace('/', "\\")
         .trim()
-        .trim_end_matches('\\')
-        .to_lowercase()
+        .to_lowercase();
+    let directory = entry.trim_end_matches('\\');
+    if directory.ends_with(':') && directory != entry {
+        // `C:\` is the root of the drive, and `C:` the current directory on it
+        format!("{directory}\\")
+    } else {
+        directory.to_string()
+    }
 }
 
 /// How each declared variable and `Path` entry compares with the machine. Changes nothing.
@@ -470,8 +476,12 @@ fn expand(environment: &Environment, text: &str) -> String {
                     expands: has_reference(text),
                 });
             }
-            // Windows still sets its own names
-            Some(None) => {}
+            // Windows still sets its own names, to a value that is not known while another one
+            // hides it.
+            Some(None) => match registry::read(name) {
+                Ok(Stored::Missing) => {}
+                _ => return None,
+            },
             None => {
                 if let Ok(Stored::Text { value, expands }) = registry::read(name) {
                     return Some(Value {
@@ -831,6 +841,13 @@ mod tests {
         for entry in [r"C:\Tool", r"C:\a", r"b\", r"C:\Windows\System32"] {
             assert!(!path.lists(entry, expand), "{entry}");
         }
+    }
+
+    #[test]
+    fn a_drive_is_not_its_root() {
+        assert!(!path("C:", true).lists(r"C:\", expand));
+        assert!(!path(r"C:\", true).lists("C:", expand));
+        assert!(path(r"C:\", true).lists("c:/", expand));
     }
 
     #[test]
