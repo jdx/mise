@@ -70,6 +70,7 @@ mod apply_backup;
 pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
+pub mod copied_dirs;
 mod copied_links;
 mod created_dirs;
 pub mod defaults;

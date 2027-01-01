@@ -209,10 +209,11 @@ impl DotfilesUnapply {
         let remove_opts = system::dotfile_groups::RemoveOpts {
             dry_run: self.dry_run,
             force: self.force,
+            shown: None,
         };
         for record in &records {
             let record = system::dotfile_groups::without_claimed(record, &all_files);
-            system::dotfile_groups::remove_recorded(&record, &remove_opts)?;
+            system::dotfile_groups::remove_recorded(&record, &remove_opts, &mut vec![])?;
         }
         Ok(())
     }

@@ -330,7 +330,8 @@ group left unselected is not applied, so its target is not tracked yet. Until
 then, any directory these commands empty goes, and from then on a directory
 that already held something mise deployed counts as mise's.
 `unapply --group` works whether or not the group is still selected or declared. `--prune` asks before
-it removes anything unless you pass `--yes`, and it covers every group, so it
+it removes anything unless you pass `--yes`, and it covers every group and every
+[directory `copy` entry](/dotfiles/managed.html#prune-directory-copies), so it
 takes no target arguments.
 
 Both commands compare files with what mise last wrote, not with the current

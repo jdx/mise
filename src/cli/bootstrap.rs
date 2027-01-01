@@ -280,14 +280,16 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     force_restart: bool,
 
-    /// Remove files that dotfile groups deployed but no active entry deploys
-    /// now
+    /// Remove files that dotfile groups and directory copies deployed but no
+    /// active entry deploys now
     ///
     /// The same pruning as `mise dot apply --prune`, run at the end of the
     /// dotfiles phase before its post hook, or after the tools when entries
     /// with `requires_tools` wait for them: files of a group that is no longer
-    /// selected or declared, and files a group stopped deploying because of a
-    /// new `exclude` or a deleted source. Changed copies stay in place, and
+    /// selected or declared, of a directory `copy` entry removed from its config
+    /// file, and files that either stopped deploying because of a new `exclude`
+    /// or a deleted source. Changed copies stay in place, as do all copies of a
+    /// `copy` entry outside of a group whose source directory has no files, and
     /// mise asks before removing anything unless `--yes` is given or there is
     /// no terminal. With `--dry-run`, nothing is removed.
     #[usage(long)]
