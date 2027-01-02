@@ -220,7 +220,12 @@ esac
 mkdir -p dist/mise/bin
 mkdir -p dist/mise/man/man1
 mkdir -p dist/mise/share/fish/vendor_conf.d
-cp "$target_dir/$RUST_TRIPLE/serious/mise"* dist/mise/bin
+# Not `mise*`: that also matches mise.d, cargo's list of the files it compiled.
+if [[ $os == "windows" ]]; then
+	cp "$target_dir/$RUST_TRIPLE/serious/mise.exe" dist/mise/bin
+else
+	cp "$binary_path" dist/mise/bin
+fi
 cp README.md dist/mise/README.md
 cp LICENSE dist/mise/LICENSE
 
