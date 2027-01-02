@@ -462,10 +462,7 @@ impl BootstrapAsUser {
             // a mise that the hook starts is the account's own, not a part
             command
                 .args(["__run-hook", hook])
-                .env_remove(bootstrap_user::AS_USER_ENV)
-                // nor may it record history, for the reason that
-                // `history::config::can_record` gives for a part
-                .env("MISE_HISTORY_ENABLED", "false");
+                .env_remove(bootstrap_user::AS_USER_ENV);
             if self.dry_run {
                 command.arg("--dry-run");
             }
@@ -490,6 +487,13 @@ impl BootstrapAsUser {
         } else {
             None
         };
+        // Nothing started here may record history, for the reason that
+        // `history::config::can_record` gives. That function alone covers the
+        // services part, which restarts a stale history watcher only while
+        // history is on, and runs no commands of the configuration itself.
+        if self.part.as_deref() != Some("services") {
+            command.env("MISE_HISTORY_ENABLED", "false");
+        }
         let status = command
             .current_dir(&workdir)
             .stdin(Stdio::null())

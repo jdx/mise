@@ -39,6 +39,17 @@ assert_succeed "$as_user --hook '$hook' <'$PWD/fleet.tar'"
 assert "cat ~/.fleet-rc" "from the fleet"
 assert "$head" "$before"
 
+# nor a command that a part runs
+cat <<'EOF' >"$config/mise.toml"
+[tools]
+tiny = { version = "1.0.0", postinstall = "mise dot save || touch ~/save-refused" }
+EOF
+tar -C "$config" -cf "$PWD/fleet.tar" .
+echo edited >~/.tracked-by-account
+assert_succeed "$as_user --part tools <'$PWD/fleet.tar'"
+assert_succeed "test -e ~/save-refused"
+assert "$head" "$before"
+
 # the account's own runs still record
 echo changed >~/.tracked-by-account
 assert_succeed "mise dot save"
