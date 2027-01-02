@@ -67,7 +67,7 @@ passes checks "$commit"
 answers
 runs success failure >"$work/answers/registry-ci"
 fails "registry-ci failed for $commit" checks "$commit"
-says "first look for a newer run of it at https://github.com/example/none/commit/$commit/checks"
+says "first look for a run of it that is newer or was started again at https://github.com/example/none/commit/$commit/checks"
 says "If there is none, repeat the check and then this job"
 
 # GitHub counts a skipped check as passed. It has tested nothing.
@@ -104,7 +104,7 @@ fails "ended as failure: run1" published v2026.12.25
 # stopped, so the message must ask for it before it says to repeat anything.
 run_of completed cancelled 1 >"$work/answers/runs"
 fails "ended as cancelled: run1" published v2026.12.25
-says "Don't repeat it yet: first look for a newer run for v2026.12.25 at https://github.com/example/none/actions/workflows/release.yml?query=branch%3Av2026.12.25"
+says "Don't repeat it yet: first look for a run for v2026.12.25 that is newer or was started again at https://github.com/example/none/actions/workflows/release.yml?query=branch%3Av2026.12.25"
 says "If one is going, wait for it."
 says "Only if there is none and v2026.12.25 still isn't published, repeat the failed jobs of that run."
 says "Once v2026.12.25 is published, repeat only this job"
@@ -126,6 +126,12 @@ fails "ended as failure: run2" published v2026.12.25
 answers
 printf '%s\n' "$draft" "$published" >"$work/answers/releases"
 both "$(run_of in_progress "" 1)" "$(run_of completed failure 2)" >"$work/answers/runs"
+passes published v2026.12.25
+
+# It published the release after the releases were read, and before the runs were.
+answers
+printf '%s\n' "$draft" "$published" >"$work/answers/releases"
+both "$(run_of completed success 1)" "$(run_of completed failure 2)" >"$work/answers/runs"
 passes published v2026.12.25
 
 # Already published by the replacement: nothing to wait for, and the runs of
