@@ -89,16 +89,15 @@ path = "src/main.rs"
 #name = "config_bench"
 #harness = false
 
-# What a plain `cargo install` uses, so also Homebrew's formula. Full LTO is only
-# in `serious`: it needs about 20 GB of memory.
 [profile.release]
 # debug = 0 # note that higher levels greatly increase the binary size for linux
-# No unwind tables make the binary over 20% smaller.
-panic = "abort"
+# Keep unwinding here, unlike `serious`: with `panic = "abort"`, a Lua error in a
+# vfox plugin ends mise on Windows (see scripts/build-tarball.ps1).
 
 [profile.serious]
 inherits = "release"
 lto = true
+panic = "abort"
 
 [profile.dev.package.backtrace]
 opt-level = 3
