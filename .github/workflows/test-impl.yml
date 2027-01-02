@@ -260,6 +260,8 @@ jobs:
           BOAT_QUEUED: ${{ vars.BOAT_QUEUED_JOBS || '3' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
+          # Registered runners on each of Bamboo and elm.
+          SLOTS: ${{ vars.LINUX_SLOTS || '2' }}
           ELM: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && vars.ELM_BUILDS == 'true' }}
         run: |
           set +e
@@ -272,9 +274,10 @@ jobs:
           pending=0
           incomplete=0
           elm_occupied=0
+          [[ "$SLOTS" =~ ^[1-9]$ ]] || SLOTS=2
           elm_pending=0
           # Counts cover only the job lists inspected for Bamboo. A pending
-          # job or a truncated list blocks admission without occupying two slots.
+          # job or a truncated list blocks admission without occupying the slots.
           log_bamboo() {
             local reason=$1 complete=false
             # Match the downstream startsWith gate regardless of capacity.
@@ -321,7 +324,7 @@ jobs:
           # line, which sorts first and would take one of the MAX_RUNS places.
           all_runs=$(printf '%s' "$listed" | sort -u | cut -f2 | grep -E '^[0-9]+$')
           # A platform backlog can leave dozens of test runs open even when
-          # both Linux slots are idle. Expand the scan only when we can
+          # all Linux slots are idle. Expand the scan only when we can
           # cover every run within 40 job-list requests (two-minute limit).
           active=$(grep -c . <<<"$all_runs")
           if [[ "$BAMBOO" == true || "$ELM" == true ]] && [ "$active" -le 40 ]; then
@@ -391,10 +394,10 @@ jobs:
               incomplete=$((incomplete + truncated))
               elm_occupied=$((elm_occupied + elm_running))
               elm_pending=$((elm_pending + elm_waiting))
-              if [[ "$BAMBOO" == true ]] && (( occupied < 2 && !pending && !incomplete )); then
+              if [[ "$BAMBOO" == true ]] && (( occupied < SLOTS && !pending && !incomplete )); then
                 all_past=false
               fi
-              if [[ "$ELM" == true ]] && (( elm_occupied < 2 && !elm_pending && !incomplete )); then
+              if [[ "$ELM" == true ]] && (( elm_occupied < SLOTS && !elm_pending && !incomplete )); then
                 all_past=false
               fi
             fi
@@ -431,7 +434,7 @@ jobs:
             log_bamboo incomplete_jobs
           elif (( pending )); then
             log_bamboo pending
-          elif (( occupied >= 2 )); then
+          elif (( occupied >= SLOTS )); then
             log_bamboo occupied
           else
             selected=true
@@ -444,7 +447,7 @@ jobs:
           # A host can still refuse the build, so offer the next ones as well.
           # build-ubuntu.yml tries Bamboo, elm, Boat and Namespace in turn.
           if [[ "$ELM" == true && -n "$runs" && "$runs" == "$all_runs" ]] &&
-            (( !incomplete && !elm_pending && elm_occupied < 2 )); then
+            (( !incomplete && !elm_pending && elm_occupied < SLOTS )); then
             echo "This Linux build may use elm if Bamboo does not take it"
             echo "elm=true" >> "$GITHUB_OUTPUT"
             selected=true
@@ -779,6 +782,8 @@ jobs:
     outputs:
       lint: ${{ steps.route.outputs.lint }}
       e2e: ${{ steps.route.outputs.e2e }}
+      bamboo: ${{ steps.route.outputs.bamboo }}
+      elm: ${{ steps.route.outputs.elm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         timeout-minutes: 1
@@ -789,18 +794,55 @@ jobs:
       - id: route
         env:
           GH_TOKEN: ${{ github.token }}
+          BAMBOO_SLOTS: ${{ vars.BAMBOO_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
+          ELM_SLOTS: ${{ vars.ELM_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
         run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
+
+  # Ask a machine of ours itself before sending lint there. The scan can't see
+  # whether it is busy with other work. Releases never get here, because
+  # linux-overflow skips them. elm also runs other projects' code, and must not
+  # get the secrets that release runs have.
+  lint-bamboo:
+    needs: linux-overflow
+    if: ${{ !cancelled() && needs.linux-overflow.outputs.bamboo == 'true' && vars.BAMBOO_BUILDS == 'true' }}
+    runs-on: jdx-linux-trusted-v1
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: &lint-permit-steps
+      - id: capacity
+        run: |
+          host=${RUNNER_NAME%%-*}
+          until=$(cat /capacity/until 2>/dev/null || true)
+          if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
+            echo "Permit host=$host result=admitted"
+            echo "admitted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
+          fi
+
+  lint-elm:
+    needs: [linux-overflow, lint-bamboo]
+    if: ${{ !cancelled() && needs.lint-bamboo.outputs.admitted != 'true' && needs.linux-overflow.outputs.elm == 'true' && vars.ELM_BUILDS == 'true' }}
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *lint-permit-steps
 
   # The scan avoids busy groups. Only Actions enforces mutual exclusion
   # when concurrent scans see the same free group. Keep pending jobs.
   lint:
     if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
     concurrency:
-      group: ${{ needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      group: ${{ !(vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true') && !(vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true') && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
-    needs: [classify-changes, build-ubuntu, linux-overflow]
+    needs:
+      [classify-changes, build-ubuntu, linux-overflow, lint-bamboo, lint-elm]
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
