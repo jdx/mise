@@ -670,6 +670,11 @@ mod tests {
             1,
             "another account",
         ),
+        (
+            "src/cli/bootstrap/pull.rs",
+            1,
+            "the preview uses the root service's home and Go settings",
+        ),
         // These start no mise.
         (
             "crates/mise-util/src/github_relay/unix/paired.rs",
