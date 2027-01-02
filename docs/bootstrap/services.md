@@ -529,6 +529,10 @@ retry a restart that another run skipped, such as `mise bootstrap remote` or a
 commit, other environments, or uncommitted files. The summary of such a run
 says so; run the same command again once the service can restart.
 
+mise cannot always tell that a host uses pull mode with a custom `--dir`: on
+Windows, and after `pull install --no-service`. Set `MISE_BOOTSTRAP_PULL_DIR` to
+that directory for the other runs to get the note there too.
+
 To skip the checks, pass `--force-restart` to `mise bootstrap`,
 `mise bootstrap remote`, or the section's `apply` command. Every service that
 the run has to restart or stop is then changed right away, interrupting its
