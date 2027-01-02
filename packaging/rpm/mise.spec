@@ -1,6 +1,6 @@
 Summary: Dev tools, env vars, and tasks in one CLI
 Name: mise
-Version: 2027.1.0
+Version: 2027.1.1
 Release: 1
 URL: https://github.com/jdx/mise/
 Group: System

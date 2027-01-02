@@ -3262,6 +3262,44 @@ packages:
           - darwin/arm64
           - windows
   - type: github_release
+    repo_owner: EmbedHarbor
+    repo_name: ehbom
+    description: Validate and repair CycloneDX and SPDX SBOMs offline
+    files:
+      - name: ehbom
+        src: ehbom/ehbom
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.1.0-dev.1"
+        asset: ehbom-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: ehbom-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity
+              - https://github.com/EmbedHarbor/ehbom/.github/workflows/packages.yml@refs/heads/main
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: SHA256SUMS.sigstore.json
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: EnvCLI
     repo_name: EnvCLI
     description: "Don't install Node, Go, ... locally - use containers you define within your project. If you have a new machine / other contributors you just have to install docker and envcli to get started"
@@ -7677,6 +7715,25 @@ packages:
           - windows
           - amd64
   - type: github_release
+    repo_owner: NemesisRE
+    repo_name: ssc
+    description: "SSH Session Console: hosts, patterns and jump hosts in one terminal UI, on top of your existing ssh config"
+    version_filter: not (Version == "preview")
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: ssc_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        github_artifact_attestations:
+          signer_workflow: NemesisRE/ssc/.github/workflows/release.yml
+  - type: github_release
     repo_owner: NetApp
     repo_name: trident
     name: NetApp/trident/tridentctl
@@ -10485,6 +10542,31 @@ packages:
           - darwin
           - windows
           - amd64
+  - type: github_release
+    repo_owner: TrueObject
+    repo_name: chsrc
+    description: Change Source everywhere for every software
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.2.5")
+        asset: chsrc-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+          arm64: aarch64
+          darwin: macos
+      - version_constraint: "true"
+        asset: chsrc-{{.Arch}}-{{.OS}}
+        format: raw
+        replacements:
+          amd64: x64
+          arm64: aarch64
+          darwin: macos
+        overrides:
+          - goos: windows
+            replacements:
+              arm64: arm64
   - type: github_release
     repo_owner: Tyrrrz
     repo_name: FFmpegBin
@@ -21250,6 +21332,19 @@ packages:
         rosetta2: true
   - type: github_release
     repo_owner: awslabs
+    repo_name: diagram-as-code
+    description: Diagram-as-code for AWS architecture
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: awsdac-{{.Version}}_{{.OS}}-{{.Arch}}.{{.Format}}
+        format: zip
+        windows_arm_emulation: true
+        files:
+          - name: awsdac
+            src: dist/awsdac-{{.Version}}_{{.OS}}-{{.Arch}}/awsdac
+  - type: github_release
+    repo_owner: awslabs
     repo_name: dynein
     description: DynamoDB CLI written in Rust
     files:
@@ -25418,6 +25513,60 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+  - type: github_release
+    repo_owner: br-arruda
+    repo_name: xp-mcp-server
+    description: CLI and local MCP server that keep the backlog of XP work as Markdown files in Git
+    files:
+      - name: xp
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.11.0")
+        asset: xp-mcp-server_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: xp-mcp-server_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.16.1")
+        asset: xp-mcp-server_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: xp-mcp-server_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: semver("<= 0.21.0")
+        asset: xp-mcp-server_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: xp-mcp-server_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: br-arruda/xp-mcp-server/.github/workflows/ci.yml
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: xp-mcp-server_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: xp-mcp-server_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: br-arruda/xp-mcp-server/.github/workflows/ci.yml
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: br0xen
     repo_name: boltbrowser
@@ -34569,6 +34718,34 @@ packages:
             - ^https://github\.com/cplieger/ci/\.github/workflows/docker-release\.yaml@
             - --certificate-oidc-issuer
             - https://token.actions.githubusercontent.com
+  - name: cpp-linter/clang-tools-static-binaries/clang-format
+    type: github_release
+    repo_owner: cpp-linter
+    repo_name: clang-tools-static-binaries
+    description: Static builds of clang-format, the LLVM formatter for C, C++ and more
+    version_prefix: llvm-
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 23.1.3")
+        asset: clang-format-{{(semver .SemVer).Major}}_{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA512SUMS
+          algorithm: sha512
+      - version_constraint: "true"
+        asset: clang-format-{{(semver .SemVer).Major}}_{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA512SUMS
+          algorithm: sha512
+        github_artifact_attestations:
+          signer_workflow: cpp-linter/clang-tools-static-binaries/.github/workflows/build.yml
   - type: github_release
     repo_owner: crate-ci
     repo_name: committed
@@ -42771,6 +42948,24 @@ packages:
         supported_envs:
           - linux/amd64
           - darwin
+  - type: github_release
+    repo_owner: eruallhigh
+    repo_name: ithildin
+    description: Operational blast-radius analysis and guardrails for Terraform, OpenTofu, and Kubernetes PRs — zero daemon, single binary
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.6.0")
+        no_asset: true
+      - version_constraint: "true"
+        asset: ithildin_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: esengine
     repo_name: DeepSeek-Reasonix
@@ -51866,7 +52061,23 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+      - version_constraint: semver("< 0.12.0")
+        asset: go-containerregistry_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: semver("<= 0.12.1")
+        files:
+          - name: crane
+          - name: gcrane
+          - name: krane
         asset: go-containerregistry_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -51879,6 +52090,10 @@ packages:
           asset: checksums.txt
           algorithm: sha256
       - version_constraint: semver("<= 0.19.1")
+        files:
+          - name: crane
+          - name: gcrane
+          - name: krane
         asset: go-containerregistry_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -51894,6 +52109,10 @@ packages:
           type: github_release
           asset: multiple.intoto.jsonl
       - version_constraint: "true"
+        files:
+          - name: crane
+          - name: gcrane
+          - name: krane
         asset: go-containerregistry_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -65019,6 +65238,89 @@ packages:
         format: raw
         supported_envs:
           - linux
+  - type: github_release
+    repo_owner: kiki-ki
+    repo_name: go-qo
+    description: qo is an interactive TUI tool to query JSON and CSV using SQL
+    files:
+      - name: qo
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.3")
+        asset: go-qo_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: qo
+            src: go-qo
+        checksum:
+          type: github_release
+          asset: go-qo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.1.5")
+        asset: go-qo_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: go-qo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.5.1")
+        asset: qo_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: qo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: qo_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: qo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: kiki-ki/go-qo/.github/workflows/release.yml
+        supported_envs:
+          - linux
+          - darwin
+  - type: github_release
+    repo_owner: kiki-ki
+    repo_name: katanuki
+    description: A linter that proofreads Japanese text
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.3.0")
+        asset: katanuki_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: kiki-ki/katanuki/.github/workflows/release.yml
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: katanuki_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.xz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: kiki-ki/katanuki/.github/workflows/release.yml
+        supported_envs:
+          - linux
+          - darwin
   - type: http
     name: kiro.dev/kiro-cli
     description: Kiro CLI is an agentic coding tool that lives in your terminal
@@ -71491,6 +71793,34 @@ packages:
           - linux
           - darwin
   - type: github_release
+    repo_owner: lutine-dev
+    repo_name: lutine
+    description: Terraform and OpenTofu plan review CLI for pull requests
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.1.0"
+        asset: lutine_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: lutine_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: lutine-dev/lutine/.github/workflows/release.yml
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: lxc
     repo_name: incus
     description: Powerful system container and virtual machine manager
@@ -75904,221 +76234,6 @@ packages:
       - version_constraint: "true"
         asset: nyx-{{.OS}}-{{.Arch}}
         format: raw
-  - type: github_release
-    repo_owner: moonrepo
-    repo_name: moon
-    description: A build system and monorepo management tool for the web ecosystem, written in Rust
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: Version == "@moonrepo/cli@0.12.0"
-        no_asset: true
-      - version_constraint: semver("<= 0.1.0")
-        version_prefix: "@moonrepo/cli@"
-        asset: moon-{{.Arch}}-{{.OS}}
-        format: raw
-        rosetta2: true
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-gnu
-          windows: pc-windows-msvc
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: semver("<= 0.11.1")
-        version_prefix: "@moonrepo/cli@"
-        asset: moon-{{.Arch}}-{{.OS}}
-        format: raw
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        overrides:
-          - goos: darwin
-            replacements:
-              arm64: aarch64
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: semver("<= 1.41.8")
-        asset: moon-{{.Arch}}-{{.OS}}
-        format: raw
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-      - version_constraint: "true"
-        asset: moon_cli-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        windows_arm_emulation: true
-        files:
-          - name: moon
-            src: "{{.AssetWithoutExt}}/moon"
-          - name: moonx
-            src: "{{.AssetWithoutExt}}/moonx"
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        checksum:
-          type: github_release
-          asset: "{{.Asset}}.sha256"
-          algorithm: sha256
-        overrides:
-          - goos: darwin
-            replacements:
-              amd64: amd64
-          - goos: windows
-            format: zip
-            files:
-              - name: moon
-              - name: moonx
-        supported_envs:
-          - linux
-          - darwin/arm64
-          - windows/amd64
-  - type: github_release
-    repo_owner: moonrepo
-    repo_name: proto
-    description: A pluggable multi-language version manager
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: semver("<= 0.8.2")
-        asset: proto_cli-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        files:
-          - name: proto
-            src: "{{.AssetWithoutExt}}/proto"
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-gnu
-          windows: pc-windows-msvc
-        overrides:
-          - goos: darwin
-            replacements:
-              arm64: aarch64
-          - goos: windows
-            format: zip
-            files:
-              - name: proto
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: semver("<= 0.14.1")
-        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        files:
-          - name: proto
-            src: "{{.AssetWithoutExt}}/proto"
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-gnu
-          windows: pc-windows-msvc
-        overrides:
-          - goos: darwin
-            replacements:
-              arm64: aarch64
-          - goos: windows
-            format: zip
-            files:
-              - name: proto
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: semver("<= 0.20.4")
-        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        files:
-          - name: proto
-            src: "{{.AssetWithoutExt}}/proto"
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-gnu
-          windows: pc-windows-msvc
-        checksum:
-          type: github_release
-          asset: "{{.Asset}}.sha256"
-          algorithm: sha256
-        overrides:
-          - goos: darwin
-            replacements:
-              arm64: aarch64
-          - goos: windows
-            format: zip
-            files:
-              - name: proto
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: semver("<= 0.24.2")
-        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        files:
-          - name: proto
-            src: "{{.AssetWithoutExt}}/proto"
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        checksum:
-          type: github_release
-          asset: "{{.Asset}}.sha256"
-          algorithm: sha256
-        overrides:
-          - goos: darwin
-            replacements:
-              arm64: aarch64
-          - goos: windows
-            format: zip
-            files:
-              - name: proto
-        supported_envs:
-          - darwin
-          - windows
-          - amd64
-      - version_constraint: "true"
-        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.xz
-        files:
-          - name: proto
-            src: "{{.AssetWithoutExt}}/proto"
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        checksum:
-          type: github_release
-          asset: "{{.Asset}}.sha256"
-          algorithm: sha256
-        overrides:
-          - goos: windows
-            format: zip
-            files:
-              - name: proto
   - type: github_release
     repo_owner: mozilla
     repo_name: grcov
@@ -90029,6 +90144,13 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+      - version_constraint: semver("< 1.18.0")
+        asset: revive_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: "true"
         asset: revive_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -90036,6 +90158,15 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+        cosign:
+          bundle:
+            type: github_release
+            asset: revive.intoto.jsonl
+          opts:
+            - --certificate-identity
+            - https://github.com/revive-lint/revive/.github/workflows/release.yml@refs/tags/{{.Version}}
+            - --certificate-oidc-issuer
+            - https://token.actions.githubusercontent.com
   - type: github_release
     repo_owner: reylosql
     repo_name: reylo
@@ -94985,6 +95116,21 @@ packages:
     version_overrides:
       - version_constraint: semver("<= 0.4.1") || Version == "v2.1.0"
         no_asset: true
+      - version_constraint: semver("<= 3.3.3")
+        asset: gomarklint_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: gomarklint_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: gomarklint_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -95000,6 +95146,15 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        cosign:
+          bundle:
+            type: github_release
+            asset: provenance.sigstore.json
+          opts:
+            - --certificate-identity
+            - https://github.com/shinagawa-web/gomarklint/.github/workflows/goreleaser.yml@refs/tags/{{.Version}}
+            - --certificate-oidc-issuer
+            - https://token.actions.githubusercontent.com
   - type: github_release
     repo_owner: shini4i
     repo_name: argo-compare
@@ -107278,6 +107433,225 @@ packages:
           - goos: windows
             format: zip
   - type: github_release
+    repo_owner: titon
+    repo_name: moon
+    aliases:
+      - name: moonrepo/moon
+    description: A build system and monorepo management tool for the web ecosystem, written in Rust
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "@moonrepo/cli@0.12.0"
+        no_asset: true
+      - version_constraint: semver("<= 0.1.0")
+        version_prefix: "@moonrepo/cli@"
+        asset: moon-{{.Arch}}-{{.OS}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.11.1")
+        version_prefix: "@moonrepo/cli@"
+        asset: moon-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 1.41.8")
+        asset: moon-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+      - version_constraint: "true"
+        asset: moon_cli-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        windows_arm_emulation: true
+        files:
+          - name: moon
+            src: "{{.AssetWithoutExt}}/moon"
+          - name: moonx
+            src: "{{.AssetWithoutExt}}/moonx"
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              amd64: amd64
+          - goos: windows
+            format: zip
+            files:
+              - name: moon
+              - name: moonx
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
+  - type: github_release
+    repo_owner: titon
+    repo_name: proto
+    aliases:
+      - name: moonrepo/proto
+    description: A pluggable multi-language version manager
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.8.2")
+        asset: proto_cli-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        files:
+          - name: proto
+            src: "{{.AssetWithoutExt}}/proto"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+            files:
+              - name: proto
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.14.1")
+        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        files:
+          - name: proto
+            src: "{{.AssetWithoutExt}}/proto"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+            files:
+              - name: proto
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.20.4")
+        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        files:
+          - name: proto
+            src: "{{.AssetWithoutExt}}/proto"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+            files:
+              - name: proto
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.24.2")
+        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        files:
+          - name: proto
+            src: "{{.AssetWithoutExt}}/proto"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+            files:
+              - name: proto
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: "true"
+        asset: proto_cli-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        files:
+          - name: proto
+            src: "{{.AssetWithoutExt}}/proto"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: proto
+  - type: github_release
     repo_owner: tkuchiki
     repo_name: alp
     description: Access Log Profiler
@@ -115793,6 +116167,22 @@ packages:
           type: github_release
           asset: totp-cli_{{trimV .Version}}_checksums.txt
           algorithm: sha256
+  - type: github_release
+    repo_owner: ymmt2005
+    repo_name: goint
+    description: Go implementation of Quint
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: goint_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: ymmt2005
     repo_name: pbschema-lens
