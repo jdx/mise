@@ -362,6 +362,26 @@ impl<'a> Go<'a> {
         Ok(found)
     }
 
+    /// What decides where `go` looks for a module: its settings, and the variables
+    /// that say which configuration Git reads, as that can send a module's path to
+    /// another repository.
+    fn source(&self) -> Result<Vec<String>> {
+        let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
+        let inherited = std::env::vars_os().filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let kept = !self.remove.contains(&key);
+            kept.then(|| (key, value.to_string_lossy().into_owned()))
+        });
+        let mut env: BTreeMap<String, String> = inherited.collect();
+        env.extend(self.env.clone());
+        env.extend(self.cmd.env.clone());
+        env.retain(|key, _| {
+            key.starts_with("GIT_") || matches!(key.as_str(), "HOME" | "XDG_CONFIG_HOME")
+        });
+        let env = env.into_iter().map(|(key, value)| format!("{key}={value}"));
+        Ok(std::iter::once(settings).chain(env).collect())
+    }
+
     /// The modules at `paths`, which name new major versions, with their releases.
     /// Leaves out those Go found no releases of a short while ago, for this
     /// project or another: the update groups of a project often have the same
@@ -370,15 +390,16 @@ impl<'a> Go<'a> {
     /// Only an answer without an error is kept. An error that says there is no
     /// such module can also mean that this project has no access to it.
     pub(super) fn major_versions(&self, go_mod: &GoMod, paths: &[String]) -> Result<Vec<Module>> {
-        let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
+        let source = self.source()?;
         // Go lists the releases of these otherwise because of this go.mod.
         let mut own = go_mod.replaced();
         own.extend(go_mod.excluded());
         let shared = |path: &str| !own.contains(path);
         let absent = |path: &str| -> CacheManager<bool> {
-            CacheManagerBuilder::new(dirs::CACHE.join("go-majors").join("absent.msgpack.z"))
-                .with_cache_key(settings.clone())
-                .with_cache_key(path.to_string())
+            let file = dirs::CACHE.join("go-majors").join("absent.msgpack.z");
+            let builder = CacheManagerBuilder::new(file).with_cache_key(path.to_string());
+            let keys = source.iter().cloned();
+            keys.fold(builder, CacheManagerBuilder::with_cache_key)
                 .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
                 .build()
         };
