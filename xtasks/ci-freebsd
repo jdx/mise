@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+#MISE description="Pause optional FreeBSD checks on trusted mise PRs for an hour or resume early"
+#USAGE arg "<action>" {
+#USAGE   choices "pause" "resume"
+#USAGE }
+set -euo pipefail
+
+case "${usage_action:-}" in
+pause) value=$(date +%s) ;;
+resume) value=off ;;
+*) exit 2 ;;
+esac
+gh variable set MISE_CI_CAPACITY_STARTED --repo github.com/jdx/mise --body "$value"

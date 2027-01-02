@@ -193,6 +193,7 @@ mise bootstrap --update
 - [`mise bootstrap compose <SUBCOMMAND>`](/cli/bootstrap/compose.html)
 - [`mise bootstrap files <SUBCOMMAND>`](/cli/bootstrap/files.html)
 - [`mise bootstrap firewall <SUBCOMMAND>`](/cli/bootstrap/firewall.html)
+- [`mise bootstrap health [-J --json]`](/cli/bootstrap/health.html)
 - [`mise bootstrap linux <SUBCOMMAND>`](/cli/bootstrap/linux.html)
 - [`mise bootstrap macos <SUBCOMMAND>`](/cli/bootstrap/macos.html)
 - [`mise bootstrap mise-shell-activate <SUBCOMMAND>`](/cli/bootstrap/mise-shell-activate.html)

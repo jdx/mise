@@ -228,6 +228,9 @@ export const commands: { [key: string]: Command } = {
           },
         },
       },
+      health: {
+        hide: false,
+      },
       launchd: {
         hide: true,
         subcommands: {

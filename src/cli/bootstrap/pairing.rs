@@ -9,6 +9,18 @@ use jdx_err::{Result, bail};
 /// The second applies the preview. Nothing is enrolled for future pulls.
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Setup {
+    /// Fetch this GitHub repository, skipping the source questions
+    #[usage(long, value_name = "OWNER/REPO", conflicts = "local")]
+    repo: Option<String>,
+    /// Fetch this branch or tag instead of the default branch
+    #[usage(long, requires = "repo", value_name = "REF")]
+    branch: Option<String>,
+    /// Receive a local snapshot, skipping the source questions
+    #[usage(long)]
+    local: bool,
+    /// Print both computers' commands as JSON without pairing. Use with --repo or --local.
+    #[usage(long)]
+    plan: bool,
     /// Use iroh's public relays to connect across networks with a pasted invitation
     #[usage(long, conflicts = "direct")]
     internet: bool,

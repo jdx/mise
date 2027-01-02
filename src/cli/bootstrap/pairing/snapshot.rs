@@ -60,8 +60,8 @@ fn exclusion_globs(excludes: &[impl AsRef<str>]) -> Result<globset::GlobSet> {
     Ok(patterns.build()?)
 }
 
-pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
-    let input = ask("Directory to send [current directory]").await?;
+pub(super) async fn build(extra: &[String], deadline: std::time::Instant) -> Result<Vec<u8>> {
+    let input = ask("Directory to send [current directory]", deadline).await?;
     let dir = fs::canonicalize(if input.is_empty() { "." } else { &input })?;
     let mut excludes = extra.to_vec();
     excludes.extend(SKIP.iter().map(|p| p.to_string()));
@@ -124,7 +124,11 @@ pub(super) async fn build(extra: &[String]) -> Result<Vec<u8>> {
     // Check the same directory budget before asking to send the snapshot.
     parse(&data)?;
     safe_eprintln!("Snapshot SHA-256    {}", digest(&data));
-    confirm("Send exactly these files? Check for secrets before allowing.").await?;
+    confirm(
+        "Send exactly these files? Check for secrets before allowing.",
+        deadline,
+    )
+    .await?;
     Ok(data)
 }
 
