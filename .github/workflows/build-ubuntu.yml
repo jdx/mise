@@ -17,6 +17,9 @@ on:
       bamboo:
         type: boolean
         required: true
+      elm:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,15 +50,16 @@ jobs:
     timeout-minutes: 60
     outputs:
       admitted: ${{ steps.capacity.outputs.admitted }}
-    steps:
+    steps: &permit-steps
       - id: capacity
         run: |
+          host=${RUNNER_NAME%%-*}
           until=$(cat /capacity/until 2>/dev/null || true)
           if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
-            echo "Bamboo permit result=admitted"
+            echo "Permit host=$host result=admitted"
             echo "admitted=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Bamboo permit result=refused No fresh capacity permit. Using Namespace."
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.capacity.outputs.admitted == 'true'
@@ -92,9 +96,31 @@ jobs:
           name: mise-ubuntu-latest
           path: target/ci-artifacts/mise
 
+  # Our rented server. It also runs other projects' code, so never send it a
+  # release or a job with secrets.
+  elm-build:
+    needs: local-build
+    if: >-
+      !cancelled() && inputs.trusted && inputs.elm && vars.ELM_BUILDS == 'true' && github.event_name == 'pull_request' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 60
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *permit-steps
+
   # Never run checkout, build steps or third-party actions with this key.
   boat-budget:
-    if: inputs.boat && inputs.trusted && !inputs.bamboo && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Our machines go first. Continue if they were not chosen or refused the build.
+    needs: [local-build, elm-build]
+    if: >-
+      !cancelled() && inputs.boat && inputs.trusted && github.event_name == 'pull_request' &&
+      !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -139,7 +165,8 @@ jobs:
 
   boat:
     needs: boat-budget
-    if: needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Without a status function, a skipped local-build would skip this job too.
+    if: ${{ !cancelled() && needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' }}
     runs-on: boat-large
     timeout-minutes: 60
     # hosted below enforces failures after the runner starts.
@@ -204,11 +231,13 @@ jobs:
           path: target/ci-artifacts/mise
 
   hosted:
-    needs: [local-build, boat]
+    needs: [local-build, elm-build, boat]
     if: >-
       !cancelled() && needs.boat.result != 'cancelled' && needs.boat.outputs.uploaded != 'success' &&
       (needs.local-build.result == 'skipped' ||
-        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     env:

@@ -13,7 +13,9 @@ on:
         required: true
         type: boolean
     secrets:
-      MISE_GH_TOKEN:
+      # Must have no permissions: a release run gives it to every registry tool.
+      # It only raises the rate limit. Without it, the job token is used.
+      MISE_CI_GH_TOKEN:
         required: false
 
 permissions:
@@ -27,7 +29,7 @@ env:
   MISE_LOCKFILE: 1
   MISE_USE_VERSIONS_HOST_TRACK: 0
   RUST_BACKTRACE: 1
-  MISE_GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  MISE_GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
   check-changes:
@@ -68,7 +70,7 @@ jobs:
     needs: check-changes
     if: needs.check-changes.outputs.registry-changed == 'true'
     env:
-      GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -375,7 +377,7 @@ jobs:
       - name: Check grace period for release branch failures
         if: steps.retry.outputs.failed_tools != '' && (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/'))
         env:
-          GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
         run: mise run test-tool-retry --check-only --grace-period ${{ steps.retry.outputs.failed_tools }}
 
   registry-ci:

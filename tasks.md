@@ -357,3 +357,9 @@ run unit tests
 - **Usage:** `test:unit-ci`
 
 run unit tests with CI time limits
+
+## `test:windows-overflow`
+
+- **Usage:** `test:windows-overflow`
+
+Replay Windows runner selection with mock GitHub responses
