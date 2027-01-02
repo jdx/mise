@@ -51,9 +51,18 @@ jobs:
       finish-draft: ${{ steps.gate.outputs.finish-draft }}
       finish-draft-tag: ${{ steps.gate.outputs.finish-draft-tag }}
     steps:
+      - name: Reject external pull requests before checkout
+        if: >-
+          github.event_name == 'pull_request' && !(
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+            (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+            contains(fromJSON('["jdx","mise-en-dev","jdx-aube-lock[bot]"]'), github.event.pull_request.user.login)
+          )
+        run: exit 1
       - id: gate
         env:
-          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository) }}
+          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'jdx-aube-lock[bot]') }}
           FINISH_DRAFT_TAG: ${{ inputs.finish_draft_tag }}
         run: |
           if [[ -n "$FINISH_DRAFT_TAG" ]]; then
