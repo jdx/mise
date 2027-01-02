@@ -197,7 +197,10 @@ TOML
   assert_succeed "$run"
   assert_contains "$status" "pending restarts: 3"
   assert_not_contains "$status --json" "$IDLE"
-  assert_contains "$run 2>&1" "warning: a service restart is still pending"
+  # a pull retries what it skips, so it must not say that it does not
+  assert_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' $run 2>&1" "warning: a service restart is still pending"
+  assert_contains "$status" "pending restarts: 3"
+  assert_not_contains "cat pull/pull.log" "does not retry what this run left waiting"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
 
   # No user manager is not evidence of a restart.
@@ -233,7 +236,12 @@ TOML
   services 10
   hint="pull mode on this host does not retry"
   held="mise bootstrap --only services --yes 2>&1"
-  assert_not_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/no-pull' $held" "$hint"
+  # a machine that runs pull mode itself has its service installed
+  if [[ ! -e /etc/systemd/system/mise-bootstrap-pull.timer ]]; then
+    assert_not_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/no-pull' $held" "$hint"
+  else
+    assert_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/no-pull' $held" "$hint"
+  fi
   touch "$IDLE"
   assert_contains "$run 2>&1" "up to date"
   assert_not_contains "$status" "pending restarts"
@@ -241,8 +249,6 @@ TOML
   rm "$IDLE"
   assert_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' $held" "$hint"
   touch "$IDLE"
-  # A pull retries what its own run skipped, so it does not say so.
-  assert_not_contains "cat pull/pull.log" "$hint"
   # With nothing left waiting there is nothing to say.
   assert_not_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' $held" "$hint"
   assert_succeed "grep -q 'sleep 10' $UNITS/dev.mise.agent.service"

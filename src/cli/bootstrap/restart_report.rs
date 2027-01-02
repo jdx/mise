@@ -72,11 +72,26 @@ pub(super) fn claim() -> Result<Option<File>> {
 /// commit, other environments or files that are in no commit, which applying
 /// pull's commit again could undo.
 pub(super) fn not_retried_by_pull() -> Option<&'static str> {
-    use crate::system::pull::{Paths, default_dir};
-    (!CLAIMED.load(Ordering::Relaxed) && Paths::new(default_dir()).pin().exists()).then_some(
+    (!CLAIMED.load(Ordering::Relaxed) && pull_installed()).then_some(
         "pull mode on this host does not retry what this run left waiting; \
          run this bootstrap again once the services can restart",
     )
+}
+
+/// Whether this host is in pull mode, as far as this account can see.
+fn pull_installed() -> bool {
+    use crate::system::pull;
+    // every user can see the service, whatever `--dir` it was installed with
+    #[cfg(unix)]
+    if !pull::installed_service_files().is_empty() {
+        return true;
+    }
+    // only administrators can look into the directory on Windows, so a pin
+    // that cannot be checked is one
+    pull::Paths::new(pull::default_dir())
+        .pin()
+        .try_exists()
+        .unwrap_or(true)
 }
 
 pub(super) fn finish(result: Option<File>) -> Result<()> {
