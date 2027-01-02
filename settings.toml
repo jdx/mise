@@ -4331,6 +4331,20 @@ the built-in one. See [The mise skill](/agents.html#mise-skill).
 env = "MISE_SKILLS_BUILTIN"
 type = "Bool"
 
+[skills.builtin_sync]
+default = true
+description = "Automatically link mise's own skill when skills.auto_sync is enabled."
+docs = """
+Set this to false if the mise agent plugin already provides the skill.
+Unlike [`skills.builtin`](#skills.builtin), this leaves the skill available to
+`mise skills ls` and explicit `mise skills sync --global` or `--dir` commands.
+It applies to all automatic sync destinations. Existing links stay in place
+unless [`skills.prune`](#skills.prune) is enabled. Skills declared in `[skills]`
+or supplied by tools still sync, even if named `mise`.
+"""
+env = "MISE_SKILLS_BUILTIN_SYNC"
+type = "Bool"
+
 [skills.dir]
 description = "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`."
 docs = """
