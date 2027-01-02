@@ -122,6 +122,27 @@ entry with a value that WinGet does not accept, such as a misspelled scope, is
 skipped with a warning. If you name that package on the command line, the command
 fails instead.
 
+## Packages installed on every run
+
+mise asks `winget list` whether a package is installed. Some installers do not
+register with Windows, so WinGet never lists their package, and every
+`mise bootstrap packages apply` installs it again. NASM (`NASM.NASM`) is one of
+them. Others register under a version that differs from WinGet's, which has the
+same effect on a pinned entry. mise warns after the install when it sees either.
+
+Scoop and Chocolatey keep their own records of what they installed. If one of
+them has the package, use it instead:
+
+```toml
+[bootstrap.packages]
+"scoop:nasm" = "latest"
+```
+
+For a pinned entry, pin the version that `winget list` shows if WinGet offers
+it, or use `"latest"`. If you set `scope`, the installer may have ignored it:
+run `winget list --id <id> --exact` to see whether the package is installed in
+the other one.
+
 ## Remove packages
 
 mise does not support `state = "absent"`, `import`, or `prune` for WinGet
