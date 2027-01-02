@@ -302,9 +302,41 @@ assert "cat '$PWD/on-change-runs'" "ran"
 assert_succeed "$pull_run --force"
 assert "cat '$PWD/on-change-runs'" "ran"
 
-# --purge removes only a pull directory
+# --purge removes only a pull directory. The host may have the real pull service
+# installed, which uninstall refuses to remove without root. These stand in for
+# the service managers, so that no uninstall here can reach that service.
+mkdir managers
+cat >managers/systemctl <<SH
+#!/bin/sh
+echo "systemctl \$*" >>'$PWD/managers.log'
+exit 1
+SH
+# launchctl exits 113 for a service that is not loaded
+cat >managers/launchctl <<SH
+#!/bin/sh
+echo "launchctl \$*" >>'$PWD/managers.log'
+exit 113
+SH
+chmod +x managers/systemctl managers/launchctl
+uninstall="PATH='$PWD/managers':\$PATH mise bootstrap pull uninstall"
 mkdir "$PWD/not-pull"
-assert_fail "mise bootstrap pull uninstall --dir '$PWD/not-pull' --purge" "not a pull directory"
+# refused before the service is looked at, so the same on every host
+assert_fail "$uninstall --dir '$PWD/not-pull' --purge" "not a pull directory"
 assert_succeed "test -d '$PWD/not-pull'"
-assert_succeed "mise bootstrap pull uninstall --dir '$dir' --purge"
-assert_fail "test -e '$dir'"
+service_files=(
+  /etc/systemd/system/mise-bootstrap-pull.service
+  /etc/systemd/system/mise-bootstrap-pull.timer
+  /Library/LaunchDaemons/dev.mise.bootstrap-pull.plist
+)
+service_installed=0
+for file in "${service_files[@]}"; do
+  if [[ -e $file ]]; then service_installed=1; fi
+done
+if [[ $service_installed == 1 ]]; then
+  assert_fail "$uninstall --dir '$dir' --purge" "removing the pull service needs root"
+  assert_succeed "test -f '$dir/pull.toml'"
+  assert_fail "test -e '$PWD/managers.log'"
+else
+  assert_succeed "$uninstall --dir '$dir' --purge"
+  assert_fail "test -e '$dir'"
+fi
