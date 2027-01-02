@@ -31,21 +31,28 @@ impl Shell for Pwsh {
         // earlier one stays and reads it.
         out.push_str("$Global:__mise_completions = @()\n");
         if opts.completions {
-            // PowerShell has no variable for this. `-Command`, `-File`, a script given without
-            // `-File` and the like run something and exit, unless `-NoExit` keeps the session
-            // open. What follows belongs to the script or command. Every option can be shortened.
+            // PowerShell has no variable for this, so read the options it was started with, as it
+            // does: in order, each in any of its short forms. A command, or a script with or
+            // without `-File`, runs and exits unless `-NoExit` came before it, and the arguments
+            // after it are its own. `-EncodedCommand` takes one value and more options can follow.
             out.push_str(indoc::indoc! {r#"
                 $Global:__mise_completions = @(& {
+                    $arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
+                    $runs = $false
                     $keepOpen = $false
-                    foreach ($argument in [Environment]::GetCommandLineArgs() | Select-Object -Skip 1) {
-                        if ($argument -match '^[-/]noni\w*$') { return }
-                        if ($argument -match '^[-/]noe\w*$') { $keepOpen = $true }
-                        if ($argument -match '^[-/](c|co|com|comm\w*|cwa|e|ec|en\w*|f|fi\w*)$|\.ps1$') {
-                            if ($keepOpen) { break }
-                            return
+                    for ($i = 0; $i -lt $arguments.Count; $i++) {
+                        $option = if ($arguments[$i] -match '^(?:--?|/)(\w+)$') { $Matches[1] } else { '' }
+                        if ($option -match '^noni\w*$') { return }
+                        if ($option -match '^noe\w*$') { $keepOpen = $true; continue }
+                        if ($option -match '^(e|ec|en\w*)$') { $runs = $true; $i++; continue }
+                        # options with a value
+                        if ($option -match '^(ex\w*|ep|w|wd|wi\w*|wo\w*|config\w*|cu\w*|o|of|ou\w*|inp\w*|if|se\w*|v|ve\w*|psc\w*)$') { $i++; continue }
+                        if ($option -match '^(c|co|com|comm\w*|cwa|f|fi\w*)$' -or $arguments[$i] -notmatch '^-.') {
+                            $runs = $true
+                            break
                         }
                     }
-                    '--completions'
+                    if ($keepOpen -or -not $runs) { '--completions' }
                 })
             "#});
         }

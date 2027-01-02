@@ -98,12 +98,35 @@ $flag = if ($env:PROBE_FLAG) { $env:PROBE_FLAG } else { '--completions' }
 & (Get-Command mise -CommandType Application)[0].Source activate pwsh $flag | Out-String | Invoke-Expression
 "complete=$((TabExpansion2 'mise activ' 10).CompletionMatches.CompletionText)"
 PS
-  assert_contains "pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"
-  assert_contains "pwsh -NoProfile -ExecutionPolicy Bypass -NoExit -Command ./probe.ps1 </dev/null" "complete=activate"
+  cp probe.ps1 probe
+  mkdir dir.ps1
+  encoded="$(printf './probe.ps1' | iconv -t UTF-16LE | base64)"
   assert_contains "echo ./probe.ps1 | pwsh -NoProfile -ExecutionPolicy Bypass" "complete=activate"
-  # what follows the script is for the script
-  assert_contains "pwsh -NoProfile -NoExit -File probe.ps1 -NonInteractive </dev/null" "complete=activate"
-  for args in "-File probe.ps1" "probe.ps1" "-c ./probe.ps1" "-co ./probe.ps1" "-com ./probe.ps1" "-NonInteractive -NoExit -File probe.ps1" "-File probe.ps1 -NoExit"; do
+  # stays open
+  for args in \
+    "-NoExit -File probe.ps1" \
+    "-NoExit -File probe.ps1 -NonInteractive" \
+    "-ExecutionPolicy Bypass -NoExit -Command ./probe.ps1" \
+    "-WorkingDirectory $PWD/dir.ps1 -NoExit -Command ../probe.ps1" \
+    "-EncodedCommand $encoded -NoExit"; do
+    assert_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
+  done
+  # runs and exits, or never asks for input
+  for args in \
+    "-File probe.ps1" \
+    "-File probe.ps1 -NoExit" \
+    "probe.ps1" \
+    "./probe" \
+    "-ExecutionPolicy Bypass $PWD/probe" \
+    "-c ./probe.ps1" \
+    "-co ./probe.ps1" \
+    "-com ./probe.ps1" \
+    "--command ./probe.ps1" \
+    "-EncodedCommand $encoded" \
+    "-NoExit -EncodedCommand $encoded -NonInteractive" \
+    "-NonInteractive -NoExit -File probe.ps1"; do
+    # the script has to have run for its answer to mean anything
+    assert_contains "pwsh -NoProfile $args </dev/null" "complete="
     assert_not_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
   done
   assert_not_contains "PROBE_FLAG=--no-completions pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"
