@@ -10,9 +10,10 @@ on:
           ;github.run-id=${{ github.run_id }}${{
             (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' || ''
           }}
-      trusted:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
     secrets:
       MISE_CI_GH_TOKEN:
         required: false
@@ -31,7 +32,7 @@ env:
 
 jobs:
   "test-vfox":
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -40,7 +41,7 @@ jobs:
           # A release is tested as the commit that gets published, not merged with main.
           ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
-        if: inputs.trusted
+        if: inputs.runner-policy == 'maintainer'
         with:
           path: |
             ~/.cargo/registry
@@ -50,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: build
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
       - run: |
           cargo build --all-features --ignore-rust-version
           echo "$PWD/target/debug" >> "$GITHUB_PATH"

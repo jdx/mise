@@ -11,9 +11,10 @@ on:
             (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' ||
             github.event_name == 'push' && github.ref == 'refs/heads/main' && ';job.priority=3' || ''
           }}
-      trusted:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
       # Run the Windows jobs on windows-latest whatever the self-hosted queue looks like,
       # and save their rust-cache on main. windows-cache.yml sets it so the hosted
       # fallback has a cache to restore.
@@ -78,7 +79,7 @@ jobs:
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
       # 'true' runs unit-macos on the self-hosted Mac minis (label jdx-mac-trusted-v1),
-      # anything else on Namespace (trusted) or macos-latest.
+      # anything else on Namespace (maintainer) or macos-latest.
       macos-self-hosted: ${{ steps.self-hosted-queue.outputs.macos-self-hosted || steps.macos-runner.outputs.macos-self-hosted }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -94,7 +95,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CHECK_RUNNER: ${{ inputs.check-runner }}
           CHECK_JOB: ${{ inputs.check-job }}
-          TRUSTED_PR: ${{ inputs.trusted && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev') }}
+          MAINTAINER_PR: ${{ inputs.runner-policy == 'maintainer' && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev') }}
         run: |
           # A runner check turns the full set of jobs off; `check-job` starts its one job.
           if [ -n "$CHECK_RUNNER$CHECK_JOB" ]; then
@@ -120,7 +121,7 @@ jobs:
 
           # Only the current PR head can opt in. Read trailers as data, never
           # from the synthetic merge commit, earlier pushes, labels or PR text.
-          if [[ "$TRUSTED_PR" == true ]]; then
+          if [[ "$MAINTAINER_PR" == true ]]; then
             requests=$(git log -1 --format='%(trailers:key=CI,valueonly)' "$HEAD_SHA" --)
             while IFS= read -r request; do
               case "$request" in
@@ -149,7 +150,7 @@ jobs:
 
       - name: Check Linux capacity window
         id: capacity
-        if: inputs.trusted && steps.classify.outputs.full-ci == 'true'
+        if: inputs.runner-policy == 'maintainer' && steps.classify.outputs.full-ci == 'true'
         env:
           STARTED: ${{ vars.MISE_CI_CAPACITY_STARTED }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -191,22 +192,23 @@ jobs:
           fi
           echo "deps-changed=$deps_changed" >> "$GITHUB_OUTPUT"
 
-      # Windows jobs use the self-hosted pool only for trusted runs with
-      # WINDOWS_SELF_HOSTED=true that did not ask for hosted runners, and for a trusted
+      # Windows jobs use the self-hosted pool only for maintainer runs with
+      # WINDOWS_SELF_HOSTED=true that did not ask for hosted runners, and for a maintainer
       # runner check. This step is the default and makes no API call.
       - name: Choose Windows runner
         id: windows-runner
         env:
-          SELF_HOSTED: ${{ inputs.trusted && !inputs.windows-hosted && (vars.WINDOWS_SELF_HOSTED == 'true' || inputs.check-job == 'windows-unit') && 'true' || 'false' }}
+          INPUTS_RUNNER_POLICY: ${{ inputs.runner-policy }}
+          SELF_HOSTED: ${{ inputs.runner-policy == 'maintainer' && !inputs.windows-hosted && (vars.WINDOWS_SELF_HOSTED == 'true' || inputs.check-job == 'windows-unit') && 'true' || 'false' }}
         run: |
           if [ "$RELEASE_BRANCH_PUSH" = true ]; then
             SELF_HOSTED=false
           fi
           echo "windows-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
-          echo "Windows jobs: self-hosted=$SELF_HOSTED (trusted=${{ inputs.trusted }}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
+          echo "Windows jobs: self-hosted=$SELF_HOSTED (runner-policy=${INPUTS_RUNNER_POLICY}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
 
-      # unit-macos uses the self-hosted Mac minis only for trusted runs with
-      # MACOS_SELF_HOSTED=true, and for a trusted runner check. Unset or anything
+      # unit-macos uses the self-hosted Mac minis only for maintainer runs with
+      # MACOS_SELF_HOSTED=true, and for a maintainer runner check. Unset or anything
       # else keeps the Namespace and GitHub-hosted runners. A job queued for the
       # Macs longer than the threshold below sends later runs to Namespace, but
       # turn it off before taking the Macs offline: jobs already queued for an
@@ -214,18 +216,18 @@ jobs:
       - name: Choose macOS runner
         id: macos-runner
         env:
-          TRUSTED: ${{ inputs.trusted }}
+          RUNNER_POLICY: ${{ inputs.runner-policy }}
           MACOS_SELF_HOSTED: ${{ vars.MACOS_SELF_HOSTED }}
           CHECK_JOB: ${{ inputs.check-job }}
         run: |
           # Compared in the shell: expression comparisons ignore case, and only
           # exactly "true" opts in.
           SELF_HOSTED=false
-          if [ "$RELEASE_BRANCH_PUSH" != true ] && [ "$TRUSTED" = true ] && { [ "$MACOS_SELF_HOSTED" = true ] || [ "$CHECK_JOB" = unit-macos ]; }; then
+          if [ "$RELEASE_BRANCH_PUSH" != true ] && [ "$RUNNER_POLICY" = maintainer ] && { [ "$MACOS_SELF_HOSTED" = true ] || [ "$CHECK_JOB" = unit-macos ]; }; then
             SELF_HOSTED=true
           fi
           echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
-          echo "macOS jobs: self-hosted=$SELF_HOSTED (trusted=$TRUSTED, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
+          echo "macOS jobs: self-hosted=$SELF_HOSTED (runner-policy=$RUNNER_POLICY, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
 
       # Overflow to hosted runners when a self-hosted queue is deep, for each label
       # whose self-hosted decision above is 'true'. GitHub has no "queued jobs by
@@ -243,7 +245,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -254,15 +256,15 @@ jobs:
           # Fall back to hosted runners when the oldest queued job has waited longer than this.
           MAX_WAIT_MINUTES: "15"
           MAX_RUNS: "8"
-          BOAT_ENABLED: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_ENABLED == 'true' }}
+          BOAT_ENABLED: ${{ inputs.runner-policy == 'maintainer' && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_ENABLED == 'true' }}
           BOAT_WAIT: ${{ vars.BOAT_WAIT_MINUTES || '15' }}
           # One starved job is not a backlog, and Boat costs money.
           BOAT_QUEUED: ${{ vars.BOAT_QUEUED_JOBS || '3' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
-          BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
+          BAMBOO: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
           # Registered runners on each of Bamboo and elm.
           SLOTS: ${{ vars.LINUX_SLOTS || '2' }}
-          ELM: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && vars.ELM_BUILDS == 'true' }}
+          ELM: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && vars.ELM_BUILDS == 'true' }}
         run: |
           set +e
           set -o pipefail
@@ -499,7 +501,7 @@ jobs:
               jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
                 windows_fallback "could not read run $id"
             fi
-            # Three jobs fan out after a trusted classifier. Reserve for
+            # Three jobs fan out after a maintainer classifier. Reserve for
             # earlier classifiers only so simultaneous runs have a stable
             # order. Bridge the brief gap before GitHub publishes the jobs.
             counts=$(jq -er --argjson earlier "$((id < GITHUB_RUN_ID))" --argjson now "$now" '
@@ -542,10 +544,10 @@ jobs:
     secrets:
       BOAT_LIMITS_KEY: ${{ needs.classify-changes.outputs.boat == 'true' && secrets.BOAT_LIMITS_KEY || '' }}
     with:
-      trusted: ${{ inputs.trusted }}
-      boat: ${{ inputs.trusted && needs.classify-changes.outputs.boat == 'true' }}
-      bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
-      elm: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.elm == 'true' }}
+      runner-policy: ${{ inputs.runner-policy }}
+      boat: ${{ inputs.runner-policy == 'maintainer' && needs.classify-changes.outputs.boat == 'true' }}
+      bamboo: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
+      elm: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.elm == 'true' }}
       namespace-scheduling: ${{ inputs.namespace-scheduling }}
 
   build-windows:
@@ -556,7 +558,7 @@ jobs:
     env:
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
-      # Runs on the self-hosted runner (see classify-changes: trusted, WINDOWS_SELF_HOSTED=true and
+      # Runs on the self-hosted runner (see classify-changes: maintainer, WINDOWS_SELF_HOSTED=true and
       # a short queue) use its shared mbx cache.
       MBX_DISABLE: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && '0' || '1' }}
       MBX_TARGET_VIEWS: "0"
@@ -573,7 +575,7 @@ jobs:
         with:
           shared-key: build-windows
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - shell: pwsh
         run: |
           ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && 'mbx' || 'cargo' }} build --no-default-features --features rustls-native-roots,vfox/vendored-lua,self_update --all-targets
@@ -590,7 +592,7 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "macOS", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || format('namespace-profile-endev-macos-arm64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling)) }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "macOS", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (inputs.runner-policy != 'maintainer' && 'macos-latest' || format('namespace-profile-endev-macos-arm64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling)) }}
     timeout-minutes: 180
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos'
@@ -610,11 +612,11 @@ jobs:
       MBX_TARGET_VIEWS: "0"
       MISE_CARGO_BUILD_COMMAND: cargo build
       MISE_CARGO_BUILD_EXTRA_ARGS: --ignore-rust-version
-      # Untrusted runs land on a shared macos-latest runner that is roughly twice as
+      # Hosted runs land on a shared macos-latest runner that is roughly twice as
       # slow, where the strict per-test ceilings only produce false failures.
       # The self-hosted Macs give every test 10s (see ci-self-hosted-mac in
       # .config/nextest.toml); the Namespace runner keeps the strict 1s.
-      NEXTEST_PROFILE: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && 'ci-self-hosted-mac' || (inputs.trusted && 'ci' || 'ci-shared') }}
+      NEXTEST_PROFILE: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && 'ci-self-hosted-mac' || (inputs.runner-policy == 'maintainer' && 'ci' || 'ci-shared') }}
     steps:
       # Another machine can take the job when `check-runner` is a label it shares. A machine
       # with several runners names them <machine>, <machine>-2 and so on.
@@ -631,12 +633,12 @@ jobs:
       # The self-hosted Macs keep their mbx store and Cargo downloads between
       # jobs, so neither Namespace cache applies there.
       - name: Cache mbx objects on Namespace
-        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true'
+        if: inputs.runner-policy == 'maintainer' && needs.classify-changes.outputs.macos-self-hosted != 'true'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: ${{ env.MBX_CACHE_DIR }}
       - name: Cache Cargo downloads on Namespace
-        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: inputs.runner-policy == 'maintainer' && needs.classify-changes.outputs.macos-self-hosted != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: |
@@ -644,13 +646,13 @@ jobs:
             ~/.cargo/git
             ~/.cargo/.global-cache
       # Namespace builds reuse local objects. Main also publishes a target/registry
-      # archive so GitHub-hosted untrusted builds have a cache to restore.
+      # archive so GitHub-hosted builds have a cache to restore.
       # The empty-volume fallback is off: main uses the github backend here, so
       # no run would save the entry that an empty volume restores from.
       # Install mbx before bootstrapping this checkout's mise.
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
+          backend: ${{ inputs.runner-policy == 'maintainer' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v2
           empty-volume-fallback: false
       # The self-hosted Macs have these installed as part of their host setup.
@@ -685,7 +687,7 @@ jobs:
       # macos-latest runners have 3 cores; Namespace runners have 6.
       - name: Test dotfiles and bootstrap e2e
         env:
-          E2E_JOBS: ${{ inputs.trusted && '3' || '2' }}
+          E2E_JOBS: ${{ inputs.runner-policy == 'maintainer' && '3' || '2' }}
         run: >-
           mise run test:e2e
           '^test_dotfiles_rollback_types$' '^test_dotfiles_sync_files_encrypted$'
@@ -709,7 +711,7 @@ jobs:
   # The Linux run of the Rust tests. Linux-only code (the Landlock and seccomp
   # sandbox among it) is compiled out of the macOS and Windows runs.
   unit-linux:
-    # GitHub-hosted even when trusted: the Namespace runners' kernel cannot
+    # GitHub-hosted even when maintainer: the Namespace runners' kernel cannot
     # enforce Landlock, which the sandbox and Homebrew tap tests need.
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -771,7 +773,7 @@ jobs:
   linux-overflow:
     # Decide when the build finishes. The queue can change during a build.
     needs: build-ubuntu
-    if: inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+    if: inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -839,7 +841,7 @@ jobs:
     concurrency:
       group: ${{ !(vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true') && !(vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true') && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (inputs.runner-policy != 'maintainer' || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
     needs:
       [classify-changes, build-ubuntu, linux-overflow, lint-bamboo, lint-elm]
@@ -865,7 +867,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: lint
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) }}
       - parallel:
           - uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
             with:
@@ -933,6 +935,8 @@ jobs:
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
+          - run: mise x -- node --test .github/test-ci-routing.mjs
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('.github/test-ci-routing.mjs') != '' }}
           - run: python3 -B scripts/test-linux-overflow.py
             # Release PRs check out a frozen head that may predate this script.
             if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
@@ -993,7 +997,7 @@ jobs:
     concurrency:
       group: ${{ needs.linux-overflow.outputs.e2e || format('linux-e2e-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.e2e) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ (inputs.runner-policy != 'maintainer' || needs.linux-overflow.outputs.e2e) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     needs: [build-ubuntu, classify-changes, linux-overflow]
     timeout-minutes: 125
     env:
@@ -1085,7 +1089,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true' && needs.classify-changes.outputs.skip-freebsd != 'true'
@@ -1105,7 +1109,7 @@ jobs:
   bootstrap-linux-host:
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 20
     needs: [build-ubuntu, classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
@@ -1132,7 +1136,7 @@ jobs:
     env:
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
-      # Runs on the self-hosted runner (see classify-changes: trusted, WINDOWS_SELF_HOSTED=true and
+      # Runs on the self-hosted runner (see classify-changes: maintainer, WINDOWS_SELF_HOSTED=true and
       # a short queue) use its shared mbx cache.
       MBX_DISABLE: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && '0' || '1' }}
       MBX_TARGET_VIEWS: "0"
@@ -1154,9 +1158,9 @@ jobs:
         with:
           shared-key: windows-unit
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - name: cargo test
-        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+        uses: jdx/workflows/retry@v1
         with:
           timeout_minutes: 30
           retry_wait_seconds: 30
@@ -1189,13 +1193,13 @@ jobs:
         with:
           shared-key: windows-lint
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
-          save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - run: rustup component add clippy
       # Retried once like windows-unit: the self-hosted runner has failed this step
       # about once in 120 runs with a transient "directory name is invalid" (os error 267).
       # Two 17-minute attempts plus the wait fit inside the job's 40-minute limit.
       - name: Run Clippy on Windows
-        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+        uses: jdx/workflows/retry@v1
         with:
           timeout_minutes: 17
           retry_wait_seconds: 30
@@ -1251,7 +1255,7 @@ jobs:
 
   test-ci:
     permissions: {}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 1
     needs:
       - classify-changes

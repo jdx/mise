@@ -13,7 +13,7 @@ step = workflow.split("id: self-hosted-queue", 1)[1].split("\n  build-ubuntu:", 
 assert "inputs.check-job == '' &&" in step.split("continue-on-error")[0]
 assert "inputs.check-job == 'windows-unit' && format(" in workflow
 assert "toJSON(inputs.check-runner)" in workflow
-assert "inputs.trusted && !inputs.windows-hosted" in workflow
+assert "inputs.runner-policy == 'maintainer' && !inputs.windows-hosted" in workflow
 script = dedent(step.split("run: |\n", 1)[1])
 now = 1800000000
 
