@@ -33,4 +33,4 @@ jobs:
       windows-hosted: true
     secrets:
       FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
-      MISE_GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
+      MISE_CI_GH_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN }}

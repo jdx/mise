@@ -14,7 +14,7 @@ on:
         required: true
         type: boolean
     secrets:
-      MISE_GH_TOKEN:
+      MISE_CI_GH_TOKEN:
         required: false
 
 permissions:
@@ -27,7 +27,7 @@ env:
   MISE_EXPERIMENTAL: 1
   MISE_LOCKFILE: 1
   RUST_BACKTRACE: 1
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
   "test-vfox":

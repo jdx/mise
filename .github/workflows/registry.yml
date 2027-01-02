@@ -25,7 +25,7 @@ jobs:
       trusted: true
     # Ordinary pull requests use the read-only job token.
     secrets:
-      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
+      MISE_CI_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_CI_GH_TOKEN || '' }}
 
   # Dependency automation still needs GitHub-hosted jobs without secrets.
   hosted:
