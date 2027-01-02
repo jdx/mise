@@ -79,6 +79,32 @@ packages:
             goarch: arm64
             replacements:
               linux: unknown-linux-gnu
+  - type: github_release
+    repo_owner: 0xJ1nn
+    repo_name: ezcode
+    description: Fast, lightweight AI coding CLI with a full terminal app
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: ez-{{.OS}}-{{.Arch}}.tar.gz
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: macos
+        files:
+          - name: ez
+          - name: ezcode
+            src: ez
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - linux
+          - windows/amd64
   - type: http
     name: 1password/cli
     url: https://cache.agilebits.com/dist/1P/op2/pkg/{{.Version}}/op_{{.OS}}_{{.Arch}}_{{.Version}}.zip
@@ -17361,6 +17387,66 @@ packages:
       - version_constraint: "true"
         no_asset: true
   - type: github_release
+    repo_owner: apenugon
+    repo_name: maraca
+    description: Package manager, formal proof verifier, and MCP server for Rattle and AnTT
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.14")
+        asset: maraca-{{.Arch}}-{{.OS}}
+        format: raw
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+      - version_constraint: semver("<= 0.1.20")
+        asset: maraca-{{.Arch}}-{{.OS}}
+        format: raw
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+      - version_constraint: semver("<= 0.1.34")
+        asset: maraca-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+      - version_constraint: "true"
+        asset: maraca-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: apenugon/maraca/.github/workflows/release-binaries.yml
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+  - type: github_release
     repo_owner: aporia-ai
     repo_name: kubesurvival
     description: Significantly reduce Kubernetes costs by finding the cheapest machine types that can run your workloads
@@ -20865,6 +20951,26 @@ packages:
           type: github_release
           asset: mkbrr_{{trimV .Version}}_checksums.txt
           algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
+    repo_owner: automatio-co
+    repo_name: cli
+    description: "Command line tool for Automatio: give tasks to an AI agent, search the web, read pages, take screenshots"
+    files:
+      - name: automatio
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: automatio_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: automatio-co/cli/.github/workflows/release.yml
         overrides:
           - goos: windows
             format: zip
@@ -55934,16 +56040,34 @@ packages:
       type: http
       url: https://get.helm.sh/helm-{{.Version}}-{{.OS}}-{{.Arch}}.tar.gz.sha256sum
       algorithm: sha256
-    version_constraint: semver(">= 3.6.0")
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: semver(">= 3.1.0")
+      - version_constraint: semver("<= 2.10.0")
         rosetta2: true
+        checksum:
+          type: http
+          url: https://get.helm.sh/helm-{{.Version}}-{{.OS}}-{{.Arch}}.tar.gz.sha256
+          algorithm: sha256
+      - version_constraint: semver("<= 2.17.0")
+        files:
+          - name: helm
+            src: "{{.OS}}-{{.Arch}}/helm"
+          - name: tiller
+            src: "{{.OS}}-{{.Arch}}/tiller"
+        rosetta2: true
+        checksum:
+          type: http
+          url: https://get.helm.sh/helm-{{.Version}}-{{.OS}}-{{.Arch}}.tar.gz.sha256
+          algorithm: sha256
       - version_constraint: semver("< 3.1.0")
         rosetta2: true
         checksum:
           type: http
           url: https://get.helm.sh/helm-{{.Version}}-{{.OS}}-{{.Arch}}.tar.gz.sha256
           algorithm: sha256
+      - version_constraint: semver("< 3.6.0")
+        rosetta2: true
+      - version_constraint: "true"
   - type: github_release
     repo_owner: helmfile
     repo_name: helmfile
@@ -69476,6 +69600,39 @@ packages:
       asset: checksums.txt
       algorithm: sha256
   - type: github_release
+    repo_owner: kuma0128
+    repo_name: az2aws
+    description: Sign in to the AWS CLI and SDKs with Microsoft Entra ID via SAML
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.9.3")
+        no_asset: true
+      - version_constraint: semver("<= 2.2.4")
+        asset: az2aws-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        supported_envs:
+          - darwin
+          - linux
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+      - version_constraint: "true"
+        asset: az2aws-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: kunchenguid
     repo_name: no-mistakes
     description: git push no-mistakes
@@ -70350,6 +70507,67 @@ packages:
       type: github_release
       asset: prm_{{trimV .Version}}_checksums.txt
       algorithm: sha256
+  - type: github_release
+    repo_owner: leanprover
+    repo_name: lean4
+    description: Lean 4 programming language and theorem prover
+    files:
+      - name: lean
+        src: "{{.AssetWithoutExt}}/bin/lean"
+      - name: lake
+        src: "{{.AssetWithoutExt}}/bin/lake"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 4.0.0-rc2")
+        error_message: Please use v4.0.0 or later
+      - version_constraint: Version == "v4.9.1"
+        asset: lean-4.9.0-{{.OS}}.{{.Format}}
+        format: tar.zst
+        replacements:
+          arm64: aarch64
+        overrides:
+          - goos: linux
+            goarch: arm64
+            asset: lean-4.9.0-{{.OS}}_{{.Arch}}.{{.Format}}
+          - goos: darwin
+            goarch: arm64
+            asset: lean-4.9.0-{{.OS}}_{{.Arch}}.{{.Format}}
+      - version_constraint: Version == "v4.20.1-rc1"
+        asset: lean-4.20.0-rc1-{{.OS}}.{{.Format}}
+        format: tar.zst
+        replacements:
+          arm64: aarch64
+        overrides:
+          - goos: linux
+            goarch: arm64
+            asset: lean-4.20.0-rc1-{{.OS}}_{{.Arch}}.{{.Format}}
+          - goos: darwin
+            goarch: arm64
+            asset: lean-4.20.0-rc1-{{.OS}}_{{.Arch}}.{{.Format}}
+      - version_constraint: Version == "v4.20.1"
+        asset: lean-4.20.0-{{.OS}}.{{.Format}}
+        format: tar.zst
+        replacements:
+          arm64: aarch64
+        overrides:
+          - goos: linux
+            goarch: arm64
+            asset: lean-4.20.0-{{.OS}}_{{.Arch}}.{{.Format}}
+          - goos: darwin
+            goarch: arm64
+            asset: lean-4.20.0-{{.OS}}_{{.Arch}}.{{.Format}}
+      - version_constraint: "true"
+        asset: lean-{{trimV .Version}}-{{.OS}}.{{.Format}}
+        format: tar.zst
+        replacements:
+          arm64: aarch64
+        overrides:
+          - goos: linux
+            goarch: arm64
+            asset: lean-{{trimV .Version}}-{{.OS}}_{{.Arch}}.{{.Format}}
+          - goos: darwin
+            goarch: arm64
+            asset: lean-{{trimV .Version}}-{{.OS}}_{{.Arch}}.{{.Format}}
   - type: github_release
     repo_owner: leg100
     repo_name: pug
@@ -79222,6 +79440,15 @@ packages:
     description: Better configuration for less
     version_constraint: "false"
     version_overrides:
+      - version_constraint: Version == "1.19.0"
+        asset: nickel-{{.Arch}}-{{.OS}}
+        format: raw
+        replacements:
+          amd64: x86_64
+          darwin: macos
+        supported_envs:
+          - linux
+          - darwin/arm64
       - version_constraint: Version == "1.2.0"
         no_asset: true
       - version_constraint: semver("<= 0.3.1")
@@ -92245,6 +92472,28 @@ packages:
     version_overrides:
       - version_constraint: semver("< 0.20.0")
         error_message: Standalone binaries are available from v0.20.0; please use v0.20.0 or later
+      - version_constraint: semver("<= 0.37.1")
+        asset: toolr-{{trimV .Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: toolr
+            src: toolr-{{trimV .Version}}-{{.Arch}}-{{.OS}}/toolr
+        windows_arm_emulation: true
+        github_artifact_attestations:
+          enabled: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: toolr-{{trimV .Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -92267,6 +92516,10 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        supported_envs:
+          - darwin/arm64
+          - linux
+          - windows
   - type: github_release
     repo_owner: sachaos
     repo_name: go-life
@@ -97293,7 +97546,7 @@ packages:
         supported_envs:
           - linux/amd64
           - darwin/arm64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.8.1")
         asset: smolvm-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -97304,6 +97557,18 @@ packages:
           algorithm: sha256
         supported_envs:
           - linux/amd64
+          - darwin/arm64
+      - version_constraint: "true"
+        asset: smolvm-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: checksums.sha256
+          algorithm: sha256
+        supported_envs:
+          - linux
           - darwin/arm64
   - type: github_release
     repo_owner: smtg-ai
@@ -104561,10 +104826,10 @@ packages:
   - type: github_release
     repo_owner: tak848
     repo_name: ccgate
-    description: LLM-powered PermissionRequest hook for Claude Code
+    description: LLM-powered PermissionRequest hook for coding agents (e.g. Claude Code)
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.5.2")
         asset: ccgate-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         checksum:
@@ -104574,6 +104839,28 @@ packages:
         supported_envs:
           - linux
           - darwin
+      - version_constraint: semver("<= 0.11.1")
+        asset: ccgate-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: ccgate-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: tak848/ccgate/.github/workflows/release.yml
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: takaishi
     repo_name: awscost
@@ -117666,6 +117953,50 @@ packages:
         supported_envs:
           - linux
           - darwin
+  - type: github_release
+    repo_owner: zozo123
+    repo_name: boat-factory
+    description: Run AI coding agents in boat.dev sandboxes and check their patches in separate sandboxes
+    files:
+      - name: boatfactory
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.1.0"
+        asset: blood-{{.OS}}-{{.Arch}}
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 2.5.2")
+        asset: boatfactory-{{.OS}}-{{.Arch}}
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+      - version_constraint: semver("<= 12.5.0")
+        asset: boatfactory-{{.OS}}-{{.Arch}}
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: "true"
+        asset: boatfactory-{{.OS}}-{{.Arch}}
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: zozo123/boat-factory/.github/workflows/release.yml
   - type: github_release
     repo_owner: zquestz
     repo_name: s
