@@ -140,7 +140,7 @@ fn expand_with(
         let included = block.rank > 0;
         let mut unknown = vec![];
         match expand_block(&name, &block, ctx, config_path, &mut unknown) {
-            Ok(generated) => {
+            Ok(mut generated) => {
                 for field in unknown {
                     warnings.push(format!(
                         "unknown field in {display}: bootstrap.repeat.{name}.{field}"
@@ -154,6 +154,13 @@ fn expand_with(
                         plugin.clone(),
                         toml::Table::new(),
                         crate::merge_settings_table,
+                    );
+                }
+                // A skip above an included package still needs its manager-specific names for prune.
+                if included {
+                    crate::merge_packages_below(
+                        &mut bootstrap,
+                        std::mem::take(&mut generated.packages),
                     );
                 }
                 let both = add_entries(&mut bootstrap, generated);
@@ -328,7 +335,7 @@ fn render_body(
     config_path: &Path,
 ) -> Result<()> {
     let files = body.remove("files");
-    render_table(body, tera, ctx, config_path)?;
+    render_table(body, Scope::Body, tera, ctx, config_path)?;
     let Some(toml::Value::Table(files)) = files else {
         return Ok(());
     };
@@ -340,7 +347,7 @@ fn render_body(
                 .into_iter()
                 .filter_map(|field| entry.remove(field).map(|value| (field, value)))
                 .collect();
-            render_table(entry, tera, ctx, config_path)?;
+            render_table(entry, Scope::Other, tera, ctx, config_path)?;
             for (field, value) in kept {
                 if entry.insert(field.into(), value).is_some() {
                     bail!("two keys of {key:?} render to {field:?}");
@@ -355,8 +362,16 @@ fn render_body(
     Ok(())
 }
 
+enum Scope {
+    Body,
+    Packages,
+    MacosApp,
+    Other,
+}
+
 fn render_table(
     table: &mut toml::Table,
+    scope: Scope,
     tera: &mut TeraEngine,
     ctx: &Context,
     config_path: &Path,
@@ -364,7 +379,23 @@ fn render_table(
     let mut rendered = toml::Table::new();
     for (key, mut value) in std::mem::take(table) {
         let new_key = render_str(&key, tera, ctx, config_path)?;
-        render_value(&mut value, tera, ctx, config_path)?;
+        match (&scope, new_key.as_str(), &mut value) {
+            (Scope::Body, "packages", toml::Value::Table(packages)) => {
+                render_table(packages, Scope::Packages, tera, ctx, config_path)?;
+            }
+            (Scope::Packages, name, toml::Value::Table(options))
+                if name.starts_with("macos-app:") =>
+            {
+                render_table(options, Scope::MacosApp, tera, ctx, config_path)?;
+            }
+            (Scope::MacosApp, "url", toml::Value::String(url)) if url.contains("{{version}}") => {
+                // The package manager substitutes this placeholder after expansion.
+                let mut url_ctx = ctx.clone();
+                url_ctx.insert("version", "{{version}}");
+                *url = render_str(url, tera, &url_ctx, config_path)?;
+            }
+            _ => render_value(&mut value, tera, ctx, config_path)?,
+        }
         if rendered.insert(new_key.clone(), value).is_some() {
             bail!("two keys render to {new_key:?}");
         }
@@ -386,7 +417,7 @@ fn render_value(
                 render_value(value, tera, ctx, config_path)?;
             }
         }
-        toml::Value::Table(table) => render_table(table, tera, ctx, config_path)?,
+        toml::Value::Table(table) => render_table(table, Scope::Other, tera, ctx, config_path)?,
         _ => {}
     }
     Ok(())
@@ -538,6 +569,29 @@ mod tests {
                 format!("console-apps-{i}")
             );
         }
+    }
+
+    #[test]
+    fn macos_app_url_keeps_its_version_placeholder() {
+        let out = expand_ok(
+            r#"
+            [repeat.apps]
+            for_each = ["notes"]
+            [repeat.apps.packages."macos-app:{{ repeat.item }}"]
+            version = "1.0"
+            url = "https://example.org/{{ repeat.item }}/{{version}}.zip"
+        "#,
+            &ctx(None),
+        );
+        let mise_config::packages::PackageTomlConfig::Options(options) =
+            &out.packages["macos-app:notes"]
+        else {
+            panic!("expected package options");
+        };
+        assert_eq!(
+            options.url.as_deref(),
+            Some("https://example.org/notes/{{version}}.zip")
+        );
     }
 
     #[test]
@@ -950,6 +1004,26 @@ mod tests {
         assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
         assert_eq!(warnings, Vec::<String>::new());
         assert!(errors[0].contains("for_each is required"), "{errors:?}");
+    }
+
+    #[test]
+    fn skip_inherits_names_from_an_included_repeat() {
+        use crate::BootstrapMerge;
+        let mut own = bootstrap("packages.ssl = { skip = true }");
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.libs]
+            for_each = ["ssl"]
+            [repeat.libs.packages]
+            "{{ repeat.item }}" = { names = { apt = "lib{{ repeat.item }}-dev" } }
+        "#,
+        ));
+        let (out, warnings, errors) = expand_with(own, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty() && warnings.is_empty());
+        let ssl = &out.packages["ssl"];
+        assert!(ssl.is_skip());
+        assert_eq!(ssl.name_for("apt"), Some("libssl-dev"));
+        assert!(out.bound_skips.contains("ssl"));
     }
 
     #[test]

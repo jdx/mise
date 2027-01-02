@@ -1859,6 +1859,13 @@ owner = "ci"
 user = "ci"
 program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
 `,
+  "bootstrap.repeat.<key>.packages.<key>": toml`
+[bootstrap.repeat.utilities]
+for_each = ["jq", "ripgrep"]
+
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = "latest"
+`,
   "bootstrap.repeat.<key>.macos": toml`
 [bootstrap.repeat.runners]
 for_each = 2

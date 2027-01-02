@@ -148,7 +148,9 @@ for_each = ["ps5upload", "poords4"]
 Each item declares a package and two settings. The plugin receives keys such as
 `pldmgr.slot.ps5upload` and `service.ps5upload`. Copies can share a table as
 long as each full dotted key is unique. Package keys must also be unique,
-whether the value is a version string or a table of options.
+whether the value is a version string or a table of options. In a `macos-app`
+URL, mise leaves <code v-pre>{{version}}</code> for the package manager to
+replace with the expanded package version.
 
 Keep the built-in `git`, `host`, and `macos` settings outside repeat blocks.
 

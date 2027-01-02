@@ -73,6 +73,7 @@ impl BootstrapConfigRoots {
             .map(|(config_root, config_files)| {
                 let mut environments = vec![];
                 let mut declares = BootstrapConfigRootDeclarations::default();
+                let config_files = system::bootstrap_host::view_map_of(&config, config_files);
                 for cf in config_files.values().rev() {
                     let environment = config::environments_for_config_path(cf.get_path());
                     for name in &environment {

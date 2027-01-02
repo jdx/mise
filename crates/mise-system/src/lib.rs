@@ -306,28 +306,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
-        for (key, value) in lower.packages {
-            match self.packages.entry(key) {
-                indexmap::map::Entry::Occupied(mut own) => {
-                    // an entry whose selectors do not match is as if it were not there
-                    if value.is_skip() && !skip_applies(&value) {
-                        continue;
-                    }
-                    if own.get().is_skip() && !skip_applies(own.get()) {
-                        own.insert(value);
-                    } else if own.get().is_skip() && !self.bound_skips.contains(own.key()) {
-                        inherit_skip_names(own.get_mut(), &value);
-                        // a lower skip without names says nothing about them
-                        if !value.is_skip() {
-                            self.bound_skips.insert(own.key().clone());
-                        }
-                    }
-                }
-                indexmap::map::Entry::Vacant(slot) => {
-                    slot.insert(value);
-                }
-            }
-        }
+        merge_packages_below(self, lower.packages);
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
@@ -1606,6 +1585,34 @@ fn merge_package_configs<'a>(
         }
     }
     merged
+}
+
+fn merge_packages_below(
+    config: &mut BootstrapTomlConfig,
+    lower: IndexMap<String, PackageTomlConfig>,
+) {
+    for (key, value) in lower {
+        match config.packages.entry(key) {
+            indexmap::map::Entry::Occupied(mut own) => {
+                // an entry whose selectors do not match is as if it were not there
+                if value.is_skip() && !skip_applies(&value) {
+                    continue;
+                }
+                if own.get().is_skip() && !skip_applies(own.get()) {
+                    own.insert(value);
+                } else if own.get().is_skip() && !config.bound_skips.contains(own.key()) {
+                    inherit_skip_names(own.get_mut(), &value);
+                    // a lower skip without names says nothing about them
+                    if !value.is_skip() {
+                        config.bound_skips.insert(own.key().clone());
+                    }
+                }
+            }
+            indexmap::map::Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+        }
+    }
 }
 
 /// A skip still names the package the entry it replaces did.
