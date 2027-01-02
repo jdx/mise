@@ -94,6 +94,13 @@ done = dict(
     classifier, status="completed", conclusion="success", completed_at=stamp(10)
 )
 assert replay([[done], [classifier]])[0] == overflow
+for name in ["build-windows", "windows-unit", "windows-lint"]:
+    visible = dict(running, name="trusted / " + name)
+    out, log = replay([[done, visible], [running]])
+    assert out == "" and "pending_jobs=2" in log
+    assert replay([[done, visible], [running] * 2])[0] == overflow
+    hosted = dict(visible, labels=["windows-latest"])
+    assert replay([[done, hosted], [running] * 4])[0] == ""
 assert replay([[dict(done, completed_at=stamp(31))], [classifier]])[0] == ""
 assert replay([[dict(classifier, name="untrusted / classify-changes")]] * 2)[0] == ""
 assert replay([[dict(old, labels=["self-hosted", "Windows", "jdx-xps"])]])[0] == ""

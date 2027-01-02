@@ -434,7 +434,10 @@ jobs:
             # order. Bridge the brief gap before GitHub publishes the jobs.
             counts=$(jq -er --argjson earlier "$((id < GITHUB_RUN_ID))" --argjson now "$now" '
               if (.jobs | type) != "array" or .total_count != (.jobs | length) then error("partial job list") else
-              [.jobs[] | select((.labels // []) | index("jdx-win-trusted-v1"))] as $pool |
+              def pool: (.labels // []) | index("jdx-win-trusted-v1") != null;
+              ["trusted / build-windows", "trusted / windows-unit", "trusted / windows-lint"] as $batch |
+              [.jobs[] | select(.name as $name | $batch | index($name))] as $visible |
+              [.jobs[] | select(pool)] as $pool |
               [$pool[] | select(.status == "queued")] as $queue |
               [($queue | length), ([$pool[] | select(.status == "in_progress")] | length),
                ([$queue[] | $now - (.created_at | fromdateiso8601)] | max // 0),
@@ -442,15 +445,15 @@ jobs:
                    (any(.jobs[]; .name == "trusted / classify-changes" and
                      (.status == "in_progress" or (.conclusion == "success" and
                        $now - (.completed_at | fromdateiso8601) <= 30)))) and
-                   (any(.jobs[]; .name == "trusted / build-windows") | not)
-                then 1 else 0 end)] | @tsv end' <<<"$jobs") ||
+                   (all($visible[]; pool and .conclusion != "skipped"))
+                then ($batch - [$visible[].name] | length) else 0 end)] | @tsv end' <<<"$jobs") ||
               windows_fallback "invalid jobs for run $id"
             read -r q r age p <<<"$counts"
             ((scanned+=1, queued+=q, running+=r, pending+=p))
             if (( q + r + p > 0 )); then ((active+=1)); fi
             if (( age > waited )); then waited=$age; fi
             # No later sample can reverse an overflow decision.
-            if (( waited > max_wait || queued + running + 3 * pending >= 5 )); then
+            if (( waited > max_wait || queued + running + pending >= 5 )); then
               runner=windows-latest
               break
             fi
@@ -458,7 +461,7 @@ jobs:
           if [ "$runner" = windows-latest ]; then
             echo "windows-self-hosted=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "Windows: scanned=$scanned/${#candidates[@]} active=$active queued=$queued running=$running pending_batches=$pending oldest=${waited}s runner=$runner"
+          echo "Windows: scanned=$scanned/${#candidates[@]} active=$active queued=$queued running=$running pending_jobs=$pending oldest=${waited}s runner=$runner"
 
   build-ubuntu:
     needs: classify-changes
@@ -771,6 +774,7 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: python3 scripts/test-windows-overflow.py
           - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
