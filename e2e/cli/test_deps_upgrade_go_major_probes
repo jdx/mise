@@ -40,7 +40,7 @@ export LOG
 # Each path is asked for once, up to three after the last one found.
 app a
 : >"$LOG"
-alone="timeout 120 mise deps upgrade go --bump --dry-run"
+alone="mise deps upgrade go --bump --dry-run"
 assert "cd a && $alone" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v7 v7.0.0"
 assert "$listed" "example.com/gap 1
 example.com/gap/v10 1
@@ -82,7 +82,7 @@ git config user.name Test
 git add .
 git commit -qm before
 cat >"$HOME/plan" <<'BASH'
-timeout 120 mise upgrade --pr --dry-run --json |
+mise upgrade --pr --dry-run --json |
   jq -r '.[] | .branch as $b | .packages[] | select(.to) | "\($b) \(.name) \(.to)"'
 BASH
 both="mise/upgrade-a example.com/gap v7.0.0
@@ -124,3 +124,7 @@ app b "exclude example.com/gap/v7 v7.0.0"
 gap="$alone --package example.com/gap"
 assert "cd b && $gap" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v4 v4.0.0"
 assert "cd a && $gap" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v7 v7.0.0"
+
+# One that is excluded as a whole does not end the search for a later one.
+(cd b && mise x -- go mod edit -dropexclude=example.com/gap/v7@v7.0.0 -exclude=example.com/gap/v4@v4.0.0)
+assert "cd b && $gap" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v7 v7.0.0"

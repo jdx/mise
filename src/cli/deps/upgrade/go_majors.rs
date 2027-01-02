@@ -280,11 +280,12 @@ fn is_absent(error: &str) -> bool {
 /// Whether there is a module. For a major version that a repository does not
 /// have, Go fails only if a proxy says so. When it asks the repository itself,
 /// as it does by default after the proxy, it lists no versions and no error.
-fn exists(module: &Module) -> Result<bool, &str> {
+/// It does the same for one whose releases are all `excluded` by go.mod.
+fn exists<'a>(module: &'a Module, excluded: &BTreeSet<&str>) -> Result<bool, &'a str> {
     match module.error() {
         Some(error) if is_absent(error) => Ok(false),
         Some(error) => Err(error),
-        None => Ok(!module.versions.is_empty()),
+        None => Ok(!module.versions.is_empty() || excluded.contains(module.path.as_str())),
     }
 }
 
@@ -427,6 +428,7 @@ impl ProjectLock {
         names: &[String],
     ) -> Result<(Vec<Major>, Candidates)> {
         let versions = go_mod.versions();
+        let excluded = go_mod.excluded();
         let mut searches: BTreeMap<&str, Search> = BTreeMap::new();
         for name in names {
             let from = versions[name.as_str()];
@@ -472,7 +474,7 @@ impl ProjectLock {
                 let Some(&name) = asked.get(&module.path) else {
                     continue;
                 };
-                match exists(&module) {
+                match exists(&module, &excluded) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(error) => {
@@ -932,10 +934,11 @@ mod tests {
     fn a_module_without_versions_does_not_exist() {
         let exists = |json: &str| {
             let module: Module = serde_json::from_str(json).unwrap();
-            exists(&module).map_err(String::from)
+            exists(&module, &BTreeSet::from(["a/v4"])).map_err(String::from)
         };
         // What Go prints for a major version that the repository does not have.
         assert_eq!(exists(r#"{"Path": "example.com/x/v68"}"#), Ok(false));
+        assert_eq!(exists(r#"{"Path": "a/v4"}"#), Ok(true));
         let gone = r#"{"Path": "a/v3", "Error": {"Err": "a/v3: 404 Not Found"}}"#;
         assert_eq!(exists(gone), Ok(false));
         let pre = r#"{"Path": "a/v3", "Versions": ["v3.0.0-rc.1"]}"#;

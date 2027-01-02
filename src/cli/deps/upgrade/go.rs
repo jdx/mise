@@ -124,12 +124,10 @@ impl GoMod {
         replaced.map(|replace| replace.old.path.as_str()).collect()
     }
 
-    /// The modules whose releases Go lists otherwise because of this go.mod.
-    pub(super) fn listed_otherwise(&self) -> BTreeSet<&str> {
+    /// The modules go.mod excludes releases of, which Go then does not list.
+    pub(super) fn excluded(&self) -> BTreeSet<&str> {
         let excluded = self.exclude.iter().flatten();
-        let mut names = self.replaced();
-        names.extend(excluded.map(|module| module.path.as_str()));
-        names
+        excluded.map(|module| module.path.as_str()).collect()
     }
 
     /// Why go.mod itself keeps a module from moving.
@@ -373,7 +371,9 @@ impl<'a> Go<'a> {
     /// such module can also mean that this project has no access to it.
     pub(super) fn major_versions(&self, go_mod: &GoMod, paths: &[String]) -> Result<Vec<Module>> {
         let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
-        let own = go_mod.listed_otherwise();
+        // Go lists the releases of these otherwise because of this go.mod.
+        let mut own = go_mod.replaced();
+        own.extend(go_mod.excluded());
         let shared = |path: &str| !own.contains(path);
         let absent = |path: &str| -> CacheManager<bool> {
             CacheManagerBuilder::new(dirs::CACHE.join("go-majors").join("absent.msgpack.z"))
