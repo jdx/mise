@@ -2738,8 +2738,10 @@ mod tests {
         assert_eq!(since(Some("1799999000")), Some(1_799_999_000));
         // a run that is just out of time is stopped, not started afresh
         let limit = RUN_LIMIT.as_secs();
-        assert_eq!(since(Some(&(now - limit).to_string())), Some(now - limit));
-        assert_eq!(since(Some(&(now - limit - 3600).to_string())), None);
+        let expired = (now - limit).to_string();
+        assert_eq!(handed_over_since(Some(&expired), now), Some(now - limit));
+        let stale = (now - limit - 3600).to_string();
+        assert_eq!(handed_over_since(Some(&stale), now), None);
         // a clock set back during the run must not start a second update
         assert_eq!(since(Some("1800000060")), Some(1_800_000_060));
     }
