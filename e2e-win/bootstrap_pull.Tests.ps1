@@ -1,3 +1,9 @@
+BeforeDiscovery {
+    $script:isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $script:hasCopy = 'mise', 'mise-pull' | Where-Object { Test-Path "$env:ProgramFiles\$_\mise.exe" }
+    $script:hasCopy = [bool]$hasCopy
+}
+
 Describe 'bootstrap pull' {
     BeforeAll {
         $script:dir = Join-Path $env:ProgramData "bootstrap pull & test $([guid]::NewGuid())"
@@ -91,6 +97,164 @@ static class StandIn {
             }
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # These directories pass the check of what is above the executable, so this
+    # runs the real check without touching Program Files. On the hosted image
+    # users can change Windows\Temp.
+    Context 'with a mise that others can change' -Skip:(-not $isAdministrator) {
+        BeforeAll {
+            $parent = if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') { $env:ProgramData } else { Join-Path $env:SystemRoot 'Temp' }
+            $script:root = Join-Path $parent "mise pull $([guid]::NewGuid())"
+            New-Item -ItemType Directory -Path $root | Out-Null
+            icacls $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $script:programFiles = [Environment]::GetFolderPath('ProgramFiles')
+
+            function New-Copy([string] $Name) {
+                $copy = Join-Path $root "$Name\mise.exe"
+                New-Item -ItemType Directory -Path (Split-Path $copy) -Force | Out-Null
+                Copy-Item (Get-Command mise.exe).Source $copy
+                icacls $root /setowner '*S-1-5-32-544' /T | Out-Null
+                $copy
+            }
+            # --dry-run checks the executable and writes nothing
+            function Get-Install([string] $Exe) {
+                Push-Location $TestDrive
+                try {
+                    (mise bootstrap pull install --dry-run --dir $dir --repo https://example.invalid/fleet.git --allowed-signers .\allowed_signers --env 'win ci' --mise-bin $Exe 2>&1 | Out-String -Width 4096)
+                } finally { Pop-Location }
+            }
+            # the printed commands, which are indented, with another directory
+            # in place of Program Files
+            function Get-Commands([string] $Message, [string] $Directory) {
+                # a backtrace can follow the message
+                $Message = ($Message -split 'Your own mise stays as it is')[0]
+                $lines = $Message -split "`r?`n" | Where-Object { $_ -match '^  \S' } | ForEach-Object { $_.Trim() }
+                ($lines -join "`r`n").Replace($programFiles, $Directory)
+            }
+            # as in a new window: Windows PowerShell, without a profile
+            function Invoke-Commands([string] $Commands) {
+                $file = Join-Path $TestDrive 'commands.ps1'
+                "`$ErrorActionPreference = 'Stop'`r`n$Commands" | Set-Content $file -Encoding utf8BOM
+                powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | Out-String -Width 4096
+            }
+        }
+
+        AfterAll {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It 'accepts a protected executable' {
+            $output = Get-Install (New-Copy 'protected')
+            $LASTEXITCODE | Should -Be 0 -Because $output
+            $output | Should -Not -Match 'only administrators may be able to change'
+        }
+
+        It 'refuses a file that users can change' {
+            $exe = New-Copy 'writable file'
+            icacls $exe /grant '*S-1-5-32-545:M' | Out-Null
+            $output = Get-Install $exe
+            $LASTEXITCODE | Should -Not -Be 0
+            $output | Should -Match "may be able to change $([regex]::Escape($exe)): refusing $([regex]::Escape($exe)):"
+            $output | Should -Match 'pull.html#windows-protected-mise'
+        }
+
+        It 'refuses a directory that users can change' {
+            $exe = New-Copy 'writable parent'
+            $parent = Split-Path $exe
+            # not inherited by the file, which stays protected itself
+            icacls $parent /grant '*S-1-5-32-545:M' | Out-Null
+            $output = Get-Install $exe
+            $LASTEXITCODE | Should -Not -Be 0
+            $output | Should -Match "may be able to change $([regex]::Escape($exe)): refusing $([regex]::Escape($parent)):"
+        }
+
+        # It prints other commands on a machine that already has one of the copies.
+        It 'prints commands that install a protected copy and continue with it' -Skip:$hasCopy {
+            $output = Get-Install (Get-Command mise.exe).Source
+            $LASTEXITCODE | Should -Not -Be 0
+            $target = Join-Path $root "it's here"
+            New-Item -ItemType Directory -Path $target | Out-Null
+            # an existing folder that is not administrator-owned would be refused
+            icacls $target /setowner '*S-1-5-32-544' | Out-Null
+            $commands = Get-Commands $output $target.Replace("'", "''")
+            # the version under test may not be released yet
+            $commands = $commands -replace "'v[0-9.]+'", "'v2026.12.23'"
+            $commands | Should -Match 'mise.run/powershell'
+            $path = (Get-ItemProperty HKCU:\Environment).Path
+            $commands -match '(?s)^(.*)(Set-Location .*)$' | Should -BeTrue
+            $install, $continue = $Matches[1], $Matches[2]
+            $ran = Invoke-Commands $install
+            $LASTEXITCODE | Should -Be 0 -Because $ran
+            $ran | Should -Match '2026\.12\.23'
+            (Get-ItemProperty HKCU:\Environment).Path | Should -BeExactly $path
+
+            $exe = Get-ChildItem $target -Recurse -Filter mise.exe
+            @($exe).Count | Should -Be 1
+            foreach ($item in $exe, $exe.Directory, (Get-Item (Join-Path $exe.Directory 'mise-shim.exe'))) {
+                $acl = Get-Acl -LiteralPath $item.FullName
+                $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+                $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+                    Where-Object { $_.FileSystemRights -ne 'ReadAndExecute, Synchronize' } |
+                    ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique |
+                    Should -Be 'S-1-5-18', 'S-1-5-32-544'
+            }
+            # the work directory is gone
+            Get-ChildItem $exe.Directory -Directory | ForEach-Object Name | Should -BeNullOrEmpty
+
+            # The rest is this install again, which accepts that path. Run it
+            # with the mise under test: the release can be older than pull
+            # mode on Windows.
+            Copy-Item (Get-Command mise.exe).Source $exe.FullName -Force
+            $ran = Invoke-Commands "$continue`r`nexit `$LASTEXITCODE"
+            $LASTEXITCODE | Should -Be 0 -Because $ran
+            $ran | Should -Match 'would register and start scheduled task'
+            $ran | Should -Match 'win ci'
+        }
+
+        It 'documents a hook script that installs the copy and refuses an unsafe one' {
+            $docs = Get-Content "$PSScriptRoot\..\docs\bootstrap\pull.md" -Raw
+            $docs -match '(?s)```powershell \[scripts/protected-mise\.ps1\]\r?\n(.*?)```' | Should -BeTrue
+            $target = Join-Path $root 'hook'
+            New-Item -ItemType Directory -Path $target | Out-Null
+            icacls $target /setowner '*S-1-5-32-544' | Out-Null
+            $lookup = "[Environment]::GetFolderPath('ProgramFiles')"
+            $Matches[1].Contains($lookup) | Should -BeTrue
+            $script = $Matches[1].Replace($lookup, "'$target'")
+
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Be 0 -Because $ran
+            $exe = Join-Path $target 'mise\mise.exe'
+            & $exe --version | Should -Match 'windows'
+            # a second run keeps it, whatever version the window has set
+            $version = $env:MISE_VERSION
+            $env:MISE_VERSION = 'v0.0.1'
+            try { $ran = Invoke-Commands $script } finally { $env:MISE_VERSION = $version }
+            $LASTEXITCODE | Should -Be 0 -Because $ran
+
+            icacls $exe /grant '*S-1-5-32-545:M' | Out-Null
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Not -Be 0
+            $ran | Should -Match 'others can change'
+
+            # no access list at all lets everyone change it
+            Add-Type -Namespace MiseTest -Name Security -MemberDefinition '[DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);'
+            [MiseTest.Security]::SetNamedSecurityInfoW($exe, 1, 4, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero) | Should -Be 0
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Not -Be 0
+            $ran | Should -Match 'others can change'
+
+            # a directory that someone made there without an access list of its own
+            Remove-Item -LiteralPath (Split-Path $exe) -Recurse -Force
+            New-Item -ItemType Directory -Path (Split-Path $exe) | Out-Null
+            icacls (Split-Path $exe) /setowner '*S-1-5-32-544' | Out-Null
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Not -Be 0
+            $ran | Should -Match 'new files in it'
+            # and it left nothing behind
+            Get-ChildItem (Split-Path $exe) -Directory | ForEach-Object Name | Should -BeNullOrEmpty
         }
     }
 

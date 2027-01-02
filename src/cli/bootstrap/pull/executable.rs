@@ -6,8 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use jdx_err::{Result, WrapErr, bail, err};
+use jdx_err::{Result, WrapErr, bail};
 
+pub(in crate::cli::bootstrap) use super::destination::moved_to;
+use super::destination::{self, Checks, Destination, choose};
 use crate::system::pull::{self, Paths};
 
 const GUIDE: &str = "https://mise.jdx.dev/bootstrap/pull.html#root-owned-mise";
@@ -26,8 +28,12 @@ pub(in crate::cli::bootstrap) fn check(
 ) -> Result<()> {
     pull::check_root_only_path(bin).wrap_err_with(|| {
         let host = Host {
-            check: &pull::check_root_only_path,
-            identify: &identify,
+            checks: Checks {
+                protected: &pull::check_root_only_path,
+                // root owns what it creates
+                protects_new: &pull::check_root_only_path,
+                identify: &identify,
+            },
             // `sudo mise` runs as root from the shell of someone who is not
             sudo: !crate::system::sudo::is_root() || std::env::var_os("SUDO_USER").is_some(),
             macos: cfg!(target_os = "macos"),
@@ -46,17 +52,7 @@ fn identify(bin: &Path) -> Result<String> {
     if mode & 0o001 == 0 && !crate::system::sudo::is_root() {
         bail!("you cannot run it (mode {:o})", mode & 0o7777);
     }
-    // any program can print a number for --version
-    super::check_install_flag(bin, "--mise-bin", "pull mode options")
-        .map_err(|_| err!("it is not a mise with pull mode"))?;
-    super::version_of(bin)
-}
-
-/// The directory `--cd` or `MISE_CD` moved mise to. sudo does not pass
-/// `MISE_CD` on.
-pub(in crate::cli::bootstrap) fn moved_to() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    (crate::env::original_cwd()? != cwd).then_some(cwd)
+    destination::version_with_pull_mode(bin)
 }
 
 /// The command that repeats this `install` with `bin` as the executable.
@@ -65,108 +61,15 @@ pub(super) fn install_command(args: &[String], bin: &Path, paths: &Paths) -> Str
     repeat_install(args, bin, dir, moved_to().as_deref())
 }
 
-/// `dir` is a pull directory that came from the environment, which sudo does
-/// not pass on. `cwd` is the directory mise moved to, which the arguments may
-/// already name.
 fn repeat_install(args: &[String], bin: &Path, dir: Option<&Path>, cwd: Option<&Path>) -> String {
-    let mut words = vec![bin.to_string_lossy().into_owned()];
-    let has_cd = args
-        .iter()
-        .any(|arg| arg == "--cd" || arg.starts_with("--cd=") || arg.starts_with("-C"));
-    if let Some(cwd) = cwd.filter(|_| !has_cd) {
-        words.extend(["--cd".into(), cwd.to_string_lossy().into_owned()]);
-    }
-    let mut args = args.iter().skip(1);
-    let mut has_dir = false;
-    while let Some(arg) = args.next() {
-        if arg == "--mise-bin" {
-            args.next();
-            continue;
-        }
-        if arg.starts_with("--mise-bin=") {
-            continue;
-        }
-        has_dir |= arg == "--dir" || arg.starts_with("--dir=");
-        words.push(arg.clone());
-    }
-    // needed when a pin already names another executable
-    words.extend(["--mise-bin".into(), bin.to_string_lossy().into_owned()]);
-    if let Some(dir) = dir.filter(|_| !has_dir) {
-        words.extend(["--dir".into(), dir.to_string_lossy().into_owned()]);
-    }
+    let words = destination::repeat_install(args, bin, dir, cwd);
     format!("sudo {}", shell_words::join(words))
 }
 
-/// What the choice of a destination asks of this machine.
 struct Host<'a> {
-    check: &'a dyn Fn(&Path) -> Result<()>,
-    /// The version of a mise the service can use, or why it cannot.
-    identify: &'a dyn Fn(&Path) -> Result<String>,
+    checks: Checks<'a>,
     sudo: bool,
     macos: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Destination {
-    /// A mise that only root can change is already there.
-    Ready { bin: PathBuf, version: String },
-    /// Nothing is there; these directories have to be created first.
-    Install { bin: PathBuf, missing: Vec<PathBuf> },
-}
-
-/// The first candidate that is free or already holds a mise the service can
-/// run, and why each one before it was passed over.
-fn choose(candidates: &[PathBuf], host: &Host) -> (Option<Destination>, Vec<String>) {
-    let mut skipped = vec![];
-    for bin in candidates {
-        match std::fs::symlink_metadata(bin) {
-            Ok(_) => {
-                // run it only after the check
-                match (host.check)(bin).and_then(|()| (host.identify)(bin)) {
-                    Ok(version) => {
-                        let bin = bin.clone();
-                        return (Some(Destination::Ready { bin, version }), skipped);
-                    }
-                    Err(err) => skipped.push(format!(
-                        "{} already exists, so leave it alone: {err:#}",
-                        bin.display()
-                    )),
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match missing_directories(bin, host) {
-                    Ok(missing) => {
-                        let bin = bin.clone();
-                        return (Some(Destination::Install { bin, missing }), skipped);
-                    }
-                    Err(err) => skipped.push(format!("{} is not safe: {err:#}", bin.display())),
-                }
-            }
-            Err(err) => skipped.push(format!("cannot check {}: {err}", bin.display())),
-        }
-    }
-    (None, skipped)
-}
-
-/// The directories above `bin` that do not exist, outermost first. The ones
-/// that do must be root's alone.
-fn missing_directories(bin: &Path, host: &Host) -> Result<Vec<PathBuf>> {
-    let mut missing = vec![];
-    for dir in bin.ancestors().skip(1) {
-        match std::fs::symlink_metadata(dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(dir.into()),
-            Err(err) => return Err(err).wrap_err_with(|| format!("checking {}", dir.display())),
-            Ok(_) => {
-                (host.check)(dir)?;
-                if !dir.is_dir() {
-                    bail!("{} is not a directory", dir.display());
-                }
-                break;
-            }
-        }
-    }
-    missing.reverse();
-    Ok(missing)
 }
 
 fn quote(path: &Path) -> String {
@@ -193,7 +96,7 @@ fn explain(
         "the pull service runs mise as root, so only root may be able to change {}: {problem}",
         bin.display()
     )];
-    let (destination, skipped) = choose(candidates, host);
+    let (destination, skipped) = choose(candidates, &host.checks);
     lines.extend(skipped);
 
     let this = env!("CARGO_PKG_VERSION");
@@ -303,8 +206,11 @@ mod tests {
 
     fn host<'a>(identify: &'a dyn Fn(&Path) -> Result<String>) -> Host<'a> {
         Host {
-            check: &check_mode,
-            identify,
+            checks: Checks {
+                protected: &check_mode,
+                protects_new: &check_mode,
+                identify,
+            },
             sudo: true,
             macos: false,
         }
@@ -396,7 +302,7 @@ mod tests {
         let taken = [unrelated, writable, dangling, parent, not_a_directory];
 
         let candidates: Vec<_> = taken.iter().cloned().chain([free.clone()]).collect();
-        let (destination, skipped) = choose(&candidates, &host(&no_mise));
+        let (destination, skipped) = choose(&candidates, &host(&no_mise).checks);
         assert_eq!(
             destination,
             Some(Destination::Install {

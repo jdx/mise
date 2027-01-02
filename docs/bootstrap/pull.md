@@ -196,7 +196,8 @@ This leaves the service and other keys alone. It refuses to remove a pinned key.
 
 ### Windows {#windows}
 
-Open PowerShell as Administrator. Use a machine-wide copy of mise and put
+Open PowerShell as Administrator. Use a [protected copy of
+mise](#windows-protected-mise) and put
 Git for Windows and OpenSSH on the system `PATH`. For example:
 
 ```powershell
@@ -216,6 +217,139 @@ refuse paths that other users can replace, including reparse points such as
 junctions. This applies to the executable, the pull directory, the pin, the
 signers and local repository inputs. Use `--no-service` for a manual pull.
 To run without elevation, also choose a separate `--dir` you can write.
+
+#### Install a protected mise {#windows-protected-mise}
+
+The task runs mise as SYSTEM, so only administrators and SYSTEM may be able to
+change the executable, its directory and the directories above it. A mise in
+`~\.local\bin` does not qualify. `pull install` then stops, names the file or
+directory that is the problem, and prints the PowerShell commands for this
+machine. mise does not run them for you. They look like this:
+
+```powershell
+$env:PSModulePath = "$PSHOME\Modules"
+$dir = 'C:\Program Files\mise'
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+$tmp = "$dir\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp, $acl)
+$env:TEMP = $env:TMP = $tmp
+$env:MISE_VERSION = 'v2027.1.1'
+$env:MISE_INSTALL_PATH = 'C:\Program Files\mise\mise.exe'
+$env:MISE_INSTALL_MODIFY_PATH = '0'
+$env:MISE_INSTALL_HELP = '0'
+irm https://mise.run/powershell | iex
+& 'C:\Program Files\mise\mise.exe' --version
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+Run them in a new window: press <kbd>Win</kbd>+<kbd>R</kbd>, enter
+`powershell -NoProfile`, and press
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> to open it as administrator.
+They need Windows PowerShell, not PowerShell 7.
+
+- Each directory is created with its final permissions: administrators and SYSTEM
+  can change it, and users can read and run what is in it. The temporary one has
+  a new name each time, because creating a directory that exists would keep its
+  permissions.
+- The [install script](/installing-mise.html#windows-script) downloads the
+  release and checks its SHA-256, so the service's copy does not depend on the
+  file that was refused.
+- An administrator window has your environment. `TEMP` and `PSModulePath` would
+  point to directories that your other programs can write, so the commands set
+  both. They leave your user `Path` alone.
+
+This keeps another program from replacing a file during the installation. It
+does not help when a program that already runs as you wants to attack you: it can
+change what your administrator windows do. If that is a concern, use a separate
+administrator account.
+
+If something else is already at `C:\Program Files\mise\mise.exe`, the printed
+commands use `C:\Program Files\mise-pull\mise.exe` and leave the existing file
+alone. If a protected mise is already there, they use it.
+
+The service's copy and your own mise are then separate. Let the service
+[keep its copy up to date](#self-update) with `--self-update`. To update it by
+hand, open the same kind of window and set `$mise` to the path that the service
+uses, which is `mise_bin` in `pull.toml`. Point `TEMP` to a new
+directory beside it, which gets the same permissions:
+
+```powershell
+$mise = 'C:\Program Files\mise\mise.exe'
+$tmp = "$(Split-Path -LiteralPath $mise)\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp)
+$env:TEMP = $env:TMP = $tmp
+& $mise self-update --no-plugins
+if ($LASTEXITCODE -eq 0) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+```
+
+#### Automate the protected copy {#automate-windows-protected-mise}
+
+A [hook](/bootstrap.html#hooks) can install the copy and update it on every
+`mise bootstrap`. Save this script in the repository:
+
+```powershell [scripts/protected-mise.ps1]
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+$administrators = 'S-1-5-32-544'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.SecurityIdentifier]$administrators)) {
+  throw 'run mise bootstrap as administrator to install the protected mise'
+}
+$dir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'mise'
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+[void][IO.Directory]::CreateDirectory($dir, $acl)
+
+# the installer runs the copy that is there, so stop if others can change it
+$sid = [Security.Principal.SecurityIdentifier]
+# SYSTEM, administrators, TrustedInstaller, and whoever owns a file
+$trusted = 'S-1-5-18', $administrators, 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$read = 0x1200a9 -bor 0xA0000000
+foreach ($path in $dir, "$dir\mise.exe") {
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $item = Get-Item -LiteralPath $path -Force
+  $found = Get-Acl -LiteralPath $path
+  $others = @($found.GetAccessRules($true, $true, $sid) | Where-Object {
+      $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights.value__ -band -bnot $read) -and
+      ($trusted + 'S-1-3-0', 'S-1-3-4') -notcontains $_.IdentityReference.Value
+    })
+  # new files in a directory that inherits its access list may not be protected
+  $inherits = $path -eq $dir -and -not $found.AreAccessRulesProtected
+  if ($others -or $inherits -or $trusted -notcontains $found.GetOwner($sid).Value -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "not installing mise: others can change $path or new files in it, or it is a link"
+  }
+}
+
+$tmp = "$dir\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp, $acl)
+$env:TEMP = $env:TMP = $tmp
+$env:MISE_VERSION = $null # the newest, also where the commands above set one
+$env:MISE_INSTALL_PATH = "$dir\mise.exe"
+$env:MISE_INSTALL_MODIFY_PATH = '0'
+$env:MISE_INSTALL_HELP = '0'
+Invoke-RestMethod https://mise.run/powershell | Invoke-Expression
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+# what an update could not remove while it was running
+Remove-Item "$dir\*.exe.old-*" -ErrorAction SilentlyContinue
+```
+
+And run it from the configuration:
+
+```toml
+[bootstrap.hooks.pre-packages]
+description = "Install or update the protected mise for pull mode"
+run_windows = 'powershell -NoProfile -ExecutionPolicy Bypass -File "{{ config_root }}\scripts\protected-mise.ps1"'
+```
+
+Run `mise bootstrap` as administrator: `run_as = "root"` does nothing on
+Windows, and the script stops without administrator rights. The script installs
+the newest release that is at least 24 hours old and keeps a copy that is already
+as new. It creates only the executable: run `pull install` with it once
+afterwards, and not from a hook in the repository that the service applies.
 
 ## Act for an account {#user}
 
