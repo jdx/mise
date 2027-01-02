@@ -585,10 +585,11 @@ fn child_env_vars(given: &[String], selected: &[String]) -> Vec<(&'static str, S
 /// The variables that select environments, as this process got them, for a
 /// command that runs the same again from a shell that may not have them.
 /// Includes what a parent mise recorded while that applies.
+/// The selection always goes in `MISE_ENV`, which that shell cannot override.
 pub fn environment_vars_as_given() -> Vec<(&'static str, String)> {
     let mut vars: Vec<_> = ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"]
         .into_iter()
-        .find_map(|name| Some((name, var(name).ok()?)))
+        .find_map(|name| Some(("MISE_ENV", var(name).ok()?)))
         .into_iter()
         .collect();
     if selection_from_parent().is_some() {
