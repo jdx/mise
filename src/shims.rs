@@ -1789,19 +1789,43 @@ pub fn mise_bin_for_shims() -> PathBuf {
     };
     // The generated install script runs mise-<version> with its own path as argv[0].
     // A shim through that script fails Linux's same-file check in with_executed_name
-    // (#18210). Target the running binary only when this launcher handed off to it.
+    // (#18210). Check the launcher itself: a shim-triggered install or re-exec
+    // can rebuild these links without passing through the wrapper again.
     #[cfg(target_os = "linux")]
     if let Ok(exe) = env::current_exe()
         && exe
             .file_name()
             .and_then(OsStr::to_str)
             .is_some_and(|name| name.starts_with("mise-"))
-        && file::same_file(Path::new(&*env::ARGV0), &launcher)
-        && !file::same_file(&launcher, &exe)
+        && is_install_script(&launcher).unwrap_or(false)
     {
         return exe;
     }
     launcher
+}
+
+#[cfg(target_os = "linux")]
+fn is_install_script(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+
+    let script = file::open_regular_file(path)?;
+    let mut magic = [0; 2];
+    script.read_exact_at(&mut magic, 0)?;
+    if &magic != b"#!" {
+        return Ok(false);
+    }
+    // Only the final exec matters. Never evaluate the script or take a target path from it.
+    let len = script.metadata()?.len();
+    let mut tail = [0; 256];
+    let offset = len.saturating_sub(tail.len() as u64);
+    let tail = &mut tail[..(len - offset) as usize];
+    script.read_exact_at(tail, offset)?;
+    let last = tail
+        .trim_ascii_end()
+        .rsplit(|&c| c == b'\n')
+        .next()
+        .unwrap_or_default();
+    Ok(last.starts_with(br#"exec -a "$0" "#) && last.ends_with(br#" "$@""#))
 }
 
 fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {

@@ -33,6 +33,18 @@ assert "wrapped-tool --version" "tool --version"
 assert "wrapped-tool pr list" "tool pr list"
 assert "mise --version" "$("$payload" --version)"
 
+# Re-execs and a change of directory must not put the wrapper links back.
+"$payload" reshim --force
+assert "wrapped-tool --version" "tool --version"
+./bin/mise -C tool reshim --force
+assert "wrapped-tool --version" "tool --version"
+
+# A shim can itself trigger a rebuild by installing a missing tool.
+mise install dummy@1.0.0
+echo 'dummy = "2.0.0"' >>mise.toml
+assert_contains "dummy 2>/dev/null" "This is Dummy 2.0.0!"
+assert "wrapped-tool --version" "tool --version"
+
 # A stable symlink to the versioned binary should survive upgrades.
 ln -sf "$payload" bin/mise
 mise reshim
