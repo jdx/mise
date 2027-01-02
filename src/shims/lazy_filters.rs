@@ -588,18 +588,22 @@ mod tests {
 
     #[test]
     fn a_file_keeps_its_place_when_its_environment_is_not_selected() {
+        // None of these exist, as `\a` does on Windows runners: a real one gets its full path.
         let layer = |path: &str| Layer::new(Path::new(path), None, AliasMap::new(), true);
         for (first, second) in [
-            ("/a/mise.prod.toml", "/a/mise.toml"),
-            ("/a/mise.local.toml", "/a/mise.prod.toml"),
-            ("/a/mise.prod.local.toml", "/a/mise.local.toml"),
-            ("/a/b/mise.prod.toml", "/a/mise.local.toml"),
+            ("/not-a-dir/mise.prod.toml", "/not-a-dir/mise.toml"),
+            ("/not-a-dir/mise.local.toml", "/not-a-dir/mise.prod.toml"),
+            (
+                "/not-a-dir/mise.prod.local.toml",
+                "/not-a-dir/mise.local.toml",
+            ),
+            ("/not-a-dir/b/mise.prod.toml", "/not-a-dir/mise.local.toml"),
         ] {
             assert!(layer(first).precedes(&layer(second)), "{first} {second}");
         }
         for (first, second) in [
-            ("/a/mise.prod.toml", "/a/mise.local.toml"),
-            ("/a/mise.prod.local.toml", "/a/b/mise.toml"),
+            ("/not-a-dir/mise.prod.toml", "/not-a-dir/mise.local.toml"),
+            ("/not-a-dir/mise.prod.local.toml", "/not-a-dir/b/mise.toml"),
         ] {
             assert!(!layer(first).precedes(&layer(second)), "{first} {second}");
         }
