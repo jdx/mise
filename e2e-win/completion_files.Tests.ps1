@@ -27,8 +27,8 @@ powershell = "_probe.ps1"
     }
 
     It 'lets a script load a file next to itself' {
-        $bin = Join-Path $TestDrive "it's a tool"
-        $share = Join-Path $bin 'share'
+        $bin = Join-Path $TestDrive 'neartool'
+        $share = Join-Path $bin "it's shared"
         New-Item -ItemType Directory -Path $share -Force | Out-Null
         Set-Content (Join-Path $bin 'nearprobe.cmd') '@exit /b 1'
         # Not named .ps1, so PowerShell could not dot-source it by its path.
@@ -39,10 +39,10 @@ powershell = "_probe.ps1"
 experimental = true
 
 [tools]
-node = "path:./it's a tool"
+node = "path:./neartool"
 
 [completions.nearprobe.files]
-powershell = "share/../share/nearprobe.completion"
+powershell = "it's shared/../it's shared/nearprobe.completion"
 '@ | Set-Content (Join-Path $TestDrive 'mise.toml')
         Push-Location $TestDrive
         try {
