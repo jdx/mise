@@ -176,7 +176,9 @@ assert_contains "cat '$dir/pull.log'" "handing this run over to mise 2.0.0"
 echo 2.5.0 >~/next-version
 rm ~/pull-run-calls ~/self-update-calls
 git -C "$repo" -c user.signingkey="$keys/ops" commit -qS --allow-empty -m v2
-assert_succeed "$pull_run"
+# also from a relative directory, which the new mise is already in
+mkdir elsewhere
+assert_succeed "MISE_CD=elsewhere $pull_run"
 assert "cat ~/pull-run-calls" "bootstrap pull run --dir $dir"
 assert "cat ~/self-update-calls" "self-update"
 assert_contains "cat '$dir/state.json'" '"from_newer_mise": "2.5.0"'

@@ -1841,6 +1841,8 @@ impl BootstrapPullRun {
         command
             .args(["bootstrap", "pull", "run", "--dir"])
             .arg(&paths.dir)
+            // this process is already in that directory, which may be relative
+            .env_remove("MISE_CD")
             .env(HANDED_OVER_ENV, started.to_string());
         if self.force {
             command.arg("--force");
