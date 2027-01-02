@@ -71,11 +71,14 @@ jobs:
           echo "build=$RELEASE_RUN" >> "$GITHUB_OUTPUT"
           echo "finish-draft=false" >> "$GITHUB_OUTPUT"
           echo "release-run=$RELEASE_RUN"
+  # Namespace schedules lower numbers first under contention. Keep tag builds
+  # ahead of rehearsals and isolate runner pickup between workflow runs.
+  # https://namespace.so/docs/solutions/github-actions/runner-controls/job-ordering
   build-tarball-linux:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-${{matrix.name}}
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-xlarge' }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
     # PGO and cross-built release tarballs can exceed 90 minutes on
     # loaded runners, especially once archive generation is included. The
     # linux-x64 PGO build normally takes about 82 minutes. The job limit
@@ -154,7 +157,7 @@ jobs:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-freebsd-x64
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-xlarge' }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
     timeout-minutes: 150
     continue-on-error: true
     steps:
@@ -183,7 +186,7 @@ jobs:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-${{matrix.name}}
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'macos-latest' || 'namespace-profile-endev-macos-arm64' }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'macos-latest' || format('namespace-profile-endev-macos-arm64;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
     timeout-minutes: 300
     strategy:
       fail-fast: false

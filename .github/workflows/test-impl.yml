@@ -2,6 +2,15 @@ name: test implementation
 on:
   workflow_call:
     inputs:
+      # Scope runner pickup to this run. Leave ordinary PRs at Namespace's default priority.
+      namespace-scheduling:
+        type: string
+        default: >-
+          ;github.run-id=${{ github.run_id }}${{
+            startsWith(github.ref, 'refs/tags/v') && ';job.priority=1' ||
+            (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' ||
+            github.event_name == 'push' && github.ref == 'refs/heads/main' && ';job.priority=3' || ''
+          }}
       trusted:
         required: true
         type: boolean
@@ -326,6 +335,7 @@ jobs:
     with:
       trusted: ${{ inputs.trusted }}
       bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
+      namespace-scheduling: ${{ inputs.namespace-scheduling }}
 
   build-windows:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
@@ -369,7 +379,7 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "macOS", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON(inputs.check-job == 'unit-macos' && format('["self-hosted", "macOS", {0}]', toJSON(inputs.check-runner)) || '["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || format('namespace-profile-endev-macos-arm64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling)) }}
     timeout-minutes: 180
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true' || inputs.check-job == 'unit-macos'
@@ -548,7 +558,7 @@ jobs:
       - run: mise run test:unit-ci
 
   lint:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
     needs: [classify-changes, build-ubuntu]
     env:
@@ -688,7 +698,7 @@ jobs:
     # The release PR runs the full suite against the packaged release tarball.
     # Keep that stronger signal instead of also testing the debug artifact.
     if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     needs: [build-ubuntu, classify-changes]
     timeout-minutes: 125
     env:
@@ -780,7 +790,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
@@ -800,7 +810,7 @@ jobs:
   bootstrap-linux-host:
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 20
     needs: [build-ubuntu, classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
@@ -949,7 +959,7 @@ jobs:
 
   test-ci:
     permissions: {}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 1
     needs:
       - classify-changes

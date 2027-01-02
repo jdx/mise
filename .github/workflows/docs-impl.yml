@@ -3,6 +3,15 @@ name: docs implementation
 on:
   workflow_call:
     inputs:
+      # Scope runner pickup to this run. Leave ordinary PRs at Namespace's default priority.
+      namespace-scheduling:
+        type: string
+        default: >-
+          ;github.run-id=${{ github.run_id }}${{
+            startsWith(github.ref, 'refs/tags/v') && ';job.priority=1' ||
+            (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' ||
+            github.event_name == 'push' && github.ref == 'refs/heads/main' && ';job.priority=3' || ''
+          }}
       trusted:
         required: true
         type: boolean
@@ -77,7 +86,7 @@ jobs:
   # build the site without one.
   showreel:
     if: github.repository == 'jdx/mise' && inputs.trusted && github.event_name != 'pull_request'
-    runs-on: ${{ inputs.trusted && 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-docs-showreel' || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.trusted && format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-docs-showreel{0}', inputs.namespace-scheduling) || 'ubuntu-latest' }}
     env:
       # The mise the captures are recorded with, for the lookup's key and the
       # render alike: a release uses the mise it publishes (mise.jdx.dev/VERSION
@@ -277,7 +286,7 @@ jobs:
     # result here so a trusted run outside
     # pull requests can fail with the reason when it has no render.
     if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' && needs.examples.result == 'success' }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     # The build and deploy take about two minutes, but the rate-limit step below can
     # sleep until the hourly reset first, and this job publishes the site.
     timeout-minutes: 120
