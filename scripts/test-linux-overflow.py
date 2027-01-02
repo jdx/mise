@@ -89,7 +89,7 @@ class Overflow(unittest.TestCase):
         callers = [
             name
             for name, body in zip(jobs[1::2], jobs[2::2])
-            if re.search(r"^      trusted: true$", body, flags=re.M)
+            if re.search(r"^      runner-policy: maintainer$", body, flags=re.M)
         ]
         self.assertTrue(callers)
         for caller in callers:

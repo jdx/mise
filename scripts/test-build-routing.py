@@ -52,7 +52,7 @@ def evaluate(expression, context, functions):
 def run(outcomes, cancelled=False, **settings):
     """Return the result of every job, given how each one ends if it runs."""
     context = {
-        "inputs.trusted": True,
+        "inputs.runner-policy": "maintainer",
         "inputs.bamboo": True,
         "inputs.elm": False,
         "inputs.boat": True,
@@ -195,9 +195,9 @@ class BuildRouting(unittest.TestCase):
                     ["local-build", "hosted"], {"local-build": REFUSED}, **setting
                 )
 
-    def test_untrusted_or_push(self):
+    def test_hosted_or_push(self):
         for setting in (
-            {"inputs.trusted": False},
+            {"inputs.runner-policy": "hosted"},
             {"github.event_name": "push"},
         ):
             with self.subTest(setting):

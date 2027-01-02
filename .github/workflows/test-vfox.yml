@@ -24,7 +24,7 @@ jobs:
       contents: read
     uses: $/.github/workflows/test-vfox-impl.yml
     with:
-      trusted: true
+      runner-policy: maintainer
     # Ordinary pull requests use the read-only job token.
     secrets:
       MISE_CI_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_CI_GH_TOKEN || '' }}
@@ -43,7 +43,7 @@ jobs:
       contents: read
     uses: $/.github/workflows/test-vfox-impl.yml
     with:
-      trusted: false
+      runner-policy: hosted
 
   test-vfox:
     name: test-vfox
