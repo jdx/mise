@@ -76,6 +76,20 @@ on Windows. All three currently select the full suite, including on docs-only
 changes. They never remove required jobs. Each new head needs its own request.
 Labels, comments and PR descriptions have no effect.
 
+### Test results on main
+
+A push to `main` that is the squash merge of one pull request reuses its results
+if `test-ci` passed on the final head, tested on a `main` at most 24 hours older
+(`reuse-pr-ci` in `classify-changes`, `test-impl.yml`). `build-ubuntu`,
+`unit-linux` and `lint` still run if dependencies or only docs changed. Every other
+push runs the full suite: merges of releases and stacked pull requests, direct
+pushes, and when the lookup fails. `windows-cache.yml` runs it twice a day. Pull
+requests never reuse results.
+
+So a green `test-ci` on `main` doesn't prove that this exact commit was tested. To
+test it, use "Re-run all jobs" on its run. Set the repository variable
+`REUSE_PR_TESTS` to `false` to test every push again.
+
 ### Clippy Exclusions
 
 - Do not add `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, Cargo lint levels set to `allow`, or `-A clippy::...` command-line flags.

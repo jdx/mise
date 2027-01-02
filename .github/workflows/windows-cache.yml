@@ -1,5 +1,12 @@
-name: windows cache
+name: full test and windows cache
 
+# One run for two purposes: testing main in full, and the caches of the Windows jobs.
+#
+# A push to main mostly reuses the results of its pull request (see classify-changes
+# in test-impl.yml), which may have run on an older main. Two pull requests that only
+# break together show up here, at the latest. GitHub mails a failure of the schedule to
+# whoever changed the cron lines last.
+#
 # Trusted test runs build Windows on the self-hosted runners, which keep their own
 # state and never save Swatinem/rust-cache. When the self-hosted queue is deep they
 # overflow to windows-latest (see classify-changes in test-impl.yml), and those jobs
@@ -12,7 +19,7 @@ name: windows cache
 # being evicted after 7 days without use.
 on:
   schedule:
-    - cron: "41 7 * * *" # daily, 07:41 UTC
+    - cron: "41 7,19 * * *" # twice a day, 07:41 and 19:41 UTC
   workflow_dispatch:
 
 concurrency:
@@ -27,6 +34,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: $/.github/workflows/test-impl.yml
     with:
       runner-policy: maintainer

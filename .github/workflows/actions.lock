@@ -275,7 +275,7 @@ dependencies:
         repo_id: 1259594900
     'jdx/workflows@v1':
         ref: 'v1'
-        commit: 'sha1-d915122ff3d01a653c5e3f791eca49f295acf762'
+        commit: 'sha1-a01d9ed36be200a76a899cb17042acc5ebcf7263'
         owner_id: 216188
         repo_id: 1396646262
     'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9':
