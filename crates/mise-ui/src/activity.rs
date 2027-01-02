@@ -1,7 +1,7 @@
 //! Command scopes shared with a clx host. With no host there is no
 //! allocation, process-wide renderer or output from these scopes.
 #[cfg(unix)]
-use clx::execution::protocol::{self, Outcome, Record};
+use clx::execution::protocol::{self, Completion, Record};
 
 tokio::task_local! { static CURRENT: String; }
 
@@ -29,7 +29,9 @@ pub fn inherit_progress(command: &mut std::process::Command) {
 #[derive(Debug)]
 pub struct Activity {
     id: String,
-    success: bool,
+    label: String,
+    #[cfg(unix)]
+    result: Completion,
 }
 
 impl Activity {
@@ -50,8 +52,11 @@ impl Activity {
             Some(activity) => CURRENT.scope(activity.id.clone(), work).await,
             None => work.await,
         };
+        // The caller also uses this callback to account for finished
+        // work. A missing or rejected child must still release its slot.
+        let success = succeeded(&result);
         if let Some(child) = child {
-            child.finish(succeeded(&result));
+            child.finish(success);
         }
         if let Some(parent) = parent {
             parent.advance();
@@ -60,12 +65,12 @@ impl Activity {
     }
 
     #[cfg(not(unix))]
-    fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
+    pub fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
         None
     }
 
     #[cfg(unix)]
-    fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
+    pub fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         if !protocol::attached() {
@@ -76,16 +81,26 @@ impl Activity {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        let label = mise_util::redactions::redact_output(label).to_string();
         // A rejected (e.g. oversized) label must not orphan child records.
         protocol::send(&Record::Start {
             id: id.clone(),
             parent: Some(parent.map_or_else(protocol::parent, String::from)),
-            label: mise_util::redactions::redact_output(label).to_string(),
+            label: label.clone(),
             total: total.map(|n| n as u64),
             unit: None,
         })
         .ok()?;
-        Some(Self { id, success: false })
+        Some(Self {
+            id,
+            label,
+            result: Completion::Cancelled,
+        })
+    }
+
+    /// The redacted label this was started with, as a recording has it.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     pub fn id(&self) -> &str {
@@ -108,8 +123,25 @@ impl Activity {
         });
     }
 
-    pub fn finish(mut self, success: bool) {
-        self.success = success;
+    #[cfg(unix)]
+    pub fn complete(mut self, result: Completion) {
+        self.result = result;
+    }
+
+    pub async fn scope<T>(activity: Option<&Self>, work: impl Future<Output = T>) -> T {
+        match activity {
+            Some(activity) => CURRENT.scope(activity.id.clone(), work).await,
+            None => work.await,
+        }
+    }
+
+    pub fn finish(self, _success: bool) {
+        #[cfg(unix)]
+        self.complete(if _success {
+            Completion::Success
+        } else {
+            Completion::Failure
+        });
     }
 }
 
@@ -117,13 +149,18 @@ impl Activity {
 #[cfg(unix)]
 impl Drop for Activity {
     fn drop(&mut self) {
-        let _ = protocol::send(&Record::Finish {
-            id: std::mem::take(&mut self.id),
-            outcome: if self.success {
-                Outcome::Success
-            } else {
-                Outcome::Failure
-            },
-        });
+        let _ = protocol::Frame::finish(&self.id, self.result).send();
     }
+}
+
+#[tokio::test]
+async fn track_accounts_for_completion_without_a_child_activity() {
+    let mut completed = 0;
+    let result = Activity::track(None, "", async { false }, |ok| {
+        completed += 1;
+        *ok
+    })
+    .await;
+    assert!(!result);
+    assert_eq!(completed, 1);
 }

@@ -2401,8 +2401,20 @@ async fn find_completion(
     shell: &str,
     lookup: Lookup,
 ) -> Result<String> {
+    if let Some(script) = crate::tool_completions::global_script(config, tool, shell) {
+        return script;
+    }
     let ts = config.get_toolset().await?;
-    let (backend, tv) = find_tool(config, ts, tool).await?;
+    let (backend, tv) = match find_tool(config, ts, tool).await {
+        Ok(found) => found,
+        Err(_) if tool == "mise" => {
+            crate::tool_completions::ensure_not_off(config, tool, shell)?;
+            let shell = usage_rs::complete::Shell::from_name(shell)
+                .ok_or_else(|| err!("unsupported completion shell: {shell}"))?;
+            return Ok(usage_rs::script::script("mise", shell));
+        }
+        Err(err) => return Err(err),
+    };
     // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
     // declarations are keyed by command, so the second is resolved to the command they
     // have for that tool.
@@ -5326,10 +5338,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SKILL.md"), "#").unwrap();
         };
-        // The first source (a repository file the install cannot fetch)
-        // fails and the exec source would run: nothing runs in a test, so
-        // the skill is absent, and the tree is judged on what is there.
-        let s = statement_with(
+        // A missing skill would otherwise trigger a real GitHub request.
+        // Without a pinned commit only the files staged by the test can win.
+        let offline = |resources| {
+            let mut statement = statement_with(resources);
+            statement.predicate.source.as_mut().unwrap().commit = None;
+            statement
+        };
+        let s = offline(
             r#"[
             {"kind":"skill","name":"s","archive":"skills/s"},
             {"kind":"skill","name":"s","repo":"skills/s"}
@@ -5344,7 +5360,7 @@ mod tests {
         )));
         // Two fetched sources share one directory: the first having failed,
         // the second's skill is not the first's.
-        let two = statement_with(
+        let two = offline(
             r#"[
             {"kind":"skill","name":"s","repo":"skills/a"},
             {"kind":"skill","name":"s","repo":"skills/b"}

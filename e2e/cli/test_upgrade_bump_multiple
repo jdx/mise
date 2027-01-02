@@ -10,8 +10,8 @@ EOF
 mise install dummy@1.0.0 tiny-local@1.0.0
 before=$(cat .tool-versions)
 output=$(mise upgrade --bump --dry-run)
-assert_contains "echo '$output'" "Would bump dummy@2.0.0"
-assert_contains "echo '$output'" "Would bump tiny-local@3.1.0"
+assert_contains_text "$output" "Would bump dummy@2.0.0"
+assert_contains_text "$output" "Would bump tiny-local@3.1.0"
 assert "cat .tool-versions" "$before"
 mise upgrade --bump
 assert "awk '\$1 == \"dummy\" { print \$2 }' .tool-versions" "2.0.0"

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+
+export MISE_OFFLINE=1
+export MISE_EXPERIMENTAL=1
+export MISE_SYSTEM_BREW_PREFIX="$PWD/custom prefix"
+mkdir -p "$MISE_CONFIG_DIR" "$MISE_SYSTEM_BREW_PREFIX/share" project/other/share
+echo 'complete -W trusted brewprobe' >"$MISE_SYSTEM_BREW_PREFIX/share/fixture.bash"
+echo '#compdef brewprobe' >"$MISE_SYSTEM_BREW_PREFIX/share/_brewprobe"
+echo 'complete -W wrong brewprobe' >project/other/share/fixture.bash
+echo outside >outside
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[completions]
+brewprobe = { file = "{{ system_brew_prefix }}/share/fixture.{shell}", shells = ["bash"] }
+[completions.secondprobe.files]
+zsh = "{{ system_brew_prefix }}/share/_brewprobe"
+[completions.invalid.files]
+bash = "{{ system_brew_prefix }}/../outside"
+fish = "{{ system_brew_prefix }}//share/fixture.bash"
+zsh = "{{ env.MISE_SYSTEM_BREW_PREFIX }}/share/_brewprobe"
+TOML
+
+assert 'mise completion bash --tool brewprobe' 'complete -W trusted brewprobe'
+assert 'mise completion zsh --tool secondprobe' '#compdef brewprobe'
+for shell in bash zsh fish; do
+  assert_fail "mise completion $shell --tool invalid" 'not an active'
+done
+assert_fail 'MISE_SYSTEM_BREW_PREFIX="custom prefix" mise completion bash --tool brewprobe' 'not an active'
+
+# A project cannot use the placeholder, or redirect a global script by
+# changing the prefix in the activated shell before the first Tab.
+cat >project/mise.toml <<EOF
+[env]
+MISE_SYSTEM_BREW_PREFIX = "$PWD/project/other"
+[completions.secondprobe.files]
+zsh = "{{ system_brew_prefix }}/share/_brewprobe"
+EOF
+assert_fail 'mise -C project completion zsh --tool secondprobe' 'not an active'
+bash --noprofile --norc <<'BASH' >session.out
+set -eu
+eval "$(mise activate bash)"
+cd project
+eval "$(mise hook-env --completions -s bash --force)"
+test "$MISE_SYSTEM_BREW_PREFIX" = "$PWD/other"
+__mise_complete_brewprobe brewprobe '' || test "$?" = 124
+complete -p brewprobe
+BASH
+assert_contains 'cat session.out' trusted

@@ -25,7 +25,7 @@ use crate::sandbox::SandboxConfig;
 use crate::task::Task;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::toolset::Toolset;
-use crate::ui::multi_progress_report::MultiProgressReport;
+use crate::ui::multi_progress_report::lend_terminal;
 use mise_util::env::env_key_eq;
 
 pub(crate) enum Grantee<'a> {
@@ -1153,7 +1153,7 @@ impl SecretBroker {
             pending = missing;
         }
         let _terminal = req.terminal.acquire(&pending).await;
-        let _pause = MultiProgressReport::try_get().map(|r| r.pause_progress());
+        let _pause = lend_terminal();
         let mut v = memo.values.lock().await;
         let Some(missing) = v
             .pending_for(keys, all, &own, batch_skips_own)

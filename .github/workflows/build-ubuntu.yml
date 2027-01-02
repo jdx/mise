@@ -1,0 +1,243 @@
+name: Build Linux test artifact
+on:
+  workflow_call:
+    secrets:
+      BOAT_LIMITS_KEY:
+        required: false
+    inputs:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
+        required: true
+        type: string
+      namespace-scheduling:
+        type: string
+        required: true
+      boat:
+        type: boolean
+        default: false
+      bamboo:
+        type: boolean
+        required: true
+      elm:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Keep the binary at target/debug/mise, where the steps below copy it from,
+  # with either backend.
+  MBX_TARGET_VIEWS: "0"
+  # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+  # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+  # evict objects the next run needs.
+  MBX_GC_MAX_SIZE: 20GiB
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+  MISE_EXPERIMENTAL: 1
+  MISE_LOCKFILE: 1
+  RUST_BACKTRACE: 1
+  GITHUB_TOKEN: ${{ github.token }}
+  MISE_GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  local-build:
+    # A partial rerun may reuse a classification made before a drain.
+    if: inputs.runner-policy == 'maintainer' && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
+    runs-on: jdx-linux-trusted-v1
+    timeout-minutes: 60
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: &permit-steps
+      - id: capacity
+        run: |
+          host=${RUNNER_NAME%%-*}
+          until=$(cat /capacity/until 2>/dev/null || true)
+          if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
+            echo "Permit host=$host result=admitted"
+            echo "admitted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+        if: steps.capacity.outputs.admitted == 'true'
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          backend: local
+          cache-generation: build-ubuntu-v2
+          empty-volume-fallback: false
+      # mise is not installed yet, so call mbx directly: a plain `cargo` here
+      # would bypass it.
+      - if: steps.capacity.outputs.admitted == 'true'
+        run: |
+          mbx build --all-features --ignore-rust-version
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - run: mise -v
+        if: steps.capacity.outputs.admitted == 'true'
+      # Downstream jobs only execute this binary. Compile with line tables
+      # (CARGO_PROFILE_DEV_DEBUG) and strip the uploaded copy further.
+      - name: Prepare mise artifact
+        if: steps.capacity.outputs.admitted == 'true'
+        run: |
+          install -Dm755 target/debug/mise target/ci-artifacts/mise
+          strip --strip-debug target/ci-artifacts/mise
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          name: mise-ubuntu-latest
+          path: target/ci-artifacts/mise
+
+  # Our rented server. It also runs other projects' code, so never send it a
+  # release or a job with secrets.
+  elm-build:
+    needs: local-build
+    if: >-
+      !cancelled() && inputs.runner-policy == 'maintainer' && inputs.elm && vars.ELM_BUILDS == 'true' && github.event_name == 'pull_request' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 60
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *permit-steps
+
+  # Never run checkout, build steps or third-party actions with this key.
+  boat-budget:
+    # Our machines go first. Continue if they were not chosen or refused the build.
+    needs: [local-build, elm-build]
+    if: >-
+      !cancelled() && inputs.boat && inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' &&
+      !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      allowed: ${{ steps.limits.outputs.allowed }}
+    steps:
+      - id: limits
+        env:
+          BOAT_KEY: ${{ secrets.BOAT_LIMITS_KEY }}
+        run: |
+          if [[ -z "$BOAT_KEY" ]]; then
+            echo "Boat limits key unavailable. Using Namespace."
+            exit 0
+          fi
+          # Read only the personal plan. The wallet balance and any grace
+          # credit must never increase the amount available for CI.
+          set -o pipefail
+          if printf 'Authorization: Bearer %s\n' "$BOAT_KEY" |
+            curl --disable --silent --fail --max-time 10 --header @- \
+              'https://boat.dev/api/v1/limits?org=personal&include=pastDue' |
+            jq -es '
+              length == 1 and (.[0] |
+                .ok == true and .teamId == null and .pastDue == false and
+                .canStart == true and
+                (.sandboxPlanKey | type == "string" and test("^[^[:space:]]+$") and . != "trial") and
+                (.sandboxPlanDollars | type == "number" and . >= 100) and
+                (.activeSandboxes | type == "number" and . >= 0) and
+                (.maxActiveSandboxes | type == "number") and
+                .activeSandboxes < .maxActiveSandboxes and
+                any(.machineTypes[]; .type == "large" and .available == true) and
+                (.planIncluded.periodEnd | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) > now and
+                (.planIncluded.vmHoursRemaining | type == "number" and . >= 0) and
+                (.overagePrices.vmHourDollars | type == "number" and . > 0) and
+                .planIncluded.vmHoursRemaining * .overagePrices.vmHourDollars >= 1)
+            ' >/dev/null 2>&1; then
+            echo "Boat has capacity and at least one dollar of included time."
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Boat capacity or included credit insufficient or unknown. Using Namespace."
+          fi
+
+  boat:
+    needs: boat-budget
+    # Without a status function, a skipped local-build would skip this job too.
+    if: ${{ !cancelled() && needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' }}
+    runs-on: boat-large
+    timeout-minutes: 60
+    # hosted below enforces failures after the runner starts.
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.started.outcome == 'success' && github.run_attempt || '' }}
+      uploaded: ${{ steps.upload.outcome }}
+    steps: &build-steps
+      # Boat can refuse in its job-start hook. Once this step runs, even a
+      # checkout failure is a real error and must not trigger a second build.
+      - id: started
+        run: |
+          if [[ "${PREVIOUS_START:-}" == "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Boat started but failed to produce the artifact"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
+      # Boat builds cold with local mbx. Other maintainer runs keep the store
+      # and Cargo downloads on a Namespace volume. Only main pushes save it.
+      # Other runs read the copy main saved.
+      - name: Cache mbx objects and Cargo downloads on Namespace
+        if: env.NAMESPACE_CACHE == 'true'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          path: |
+            ~/.cache/mbx
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.global-cache
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      # These steps also run on GitHub-hosted runners via *build-steps.
+      # Keep Boat and Namespace local even when their volumes are empty.
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          backend: ${{ inputs.runner-policy == 'maintainer' && 'local' || 'github' }}
+          cache-generation: build-ubuntu-v2
+          empty-volume-fallback: false
+      # mise is not installed yet, so call mbx directly: a plain `cargo` here
+      # would bypass it.
+      - run: |
+          mbx build --all-features --ignore-rust-version
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - run: mise -v
+      # Downstream jobs only execute this binary. Compile with line tables
+      # (CARGO_PROFILE_DEV_DEBUG) and strip the uploaded copy further.
+      - name: Prepare mise artifact
+        run: |
+          install -Dm755 target/debug/mise target/ci-artifacts/mise
+          strip --strip-debug target/ci-artifacts/mise
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mise-ubuntu-latest
+          path: target/ci-artifacts/mise
+
+  hosted:
+    needs: [local-build, elm-build, boat]
+    if: >-
+      !cancelled() && needs.boat.result != 'cancelled' && needs.boat.outputs.uploaded != 'success' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
+    timeout-minutes: 60
+    env:
+      PREVIOUS_START: ${{ needs.boat.outputs.started }}
+      NAMESPACE_CACHE: ${{ inputs.runner-policy == 'maintainer' }}
+    steps: *build-steps

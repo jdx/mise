@@ -57,13 +57,257 @@ assert_not_contains "mise doctor 2>&1 || true" "shims are missing"
 assert "echo in | which-one -c 'cat; echo \"\$#:\$1\"' x 'a b'" $'in\n1:a b'
 assert "which-one -c 'exit 3'; echo \$?" "3"
 
+# Trust alone registers a new project, without evaluating templates or activating a shell.
+mkdir first
+cat >first/mise.toml <<'TOML'
+[tools]
+jq = "2.0.0"
+[env]
+CHECK = "{{ exec(command='touch rendered') }}"
+TOML
+mise -C first trust --show >/dev/null
+runs first 1.0.0
+mise -C first trust
+assert_fail "test -e first/rendered"
+runs first 2.0.0
+mise -C first trust --untrust
+assert_fail_contains "cd first && which-one -c true 2>&1" "not trusted"
+mv first named
+mv named/mise.toml named/mise.local.toml
+touch named/mise.toml
+mise trust -q named/mise.toml
+runs named 2.0.0
+rm -r named
+
+mkdir -p batch/child
+touch batch/child/mise.local.toml
+echo '[tools]
+jq = "3.0.0"' >batch/child/mise.toml
+mise -C batch trust --all
+runs batch/child 3.0.0
+mkdir batch/second
+cp batch/child/mise.toml batch/second/
+mise -C batch trust --all .
+runs batch/second 3.0.0
+rm -r batch
+
+# A named env file does not register a project. An enabled version file does.
+mkdir idiomatic
+echo 'A=1' >idiomatic/.env
+echo 22 >idiomatic/.nvmrc
+MISE_PARANOID=1 mise trust idiomatic/.env
+assert_fail "grep -q /idiomatic/ '$shim_dir/which-one'"
+MISE_PARANOID=config MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise trust idiomatic/.nvmrc
+# Paranoid mode delegates every command to mise without reading declarations.
+assert_succeed "grep -q /idiomatic/ '$shim_dir/which-one'"
+rm -r idiomatic
+
+# A version file leaves only the commands of the tools that read it to mise.
+fake_tool node 20.0.0 node
+fake_tool node 22.0.0 node
+echo 'node = { version = "20.0.0", shim = "static" }' >>"$config"
+mise reshim
+assert_succeed "grep -q '^# static\$' '$shim_dir/node'"
+goes_through_mise() { # directory command
+  assert_succeed "grep -q '/$1/' '$shim_dir/$2'"
+}
+skips_mise() { # directory command
+  assert_fail "grep -q '/$1/' '$shim_dir/$2'"
+  # Without the links to mise, only the direct path works.
+  mv "$MISE_DATA_DIR/static-shims" hidden
+  assert_succeed "cd '$1' && $2 -c true"
+  mv hidden "$MISE_DATA_DIR/static-shims"
+}
+runs_node() { # directory expected-version
+  assert_contains "cd '$1' && node -c 'echo \"\$BASH\"'" "/$2/"
+}
+mkdir versions
+touch versions/mise.toml
+echo 22.0.0 >versions/.nvmrc
+mise -C versions trust
+skips_mise versions node
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,python
+mise -C versions trust -q
+goes_through_mise versions node
+skips_mise versions which-one
+runs_node versions 22.0.0
+runs versions 1.0.0
+rm -r versions
+# The files of parent directories count as well.
+mkdir -p version-parent/sub
+echo 22.0.0 >version-parent/.nvmrc
+echo 3.12 >version-parent/sub/.python-version
+mise -C version-parent/sub trust -q
+runs_node version-parent/sub 22.0.0
+skips_mise version-parent/sub which-one
+runs version-parent/sub 1.0.0
+rm -r version-parent
+# A package manager can add a command to an install without a reshim.
+cp "$(command -v bash)" src/node-22.0.0/bin/which-one
+mkdir npm-global
+echo 22.0.0 >npm-global/.nvmrc
+mise -C npm-global trust -q
+goes_through_mise npm-global which-one
+assert_contains "cd npm-global && which-one -c 'echo \"\$BASH\"'" "/node"
+rm -r npm-global src/node-22.0.0/bin/which-one
+mise reshim
+# So can an install made later, from any directory.
+mkdir installed-later
+echo 24.0.0 >installed-later/.nvmrc
+mise -C installed-later trust -q
+skips_mise installed-later which-one
+fake_tool node 24.0.0 node
+cp "$(command -v bash)" src/node-24.0.0/bin/which-one
+mise reshim
+goes_through_mise installed-later which-one
+assert_contains "cd installed-later && which-one -c 'echo \"\$BASH\"'" "/24.0.0/"
+rm -r installed-later src/node-24.0.0/bin/which-one
+mise reshim
+# Where the name of the file does not tell, mise picks every command.
+mkdir ambiguous-plugin ambiguous-alias ambiguous-path
+echo 22.0.0 >ambiguous-plugin/.nvmrc
+MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,some-plugin mise -C ambiguous-plugin trust -q
+goes_through_mise ambiguous-plugin which-one
+echo mine >ambiguous-alias/.nvmrc
+echo '[tool_alias.node.versions]
+mine = "22.0.0"' >ambiguous-alias/mise.toml
+mise -C ambiguous-alias trust -q
+goes_through_mise ambiguous-alias which-one
+runs_node ambiguous-alias 22.0.0
+# Once loaded, only an alias of a path leaves that open.
+mise reshim --force
+skips_mise ambiguous-alias which-one
+echo "[tool_alias.node.versions]
+mine = \"path:$PWD/src/node-22.0.0\"" >ambiguous-alias/mise.toml
+mise -C ambiguous-alias trust -q
+mise -C ambiguous-alias env >/dev/null
+mise reshim --force
+goes_through_mise ambiguous-alias which-one
+echo "path:$PWD/src/node-22.0.0" >ambiguous-path/.nvmrc
+mise trust -q ambiguous-path/.nvmrc
+goes_through_mise ambiguous-path which-one
+mise -C ambiguous-path env >/dev/null
+mise reshim --force
+goes_through_mise ambiguous-path which-one
+# The registry does not know the version file of a plugin that only the project enables.
+mkdir ambiguous-setting
+echo '[settings]
+idiomatic_version_file_enable_tools = ["skilled"]' >ambiguous-setting/mise.toml
+echo 2.0.0 >ambiguous-setting/.skilled-version
+plugin="$MISE_DATA_DIR/plugins/skilled/bin"
+mkdir -p "$plugin" "$MISE_DATA_DIR/installs/skilled/2.0.0/bin"
+printf '#!/bin/sh\necho 2.0.0\n' >"$plugin/list-all"
+printf '#!/bin/sh\necho .skilled-version\n' >"$plugin/list-legacy-filenames"
+chmod +x "$plugin"/*
+cp "$(command -v bash)" "$MISE_DATA_DIR/installs/skilled/2.0.0/bin/which-one"
+unset MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS
+mise -C ambiguous-setting trust -q
+goes_through_mise ambiguous-setting which-one
+assert_contains "cd ambiguous-setting && which-one -c 'echo \"\$BASH\"'" "/skilled/2.0.0/"
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,python
+rm -r "$MISE_DATA_DIR/plugins/skilled" "$MISE_DATA_DIR/installs/skilled"
+# A plugin can take the place of a tool that reads the file, and read it in its own way.
+mkdir -p "$MISE_DATA_DIR/plugins/node/bin" replaced
+printf '#!/bin/sh\necho 22.0.0\n' >"$MISE_DATA_DIR/plugins/node/bin/list-all"
+chmod +x "$MISE_DATA_DIR/plugins/node/bin/list-all"
+echo 22.0.0 >replaced/.nvmrc
+mise -C replaced trust -q
+goes_through_mise replaced which-one
+rm -r "$MISE_DATA_DIR/plugins/node" replaced
+rm -r ambiguous-plugin ambiguous-alias ambiguous-path ambiguous-setting
+# A package manager can add a command to a shared install as well.
+mkdir -p shared/node/22.5.0/bin shared-install
+cp "$(command -v bash)" shared/node/22.5.0/bin/node
+echo 22.5.0 >shared-install/.nvmrc
+export MISE_SHARED_INSTALL_DIRS="$PWD/shared"
+mise reshim
+cp "$(command -v bash)" shared/node/22.5.0/bin/which-one
+mise -C shared-install trust -q
+goes_through_mise shared-install which-one
+runs_node shared-install 22.5.0
+assert_contains "cd shared-install && which-one -c 'echo \"\$BASH\"'" "/22.5.0/"
+unset MISE_SHARED_INSTALL_DIRS
+rm -r shared shared-install
+mise reshim
+unset MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS
+# Project settings can enable the file, and the caller can be elsewhere.
+mkdir local-settings
+echo 22.0.0 >local-settings/.nvmrc
+echo '[settings]
+idiomatic_version_file_enable_tools = ["node"]' >local-settings/mise.toml
+mise trust local-settings
+goes_through_mise local-settings node
+skips_mise local-settings which-one
+runs_node local-settings 22.0.0
+# Corepack can add its commands to the Node.js install without a reshim, before or after one.
+cp "$(command -v bash)" src/jq-1.0.0/bin/pnpm
+# A variable can enable another reader of a version file for one command.
+cp "$(command -v bash)" src/jq-1.0.0/bin/bun
+echo '{}' >local-settings/package.json
+mise trust -q local-settings
+mise -C local-settings env >/dev/null
+mise reshim --force
+goes_through_mise local-settings pnpm
+goes_through_mise local-settings bun
+cp "$(command -v bash)" src/node-22.0.0/bin/pnpm
+assert_contains "cd local-settings && pnpm -c 'echo \"\$BASH\"'" "/22.0.0/"
+rm src/jq-1.0.0/bin/{bun,pnpm} src/node-22.0.0/bin/pnpm
+mise reshim --force
+# Running mise there and a full rebuild say the same.
+mise -C local-settings env >/dev/null
+skips_mise local-settings which-one
+mise reshim --force
+skips_mise local-settings which-one
+runs_node local-settings 22.0.0
+rm -r local-settings
+write_global 1.0.0
+mise reshim
+rm "$MISE_DATA_DIR/installs/node" -rf
+
+mkdir -p outer/inner
+echo '[tools]
+jq = "2.0.0"' >outer/mise.toml
+touch outer/inner/mise.toml
+# A plain version in the parent needs no separate grant.
+mise trust outer/inner
+runs outer/inner 2.0.0
+rm -r outer
+
+# A caller outside the project uses different filenames.
+mkdir renamed
+echo 'override_config_filenames = ["deps.toml"]' >renamed/.miserc.toml
+echo '[tools]
+jq = "2.0.0"' >renamed/deps.toml
+mise trust renamed
+runs renamed 2.0.0
+mv renamed named-custom
+mise trust named-custom/deps.toml
+runs named-custom 2.0.0
+rm -r named-custom
+mkdir fragments
+echo 'env_conf_d = true' >fragments/.miserc.toml
+mise trust fragments
+assert_succeed "grep -q /fragments/ '$shim_dir/which-one'"
+rm -r fragments
+
+mkdir existing
+touch existing/mise.toml
+mise -C existing trust
+echo '[tools]
+jq = "3.0.0"' >>existing/mise.toml
+runs existing 1.0.0
+mise -C existing trust -q
+runs existing 3.0.0
+rm -r existing
+
 # a project mise knows keeps its own version, below its directory too
 mkdir -p "proj ect/sub" "proj ect2"
+touch "proj ect/mise.toml"
+mise trust -q "proj ect/mise.toml"
 cat >"proj ect/mise.toml" <<'TOML'
 [tools]
 jq = "2.0.0"
 TOML
-mise trust -q "proj ect/mise.toml"
 # there is nothing to install, so no reshim follows, but the project is noticed
 mise -C "proj ect" install
 runs "proj ect" 2.0.0
@@ -89,13 +333,14 @@ runs . 1.0.0
 
 # previewing a task changes no shims, and running it does
 mkdir preview
+touch preview/mise.toml
+mise trust -q preview/mise.toml
 cat >preview/mise.toml <<'TOML'
 [tools]
 jq = "2.0.0"
 [tasks.which]
 run = "which-one -c 'echo $BASH'"
 TOML
-mise trust -q preview/mise.toml
 mise -C preview run --dry-run which
 assert_fail "grep -q preview '$shim_dir/which-one'"
 mise -C preview run --skip-tools which
@@ -181,6 +426,17 @@ MISE_ENV=ci mise reshim
 assert_succeed "$is_static"
 runs . 2.0.0
 # a project can select an environment without the variable
+mkdir selected
+echo 'env = ["ci"]' >selected/.miserc.toml
+mise trust selected
+runs selected 3.0.0
+rm -r selected
+mkdir -p parent/selects-trust
+touch parent/mise.toml
+echo 'env = ["ci"]' >parent/selects-trust/.miserc.toml
+mise -C parent/selects-trust trust
+runs parent/selects-trust 3.0.0
+rm -r parent
 mkdir -p selects/sub
 echo 'env = ["ci"]' >selects/.miserc.toml
 runs selects 2.0.0
@@ -294,6 +550,24 @@ runs . 3.0.0
 rm "$MISE_CONFIG_DIR/shared.toml"
 write_global 2.0.0
 mise reshim
+
+# A global backend alias can mask which command a declaration changes.
+echo '[tool_alias]
+custom = "github:jqlang/jq"' >>"$config"
+mkdir edited-alias
+echo '[tools]
+custom = "3.0.0"' >edited-alias/mise.toml
+mise -C edited-alias trust
+assert_succeed "grep -q edited-alias '$shim_dir/which-one'"
+rm -r edited-alias
+mise reshim --force
+mkdir uses-alias
+echo '[tools]
+custom = "3.0.0"' >uses-alias/mise.toml
+mise -C uses-alias trust
+assert_succeed "grep -q uses-alias '$shim_dir/which-one'"
+rm -r uses-alias
+write_global 2.0.0
 
 # a project's alias gives no other meaning to the global version
 mkdir aliased

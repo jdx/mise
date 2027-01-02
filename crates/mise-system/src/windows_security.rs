@@ -268,7 +268,7 @@ pub(crate) fn is_elevated() -> bool {
 
 /// Whether the Administrators group counts for this process. It does not for an administrator
 /// who did not confirm the prompt that Windows shows.
-fn is_administrator() -> io::Result<bool> {
+pub(crate) fn is_administrator() -> io::Result<bool> {
     let text = wide(OsStr::new("S-1-5-32-544"))?;
     let mut sid = null_mut();
     // SAFETY: the text is NUL-terminated and `sid` receives the result
@@ -757,6 +757,32 @@ impl FileSecurity {
             })
     }
 
+    /// A SYSTEM task must never trust a user-owned file, even one the
+    /// current user owns. On ancestors, creating a sibling is harmless
+    /// (both the drive root and ProgramData allow it), replacing a child
+    /// is not. Also check inheritable grants on the pull directory itself.
+    pub(crate) fn admin_only(&self, ancestor: bool) -> bool {
+        let trusted =
+            |sid: &Sid| [LOCAL_SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER].contains(&&*sid.0);
+        const DELETE_CHILD: u32 = 0x40;
+        let changes = if ancestor {
+            DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000
+        } else {
+            RETARGETS | DELETE_CHILD | 0x4 | 0x10
+        };
+        self.owner.as_ref().is_some_and(trusted)
+            && self.entries.as_ref().is_some_and(|entries| {
+                entries.iter().all(|entry| {
+                    entry.sddl.starts_with("(D;")
+                        || (ancestor && entry.has_flag("IO"))
+                        || entry.mask.is_some_and(|mask| mask & changes == 0)
+                        || entry.account.as_ref().is_some_and(|sid| {
+                            trusted(sid) || [OWNER_RIGHTS, CREATOR_OWNER].contains(&&*sid.0)
+                        })
+                })
+            })
+    }
+
     /// The owner and access list as status shows them.
     pub(crate) fn describe(&self) -> String {
         let owner = self
@@ -1065,7 +1091,11 @@ pub(crate) fn create_ordinary_file(path: &Path, access: u32, share: u32) -> io::
 
 /// Create a directory that only its owner can open.
 pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
-    let descriptor = Descriptor::from_sddl(OWNER_ONLY)?;
+    create_directory_with_sddl(path, OWNER_ONLY)
+}
+
+pub(crate) fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+    let descriptor = Descriptor::from_sddl(sddl)?;
     let path = verbatim(path)?;
     // SAFETY: the path is NUL-terminated and the attributes live for the call
     check(unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) })
@@ -1299,6 +1329,24 @@ mod tests {
         let own = FileSecurity::parse(&format!("O:{0}D:AI(A;;FA;;;{0})", me.0));
         let child = read_only.inherited(Some(&own), false).unwrap();
         assert!(child.allows(DELETE).unwrap());
+    }
+
+    #[test]
+    fn system_tasks_refuse_user_controlled_paths() {
+        let program_data = FileSecurity::parse("O:SYD:PAI(A;OICI;FA;;;BA)(A;CI;DCLCRPCR;;;BU)");
+        assert!(program_data.admin_only(true));
+        assert!(!program_data.admin_only(false));
+        assert!(FileSecurity::parse("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").admin_only(false));
+        for unsafe_acl in [
+            "O:BUD:(A;;FA;;;BA)",
+            "O:BAD:NO_ACCESS_CONTROL",
+            "O:SYD:(A;;DT;;;BU)",
+            "O:BAD:(A;;WD;;;AU)",
+        ] {
+            assert!(!FileSecurity::parse(unsafe_acl).admin_only(true));
+            assert!(!FileSecurity::parse(unsafe_acl).admin_only(false));
+        }
+        assert!(!FileSecurity::parse("O:BAD:(A;OICIIO;FA;;;BU)").admin_only(false));
     }
 
     #[test]

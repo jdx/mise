@@ -48,6 +48,12 @@ pub(crate) struct HookEnv {
     #[usage(long, hide = true)]
     shell_pid: Option<u32>,
 
+    /// Register shell completions, as `mise activate --completions` asks for
+    ///
+    /// Ignored when an AI agent runs the shell, and with `--env-only`.
+    #[usage(long, hide = true)]
+    completions: bool,
+
     /// Print only what sets up tools and `[env]`
     ///
     /// Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for
@@ -294,7 +300,15 @@ impl HookEnv {
                 .map(|notice| notice.text.as_str())
                 .collect(),
         };
+        // Nobody presses Tab in an agent's shell, and each command may be a new one.
+        let completions = if self.env_only || !self.completions || *env::AI_AGENT {
+            String::new()
+        } else {
+            crate::packslip::completions::activate(&config, &ts, &shell.to_string(), &mut session)
+                .await
+        };
         session.env_only = self.env_only;
+        session.completions = self.completions;
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);
         patches.push(EnvDiffOperation::Add(
@@ -374,10 +388,7 @@ impl HookEnv {
             hook_env::build_alias_commands(&*shell, &PREV_SESSION.aliases, &new_aliases);
         miseprint!("{alias_output}")?;
 
-        miseprint!(
-            "{}",
-            crate::packslip::completions::activate(&config, &ts, &shell.to_string()).await
-        )?;
+        miseprint!("{completions}")?;
 
         hooks::run_all_hooks(&config, &ts, &*shell).await;
         hooks::run_enter_hooks_for_newly_loaded_configs(&config, &ts, &*shell).await;

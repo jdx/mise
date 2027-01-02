@@ -43,4 +43,4 @@ output="$(run_with_timeout 15 mise ls --json -c)" || {
   echo "ERROR: mise ls timed out or failed (likely infinite recursion fork bomb)"
   exit 1
 }
-assert_contains "echo '$output'" '"go"'
+assert_contains_text "$output" '"go"'

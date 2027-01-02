@@ -33,4 +33,4 @@ output="$(run_with_timeout 10 dummy 2>&1)" && {
 
 # Should contain a helpful error, not be empty (which would indicate a hang
 # that was killed) or a recursion-induced crash.
-assert_contains "echo '$output'" "dummy"
+assert_contains_text "$output" "dummy"

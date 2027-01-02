@@ -13,9 +13,9 @@ export MISE_TRUSTED_CONFIG_PATHS="$project"
 # What the user keeps private.
 refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@$version is private" "${commands[@]}"
 refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@$version is private" "mise nix build"
-refuses GOPROXY=off "GOPROXY names off first" "mise nix build"
+refuses GOPROXY=off "GOPROXY names 'off' first" "mise nix build"
 refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first" "mise nix build"
-refuses GOPROXY=direct "GOPROXY names direct first" "mise nix build"
+refuses GOPROXY=direct "GOPROXY names 'direct' first" "mise nix build"
 echo "GOPRIVATE=github.com/google/*" >goenv
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@" "mise nix build"
 refuses "GOPRIVATE=[" "GOPRIVATE" "mise nix build"
@@ -25,8 +25,8 @@ refuses "GOPRIVATE=github.com/google/*" "GOPRIVATE says that the Go module $modu
 refuses "GOPROXY=https://goproxy.example" "GOPROXY names https://goproxy.example first" "mise nix build"
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@" "mise nix build"
 activated=$(cd project && GOPRIVATE="github.com/google/*" bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; echo "[$GOPRIVATE$GONOPROXY]"; mise nix build 2>&1 || true')
-assert_contains "cat <<<'${activated//\'/}'" "[none]"
-assert_contains "cat <<<'${activated//\'/}'" "GOPRIVATE says that the Go module $module@"
+assert_contains_text "$activated" "[none]"
+assert_contains_text "$activated" "GOPRIVATE says that the Go module $module@"
 refuses "GOPRIVATE=github.com/google/* mise x --" "GOPRIVATE says that the Go module $module@" "mise nix build"
 # Nor can it undo what the user's own mise config has.
 mkdir -p "$MISE_CONFIG_DIR"
@@ -74,7 +74,7 @@ flake
 # Now it builds, and says once what it sends.
 : >proxy/requests
 output=$(cd project && GOPRIVATE="example.org/*" mise nix build 2>&1) || fail "$output"
-assert "grep -c 'getting 1 Go module from proxy.golang.org, which learns its name' <<<'${output//\'/}'" "1"
+assert_text "$(grep -c 'getting 1 Go module from proxy.golang.org, which learns its name' <<<"$output")" "1"
 assert_contains "cat proxy/requests" "proxy.golang.org"
 # Again without a network, and with settings that would not allow it now.
 assert_succeed "cd project && MISE_OFFLINE=1 mise nix build"

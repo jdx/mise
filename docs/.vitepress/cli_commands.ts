@@ -228,6 +228,9 @@ export const commands: { [key: string]: Command } = {
           },
         },
       },
+      health: {
+        hide: false,
+      },
       launchd: {
         hide: true,
         subcommands: {
@@ -390,6 +393,9 @@ export const commands: { [key: string]: Command } = {
         hide: false,
         subcommands: {
           install: {
+            hide: false,
+          },
+          key: {
             hide: false,
           },
           run: {
@@ -1121,6 +1127,9 @@ export const commands: { [key: string]: Command } = {
         hide: false,
       },
       edit: {
+        hide: false,
+      },
+      explain: {
         hide: false,
       },
       graph: {

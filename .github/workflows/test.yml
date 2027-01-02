@@ -1,9 +1,10 @@
 name: test
 
 on:
+  # A release is tested once, by its pull request. Don't add `release/**` or `v*`
+  # here: that would repeat the whole suite for the same commit.
   push:
-    tags: ["v*"]
-    branches: ["main", "mise", "release/**"]
+    branches: ["main", "mise"]
   pull_request:
     # Stacked PRs need the same platform checks before their base reaches main.
     branches: ["main", "codex/**"]
@@ -12,7 +13,7 @@ on:
     secrets:
       FORGEJO_TOKEN:
         required: false
-      MISE_GH_TOKEN:
+      MISE_CI_GH_TOKEN:
         required: false
 
 # Held by the caller, which only calls test-impl.yml: a group set inside the
@@ -24,27 +25,38 @@ concurrency:
 permissions: {}
 
 jobs:
-  trusted:
-    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
+  maintainer:
+    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || ((github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
     permissions:
       contents: read
       actions: read
     uses: $/.github/workflows/test-impl.yml
     with:
-      trusted: true
-    # Ordinary pull requests use the read-only job token.
+      runner-policy: maintainer
+    # The limits key goes only to the isolated budget check for maintainer PRs.
     secrets:
+      BOAT_LIMITS_KEY: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' && secrets.BOAT_LIMITS_KEY || '' }}
       FORGEJO_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.FORGEJO_TOKEN || '' }}
-      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_GH_TOKEN || '' }}
+      MISE_CI_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_CI_GH_TOKEN || '' }}
+      # Volunteers lend the tokens behind this key, so only PRs of maintainers get it.
+      TOKEN_POOL_SECRET: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && secrets.TOKEN_POOL_SECRET || '' }}
 
-  untrusted:
-    if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}
+  # Dependency automation still needs GitHub-hosted jobs without secrets.
+  hosted:
+    if: >-
+      (github.event_name != 'pull_request' && github.actor != 'jdx' && github.actor != 'mise-en-dev') || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+        (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+        github.event.pull_request.user.id == 375777018 && startsWith(github.head_ref, 'mise/upgrade-')
+      )
     permissions:
       contents: read
       actions: read
     uses: $/.github/workflows/test-impl.yml
     with:
-      trusted: false
+      runner-policy: hosted
 
   test-ci:
     name: test-ci
@@ -52,18 +64,18 @@ jobs:
     # one as passed, so auto-merge would merge without the results.
     if: ${{ always() }}
     permissions: {}
-    needs: [trusted, untrusted]
+    needs: [maintainer, hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Check selected workflow result
         env:
-          TRUSTED_RESULT: ${{ needs.trusted.result }}
-          UNTRUSTED_RESULT: ${{ needs.untrusted.result }}
+          MAINTAINER_RESULT: ${{ needs.maintainer.result }}
+          HOSTED_RESULT: ${{ needs.hosted.result }}
         run: |
-          if [[ "$TRUSTED_RESULT" == success && "$UNTRUSTED_RESULT" == skipped ]] ||
-             [[ "$TRUSTED_RESULT" == skipped && "$UNTRUSTED_RESULT" == success ]]; then
+          if [[ "$MAINTAINER_RESULT" == success && "$HOSTED_RESULT" == skipped ]] ||
+             [[ "$MAINTAINER_RESULT" == skipped && "$HOSTED_RESULT" == success ]]; then
             exit 0
           fi
-          echo "trusted=$TRUSTED_RESULT untrusted=$UNTRUSTED_RESULT"
+          echo "maintainer=$MAINTAINER_RESULT hosted=$HOSTED_RESULT"
           exit 1

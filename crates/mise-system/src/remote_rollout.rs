@@ -248,7 +248,7 @@ where
 {
     let batches = batches(names.len(), batch_size);
     let total = batches.len();
-    let fleet = mise_ui::activity::Activity::start("Fleet", Some(names.len()));
+    let fleet = crate::remote_fleet::FleetProgress::new(names.len(), batch_size);
     let mut outcomes = Vec::with_capacity(names.len());
     let mut stopped_after = None;
     for (number, batch) in batches.into_iter().enumerate() {
@@ -273,14 +273,13 @@ where
             parallel: batch.len(),
             max_failures: None,
         };
-        if let Some(fleet) = &fleet {
-            fleet.message(format!("batch {}/{total}", number + 1));
-        }
         let ran = run_hosts(&names[batch], schedule, &fatal, |index| {
-            mise_ui::activity::Activity::track(
-                fleet.as_ref(),
+            fleet.track(
                 &names[start + index],
-                job(start + index),
+                Some((number + 1, total)),
+                // The SSH apply and health-check futures are large in debug
+                // builds. Keep them out of the buffered scheduler stack.
+                Box::pin(job(start + index)),
                 |result| result.as_ref().is_ok_and(|checked| checked.health.is_ok()),
             )
         })
@@ -311,9 +310,7 @@ where
             stopped_after = Some(number + 1);
         }
     }
-    if let Some(fleet) = fleet {
-        fleet.finish(outcomes.iter().all(|host| host.result == HostResult::Ok));
-    }
+    fleet.finish(outcomes.iter().all(|host| host.result == HostResult::Ok));
     Ok(Rolled {
         outcomes,
         batches: total,
@@ -466,6 +463,10 @@ impl Tails {
     }
 }
 
+/// Runs the check in `$1` after an empty line, whose arrival says that `ssh`
+/// has nothing more to ask. The text of a failure leaves out empty lines.
+const CONNECTED_SCRIPT: &str = r#"echo; exec sh -c "$1""#;
+
 /// One attempt: `None` when it passed, or how it ended. Its output goes to
 /// `tails`.
 async fn attempt_once(
@@ -476,6 +477,8 @@ async fn attempt_once(
     tails: &Tails,
 ) -> Result<Option<String>> {
     let local = check.location == CheckLocation::Local;
+    // lent to `ssh` until the host's first output: the check itself asks nothing
+    let mut terminal = None;
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -491,8 +494,14 @@ async fn attempt_once(
                 prefix: None,
                 batch_mode,
             };
+            terminal = session.lend_terminal_to_connect();
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
-            let args = session.args(false, &["env", &variable, "sh", "-c", &check.command]);
+            let mut argv = vec!["env", &variable, "sh", "-c"];
+            if terminal.is_some() {
+                argv.extend([CONNECTED_SCRIPT, "sh"]);
+            }
+            argv.push(&check.command);
+            let args = session.args(false, &argv);
             let mut command = tokio::process::Command::new(&session.ssh);
             command.args(args);
             command
@@ -531,8 +540,8 @@ async fn attempt_once(
     // read while the shell runs, so a full pipe never blocks it
     let drain = async {
         tokio::try_join!(
-            output_tail(stdout, &tails.stdout),
-            output_tail(stderr, &tails.stderr)
+            output_tail(stdout, &tails.stdout, || drop(terminal.take())),
+            output_tail(stderr, &tails.stderr, || ())
         )
         .map(|_| ())
     };
@@ -629,10 +638,11 @@ impl Drop for TreeKill {
 }
 
 /// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`] in
-/// `tail`.
+/// `tail`. `on_output` is called each time some of it arrives.
 async fn output_tail(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     tail: &Mutex<Vec<u8>>,
+    mut on_output: impl FnMut(),
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
     let mut buffer = [0; 8192];
@@ -641,6 +651,7 @@ async fn output_tail(
         if read == 0 {
             return Ok(());
         }
+        on_output();
         let mut tail = tail.lock().unwrap();
         tail.extend_from_slice(&buffer[..read]);
         if tail.len() > OUTPUT_BYTES {
@@ -1164,7 +1175,7 @@ mod tests {
     async fn only_the_end_of_the_output_is_kept() {
         let output = vec![b'x'; OUTPUT_BYTES * 3];
         let tail = Mutex::default();
-        output_tail(&output[..], &tail).await.unwrap();
+        output_tail(&output[..], &tail, || ()).await.unwrap();
         assert_eq!(tail.into_inner().unwrap().len(), OUTPUT_BYTES);
     }
 }

@@ -666,6 +666,11 @@ impl BootstrapStatus {
             for s in statuses {
                 let auto_updates = s.state.auto_updates();
                 let desired_absent = s.request.desired == PackageDesiredState::Absent;
+                let held = if desired_absent {
+                    None
+                } else {
+                    mp.manager.held_back(&s, &mp.options).await
+                };
                 let (installed_version, state, reason, missing) = match (&s.state, desired_absent) {
                     (PackageState::Missing, true) => {
                         ("".to_string(), "absent", None::<&str>, false)
@@ -699,7 +704,7 @@ impl BootstrapStatus {
                         (installed.clone(), "version mismatch", None, true)
                     }
                     #[cfg(unix)]
-                    (PackageState::Unavailable { reason }, _) => {
+                    (PackageState::Unavailable { reason, .. }, _) => {
                         ("".to_string(), "skipped", Some(reason.as_str()), false)
                     }
                     (PackageState::Unresolved { reason }, _) => {
@@ -716,14 +721,7 @@ impl BootstrapStatus {
                     "packages",
                     label,
                     installed_version.clone(),
-                    if auto_updates {
-                        format!("{state} (auto-updates)")
-                    } else {
-                        reason.map_or_else(
-                            || state.to_string(),
-                            |reason| format!("{state} ({reason})"),
-                        )
-                    },
+                    crate::cli::system::state_cell(state, reason, auto_updates, held.as_deref()),
                     missing,
                 );
                 let mut package = json!({
@@ -736,7 +734,7 @@ impl BootstrapStatus {
                 if let Some(display_name) = &s.display_name {
                     package["name"] = json!(display_name);
                 }
-                if let Some(reason) = reason {
+                if let Some(reason) = reason.or(held.as_deref()) {
                     package["reason"] = json!(reason);
                 }
                 if auto_updates {
@@ -1227,7 +1225,7 @@ impl BootstrapStatus {
         config: &Arc<Config>,
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
-        let units = system::systemd_from_config(config);
+        let units = system::systemd_from_config(config)?;
         if units.is_empty() {
             report
                 .json

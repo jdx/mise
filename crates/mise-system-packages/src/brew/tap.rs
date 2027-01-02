@@ -1362,10 +1362,10 @@ mod tests {
             mise_util::file::create_dir_all(dir)?;
             mode(dir, 0o755)?;
         }
-        mode(&root, 0o755)?;
+        mode(&root, 0o700)?;
         let ruby = safe.join("ruby");
         mise_util::file::write(&ruby, "#!/bin/sh\n")?;
-        mise_util::file::make_executable(&ruby)?;
+        mode(&ruby, 0o755)?;
         assert!(may_try_path_ruby(1, &ruby));
 
         // a link out of a safe directory, through one anyone can write to
@@ -1934,6 +1934,35 @@ end
         Ok(serde_json::from_str(&runner.read().await?)?)
     }
 
+    /// A formula that names macOS 27 is read on older releases too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn formula_metadata_knows_golden_gate() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let formula = formula_metadata(
+            &ruby,
+            "widget",
+            r#"
+class Widget < Formula
+  url "https://example.com/widget-1.0.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  depends_on "release-27" if MacOS.version >= :golden_gate
+  on_golden_gate { depends_on "on-27" }
+  on_golden_gate(:or_older) { depends_on "on-27-or-older" }
+  on_system(:linux, macos: :golden_gate_or_older) { depends_on "system-27-or-older" }
+end
+"#,
+        )
+        .await?;
+        assert_eq!(
+            formula.dependencies,
+            ["on-27-or-older", "system-27-or-older"]
+        );
+        Ok(())
+    }
+
     /// `option`, and the options Homebrew gives optional and recommended
     /// dependencies, are what `[bootstrap.packages]` options are checked against.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2406,6 +2435,9 @@ cask "widget" do
   sha256 :no_check
   url "https://example.com/café/widget-#{version}.zip"
   depends_on formula: "libfoo"
+  depends_on macos: :sonoma, arch: :arm64
+  depends_on maximum_macos: "<=:tahoe"
+  depends_on macos: :any, arch: [:x86_64]
   on_sonoma do
     url "https://example.com/wrong-platform.zip"
   end
@@ -2447,7 +2479,16 @@ end
         assert_eq!(metadata["version"], "1.2.3");
         assert_eq!(metadata["sha256"], "no_check");
         assert_eq!(metadata["url"], "https://example.com/café/widget-1.2.3.zip");
-        assert_eq!(metadata["depends_on"]["formula"][0], "libfoo");
+        assert_eq!(
+            metadata["depends_on"],
+            serde_json::json!({
+                "formula": ["libfoo"],
+                "cask": [],
+                "macos": {">=": ["14"]},
+                "maximum_macos": {"<=": ["26"]},
+                "arch": [{"type": "arm", "bits": 64}, {"type": "intel", "bits": 64}],
+            })
+        );
         assert_eq!(
             metadata["artifacts"][1]["binary"][0],
             "$APPDIR/Widget.app/Contents/MacOS/widget"
@@ -2467,6 +2508,51 @@ end
                 {"type": "run", "command": {"path": "/usr/bin/xattr"}, "args": ["-d", "com.apple.quarantine", "{{staged_path}}/Widget-1.2.3/bin/widget"], "must_succeed": false},
                 {"type": "run", "command": {"path": "/usr/bin/xattr"}, "args": ["-d", "com.apple.quarantine", "{{appdir}}/Widget.app"], "must_succeed": false}
             ])
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_metadata_reads_comparisons_with_and_without_a_space() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  [">=:sonoma", ">= :sonoma", "<=:sonoma", "<= :sonoma", ">14", "> 14", "<14", "< 14"].each do |comparison|
+    artifact macos_requirement(comparison, "==").to_a.flatten.join(" "), target: "x"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let read = metadata["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["artifact"][0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                ">= 14", ">= 14", "<= 14", "<= 14", "> 14", "> 14", "< 14", "< 14"
+            ]
         );
         Ok(())
     }
@@ -3541,15 +3627,20 @@ end
     #[cfg(unix)]
     #[tokio::test]
     async fn finds_a_ruby_homebrew_keeps_off_path() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let prefix = tempfile::tempdir()?;
         let prefix = prefix.path();
+        std::fs::set_permissions(prefix, std::fs::Permissions::from_mode(0o700))?;
         // exits 0 for the version check when `compatible`
         let ruby = |path: &str, compatible: bool| -> Result<PathBuf> {
             let path = prefix.join(path);
             mise_util::file::create_dir_all(path.parent().unwrap())?;
             let status = if compatible { 0 } else { 1 };
             mise_util::file::write(&path, format!("#!/bin/sh\nexit {status}\n"))?;
-            mise_util::file::make_executable(&path)?;
+            // a umask such as 002 would let a group replace it
+            for path in path.ancestors().take_while(|dir| *dir != prefix) {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            }
             Ok(path)
         };
         assert_eq!(first_compatible(prefix).await, None);
@@ -3568,13 +3659,10 @@ end
         assert_eq!(first_compatible(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
         // a Ruby any account could replace is not run
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let bin = prefix.join("opt/ruby/bin");
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
-            assert_eq!(first_compatible(prefix).await, Some(versioned));
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
-        }
+        let bin = prefix.join("opt/ruby/bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+        assert_eq!(first_compatible(prefix).await, Some(versioned));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
 

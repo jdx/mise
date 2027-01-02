@@ -49,7 +49,7 @@ the command succeeds excludes setup and health checks.
 
 With [shared progress](/tasks/running-tasks.html#shared-progress-on-unix),
 you can follow each host's Brew transfers, service phases, hooks and health
-check under its name. Run `mise bootstrap remote --tag canary`
+check under its name. Run `mise bootstrap remote --tag canary --parallel 2`
 from a terminal. While the bootstrap runs, mise asks SSH to forward
 a private Unix socket for progress records. The host sends progress separately
 from command output. If the server refuses forwarding or the remote mise is
@@ -66,7 +66,19 @@ whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
 host: sudo uses the password mise collected, or fails at once, and
 `--prompt-secrets` is refused. A sequential run of several hosts in a terminal
 without those options gives each host the terminal in turn, as a single host
-gets it, with no prefixes.
+gets it, with no prefixes. Your machine's progress display stops while a host
+has the terminal, so a `sudo` prompt on the host stays visible and you can answer
+it. The host shows its own progress instead.
+
+During a remote apply the live display shows occupied slots, the concurrency
+limit, pending hosts and failures. For a rolling apply it also shows the
+current batch. A host holds its slot through the health check.
+
+The final summary separates changed and unchanged hosts. If a host didn't
+report a change count, mise lists it separately. For more than eight hosts
+the live terminal table keeps the two slowest successes and every failed,
+unhealthy or skipped host. Use `--verbose` or redirect output to keep the
+full table.
 
 ### Watch a fleet {#watch-a-fleet}
 

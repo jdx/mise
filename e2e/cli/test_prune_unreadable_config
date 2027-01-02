@@ -63,8 +63,8 @@ for kind in "${kinds[@]}"; do
   cd "$root/other"
   # What the preview, the list and the real run say is the same.
   output="$(mise prune --dry-run 2>&1)"
-  assert_contains "echo '$output'" "dummy@1.0.0 is kept: needed before by ~/workdir/proj/mise.toml ($kind)"
-  assert_not_contains "echo '$output'" "dummy@1.0.0 [dryrun]"
+  assert_contains_text "$output" "dummy@1.0.0 is kept: needed before by ~/workdir/proj/mise.toml ($kind)"
+  assert_not_contains_text "$output" "dummy@1.0.0 [dryrun]"
   assert_not_contains "mise ls --prunable 2>/dev/null" "1.0.0"
   assert_contains "mise prune --yes 2>&1" "dummy@1.0.0 is kept"
   assert_directory_exists "$version"

@@ -308,9 +308,9 @@ exit "$status"
 
 
 class E2ETimeLimitTests(unittest.TestCase):
-    """The per-test time limit, with the real e2e/run_test running the tests."""
+    """Isolation, skips and time limits with the real e2e/run_test."""
 
-    def run_tests(self, tests, interrupt_after=None, **settings):
+    def run_tests(self, tests, interrupt_after=None, umask=-1, **settings):
         """Run e2e/run_all_tests on `tests`, a dict of test name to script.
         With interrupt_after, the run gets SIGINT once that file exists."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -351,6 +351,7 @@ class E2ETimeLimitTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                umask=umask,
             )
             try:
                 if interrupt_after is not None:
@@ -457,6 +458,56 @@ echo "output after the hang"
         )
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("PASS: test_quick", result.stderr)
+
+    def test_isolated_plugin_directories_restrict_group_writes(self):
+        for mask in (0o000, 0o002, 0o022, 0o077):
+            with self.subTest(mask=mask):
+                result, output = self.run_tests(
+                    {
+                        "test_plugin": f"""
+(( 8#$(umask) == {mask | 0o022} ))
+mkdir -p plugins/example/hooks
+for dir in "$HOME" "$PWD" plugins plugins/example plugins/example/hooks; do
+  writable=$(find "$dir" -prune '(' -perm -020 -o -perm -002 ')' -print)
+  [[ -z $writable ]]
+done
+"""
+                    },
+                    umask=mask,
+                )
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("PASS: test_plugin", output)
+
+    def test_untrusted_plugin_ancestor_is_skipped_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            result, output = self.run_tests(
+                {
+                    "test_plugin": """
+chmod g+w "$HOME"
+skip_unless_system_plugin_path_is_trusted
+exit 1
+""",
+                    "test_ok": "true",
+                },
+                E2E_MAX_ATTEMPTS="3",
+                GITHUB_STEP_SUMMARY=str(summary),
+            )
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("SKIP: test_plugin", output)
+            self.assertIn("to hold system plugins", output)
+            self.assertNotIn("PASS: test_plugin", output)
+            self.assertNotIn("Retrying", output)
+            self.assertIn("ran 1 tests (1 passed, 0 failed), skipped 1 tests", output)
+            self.assertIn(":zap:", summary.read_text())
+            self.assertIn("to hold system plugins", summary.read_text())
+
+    def test_own_exit_status_77_is_a_failure_that_is_retried(self):
+        result, output = self.run_tests(
+            {"test_exit_77": "exit 77"}, E2E_MAX_ATTEMPTS="2"
+        )
+        self.assertEqual(result.returncode, 1, output)
+        self.assertEqual(output.count("exited with status code 77"), 2, output)
 
     def test_own_exit_status_124_is_a_failure_that_is_retried(self):
         result, output = self.run_tests(
@@ -840,6 +891,19 @@ class E2EDockerSlotTests(unittest.TestCase):
         self.assertEqual(mode, "ro")
         self.assertFalse(inside.startswith(("/tmp/", "/root/", "/home/", "/dev/")), mount)
         self.assertIn(f" -e MISE_TEST_PITCHFORK={inside} ", self.exec_calls(calls)[0])
+
+    def test_real_container_skip_reason_reaches_host_summary(self):
+        real = self.real_docker()
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            result, _ = self.run_runner(
+                {"test_plugin": 'chmod g+w "$HOME"\nskip_unless_system_plugin_path_is_trusted\nexit 1'},
+                real=real,
+                GITHUB_STEP_SUMMARY=str(summary),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(":zap: mise does not trust /", summary.read_text())
+            self.assertIn("to hold system plugins", summary.read_text())
 
     def test_real_container_is_clean_for_the_next_test(self):
         real = self.real_docker()

@@ -49,7 +49,7 @@ bash --noprofile --norc <<'BASH'
 set -eu
 cd "$FIXTURE_ROOT/project-1.0.0"
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p probe >/dev/null
 eval "$(command mise deactivate)"
 if complete -p probe 2>/dev/null; then exit 1; fi
@@ -58,7 +58,7 @@ zsh -f <<'ZSH'
 set -eu
 cd "$FIXTURE_ROOT/project-1.0.0"
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 [[ ${_comps[probe]} == _probe ]]
 eval "$(command mise deactivate)"
 (( ! $+_comps[probe] ))
@@ -71,20 +71,20 @@ set -eu
 cd "$FIXTURE_ROOT/project-1.0.0"
 complete -W original probe
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p probe
 # Simulate Readline calling its loader and retrying after status 124.
 __mise_complete_probe || test "$?" = 124
 complete -p probe
 cd ../project-2.0.0
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 __mise_complete_probe || test "$?" = 124
 complete -p probe
 cd ../empty
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p probe
 cd ../project-1.0.0
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 eval "$(command mise deactivate)"
 complete -p probe
 BASH
@@ -101,7 +101,7 @@ compinit -i
 _original_probe() { :; }
 compdef _original_probe probe
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- "${_comps[probe]}"
 # Exercise the loader with a stand-in for zsh's completion context.
 typeset -A compstate
@@ -109,13 +109,13 @@ compstate[nmatches]=0
 compadd() { print -r -- "$@"; }
 _probe
 cd ../project-2.0.0
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 _probe
 cd ../empty
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- "${_comps[probe]}"
 cd ../project-1.0.0
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 eval "$(command mise deactivate)"
 print -r -- "${_comps[probe]}"
 ZSH
@@ -133,7 +133,7 @@ compinit -i
 -z4h-complete-probe() { print -r -- z4h-ran; }
 compdef -- -z4h-complete-probe probe
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 # A loader that gets no script from mise hands over to the saved completion.
 typeset -A compstate
 compstate[nmatches]=0
@@ -146,7 +146,7 @@ chmod +x "$FIXTURE_ROOT/no-script/mise"
 () { local PATH="$FIXTURE_ROOT/no-script"; _probe; }
 print -r -- "${_comps[probe]}"
 cd ../empty
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- "${_comps[probe]}"
 ZSH
 assert 'cat zsh-dash.out' 'z4h-ran
@@ -161,19 +161,19 @@ cd "$FIXTURE_ROOT/project-1.0.0"
 complete -c probe -f -a original
 complete -c probe -f -a second-rule
 mise activate fish | source
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 complete -C 'probe '
 cd ../project-2.0.0
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 complete -C 'probe '
 cd ../project-3.0.0
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 complete -C 'probe --from'
 cd ../empty
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 complete -C 'probe '
 cd ../project-1.0.0
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 command mise deactivate | source
 complete -C 'probe '
 FISH
@@ -195,12 +195,12 @@ function Has-ProbeCompleter {
 foreach ($cleanup in @('leave', 'deactivate')) {
   Set-Location "$env:FIXTURE_ROOT/project-1.0.0"
   & $mise activate pwsh | Out-String | Invoke-Expression
-  & $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+  & $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
   if (-not (Has-ProbeCompleter)) { throw 'missing completion registration' }
   (TabExpansion2 -inputScript 'probe ' -cursorColumn 6).CompletionMatches.CompletionText
   if ($cleanup -eq 'leave') {
     Set-Location ../empty
-    & $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+    & $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
   } else {
     & $mise deactivate | Out-String | Invoke-Expression
   }
@@ -215,21 +215,21 @@ $mise = (Get-Command mise -CommandType Application | Select-Object -First 1).Sou
 Set-Location "$env:FIXTURE_ROOT/project-1.0.0"
 Register-ArgumentCompleter -Native -CommandName probe -ScriptBlock { 'original' }
 & $mise activate pwsh | Out-String | Invoke-Expression
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 (TabExpansion2 -inputScript 'probe ' -cursorColumn 6).CompletionMatches.CompletionText
 Set-Location ../project-2.0.0
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 (TabExpansion2 -inputScript 'probe ' -cursorColumn 6).CompletionMatches.CompletionText
 Set-Location ../project-3.0.0
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 (TabExpansion2 -inputScript 'probe --from' -cursorColumn 12).CompletionMatches.CompletionText
 Set-Location ../empty
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 # The inactive executable is no longer on PATH; its prior registration still exists.
 $env:PATH = "$env:FIXTURE_ROOT/1.0.0/bin" + [IO.Path]::PathSeparator + $env:PATH
 (TabExpansion2 -inputScript 'probe ' -cursorColumn 6).CompletionMatches.CompletionText
 Set-Location ../project-1.0.0
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 & $mise deactivate | Out-String | Invoke-Expression
 (TabExpansion2 -inputScript 'probe ' -cursorColumn 6).CompletionMatches.CompletionText
 PWSH
@@ -249,9 +249,9 @@ autoload -Uz compinit
 compinit -i
 unset _comps
 typeset -ga _comps
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 cd ../empty
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- done
 ZSH
 assert 'cat zsh-plain-comps.out' 'done'
@@ -261,11 +261,11 @@ assert 'cat zsh-plain-comps.out' 'done'
 zsh -f <<'ZSH' >zsh-restored-cleanup.out 2>&1
 set -eu
 cd "$FIXTURE_ROOT/project-1.0.0"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 unset _comps
 typeset -ga _comps
 cd ../empty
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- done
 ZSH
 assert 'cat zsh-restored-cleanup.out' 'done'
@@ -277,7 +277,7 @@ cd "$FIXTURE_ROOT/project-1.0.0"
 autoload -Uz compinit
 compinit -i
 unset _comps
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- done
 ZSH
 assert 'cat zsh-unset-comps.out' 'done'
@@ -288,7 +288,7 @@ zsh -f <<'ZSH' >zsh-no-compinit.out 2>&1
 set -eu
 export MISE_PACKSLIP_COMPINIT=0
 cd "$FIXTURE_ROOT/project-1.0.0"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 if (( $+functions[compdef] )); then print -r -- compinit-ran; exit 1; fi
 print -r -- done
 ZSH
@@ -299,7 +299,7 @@ zsh -f <<'ZSH' >zsh-no-compinit-later.out 2>&1
 set -eu
 export MISE_PACKSLIP_COMPINIT=0
 cd "$FIXTURE_ROOT/project-1.0.0"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 autoload -Uz compinit
 compinit -i
 # A normal prompt emits nothing; the queued registration runs from precmd.
@@ -314,7 +314,7 @@ set -eu
 export MISE_PACKSLIP_COMPINIT=0
 cd "$FIXTURE_ROOT/project-1.0.0"
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 eval "$(command mise deactivate)"
 autoload -Uz compinit
 compinit -i
@@ -328,7 +328,7 @@ zsh -f <<'ZSH' >zsh-no-compinit-plain-comps.out 2>&1
 set -eu
 export MISE_PACKSLIP_COMPINIT=0
 cd "$FIXTURE_ROOT/project-1.0.0"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 autoload -Uz compinit
 compinit -i
 unset _comps
@@ -343,11 +343,11 @@ zsh -f <<'ZSH' >zsh-pending-replaced.out 2>&1
 set -eu
 cd "$FIXTURE_ROOT/project-1.0.0"
 export MISE_PACKSLIP_COMPINIT=0
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 unset MISE_PACKSLIP_COMPINIT
 (( $+functions[__mise_pending_completions] )) || { print -r -- not-queued; exit 1; }
 cd ../project-2.0.0
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 if (( $+functions[__mise_pending_completions] )); then print -r -- still-queued; else print -r -- replaced; fi
 ZSH
 assert 'cat zsh-pending-replaced.out' 'replaced'

@@ -115,3 +115,89 @@ MISE_SILENT=1 MISE_CLX=ci MISE_CLX_EVENTS=after mise run -v plain >out 2>err
 # Refuse to truncate an existing event log.
 assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"
 assert_contains "cat events" '"label":"Tests"'
+
+# Multiple command entries are a single task. The same private recording
+# can be located via the CLX ID in the existing task history.
+cat >>mise.toml <<'TOML'
+[tasks.twice]
+run = ["echo first", "echo second"]
+
+[tasks.skip]
+skip_if = "true"
+run = "echo unexpected"
+TOML
+export CLX_HISTORY_DIR="$PWD/history"
+CLX_HISTORY=1 MISE_CLX=agent mise run twice >out
+assert "cat out" $'first\nsecond'
+run_id=$(mise tasks history twice --json | jq -er '.[0].clx_run_id')
+assert "tail -1 history/*/$run_id.jsonl | jq -r '.activities | map(.label) | join(\",\")'" "twice"
+assert_not_contains "cat history/*/$run_id.jsonl" "echo first"
+CLX_HISTORY=1 MISE_CLX=agent mise run skip >out
+run_id=$(mise tasks history skip --json | jq -er '.[0].clx_run_id')
+assert "tail -1 history/*/$run_id.jsonl | jq -r '.activities[0].result'" "skipped"
+
+# `tasks explain` reads the recording by its ID, and the task history without one.
+cat >>mise.toml <<'TOML'
+[tasks.steps]
+run = "python3 steps.py"
+TOML
+cat >steps.py <<'PY'
+import json, os, time
+def send(**event):
+    os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(event) + "\n").encode())
+parent = os.environ["CLX_PARENT_ID"]
+send(event="start", id="compile", parent=parent, label="compile")
+send(event="start", id="verify", parent=parent, label="verify")
+send(event="waiting", id="verify", on="compile")
+time.sleep(.3)
+send(event="finish", id="compile", outcome="success")
+send(event="resume", id="verify")
+send(event="finish", id="verify", outcome="success")
+PY
+assert_fail "mise tasks explain steps" "no recorded runs of steps"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
+assert_contains "mise tasks explain steps" "steps → compile"
+assert "mise tasks explain --json | jq -r '.run.task, .recording.critical_path.activities[0].path'" $'steps\nsteps → compile'
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
+assert "mise tasks explain steps --json | jq '.recording.baseline_id != null'" "true"
+# One recording holds every task of the run; each is explained alone.
+CLX_HISTORY=1 MISE_CLX=agent mise run steps ::: plain >out
+assert_contains "mise tasks explain steps --json | jq -c .recording" "steps → compile"
+assert_not_contains "mise tasks explain plain --json | jq -c .recording" "steps"
+assert "mise tasks explain plain --json | jq '.recording != null'" "true"
+# Other arguments are other work, and two runs in one recording can't be told apart.
+CLX_HISTORY=1 MISE_CLX=agent mise run steps a >out
+assert "mise tasks explain steps --json | jq '.recording | [.elapsed_ms > 0, .baseline_id]' -c" "[true,null]"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps a ::: steps b >out
+assert_contains "mise tasks explain steps 2>&1" "can't tell its steps from others"
+CLX_HISTORY=1 MISE_CLX=agent mise run muted >out
+assert_contains "mise tasks explain muted 2>&1" "its steps weren't recorded"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
+mkdir -p elsewhere
+assert_contains "cd elsewhere && mise tasks explain steps 2>&1" "its recording isn't here"
+MISE_CLX=agent mise run steps >out
+assert "mise tasks explain steps --json | jq .recording" "null"
+assert_contains "mise tasks explain steps 2>&1" "CLX_HISTORY=1 mise run steps"
+
+# A run entry creates a new scheduler job. Both its first dependency and
+# the task it unblocks must retain the activity of the injecting task.
+cat >>mise.toml <<'TOML'
+[tasks.parent]
+run = [{ task = "child" }]
+[tasks.child]
+depends = ["prepare"]
+run = "echo child"
+[tasks.prepare]
+run = "echo prepare"
+[tasks.aggregate]
+depends = ["parent"]
+TOML
+MISE_CLX=agent MISE_CLX_EVENTS=scheduled mise run aggregate >out
+python3 - <<'CHECK'
+import json
+with open("scheduled") as f:
+    starts = {e["label"]: e for e in map(json.loads, f) if e["event"] == "start"}
+assert "aggregate" not in starts, starts
+for task in ("prepare", "child"):
+    assert starts[task]["parent"] == starts["parent"]["id"], starts
+CHECK

@@ -2,11 +2,21 @@ name: registry implementation
 on:
   workflow_call:
     inputs:
-      trusted:
+      # Scope runner pickup to this run. Leave ordinary PRs at Namespace's default priority.
+      namespace-scheduling:
+        type: string
+        default: >-
+          ;github.run-id=${{ github.run_id }}${{
+            (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' || ''
+          }}
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
     secrets:
-      MISE_GH_TOKEN:
+      # Must have no permissions: a release run gives it to every registry tool.
+      # It only raises the rate limit. Without it, the job token is used.
+      MISE_CI_GH_TOKEN:
         required: false
 
 permissions:
@@ -20,13 +30,15 @@ env:
   MISE_LOCKFILE: 1
   MISE_USE_VERSIONS_HOST_TRACK: 0
   RUST_BACKTRACE: 1
-  MISE_GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  MISE_GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
+  # The change detection and result jobs use GitHub-hosted runners: they take seconds and
+  # need no cache, and every PR would otherwise wait for a Namespace runner.
   check-changes:
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       registry-changed: ${{ steps.check.outputs.registry-changed }}
@@ -41,7 +53,8 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ] || [ "${{ github.event_name }}" == "push" ]; then
+          # A release tests every tool, whatever its pull request changes.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_HEAD_REF" == release/* ]]; then
             echo "registry-changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -57,11 +70,11 @@ jobs:
 
   build:
     timeout-minutes: 20
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     needs: check-changes
     if: needs.check-changes.outputs.registry-changed == 'true'
     env:
-      GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -69,7 +82,7 @@ jobs:
           # A release is tested as the commit that gets published, not merged with main.
           ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
-        if: inputs.trusted
+        if: inputs.runner-policy == 'maintainer'
         with:
           path: |
             ~/.cargo/registry
@@ -79,7 +92,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: build
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo build --all-features --ignore-rust-version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -90,9 +103,10 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 10
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ubuntu-latest
     needs: check-changes
-    if: github.event_name == 'pull_request' && needs.check-changes.outputs.registry-changed == 'true'
+    # Without a list, test-tool tests every tool. That is what a release needs.
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.check-changes.outputs.registry-changed == 'true'
     outputs:
       tools: ${{ steps.determine-tools.outputs.tools }}
       tranches: ${{ steps.determine-tools.outputs.tranches }}
@@ -149,7 +163,7 @@ jobs:
   validate-new-tools:
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: list-changed-tools
     if: |
@@ -183,7 +197,7 @@ jobs:
       contents: read
     name: test-tool-${{ matrix.tranche }}
     timeout-minutes: 90
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     needs:
       - build
       - list-changed-tools
@@ -368,12 +382,12 @@ jobs:
       - name: Check grace period for release branch failures
         if: steps.retry.outputs.failed_tools != '' && (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/'))
         env:
-          GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
         run: mise run test-tool-retry --check-only --grace-period ${{ steps.retry.outputs.failed_tools }}
 
   registry-ci:
     permissions: {}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 1
     needs:
       - check-changes

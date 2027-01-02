@@ -49,6 +49,10 @@ pub(super) struct BootstrapSettingsApply {
     #[usage(value_name = "PLUGIN")]
     plugins: Vec<String>,
 
+    /// Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)
+    #[usage(long, value_name = "PATTERN")]
+    key: Vec<String>,
+
     /// Show which settings would change without changing them
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
@@ -71,6 +75,10 @@ pub(super) struct BootstrapSettingsStatus {
     #[usage(value_name = "PLUGIN")]
     plugins: Vec<String>,
 
+    /// Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)
+    #[usage(long, value_name = "PATTERN")]
+    key: Vec<String>,
+
     /// Exit with status 1 if a setting differs from the config or its plugin cannot run
     #[usage(long)]
     missing: bool,
@@ -84,8 +92,12 @@ pub(super) struct BootstrapSettingsStatus {
 fn selected_settings_sections(
     config: &Config,
     plugins: &[String],
+    keys: &[String],
     include_host: bool,
 ) -> Result<Vec<system::bootstrap_settings::SettingsSection>> {
+    if !keys.is_empty() && plugins.len() != 1 {
+        bail!("--key requires exactly one plugin");
+    }
     // sections are keyed by the plugin's kebab-case name, so any spelling selects one
     let ids: Vec<String> = plugins
         .iter()
@@ -100,10 +112,14 @@ fn selected_settings_sections(
             bail!("no [bootstrap.settings.{name}] section is configured");
         }
     }
-    Ok(sections
+    sections
         .into_iter()
         .filter(|section| ids.is_empty() || ids.contains(&section.plugin))
-        .collect())
+        .map(|mut section| {
+            section.select_keys(keys)?;
+            Ok(section)
+        })
+        .collect()
 }
 
 /// Settings plugins are experimental; the built-in `[bootstrap.settings.git]` is not.
@@ -123,10 +139,11 @@ fn ensure_settings_experimental(
 pub(super) async fn apply_bootstrap_settings(
     config: &Config,
     plugins: &[String],
+    keys: &[String],
     include_host: bool,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let sections = selected_settings_sections(config, plugins, include_host)?;
+    let sections = selected_settings_sections(config, plugins, keys, include_host)?;
     if sections.is_empty() {
         debug!("bootstrap: no [bootstrap.settings] configured, skipping");
         return Ok(vec![]);
@@ -190,7 +207,9 @@ impl BootstrapSettingsApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        for item in apply_bootstrap_settings(&config, &self.plugins, true, self.dry_run).await? {
+        for item in
+            apply_bootstrap_settings(&config, &self.plugins, &self.key, true, self.dry_run).await?
+        {
             info!("follow-up: {item}");
         }
         Ok(())
@@ -201,7 +220,7 @@ impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
         mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
-        let sections = selected_settings_sections(&config, &self.plugins, true)?;
+        let sections = selected_settings_sections(&config, &self.plugins, &self.key, true)?;
         ensure_settings_experimental(&sections)?;
         let mut any_missing = false;
         let mut rows = vec![];

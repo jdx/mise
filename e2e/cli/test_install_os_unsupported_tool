@@ -24,8 +24,8 @@ cat >mise.toml <<'TOML'
 ]
 TOML
 out=$(mise install --dry-run github:jdx/mise-test-fixtures 2>&1)
-assert_contains "echo '$out'" "1.0.0"
-assert_not_contains "echo '$out'" "0.0.1-excluded"
+assert_contains_text "$out" "1.0.0"
+assert_not_contains_text "$out" "0.0.1-excluded"
 
 # an explicit version still picks up the configured os option
 cat >mise.toml <<'TOML'
@@ -69,4 +69,4 @@ assert_fail_contains "mise install github:jdx/mise-test-fixtures 1.0.0" "no-such
 os=linux
 [[ "$(uname)" == Darwin ]] && os=macos
 out=$(mise install --dry-run "github:jdx/mise-test-fixtures[os=$os]" 2>&1)
-assert_contains "echo '$out'" "1.0.0"
+assert_contains_text "$out" "1.0.0"

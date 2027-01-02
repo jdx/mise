@@ -42,4 +42,4 @@ output="$(run_with_timeout 10 mise x -- dummy)" || {
 }
 
 # Should get real dummy output, not hang
-assert_contains "echo '$output'" "This is Dummy"
+assert_contains_text "$output" "This is Dummy"

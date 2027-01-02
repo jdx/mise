@@ -19,7 +19,7 @@ pub enum PackageTomlConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("dependentRequired" = {"url": ["sha256", "artifact", "version"]}))]
+#[schemars(extend("dependentRequired" = {"url": ["sha256"]}))]
 #[schemars(extend("dependentSchemas" = {"cask": {
     "properties": {"version": {"const": "latest"}},
     "not": {"anyOf": [{"required": ["url"]}, {"required": ["sha256"]}, {"required": ["artifact"]}]}
@@ -46,11 +46,11 @@ pub struct PackageOptionsTomlConfig {
     #[serde(default)]
     #[schemars(length(min = 1))]
     pub appdir: Option<String>,
-    /// macos-app only: download URL for the app archive; {{version}} is replaced with the declared version
+    /// HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version)
     #[serde(default)]
     #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
     pub url: Option<String>,
-    /// macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted
+    /// dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted
     #[serde(default)]
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
     pub sha256: Option<String>,

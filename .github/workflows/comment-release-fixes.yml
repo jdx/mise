@@ -29,7 +29,7 @@ jobs:
       pull-requests: read
       issues: write
       discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@v1
     with:
       tag: ${{ inputs.tag || github.event.release.tag_name }}
       marker_prefix: mise-fixed-in

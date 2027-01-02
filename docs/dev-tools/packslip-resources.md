@@ -40,8 +40,44 @@ versions.
 
 ### Use completions
 
-With [mise activated](/shell-setup.html), a tool's completions are available
-whenever the tool is active in your project:
+Registering completions adds time to shell startup and to each directory change,
+so [shell activation](/shell-setup.html) only does it when you ask. Add
+`--completions` to the line in your startup file:
+
+::: code-group
+
+```sh [bash]
+eval "$(mise activate bash --completions)"
+```
+
+```sh [zsh]
+eval "$(mise activate zsh --completions)"
+```
+
+```sh [fish]
+mise activate fish --completions | source
+```
+
+```powershell [PowerShell]
+(&mise activate pwsh --completions) | Out-String | Invoke-Expression
+```
+
+:::
+
+Or turn it on for every shell with
+[`activate_completions`](/configuration/settings.html#activate_completions), and
+restart your shell:
+
+```sh
+mise settings activate_completions=true
+```
+
+mise registers completions only in an interactive shell. Scripts, and commands
+that an AI agent runs, never get them, even when they load the same startup file.
+In PowerShell, mise registers them the first time you press Tab.
+
+A tool's completions are then available whenever the tool is active in your
+project:
 
 ```sh
 mise use packslip:github.com/jdx/hk
@@ -128,15 +164,15 @@ kubectl = "1.35"
 kubectl = "kubectl completion {shell}"
 ```
 
-With [mise activated](/shell-setup.html), `kubectl` then completes as a packslip
+With [completions on](#use-completions), `kubectl` then completes as a packslip
 tool does: mise registers a loader while a tool that provides `kubectl` is
 active, completes with the version active in the current directory, and removes
 the registration when you leave the project. Without activation,
 `mise completion zsh --tool kubectl --install` installs a completion file as in
 [manual setup](#manual-setup-without-shell-activation).
 
-Each key is a command, not a tool, and an entry does nothing until an active
-tool provides that command. So you can declare the commands you use once, in
+Each key names a command. Unless you specify an [absolute script path](#system-completions),
+an entry does nothing until an active tool provides that command. So you can declare the commands you use once, in
 your global config, and each completes in the projects that have its tool.
 Files combine per command and the nearest file wins, so a project can replace
 an entry of your global config.
@@ -179,7 +215,7 @@ powershell = "autocomplete/_hyperfine.ps1"
 zsh = "autocomplete/_hyperfine"
 ```
 
-Paths are relative to the directory containing the active executable after
+For tool completions, paths are relative to the directory containing the active executable after
 following symlinks. Both the executable and the script must resolve inside the
 tool installation. When you press Tab, mise reads the script for that version
 without running the tool. If the file is missing, the shell keeps its previous
@@ -250,8 +286,8 @@ for the same command and shell.
 #### Completions from the registry {#registry-completions}
 
 For some of the tools in mise's [registry](/registry.html), the registry entry
-already says how the tool prints its completions. With `experimental` on, a tool
-you install by its registry shorthand completes with no `[completions]` entry:
+already says how the tool prints its completions. With `experimental` and
+[completions](#use-completions) on, a tool you install by its registry shorthand completes with no `[completions]` entry:
 
 ```toml
 [settings]
@@ -297,6 +333,46 @@ under the [limits of a publisher's command](#resource-selection-and-command-exec
 [Safe mode](/security.html#safe-mode) ignores `[completions]` in project
 config.
 
+### Completions for system commands {#system-completions}
+
+For a command installed by [bootstrap packages](/bootstrap/packages/) or
+another package manager, give the absolute path to a trusted completion
+script in your **global** `~/.config/mise/config.toml`. For example, if the
+Docker Desktop cask linked `_docker` under the default macOS prefix, use
+
+```toml
+[settings]
+experimental = true
+
+[completions.docker.files]
+zsh = "/opt/homebrew/share/zsh/site-functions/_docker"
+```
+
+With [completions on](#use-completions), zsh loads the script on Tab. You can inspect it with
+`mise completion zsh --tool docker`. Both `file` and `files` accept absolute
+paths in global config. The script applies wherever the file exists, even if
+a project provides a different `docker` or the command is missing. A project
+can override the entry or disable it with `docker = false` in `[completions]`.
+
+To share a global config between macOS and Linux, start a `file` or `files`
+path with <code v-pre>{{ system_brew_prefix }}/</code>. For example, for a
+Brew installation of `gh` that includes its zsh completion, use
+
+```toml
+[completions.gh.files]
+zsh = "{{ system_brew_prefix }}/share/zsh/site-functions/_gh"
+```
+
+This selects `/opt/homebrew` on macOS and `/home/linuxbrew/.linuxbrew` on Linux
+by default. An override from the original shell must be absolute. Changing
+directories or activating a project's environment cannot redirect the prefix.
+Only this leading placeholder and `{shell}` are expanded. Use a path under the
+prefix without `..`.
+
+Your shell runs the contents of the file, so check who can change it and
+any symlink target. mise does not search `PATH` for a generator or check
+which package owns the file.
+
 ## Agent skills
 
 When a packslip release declares agent skills, mise fetches them at install time
@@ -329,16 +405,16 @@ full selection rules for publishers.
 
 ## Troubleshooting
 
-| Symptom                                        | Next step                                                                                                                                                                              |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tool was installed through another backend     | Check `mise ls`, then install with an explicit `packslip:` identifier from a release that declares the resource, or [declare its completion](#declared-completions).                   |
-| No completion declared                         | Confirm the release supports your shell and executable. If it does not, the publisher must add a completion or CLI spec.                                                               |
-| `--install` rejects a tool identifier          | Pass the executable name, such as `hk`, instead of `packslip:github.com/jdx/hk`.                                                                                                       |
-| A completion file already exists               | Inspect the existing file before replacing it with `--force`.                                                                                                                          |
-| Script prints but tab completion does not work | Check that mise is activated and the tool is active in this project. With manual setup, follow the instructions printed by `--install`. mise handles usage-derived completions itself. |
-| Completion generation fails                    | Check that the publisher's command produces nonempty output within the time and size limits. Report a failing generator to the publisher.                                              |
-| Man page not found                             | Check that the tool is active (`mise ls --current`) and that its release declares a man page. Reinstall the tool if its installation has no `.mise-packslip/man` directory.            |
-| Skills missing, skipped, or stale              | See [Agent skills troubleshooting](/dev-tools/skills.html#troubleshooting).                                                                                                            |
+| Symptom                                        | Next step                                                                                                                                                                                                   |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool was installed through another backend     | Check `mise ls`, then install with an explicit `packslip:` identifier from a release that declares the resource, or [declare its completion](#declared-completions).                                        |
+| No completion declared                         | Confirm the release supports your shell and executable. If it does not, the publisher must add a completion or CLI spec.                                                                                    |
+| `--install` rejects a tool identifier          | Pass the executable name, such as `hk`, instead of `packslip:github.com/jdx/hk`.                                                                                                                            |
+| A completion file already exists               | Inspect the existing file before replacing it with `--force`.                                                                                                                                               |
+| Script prints but tab completion does not work | Check that [completions are on](#use-completions) and the tool is active in this project. With manual setup, follow the instructions printed by `--install`. mise handles usage-derived completions itself. |
+| Completion generation fails                    | Check that the publisher's command produces nonempty output within the time and size limits. Report a failing generator to the publisher.                                                                   |
+| Man page not found                             | Check that the tool is active (`mise ls --current`) and that its release declares a man page. Reinstall the tool if its installation has no `.mise-packslip/man` directory.                                 |
+| Skills missing, skipped, or stale              | See [Agent skills troubleshooting](/dev-tools/skills.html#troubleshooting).                                                                                                                                 |
 
 For every flag, see [`mise completion`](/cli/completion.html),
 [`mise skills ls`](/cli/skills/ls.html), and

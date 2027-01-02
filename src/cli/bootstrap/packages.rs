@@ -22,7 +22,7 @@ use crate::plugins::{
 };
 use crate::system::history::OperationScope;
 use crate::system::{self, DeclaredPlugin, PluginVersion};
-use crate::toolset::ToolSource;
+use crate::toolset::{ConfigScope, ToolSource};
 use crate::ui::table::MiseTable;
 use mise_config::experimental::PLUGIN_VERSIONS;
 
@@ -351,6 +351,11 @@ async fn converge_bootstrap_plugin(
     }
     let upgrade = upgrade.map(|(release, _)| release);
     let pin = PluginPin::new(config, name, declared)?;
+    if upgrade.is_some()
+        && let Some(pin) = &pin
+    {
+        pin.ensure_replaceable(config)?;
+    }
     let (source, release) = match upgrade {
         Some(release) => (
             versioned::pinned_url(&declared.url, &release.commit),
@@ -439,26 +444,96 @@ pub(in crate::cli) struct PluginUpdates {
     pub(in crate::cli) unchecked: Vec<String>,
 }
 
+fn plugin_in_scope(plugin: &DeclaredPlugin, scope: ConfigScope) -> bool {
+    match scope {
+        ConfigScope::GlobalOnly | ConfigScope::SystemOnly => is_global_config(&plugin.config),
+        ConfigScope::LocalOnly => !is_global_config(&plugin.config),
+        ConfigScope::All => true,
+    }
+}
+
+/// A plugin-only request must never become an empty tool list (an upgrade of everything).
+pub(in crate::cli) fn named_plugins(
+    config: &Arc<Config>,
+    args: &[crate::args::ToolArg],
+    builder: crate::toolset::ToolsetBuilder,
+    scope: ConfigScope,
+    inactive: bool,
+    include_task_tools: bool,
+) -> Result<Vec<String>> {
+    let names: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.short.strip_prefix("plugin:").map(str::to_owned))
+        .collect();
+    if names.is_empty() {
+        return Ok(names);
+    }
+    // A backend named "plugin" can also supply tools, including aliases
+    // and inactive installations. Leave those requests on the tool path.
+    let declarations = system::plugin_declarations_from_config(config);
+    if !names.iter().any(|name| {
+        declarations
+            .get(name)
+            .is_some_and(|d| plugin_in_scope(d, scope))
+    }) {
+        return Ok(Vec::new());
+    }
+    if names.len() != args.len() {
+        bail!("select bootstrap plugins separately from tools");
+    }
+    if inactive || include_task_tools {
+        bail!("plugin selectors cannot be combined with --inactive or --include-task-tools");
+    }
+    let tools = builder.build_unresolved(config)?;
+    let configured = tools
+        .versions
+        .keys()
+        .map(|ba| ba.as_ref())
+        .collect::<Vec<_>>();
+    for arg in args {
+        if arg.version.is_some() || arg.ba.opts.is_some() {
+            bail!("use plugin:<name> without a version or options");
+        }
+        if !crate::cli::configured_args::matching_names(&configured, &arg.ba).is_empty() {
+            bail!("{} names both a tool and a bootstrap plugin", arg.short);
+        }
+    }
+    Ok(names)
+}
+
 /// The installed plugins with a `version` that declare `global` config or
 /// not, as asked, and are behind the newest tag they select. With `bump`, the
 /// newest tag of all counts, and moves `version`. Plugins that locked mode
 /// holds are left out.
 pub(in crate::cli) async fn plugin_updates(
     config: &Arc<Config>,
-    global: Option<bool>,
+    scope: ConfigScope,
     bump: bool,
+    names: &[String],
 ) -> Result<PluginUpdates> {
     let mut result = PluginUpdates::default();
-    if !Settings::get().experimental_enabled(&PLUGIN_VERSIONS) {
+    if !names.is_empty() {
+        Settings::get().ensure_experimental(mise_config::experimental::PLUGIN_VERSIONS.what)?;
+    } else if !Settings::get().experimental_enabled(&PLUGIN_VERSIONS) {
         return Ok(result);
     }
-    for (name, declared) in system::plugin_declarations_from_config(config) {
+    let declarations = system::plugin_declarations_from_config(config);
+    for name in names {
+        if !declarations
+            .get(name)
+            .is_some_and(|d| d.version.is_some() && plugin_in_scope(d, scope))
+        {
+            bail!("plugin:{name} is not configured with a version in this scope");
+        }
+    }
+    for (name, declared) in declarations {
+        if !names.is_empty() && !names.contains(&name) {
+            continue;
+        }
         let Some(spec) = declared.version.clone() else {
             continue;
         };
-        if global.is_some_and(|global| global != is_global_config(&declared.config))
-            || held_by_locked_mode(config, &declared)
-        {
+        if !plugin_in_scope(&declared, scope) || held_by_locked_mode(config, &declared) {
             continue;
         }
         let checked = async {

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+# The repository's render tasks generate files from the CLI, so they have to run
+# the mise built from the checkout. Here an installed mise is first on PATH and
+# the checkout has no build yet when the task graph starts. Both are stubs that
+# log who was called.
+
+MISE="$(command -v mise)"
+export CALLS="$PWD/calls"
+unset CARGO_TARGET_DIR
+# `cd` prints the directory it finds through CDPATH.
+export CDPATH=.
+
+mkdir -p repo/scripts repo/completions repo/man/man1 repo/docs/cli installed stubs
+cp "$ROOT/tasks.toml" repo/tasks.toml
+cp "$ROOT/scripts/use-worktree-mise.sh" repo/scripts/
+cat >repo/mise.toml <<'EOF'
+[task_config]
+includes = ["tasks.toml"]
+EOF
+
+# Stands in for both builds: `x` calls mise again by name, as a nested call does.
+cat >stubs/mise <<'EOF'
+#!/usr/bin/env bash
+who="$(basename "$(dirname "$(dirname "$0")")")"
+[[ $0 == */installed/* ]] && who=installed
+echo "$who $*" >>"$CALLS"
+if [[ $1 == x ]]; then
+  mise nested
+  while [[ $# -gt 0 ]]; do
+    if [[ $1 == --out-dir ]]; then
+      touch "$2/bootstrap.md" "$2/index.md"
+    fi
+    shift
+  done
+fi
+echo "from $who"
+EOF
+cat >stubs/build <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "${CARGO_TARGET_DIR:-target}/debug"
+cp "$STUBS/mise" "${CARGO_TARGET_DIR:-target}/debug/mise"
+EOF
+printf '#!/usr/bin/env bash\n' >stubs/node
+chmod +x stubs/*
+cp stubs/mise installed/mise
+cp stubs/node installed/node
+cp stubs/node installed/markdownlint
+cp stubs/node installed/perl
+export STUBS="$PWD/stubs"
+export PATH="$PWD/installed:$PATH"
+cd repo || exit 1
+
+render=(render:usage ::: render:completions ::: render:mangen ::: render:help)
+
+# A build that leaves no binary is an error, and nothing is overwritten.
+echo old | tee mise.usage.kdl completions/mise.bash man/man1/mise.1 docs/cli/old.md >/dev/null
+for task in render:usage render:completions render:mangen render:help; do
+  MISE_CARGO_BUILD_COMMAND=true assert_fail "'$MISE' run $task" "No mise build at 'target/debug/mise'"
+done
+# So is a failed build.
+MISE_CARGO_BUILD_COMMAND=false assert_fail "'$MISE' run ${render[*]}"
+assert "cat mise.usage.kdl completions/mise.bash man/man1/mise.1 docs/cli/old.md" "old
+old
+old
+old"
+assert_fail "test -e '$CALLS'"
+
+export MISE_CARGO_BUILD_COMMAND="$STUBS/build"
+assert_succeed "'$MISE' run ${render[*]}"
+assert "cat mise.usage.kdl completions/mise.bash" "from target
+from target"
+assert_contains "cat '$CALLS'" "target usage"
+assert_contains "cat '$CALLS'" "target generate task-docs"
+assert_contains "cat '$CALLS'" "target x usage -- usage generate manpage"
+assert_contains "cat '$CALLS'" "target render-help"
+assert_contains "cat '$CALLS'" "target nested"
+assert_not_contains "cat '$CALLS'" "installed"
+
+# The build follows CARGO_TARGET_DIR, and so do the render tasks.
+rm -rf target "$CALLS"
+CARGO_TARGET_DIR="$PWD/elsewhere" assert_succeed "'$MISE' run render:completions ::: render:help"
+assert_contains "cat '$CALLS'" "elsewhere render-help"
+assert_not_contains "cat '$CALLS'" "installed"

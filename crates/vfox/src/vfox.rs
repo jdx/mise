@@ -134,12 +134,28 @@ pub struct Vfox {
     pub github_token_resolver: Option<GithubTokenResolver>,
     /// Optional runtime env type (`gnu` or `musl`) exposed to plugin hooks.
     pub runtime_env_type: Option<String>,
+    tool_lookup: Option<ToolLookup>,
     url_rewriter: Option<UrlRewriter>,
     http_headers_resolver: Option<HttpHeadersResolver>,
     download_progress: Option<Arc<DownloadProgress>>,
     log_tx: Option<mpsc::Sender<String>>,
     log_handler: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
+
+/// A configured version as seen by a bootstrap hook.
+#[derive(serde::Serialize)]
+pub struct BootstrapTool {
+    pub requested_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
+}
+
+type ToolLookupResult = std::result::Result<Vec<BootstrapTool>, String>;
+type ToolLookupFuture = std::pin::Pin<Box<dyn Future<Output = ToolLookupResult> + Send>>;
+pub(crate) type ToolLookup = Arc<dyn Fn(String) -> ToolLookupFuture + Send + Sync>;
 
 /// Resolves the GitHub token for a request to the host it is given; see
 /// [`Vfox::github_token_resolver`].
@@ -221,6 +237,15 @@ impl Vfox {
         F: Fn(String) + Send + Sync + 'static,
     {
         self.log_handler = Some(Arc::new(handler));
+    }
+
+    /// Enable the Lua mise.tools module for bootstrap package and settings hooks.
+    pub fn set_tool_lookup<F, Fut>(&mut self, lookup: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolLookupResult> + Send + 'static,
+    {
+        self.tool_lookup = Some(Arc::new(move |name| Box::pin(lookup(name))));
     }
 
     pub fn set_url_rewriter<F>(&mut self, rewriter: F)
@@ -332,6 +357,9 @@ impl Vfox {
         plugin.set_raw_stdio(self.raw_stdio)?;
         if let Some(runner) = &self.terminal_lock {
             plugin.set_terminal_lock(runner.clone())?;
+        }
+        if let Some(lookup) = &self.tool_lookup {
+            plugin.set_tool_lookup(lookup.clone())?;
         }
         if let Some(rewriter) = &self.url_rewriter {
             plugin.set_url_rewriter(rewriter.clone())?;
@@ -498,6 +526,7 @@ impl Default for Vfox {
             github_token: None,
             github_token_resolver: None,
             runtime_env_type: None,
+            tool_lookup: None,
             url_rewriter: None,
             http_headers_resolver: None,
             download_progress: None,

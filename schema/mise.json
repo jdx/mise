@@ -1804,6 +1804,10 @@
           "description": "Keep mise's tool directories ahead of `PATH` entries added after `mise activate`.",
           "type": "boolean"
         },
+        "activate_completions": {
+          "description": "Let `mise activate` register completions for mise and the active tools.",
+          "type": "boolean"
+        },
         "activate_shims": {
           "default": true,
           "description": "Let `mise activate` add the shims directories to `PATH` for auto-install and lazy tools.",
@@ -2122,6 +2126,10 @@
               "default": false,
               "description": "Install each .NET SDK version in its own isolated directory.",
               "type": "boolean"
+            },
+            "mirror_url": {
+              "description": "Base URL for .NET release metadata and SDK and runtime downloads.",
+              "type": "string"
             },
             "package_flags": {
               "default": [],
@@ -3076,7 +3084,7 @@
           "properties": {
             "compinit": {
               "default": true,
-              "description": "Let zsh activation run `compinit -i` to register packslip completions when `compdef` is not defined yet.",
+              "description": "Let zsh activation run `compinit -i` to register tool completions when `compdef` is not defined yet.",
               "type": "boolean"
             },
             "exec": {
@@ -3501,6 +3509,11 @@
             "builtin": {
               "default": true,
               "description": "Offer mise's own agent skill, which holds this version's documentation and tells an agent how to read and change config and tasks.",
+              "type": "boolean"
+            },
+            "builtin_sync": {
+              "default": true,
+              "description": "Automatically link mise's own skill when skills.auto_sync is enabled.",
               "type": "boolean"
             },
             "dir": {
@@ -7750,7 +7763,7 @@
     },
     "completions": {
       "type": "object",
-      "description": "[experimental] shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in",
+      "description": "[experimental] shell completions keyed by command, registered for active tools or absolute script paths in global config",
       "additionalProperties": {
         "oneOf": [
           {
@@ -7815,7 +7828,7 @@
             "properties": {
               "file": {
                 "type": "string",
-                "description": "script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell",
+                "description": "script relative to the resolved executable's directory inside the tool installation, or an absolute path in global config for a trusted script independent of tools. {shell} stands for bash, zsh, fish or powershell",
                 "pattern": ".*\\S.*"
               },
               "shells": {
@@ -7838,7 +7851,7 @@
             "properties": {
               "files": {
                 "type": "object",
-                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation",
+                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation or, in global config, an absolute path to a trusted script independent of tools",
                 "additionalProperties": {
                   "type": "string",
                   "pattern": ".*\\S.*"
@@ -9850,6 +9863,28 @@
       "type": "object",
       "description": "machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell)",
       "properties": {
+        "health": {
+          "type": "object",
+          "description": "Checks run only by `mise bootstrap health`",
+          "properties": {
+            "os_updates": {
+              "type": "boolean",
+              "description": "Warn about available updates in the local APT or macOS update list"
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "description": "A command to run when checking machine health",
+            "additionalProperties": false,
+            "properties": {
+              "run": {
+                "type": "string",
+                "description": "Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail."
+              }
+            },
+            "required": ["run"]
+          }
+        },
         "files": {
           "type": "object",
           "description": "Managed system files keyed by absolute target path",
@@ -10777,6 +10812,15 @@
                   }
                 },
                 "required": ["run"]
+              },
+              "requires_paths": {
+                "type": "array",
+                "description": "absolute paths that must all exist before mise enables or starts a systemd service",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?:/|\\{[{%])"
+                }
               }
             },
             "not": {
@@ -11063,13 +11107,13 @@
                   },
                   "url": {
                     "type": "string",
-                    "description": "macos-app only: download URL for the app archive; {{version}} is replaced with the declared version",
+                    "description": "HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version)",
                     "minLength": 1,
                     "pattern": ".*\\S.*"
                   },
                   "sha256": {
                     "type": "string",
-                    "description": "macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
+                    "description": "dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
                     "pattern": "^[0-9a-fA-F]{64}$"
                   },
                   "artifact": {
@@ -11145,7 +11189,7 @@
                   }
                 },
                 "dependentRequired": {
-                  "url": ["sha256", "artifact", "version"]
+                  "url": ["sha256"]
                 },
                 "dependentSchemas": {
                   "cask": {
@@ -11174,7 +11218,57 @@
           },
           "propertyNames": {
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
-          }
+          },
+          "allOf": [
+            {
+              "patternProperties": {
+                "^dnf:": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentSchemas": {
+                        "url": {
+                          "properties": {
+                            "url": {
+                              "type": "string",
+                              "pattern": "^https://"
+                            },
+                            "version": {
+                              "const": "latest"
+                            }
+                          },
+                          "not": {
+                            "required": ["artifact"]
+                          }
+                        }
+                      },
+                      "dependentRequired": {
+                        "sha256": ["url"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                },
+                "^(?!dnf:)": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentRequired": {
+                        "url": ["artifact", "version"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                }
+              }
+            }
+          ]
         },
         "repeat": {
           "type": "object",
@@ -11262,6 +11356,29 @@
                 "additionalProperties": {
                   "type": "object",
                   "additionalProperties": true
+                }
+              },
+              "settings": {
+                "type": "object",
+                "description": "[bootstrap.settings] plugin tables, one set per item, with templates in keys and strings",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "packages": {
+                "type": "object",
+                "description": "[bootstrap.packages] entries keyed by package name, with templates in keys and strings",
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  ]
                 }
               },
               "macos": {
@@ -12504,6 +12621,15 @@
                         },
                         "required": ["run"]
                       },
+                      "requires_paths": {
+                        "type": "array",
+                        "description": "absolute paths that must all exist before mise enables or starts a systemd service",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|\\{[{%])"
+                        }
+                      },
                       "wanted_by": {
                         "type": "array",
                         "description": "write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement",
@@ -12664,6 +12790,15 @@
                             },
                             {
                               "required": ["restart_when"]
+                            },
+                            {
+                              "required": ["requires_paths"],
+                              "properties": {
+                                "requires_paths": {
+                                  "type": "array",
+                                  "minItems": 1
+                                }
+                              }
                             },
                             {
                               "required": ["standard_output"]
@@ -13063,7 +13198,9 @@
                 "description": "supplementary groups; on Windows the local groups, by name or SID",
                 "items": {
                   "type": "string",
-                  "pattern": "^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\\$|[^\\\\/]*[^!-~][^\\\\/]*|S-1-[0-9-]+)$"
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\"/\\\\\\[\\]:;|=,+*?<>\\r\\n]+$"
                 }
               },
               "exclusive_groups": {
@@ -14395,6 +14532,10 @@
               "include_task_tools": {
                 "type": "boolean",
                 "description": "also take the tools that tasks declare in their own `tools`, by the same `tools` and `exclude_tools`, as `mise upgrade --include-task-tools` does. A task's tool is upgraded by itself, and with bump or pin its new version is written where the task declares it, except that a version from a template expression or a remote task file stays as it is, with a warning"
+              },
+              "same_version": {
+                "type": "boolean",
+                "description": "require one explicitly named Cargo crate and one tool to resolve to the same version before opening a pull request"
               },
               "schedule": {
                 "description": "the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: \"daily\", a day such as \"monday\", or a list of days; overrides upgrade_prs.schedule",

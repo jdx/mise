@@ -82,11 +82,11 @@ done
 
 # A preview shows every provider and writes nothing.
 preview=$($all --dry-run)
-assert_contains "echo '$preview'" "owner/test"
-assert_contains "echo '$preview'" "lib: lib "
-assert_contains "echo '$preview'" "uv lock --upgrade"
-assert_contains "echo '$preview'" "echo new >mix.lock"
-assert_not_contains "echo '$preview'" "actions/checkout"
+assert_contains_text "$preview" "owner/test"
+assert_contains_text "$preview" "lib: lib "
+assert_contains_text "$preview" "uv lock --upgrade"
+assert_contains_text "$preview" "echo new >mix.lock"
+assert_not_contains_text "$preview" "actions/checkout"
 assert_contains "$all --bump --dry-run" "actions/checkout"
 assert_empty unchanged
 
@@ -113,9 +113,9 @@ assert_empty unchanged
 # One that cannot enforce a release age is left out rather than updated to a
 # release that can be too young.
 aged=$($all --minimum-release-age 2020-01-01 --dry-run 2>&1)
-assert_contains "echo '$aged'" "skipping hex, which cannot enforce a minimum release age"
-assert_not_contains "echo '$aged'" "echo new >mix.lock"
-assert_contains "echo '$aged'" "release cutoff 2020-01-01"
+assert_contains_text "$aged" "skipping hex, which cannot enforce a minimum release age"
+assert_not_contains_text "$aged" "echo new >mix.lock"
+assert_contains_text "$aged" "release cutoff 2020-01-01"
 
 # Requirements files and Kubernetes manifests can be another project's.
 echo 'demo==1.0' >requirements.txt

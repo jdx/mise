@@ -26,6 +26,9 @@ pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 /// checkout does not, once a dotfile has edited it.
 const WAITING_EXIT_CODE: i32 = 76;
 
+/// The parent reserved stdout for a service part's restart report.
+const REPORT_ENV: &str = "__MISE_BOOTSTRAP_ACCOUNT_REPORT";
+
 /// Set for the second dotfiles or services part of a root run, which applies
 /// what waits for the account's tools (`requires_tools`). The first one leaves
 /// it out.
@@ -472,6 +475,25 @@ impl BootstrapAsUser {
                 command.env(AFTER_TOOLS_ENV, "1");
             }
         }
+        // Keep the result directory on the account's side of the privilege
+        // boundary. Only the serialized report goes back to the parent.
+        let report = if self.part.is_some() && std::env::var_os(REPORT_ENV).is_some() {
+            let dir = tempfile::tempdir()?;
+            command
+                .env_remove(REPORT_ENV)
+                .env(super::restart_report::DIR, dir.path())
+                .stdout(std::io::stderr());
+            Some(dir)
+        } else {
+            None
+        };
+        // Nothing started here may record history, for the reason that
+        // `history::config::can_record` gives. That function alone covers the
+        // services part, which restarts a stale history watcher only while
+        // history is on, and runs no commands of the configuration itself.
+        if self.part.as_deref() != Some("services") {
+            command.env("MISE_HISTORY_ENABLED", "false");
+        }
         let status = command
             .current_dir(&workdir)
             .stdin(Stdio::null())
@@ -499,6 +521,11 @@ impl BootstrapAsUser {
         }
         if !status.success() {
             bail!("mise bootstrap --only {part} failed with {status}");
+        }
+        if let Some(dir) = report {
+            let result = super::restart_report::Report::read(dir.path())?
+                .ok_or_else(|| jdx_err::err!("missing restart report for {part}"))?;
+            serde_json::to_writer(std::io::stdout(), &result)?;
         }
         if *part == bootstrap_part_name(&BootstrapPart::Dotfiles)
             && !self.after_tools
@@ -548,6 +575,11 @@ pub(super) fn run_service_part(
     let Some(reason) = crate::system::user_services::unavailable_reason_for(user) else {
         return run_part(user, part, flags);
     };
+    super::restart_report::unavailable(&format!(
+        "user {}: {}",
+        user.name,
+        bootstrap_part_name(&part)
+    ));
     let what = match part {
         BootstrapPart::Systemd => format!("systemd: {count} unit(s)"),
         _ => format!("user services: {count} service(s)"),
@@ -611,11 +643,30 @@ fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) 
         .chain(flags.args())
         .map(str::to_string)
         .collect::<Vec<_>>();
-    run_status(user, &name, &args, |command| {
+    let report = if matches!(
+        part,
+        BootstrapPart::Systemd | BootstrapPart::Launchd | BootstrapPart::Services
+    ) && std::env::var_os(super::restart_report::DIR).is_some()
+    {
+        Some(tempfile::tempfile()?)
+    } else {
+        None
+    };
+    let output = report.as_ref().map(std::fs::File::try_clone).transpose()?;
+    let code = run_status(user, &name, &args, |command| {
+        if let Some(output) = output {
+            command.env(REPORT_ENV, "1").stdout(output);
+        }
         if restart_gate::forced() {
             command.env(restart_gate::FORCE_ENV, "1");
         }
-    })
+    })?;
+    if code == 0
+        && let Some(report) = report
+    {
+        super::restart_report::receive(&format!("user {}: {name}", user.name), report)?;
+    }
+    Ok(code)
 }
 
 /// Starts `mise bootstrap __as-user` with `args` as `user`, sends it the

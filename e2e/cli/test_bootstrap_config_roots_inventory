@@ -37,6 +37,11 @@ url = "https://example.com/inactive.git"
 EOF
 
 cat <<'EOF' >bundles/b/mise.toml
+[bootstrap.repeat.tools]
+for_each = ["jq", "curl"]
+[bootstrap.repeat.tools.packages]
+"apt:{{ repeat.item }}" = "latest"
+
 [bootstrap.repos]
 "~/src/one" = { url = "https://example.com/one.git" }
 "~/src/two" = { url = "https://example.com/two.git" }
@@ -60,6 +65,7 @@ assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[
 assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[0].declares.hooks.phases == [\"pre-packages\", \"final\"]'"
 assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[0].declares.packages.provenance | map(.config) | index(\"$PWD/bundles/a/mise.dev.toml\")'"
 assert_not_contains "MISE_ENV=dev mise bootstrap config-roots --json" "mise.prod.toml"
+assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[1].declares.packages.count == 2'"
 assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[1].declares.repos.count == 2'"
 assert_succeed "MISE_ENV=dev mise bootstrap config-roots --json | jq -e '.roots[2].declares.packages.count == 0 and .roots[2].declares.hooks.phases == []'"
 assert_not_contains "MISE_ENV=dev mise bootstrap config-roots" "exit 99"

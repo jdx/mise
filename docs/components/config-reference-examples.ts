@@ -1657,6 +1657,13 @@ url = "https://github.com/me/dotfiles.git"
 [tools]
 node = "24"
 `,
+  "bootstrap.health": toml`
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
+`,
   "bootstrap.mise_shell_activate": toml`
 [bootstrap.mise_shell_activate]
 zsh = true                 # \`mise activate\` in ~/.zshrc, shims in ~/.zprofile
@@ -1851,6 +1858,13 @@ owner = "ci"
 [bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
 user = "ci"
 program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.packages.<key>": toml`
+[bootstrap.repeat.utilities]
+for_each = ["jq", "ripgrep"]
+
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = "latest"
 `,
   "bootstrap.repeat.<key>.macos": toml`
 [bootstrap.repeat.runners]

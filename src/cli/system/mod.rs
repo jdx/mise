@@ -17,6 +17,29 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What the status tables say about a package: its state, and why. `held` is
+/// why an installed package stays at its version.
+pub(super) fn state_cell(
+    state: &str,
+    reason: Option<&str>,
+    auto_updates: bool,
+    held: Option<&str>,
+) -> String {
+    let notes = [
+        auto_updates.then(|| "auto-updates".to_string()),
+        reason.map(one_line),
+        held.map(|held| format!("upgrade held: {}", one_line(held))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if notes.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state} ({})", notes.join(", "))
+    }
+}
+
 /// Complete the `manager:package` arguments of `upgrade` and `apply` from `[bootstrap.packages]`.
 ///
 /// Completion runs before any config is loaded, so another mise lists the packages.
@@ -46,5 +69,23 @@ fn complete_configured_packages(
             .map(|package| usage_rs::complete::Candidate::new(package.to_string()))
             .collect(),
         _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_cell_lists_every_note() {
+        assert_eq!(state_cell("installed", None, false, None), "installed");
+        assert_eq!(
+            state_cell("error", Some("no\n  network"), false, None),
+            "error (no network)"
+        );
+        assert_eq!(
+            state_cell("installed", None, true, Some("2.0 needs macOS 27 or later")),
+            "installed (auto-updates, upgrade held: 2.0 needs macOS 27 or later)"
+        );
     }
 }

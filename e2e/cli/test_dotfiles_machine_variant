@@ -13,7 +13,7 @@ assert_contains "cat ~/.config/mise/config.toml" '"~/.monitors" = { mode = "trac
 assert_succeed "mise dot track ~/.shared --yes"
 assert_fail "mise dot track ~/.shared --machine --os linux --yes" "--machine cannot be combined"
 first_stream=$(mise dot paths --json | jq -r '.entries[] | select(.path == "~/.monitors") | .variant')
-assert_contains "echo $first_stream" "machine-"
+assert_contains_text "$first_stream" "machine-"
 assert_succeed "mise dot origin set file://$origin --sync manual --yes"
 assert_succeed "mise dot sync"
 assert "git --git-dir=$origin show main:home@$first_stream/.monitors" "laptop"
@@ -40,7 +40,7 @@ export second
 export -f b
 assert_succeed "b dot origin set file://$origin --sync manual --yes"
 second_stream=$(b dot paths --json | jq -r '.entries[] | select(.path == "~/.monitors") | .variant')
-assert_contains "echo $second_stream" "machine-"
+assert_contains_text "$second_stream" "machine-"
 if [[ $first_stream == "$second_stream" ]]; then
   fail "both machines selected the stream $first_stream"
 fi

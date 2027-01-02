@@ -152,6 +152,7 @@ pub mod target_filter;
 pub(crate) mod templating;
 pub mod tool_path;
 pub mod unapply;
+mod unit_conflicts;
 pub mod user_services;
 #[cfg(windows)]
 mod windows_accounts;
@@ -212,11 +213,18 @@ pub use mise_config::dotfiles::DotfilesTomlConfig;
 /// merge.
 pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
     let lower = std::mem::take(base);
-    insert_dotted_keys(base, None, lower);
-    insert_dotted_keys(base, None, higher);
+    let mut insert = |key, value| {
+        base.insert(key, value);
+    };
+    for_each_setting(None, lower, &mut insert);
+    for_each_setting(None, higher, &mut insert);
 }
 
-fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::Table) {
+fn for_each_setting(
+    prefix: Option<&str>,
+    table: toml::Table,
+    insert: &mut impl FnMut(String, toml::Value),
+) {
     for (key, value) in table {
         let key = match prefix {
             Some(prefix) => format!("{prefix}.{key}"),
@@ -224,13 +232,30 @@ fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::
         };
         match value {
             toml::Value::Table(table) if !table.is_empty() => {
-                insert_dotted_keys(out, Some(&key), table)
+                for_each_setting(Some(&key), table, insert)
             }
             value => {
-                out.insert(key, value);
+                insert(key, value);
             }
         }
     }
+}
+
+/// Fold every spelling of a plugin name into one section over the lower-priority values.
+fn merge_plugin_settings(
+    settings: &mut IndexMap<String, toml::Table>,
+    id: String,
+    mut merged: toml::Table,
+    merge: fn(&mut toml::Table, toml::Table),
+) {
+    settings.retain(|name, table| {
+        if plugin_identity(name) != id {
+            return true;
+        }
+        merge(&mut merged, std::mem::take(table));
+        false
+    });
+    settings.insert(id, merged);
 }
 
 fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
@@ -277,31 +302,12 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.groups, lower.groups);
         fill(&mut self.users, lower.users);
         fill(&mut self.tools, lower.tools);
+        or(&mut self.health.os_updates, lower.health.os_updates);
+        fill(&mut self.health.checks, lower.health.checks);
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
-        for (key, value) in lower.packages {
-            match self.packages.entry(key) {
-                indexmap::map::Entry::Occupied(mut own) => {
-                    // an entry whose selectors do not match is as if it were not there
-                    if value.is_skip() && !skip_applies(&value) {
-                        continue;
-                    }
-                    if own.get().is_skip() && !skip_applies(own.get()) {
-                        own.insert(value);
-                    } else if own.get().is_skip() && !self.bound_skips.contains(own.key()) {
-                        inherit_skip_names(own.get_mut(), &value);
-                        // a lower skip without names says nothing about them
-                        if !value.is_skip() {
-                            self.bound_skips.insert(own.key().clone());
-                        }
-                    }
-                }
-                indexmap::map::Entry::Vacant(slot) => {
-                    slot.insert(value);
-                }
-            }
-        }
+        merge_packages_below(self, lower.packages, |_| {});
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
@@ -343,18 +349,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
             };
             let mut merged = toml::Table::new();
             merge_settings_table(&mut merged, shared);
-            let own: Vec<String> = self
-                .settings
-                .keys()
-                .filter(|name| plugin_identity(name) == id)
-                .cloned()
-                .collect();
-            for name in own {
-                if let Some(own) = self.settings.shift_remove(&name) {
-                    merge_settings_table(&mut merged, own);
-                }
-            }
-            self.settings.insert(id, merged);
+            merge_plugin_settings(&mut self.settings, id, merged, merge_settings_table);
         }
         // hooks add up across files, the shared commands running first
         for (phase, shared) in lower.hooks {
@@ -956,7 +951,14 @@ fn prune_declarations_from_config_files(
         // resolves to need not be its key, so it cannot be recognized above.
         let real = cf
             .bootstrap_config()
-            .is_some_and(|sys| sys.packages.values().any(PackageTomlConfig::is_skip))
+            .is_some_and(|sys| {
+                // A malformed direct RPM also protects its name without
+                // authorizing a prune of all the other installed packages.
+                sys.packages.iter().any(|(key, package)| {
+                    package.is_skip()
+                        || (key.starts_with("dnf:") && package.has_app_download_fields())
+                })
+            })
             .then(|| {
                 package_requests_collecting(&file, &file_taps, false, Skipped::Leave, &mut vec![]).0
             });
@@ -1109,6 +1111,7 @@ fn package_requests_collecting(
     let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
+    let mut rpms = BTreeMap::new();
     let mut snap_options = BTreeMap::new();
     let mut winget_options = BTreeMap::new();
     let available_managers = std::cell::LazyCell::new(available_manager_names);
@@ -1260,9 +1263,27 @@ fn package_requests_collecting(
                 let app_declaration = package.app_fields();
                 let app_cask = package.app_cask();
                 if mgr != "macos-app" {
-                    if app_declaration.is_some() {
+                    if mgr == "dnf" && !is_bare {
+                        // Protect present names during prune, including skips.
+                        // An invalid absent entry must still yield to a bare
+                        // package that apply would install.
+                        let protect = matches!(skipped, Skipped::Keep(_))
+                            && package.desired()
+                                == mise_system_packages::PackageDesiredState::Present;
+                        match rpm_download(&name, &package) {
+                            Err(_) if protect => {}
+                            Ok(Some(download)) => {
+                                rpms.insert(name.clone(), download);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!("[bootstrap.packages]: {err}");
+                                continue;
+                            }
+                        }
+                    } else if app_declaration.is_some() {
                         warn!(
-                            "[bootstrap.packages]: url/sha256/artifact are only supported for macos-app entries; ignoring them for '{spec}'"
+                            "[bootstrap.packages]: download fields require a macos-app or explicit dnf: entry; ignoring them for '{spec}'"
                         );
                     }
                     if app_cask.is_some() {
@@ -1378,6 +1399,9 @@ fn package_requests_collecting(
     #[cfg(not(unix))]
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
+    if !rpms.is_empty() {
+        attach_rpms(options.entry("dnf".to_string()).or_default(), rpms);
+    }
     insert_snap_options(snap_options, &mut options);
     insert_winget_options(winget_options, &mut options);
     (by_mgr, options)
@@ -1564,6 +1588,38 @@ fn merge_package_configs<'a>(
     merged
 }
 
+fn merge_packages_below(
+    config: &mut BootstrapTomlConfig,
+    lower: IndexMap<String, PackageTomlConfig>,
+    mut on_collision: impl FnMut(&str),
+) {
+    for (key, value) in lower {
+        match config.packages.entry(key) {
+            indexmap::map::Entry::Occupied(mut own) => {
+                // an entry whose selectors do not match is as if it were not there
+                if value.is_skip() && !skip_applies(&value) {
+                    continue;
+                }
+                if own.get().is_skip() && !skip_applies(own.get()) {
+                    own.insert(value);
+                    continue;
+                }
+                on_collision(own.key());
+                if own.get().is_skip() && !config.bound_skips.contains(own.key()) {
+                    inherit_skip_names(own.get_mut(), &value);
+                    // a lower skip without names says nothing about them
+                    if !value.is_skip() {
+                        config.bound_skips.insert(own.key().clone());
+                    }
+                }
+            }
+            indexmap::map::Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+        }
+    }
+}
+
 /// A skip still names the package the entry it replaces did.
 fn inherit_skip_names(skip: &mut PackageTomlConfig, lower: &PackageTomlConfig) {
     if let PackageTomlConfig::Options(skip) = skip
@@ -1620,7 +1676,7 @@ fn skipped_identities_for_target(
 }
 
 /// Whether a `skip = true` entry's `os` and `env` selectors select this run.
-fn skip_applies(package: &PackageTomlConfig) -> bool {
+pub fn skip_applies(package: &PackageTomlConfig) -> bool {
     let env_applies = match package {
         PackageTomlConfig::Options(options) if !options.env.is_empty() => {
             package.is_env_supported(crate::host::mise_env_with_auto())
@@ -2476,7 +2532,23 @@ fn merge_trackpad_defaults(
 ///
 /// Unit names union global -> local; a more local config replaces the full
 /// unit declaration from a global config. Invalid entries warn and are skipped.
-pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
+/// A unit that shares its name with a user service is an error.
+pub fn systemd_from_config(config: &Config) -> Result<Vec<SystemdRequest>> {
+    let units = raw_systemd_units(config);
+    unit_conflicts::check_units(config, &units)?;
+    #[cfg(target_os = "linux")]
+    if !units.is_empty() {
+        let mut units = units;
+        let mut services = services_common::raw_declarations(config, |all| {
+            Some(services::prerequisite_sources(all, &units))
+        })?;
+        services::share_required_paths(&mut services, &mut units);
+        return Ok(units);
+    }
+    Ok(units)
+}
+
+fn raw_systemd_units(config: &Config) -> Vec<SystemdRequest> {
     let mut merged: IndexMap<String, (Templated<SystemdTomlConfig>, PathBuf)> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for (path, cf) in config.config_files().iter().rev() {
@@ -2950,6 +3022,7 @@ fn packages_from_specs_with_config_files(
         }
         package_configs.insert(spec, package);
     }
+    let mut rpms = BTreeMap::new();
     let mut snap_options = BTreeMap::new();
     let mut winget_options = BTreeMap::new();
     #[cfg(unix)]
@@ -2997,6 +3070,12 @@ fn packages_from_specs_with_config_files(
         let (mgr, name) = parse_spec(spec)?;
         let mgr = canonical_manager_name(mgr, &manager_names);
         validate_package_name(&mgr, &name)?;
+        if mgr == "dnf"
+            && let Some(package) = package_configs.get(&format!("dnf:{name}"))
+            && let Some(download) = rpm_download(&name, package)?
+        {
+            rpms.insert(name.clone(), download);
+        }
         // An explicit `snap:<name>` installs from the channel the config
         // declares, the same as a full `mise bootstrap` would.
         if mgr == "snap"
@@ -3141,6 +3220,9 @@ fn packages_from_specs_with_config_files(
     #[cfg(not(unix))]
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
+    if !rpms.is_empty() {
+        attach_rpms(options.entry("dnf".to_string()).or_default(), rpms);
+    }
     insert_snap_options(snap_options, &mut options);
     insert_winget_options(winget_options, &mut options);
     resolve_managers(by_mgr, options, &brew_taps, ResolveOpts { strict: true })
@@ -3347,7 +3429,13 @@ fn package_sources_from_config_files(
     }
     let repos = dnf_repos_from_config_files(config_files);
     if !repos.is_empty() {
-        out.push(("dnf", ManagerPackageOptions::Dnf { repos }));
+        out.push((
+            "dnf",
+            ManagerPackageOptions::Dnf {
+                repos,
+                rpms: BTreeMap::new(),
+            },
+        ));
     }
     out
 }
@@ -3358,6 +3446,35 @@ fn insert_package_sources(
 ) {
     for (manager, sources) in package_sources_from_config_files(config_files) {
         options.insert(manager.to_string(), sources);
+    }
+}
+
+fn rpm_download(
+    name: &str,
+    package: &PackageTomlConfig,
+) -> Result<Option<packages::dnf::RpmDownload>> {
+    if !package.has_app_download_fields() {
+        return Ok(None);
+    }
+    let Some((url, Some(sha256), None, "latest")) = package.app_fields() else {
+        bail!(
+            "dnf:{name}: an RPM download requires url and sha256 without artifact or a version pin"
+        );
+    };
+    packages::dnf::RpmDownload::new(name, url, sha256).map(Some)
+}
+
+fn attach_rpms(
+    options: &mut ManagerPackageOptions,
+    rpms: BTreeMap<String, packages::dnf::RpmDownload>,
+) {
+    if let ManagerPackageOptions::Dnf { rpms: current, .. } = options {
+        *current = rpms;
+    } else {
+        *options = ManagerPackageOptions::Dnf {
+            repos: vec![],
+            rpms,
+        };
     }
 }
 
@@ -3557,6 +3674,24 @@ pub fn attach_entry_options(
     declared: &IndexMap<String, PackageTomlConfig>,
     mgrs: &mut [ManagerPackages],
 ) -> jdx_err::Result<()> {
+    for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "dnf") {
+        let mut rpms = BTreeMap::new();
+        for request in &mp.requests {
+            if let Some(package) = declared.get(&format!("dnf:{}", request.name))
+                && !package.is_skip()
+                && let Some(download) = rpm_download(&request.name, package)?
+            {
+                if request.version.is_some() {
+                    bail!(
+                        "dnf:{}: an RPM download cannot be pinned to a version",
+                        request.name
+                    );
+                }
+                rpms.insert(request.name.clone(), download);
+            }
+        }
+        attach_rpms(&mut mp.options, rpms);
+    }
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "snap") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
@@ -3768,15 +3903,19 @@ fn is_same_package_name(manager: &str, a: &str, b: &str) -> bool {
     a == b || (manager == "winget" && a.eq_ignore_ascii_case(b))
 }
 
+/// Hashable form of the comparison in `is_same_package`.
+fn package_identity(key: &str) -> String {
+    match key.split_once(':') {
+        Some(("winget", name)) => format!("winget:{}", name.to_ascii_lowercase()),
+        Some((manager, name)) => format!("{}:{name}", manager.replace('_', "-")),
+        None => key.to_owned(),
+    }
+}
+
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
 /// `brew-cask:firefox` do. WinGet IDs are case-insensitive.
 pub fn is_same_package(a: &str, b: &str) -> bool {
-    match (a.split_once(':'), b.split_once(':')) {
-        (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            is_same_manager(a_mgr, b_mgr) && is_same_package_name(a_mgr, a_name, b_name)
-        }
-        _ => a == b,
-    }
+    a == b || package_identity(a) == package_identity(b)
 }
 
 fn resolve_managers(
@@ -5111,6 +5250,84 @@ bare = { scope = "user", names = { winget = "Example.Bare" } }
         assert_eq!(casks.requests.len(), 1);
         assert_eq!(casks.requests[0].name, "firefox");
         assert_eq!(casks.options.brew_cask_appdir("firefox"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_prune_does_not_let_an_invalid_absent_rpm_hide_a_bare_name() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:tool" = { state = "absent", url = "https://example.org/tool.rpm" }
+                tool = "latest"
+            "#,
+        )])?;
+        TEST_AVAILABLE_MANAGERS.set(Some(vec!["dnf".to_string()]));
+        let result = prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"]);
+        TEST_AVAILABLE_MANAGERS.set(None);
+        let mut prune = result?;
+        assert!(prune.declares("dnf"));
+        assert_eq!(prune.take("dnf")[0].name, "tool");
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_prune_keeps_names_even_with_incomplete_downloads() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:demo" = { skip = true, url = "https://example.org/demo.rpm" }
+                "dnf:tool" = { url = "https://example.org/tool.rpm" }
+            "#,
+        )])?;
+        let mut prune =
+            prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"])?;
+        assert!(!prune.declares("dnf"));
+        let kept = prune
+            .take("dnf")
+            .into_iter()
+            .map(|r| r.name)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["demo", "tool"]);
+
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "dnf:tool" = { url = "https://example.org/tool.rpm" }
+            "#,
+        )])?;
+        let prune = prune_declarations_from_config_files(&files, &ConfigMap::default(), &["dnf"])?;
+        assert!(!prune.declares("dnf"));
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_rpm_downloads_coexist_with_repositories() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.dnf.repos]
+                ghostty = { copr = "scottames/ghostty" }
+                [bootstrap.packages]
+                "dnf:tool" = { url = "https://example.org/tool.rpm", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+                "dnf:unsigned" = { url = "https://example.org/tool.rpm" }
+                "dnf:ghostty" = "latest"
+            "#,
+        )])?;
+        let (requests, options) =
+            package_requests_from_config_files(&files, &IndexMap::new(), false);
+        assert_eq!(requests["dnf"].len(), 2);
+        assert!(!requests["dnf"].iter().any(|r| r.name == "unsigned"));
+        let ManagerPackageOptions::Dnf { repos, rpms } = &options["dnf"] else {
+            panic!("missing DNF options");
+        };
+        assert_eq!(repos.len(), 1);
+        assert_eq!(rpms.len(), 1);
+        assert!(rpms.contains_key("tool"));
+        assert!(packages_from_specs_with_config_files(&["dnf:unsigned".into()], &files).is_err());
         Ok(())
     }
 

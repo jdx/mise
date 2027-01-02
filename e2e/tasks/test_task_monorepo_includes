@@ -63,17 +63,17 @@ assert_contains "mise run :another.long-name" "task with long name"
 
 # Verify wildcard execution from subdirectory
 output=$(mise run ':*')
-assert_contains "echo '$output'" "task from toml"
-assert_contains "echo '$output'" "task from script"
-assert_contains "echo '$output'" "task with long name"
+assert_contains_text "$output" "task from toml"
+assert_contains_text "$output" "task from script"
+assert_contains_text "$output" "task with long name"
 
 cd ../..
 
 # Verify wildcard execution from root
 output=$(mise run '//projects/frontend:*')
-assert_contains "echo '$output'" "task from toml"
-assert_contains "echo '$output'" "task from script"
-assert_contains "echo '$output'" "task with long name"
+assert_contains_text "$output" "task from toml"
+assert_contains_text "$output" "task from script"
+assert_contains_text "$output" "task with long name"
 
 # Verify includes = ["."] does not parse the child mise.toml as a task TOML.
 mkdir -p projects/colocated

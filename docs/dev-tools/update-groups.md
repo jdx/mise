@@ -268,6 +268,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                                                                      |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                                             |
 | `include_task_tools`  | `true` also takes the [tools that tasks declare](#task-tools), by the same `tools` and `exclude_tools` globs                                                                                                                                                                                                  |
+| `same_version`        | Require [one tool and one Cargo crate](#same-version) to resolve to the same version before opening a pull request                                                                                                                                                                                            |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, `pip`, or a custom `[deps.<name>.upgrade]` provider           |
 | `schedule`            | Overrides `upgrade_prs.schedule` for this group                                                                                                                                                                                                                                                               |
 | `security`            | Overrides `upgrade_prs.security` for this group                                                                                                                                                                                                                                                               |
@@ -343,6 +344,36 @@ The group's `tools` and `exclude_tools` select them by name, as they do those in
 [where the task declares it](/dev-tools/#upgrade-task-tools). A task file or
 script outside the repository is left alone. `mise upgrade --pr --dry-run` marks
 these tools with `(in tasks)`, and `--json` lists them in `task_tools`.
+
+#### Keep a tool and a Cargo crate at the same version {#same-version}
+
+The `wasm-bindgen` CLI must match the crate exactly. A paired group claims both
+updates before ordinary groups, even when a catch-all comes first.
+
+```toml [mise.toml]
+[upgrade_prs.groups.wasm-bindgen]
+cargo = ["wasm-bindgen"]
+tools = ["github:wasm-bindgen/wasm-bindgen"]
+include_task_tools = true
+bump = true
+same_version = true
+```
+
+Use one literal tool name and one literal Cargo package, and leave `breaking`
+at `"together"`. Omit `include_task_tools` for a tool declared only in `[tools]`.
+The pair reserves the tool for both updates within its range and bumps.
+Each tool and crate can belong to only one such pair per directory.
+By default each side updates independently. With `same_version`, mise compares
+the resolved tool versions (ignoring a leading `v`) with `Cargo.lock` after updating.
+If either is missing, has multiple distinct versions or differs from the other,
+the group reports an error and opens no PR. A security-only run can update the companion tool when it fixes the crate.
+Commit the paired tool's declaration and any lockfile used to resolve it.
+Mise checks these inputs against the commit, so an ignored local lockfile
+cannot supply a version that another checkout would miss.
+If Cargo changes the paired crate’s version while updating another group,
+mise also blocks that group’s PR.
+The next run tries again. Mise does not search for an older matching pair.
+A dry run only plans the updates.
 
 #### Provider matching
 

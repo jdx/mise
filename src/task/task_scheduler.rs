@@ -19,6 +19,9 @@ pub struct SchedMsg {
     /// that tools are installed for it just before it starts, and that it receives no
     /// command-line secrets.
     pub injected: bool,
+    /// The injecting task's activity. Tokio task-local state does not
+    /// follow a scheduled job across the channel.
+    pub activity_parent: Option<String>,
     /// Whether it runs under the `--jobs` slot and terminal of a locked task whose run entry
     /// started it.
     pub covered: Cover,
@@ -52,6 +55,7 @@ impl SchedMsg {
             deps,
             allow_during_interruption,
             injected: false,
+            activity_parent: None,
             covered: Cover::Own,
         }
     }
@@ -61,9 +65,11 @@ impl SchedMsg {
         deps: Arc<Mutex<Deps>>,
         allow_during_interruption: bool,
         covered: Cover,
+        activity_parent: Option<String>,
     ) -> Self {
         Self {
             injected: true,
+            activity_parent,
             covered,
             ..Self::new(task, deps, allow_during_interruption)
         }
@@ -286,7 +292,7 @@ impl Scheduler {
         mut spawn_job: F,
     ) -> Result<()>
     where
-        F: FnMut(Task, Arc<Mutex<Deps>>, bool, bool, Cover) -> Fut,
+        F: FnMut(SchedMsg) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
         S: Fn() -> bool,
         I: Fn() -> bool,
@@ -310,20 +316,18 @@ impl Scheduler {
             let mut drained_any = false;
             loop {
                 match sched_rx.try_recv() {
-                    Ok(SchedMsg {
-                        task,
-                        deps: deps_for_remove,
-                        allow_during_interruption,
-                        injected,
-                        covered,
-                    }) => {
+                    Ok(msg) => {
                         drained_any = true;
-                        trace!("scheduler received: {} {}", task.name, task.args.join(" "));
+                        trace!(
+                            "scheduler received: {} {}",
+                            msg.task.name,
+                            msg.task.args.join(" ")
+                        );
                         if should_stop() && (!continue_on_error || was_interrupted()) {
                             let dropped = drop_while_stopping(
-                                &task,
-                                &deps_for_remove,
-                                allow_during_interruption,
+                                &msg.task,
+                                &msg.deps,
+                                msg.allow_during_interruption,
                                 &mut on_task_dropped,
                                 &mut pending_jobs,
                             )
@@ -332,13 +336,7 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                        pending_jobs.push(spawn_job(
-                            task,
-                            deps_for_remove,
-                            allow_during_interruption,
-                            injected,
-                            covered,
-                        ));
+                        pending_jobs.push(spawn_job(msg));
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -393,19 +391,13 @@ impl Scheduler {
                     }
                 }
                 m = sched_rx.recv() => {
-                    if let Some(SchedMsg {
-                        task,
-                        deps: deps_for_remove,
-                        allow_during_interruption,
-                        injected,
-                        covered,
-                    }) = m {
-                        trace!("scheduler received: {} {}", task.name, task.args.join(" "));
+                    if let Some(msg) = m {
+                        trace!("scheduler received: {} {}", msg.task.name, msg.task.args.join(" "));
                         if should_stop() && (!continue_on_error || was_interrupted()) {
                             let dropped = drop_while_stopping(
-                                &task,
-                                &deps_for_remove,
-                                allow_during_interruption,
+                                &msg.task,
+                                &msg.deps,
+                                msg.allow_during_interruption,
                                 &mut on_task_dropped,
                             &mut pending_jobs,
                             )
@@ -414,13 +406,7 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                        pending_jobs.push(spawn_job(
-                            task,
-                            deps_for_remove,
-                            allow_during_interruption,
-                            injected,
-                            covered,
-                        ));
+                        pending_jobs.push(spawn_job(msg));
                     } else {
                         // channel closed; rely on main_done/in_flight to exit soon
                     }

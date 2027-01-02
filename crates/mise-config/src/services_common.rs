@@ -135,6 +135,10 @@ pub struct ServiceTomlConfig {
     /// hold a restart or stop of the running service until a check passes
     #[serde(default)]
     pub restart_when: Option<crate::restart_when::RestartWhenTomlConfig>,
+    /// absolute paths that must all exist before mise enables or starts a systemd service
+    #[serde(default)]
+    #[schemars(inner(length(min = 1), regex(pattern = r"^(?:/|\{[{%])")))]
+    pub requires_paths: Vec<String>,
 }
 
 impl Default for ServiceTomlConfig {
@@ -153,6 +157,7 @@ impl Default for ServiceTomlConfig {
             working_directory: None,
             requires_tools: false,
             restart_when: None,
+            requires_paths: vec![],
             skip: false,
         }
     }

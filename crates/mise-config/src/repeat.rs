@@ -53,6 +53,14 @@ pub struct RepeatTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "entries")]
     pub tools: IndexMap<String, toml::Value>,
+    /// [bootstrap.settings] plugin tables, one set per item, with templates in keys and strings
+    #[serde(default)]
+    #[schemars(schema_with = "entries")]
+    pub settings: IndexMap<String, toml::Value>,
+    /// [bootstrap.packages] entries keyed by package name, with templates in keys and strings
+    #[serde(default)]
+    #[schemars(schema_with = "packages")]
+    pub packages: IndexMap<String, toml::Value>,
     /// macOS launchd agents and daemons, one set per item
     #[serde(default)]
     pub macos: RepeatMacosTomlConfig,
@@ -131,6 +139,8 @@ impl RepeatTomlConfig {
         put(&mut body, "groups", &self.groups);
         put(&mut body, "users", &self.users);
         put(&mut body, "tools", &self.tools);
+        put(&mut body, "settings", &self.settings);
+        put(&mut body, "packages", &self.packages);
         let mut launchd = toml::Table::new();
         put(&mut launchd, "agents", &self.macos.launchd.agents);
         put(&mut launchd, "daemons", &self.macos.launchd.daemons);
@@ -155,6 +165,13 @@ fn entries(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "object",
         "additionalProperties": {"type": "object"}
+    })
+}
+
+fn packages(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "object"}]}
     })
 }
 

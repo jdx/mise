@@ -97,10 +97,10 @@ cargo update"
 # change one workflow both get their edit in.
 config 'upgrade_providers = ["github-actions", "docker", "hex", "docker"]'
 output="$(mise deps upgrade --dry-run)"
-assert_contains "echo '$output'" "owner/test v1.2 -> bbbbbbb"
-assert_contains "echo '$output'" "postgres postgres:16 -> postgres:16@sha256:$(digest 16)"
-assert_contains "echo '$output'" "echo new >mix.lock"
-assert_not_contains "echo '$output'" "cargo update"
+assert_contains_text "$output" "owner/test v1.2 -> bbbbbbb"
+assert_contains_text "$output" "postgres postgres:16 -> postgres:16@sha256:$(digest 16)"
+assert_contains_text "$output" "echo new >mix.lock"
+assert_not_contains_text "$output" "cargo update"
 assert "cat .github/workflows/ci.yaml" "$(cat ci.orig)"
 assert "cat mix.lock" "old"
 mise deps upgrade
@@ -209,6 +209,6 @@ assert "cat mix.lock" "old"
 
 # --all runs what the project has something for, whatever the list says.
 output="$(mise deps upgrade --all --dry-run)"
-assert_contains "echo '$output'" "echo new >mix.lock"
-assert_contains "echo '$output'" "cargo update"
-assert_contains "echo '$output'" "postgres postgres:16"
+assert_contains_text "$output" "echo new >mix.lock"
+assert_contains_text "$output" "cargo update"
+assert_contains_text "$output" "postgres postgres:16"

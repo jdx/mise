@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+
+# A host that has the terminal can ask something on it: this machine's progress
+# display must not draw over the question, or into the host's output.
+# https://github.com/jdx/mise/issues/18296
+
+mkdir -p fakebin source
+mise_bin=$(command -v mise)
+
+# every "host" is this machine: the remote command runs in a local shell
+cat >fakebin/ssh <<'EOS'
+#!/bin/sh
+# The first connection asks for a passphrase on the terminal, as ssh does even
+# when its streams are redirected.
+if test -n "$SSH_ASKS" && ! test -e "$SSH_ASKS"; then
+  : >"$SSH_ASKS"
+  printf 'ssh passphrase: ' >/dev/tty
+  read -r answer </dev/tty
+  echo "ssh-got:$answer" >/dev/tty
+fi
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    test "$2" = forward || exit 0
+    shift 2
+    ;;
+  -R)
+    ln -s "${2#*:}" "${2%%:*}"
+    exit $?
+    ;;
+  *)
+    shift
+    unset CLX_PROTOCOL_VERSION CLX_PARENT_ID CLX_PROGRESS_FD
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOS
+chmod +x fakebin/ssh
+export PATH="$PWD/fakebin:$PATH"
+
+cat >hook.sh <<'EOS'
+echo host-start
+sleep 0.5
+if test -n "$HOST_ASKS"; then
+  # like sudo: on the terminal, with no newline
+  printf 'sudo password: ' >/dev/tty
+  read -r answer </dev/tty
+  echo "host-got:$answer"
+fi
+sleep 0.5
+echo host-end
+EOS
+
+cat >source/mise.toml <<EOF2
+[bootstrap.remote.hosts.one]
+host = "one.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hosts.two]
+host = "two.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.hooks]
+final = "sh '$PWD/hook.sh'"
+EOF2
+
+cd source || exit 1
+
+python3 - <<'PY'
+import fcntl, os, pty, select, struct, subprocess, termios, time
+
+FRAME = b"\x1b[?2026h"
+
+def run(*args, answers=(), **overrides):
+    """Run the bootstrap on a terminal of its own. Each answer is typed only
+    after its question has been the last thing on the screen for a while."""
+    env = dict(os.environ)
+    for key in ("MISE_CLX", "MISE_QUIET", "MISE_SILENT", "MISE_RAW", "MISE_VERBOSE", "MISE_DEBUG",
+                "MISE_TRACE", "MISE_LOG_LEVEL", "MISE_CI", "CI", "AI_AGENT", "CLAUDECODE", "GITHUB_ACTIONS"):
+        env.pop(key, None)
+    env.update(TERM="xterm-256color", MISE_NO_HOOKS="0", MISE_TERMINAL_PROGRESS="0", **overrides)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    cmd = ["mise", "bootstrap", "remote", *args, "--yes", "--only", "final-hook"]
+    output = b""
+    waiting = list(answers)
+    asked = None
+    with subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                          preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as p:
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    try:
+                        output += os.read(master, 65536)
+                    except OSError:
+                        break
+                elif p.poll() is not None:
+                    break
+                if not waiting:
+                    continue
+                question, answer = waiting[0]
+                if asked is None and question in output:
+                    asked = time.monotonic()
+                if asked and time.monotonic() - asked > .6:
+                    assert output.endswith(question), (question, output)
+                    os.write(master, answer + b"\n")
+                    waiting.pop(0)
+                    asked = None
+            assert p.wait(5) == 0 and not waiting, (args, waiting, output)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            os.close(slave)
+            os.close(master)
+    return output
+
+def owned(output):
+    _, start, rest = output.partition(b"host-start")
+    body, end, _ = rest.partition(b"host-end")
+    assert start and end, output
+    return body
+
+# One host has the terminal. Nothing is drawn while its command does.
+one = run("one", answers=[(b"sudo password: ", b"open-sesame")], HOST_ASKS="1")
+assert b"host-got:open-sesame" in owned(one), one
+assert FRAME not in owned(one), one
+# Its lines start at the left margin, not behind a progress row.
+assert b"\nhost-start" in one and b"\nhost-got" in one and b"\nhost-end" in one, one
+
+# ssh itself can ask before there is a connection.
+ssh = run("one", answers=[(b"ssh passphrase: ", b"letmein")], SSH_ASKS=os.path.abspath("connected"))
+assert b"ssh-got:letmein" in ssh, ssh
+
+# Hosts that run one after the other get the terminal in turn.
+turns = run("--all")
+assert turns.count(b"host-end") == 2, turns
+assert FRAME not in owned(turns), turns
+
+# Hosts at the same time have no terminal, so the display keeps going.
+both = run("--all", "--parallel", "2")
+assert both.count(b"host-end") == 2, both
+assert FRAME in owned(both) and b"2/2 active" in both, both
+
+# ssh can ask again for a health check, but the check itself leaves the display on.
+check = run("one", "--rolling", "--health-check-host", "echo checking; sleep 1.5; test -t 0 || exit 0",
+            "--health-check-timeout", "20s")
+_, running, rest = check.partition(b"running the health check")
+during, passed, _ = rest.partition(b"health check passed (attempt 1")
+assert running and passed and b"Health check" in during and FRAME in during, check
+PY

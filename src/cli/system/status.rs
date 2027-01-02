@@ -106,6 +106,11 @@ impl SystemStatus {
             for s in statuses {
                 let auto_updates = s.state.auto_updates();
                 let desired_absent = s.request.desired == PackageDesiredState::Absent;
+                let held = if desired_absent {
+                    None
+                } else {
+                    mp.manager.held_back(&s, &mp.options).await
+                };
                 let (installed_version, state, reason) = match (&s.state, desired_absent) {
                     (PackageState::Missing, true) => ("".to_string(), "absent", None::<&str>),
                     (PackageState::Installed { version }, true)
@@ -145,7 +150,7 @@ impl SystemStatus {
                         (installed.clone(), "version mismatch", None)
                     }
                     #[cfg(unix)]
-                    (PackageState::Unavailable { reason }, _) => {
+                    (PackageState::Unavailable { reason, .. }, _) => {
                         ("".to_string(), "skipped", Some(reason.as_str()))
                     }
                     (PackageState::Unresolved { reason }, _) => {
@@ -164,7 +169,7 @@ impl SystemStatus {
                     if let Some(display_name) = &s.display_name {
                         package["name"] = json!(display_name);
                     }
-                    if let Some(reason) = reason {
+                    if let Some(reason) = reason.or(held.as_deref()) {
                         package["reason"] = json!(reason);
                     }
                     if auto_updates {
@@ -179,14 +184,7 @@ impl SystemStatus {
                         name.to_string(),
                         package_label(&s),
                         installed_version,
-                        if auto_updates {
-                            format!("{state} (auto-updates)")
-                        } else {
-                            reason.map_or_else(
-                                || state.to_string(),
-                                |reason| format!("{state} ({})", super::one_line(reason)),
-                            )
-                        },
+                        super::state_cell(state, reason, auto_updates, held.as_deref()),
                     ]);
                 }
             }

@@ -48,8 +48,8 @@ EOF_MISE
 
 output=$(MISE_TIMINGS=1 mise lock --platform "$TARGET_PLATFORM" 2>&1)
 printf '%s\n' "$output"
-assert_contains "echo '$output'" "Targeting 1 platform(s)"
-assert_contains "echo '$output'" "$TARGET_PLATFORM"
+assert_contains_text "$output" "Targeting 1 platform(s)"
+assert_contains_text "$output" "$TARGET_PLATFORM"
 
 EXPECTED_URL="https://example.com/base-${TARGET_AQUA_OS}-amd64-1.0.0.zip"
 assert_contains "cat mise.lock" "\"platforms.$TARGET_PLATFORM\""

@@ -1,5 +1,13 @@
 use super::*;
 
+/// Whether this platform installs casks of this kind at all: on Linux, only
+/// fonts.
+pub(super) fn platform_installs(cask: &Cask) -> bool {
+    !cfg!(target_os = "linux")
+        || cask_artifacts(cask)
+            .is_ok_and(|artifacts| validate_platform_support(cask, &artifacts).is_ok())
+}
+
 pub(super) fn validate_platform_support(cask: &Cask, artifacts: &CaskArtifacts) -> Result<()> {
     #[cfg(target_os = "linux")]
     {

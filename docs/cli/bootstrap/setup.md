@@ -11,9 +11,19 @@ description: "Receive and review a project from a computer running mise bootstra
 
 Receive and review a project from a computer running mise bootstrap offer
 
-On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. One-time access is the default. Use --pull to review and install automatic updates as root.
 
 ## Flags
+- **`--repo <OWNER/REPO>`** — Fetch this GitHub repository, skipping the source questions
+- **`--branch <REF>`** — Fetch a branch or tag
+
+  One-time setup follows the repository default branch. Recurring pulls default to main and treat short names as branches. For a tag with --pull, use the full ref, such as refs/tags/live.
+- **`--local`** — Receive a local snapshot, skipping the source questions
+- **`--plan`** — Print both computers' commands as JSON without pairing. Use with --repo or --local.
+- **`--pull`** — Enroll in recurring GitHub updates using a root-owned mise executable
+- **`--interval <DURATION>`** — Check for updates this often (default 30m, minimum 1m)
+- **`--user <NAME>`** — Account to act for during updates (defaults to the current user)
+- **`--skip-signature-verification`** — Let everyone who can update the ref run code as root
 - **`--internet`** — Use iroh's public relays to connect across networks with a pasted invitation
 - **`--direct`** — Use a pasted ID@HOST:PORT with no discovery or relay
 - **`--relay <HTTPS_URL>`** — Use this iroh relay instead of the public relays (implies --internet)

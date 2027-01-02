@@ -45,7 +45,7 @@ echo 'tools.dummy = "1.0.0"' >other/mise.toml
 # Unused, but not due.
 mise install dummy@1.0.1
 output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
-assert "grep -c 'not pruning' <<<'$output' || true" "0"
+assert_text "$(grep -c 'not pruning' <<<"$output")" "0"
 assert "jq '.entries[].remove_after' '$state'" "1"
 # The configs are not looked at again today.
 assert "test -f '$MISE_STATE_DIR/tool-purgatory.hidden-check'"
@@ -58,7 +58,7 @@ cat later.json >"$state"
 output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
 echo "$output"
 assert "ls $install"
-assert "grep -c '$warning' <<<'$output'" "1"
+assert_text "$(grep -c "$warning" <<<"$output")" "1"
 # Still due.
 assert "jq '.entries[].remove_after' '$state'" "1"
 
@@ -73,7 +73,7 @@ wait
 EOF
 output="$(eval "$restricted bash parallel.sh" 2>&1)"
 echo "$output"
-assert "grep -c '$warning' <<<'$output'" "1"
+assert_text "$(grep -c "$warning" <<<"$output")" "1"
 assert "ls $install"
 
 echo "=== what an interrupted cleanup removed already is finished ==="

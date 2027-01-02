@@ -18,10 +18,10 @@ rm -f mise.lock
 
 # Test that lock command generates lockfile for all 7 default platforms (including musl variants)
 output=$(mise lock 2>&1)
-assert_contains "echo '$output'" "Targeting 7 platform(s)"
-assert_contains "echo '$output'" "Processing 1 tool(s)"
-assert_contains "echo '$output'" "Updated"
-assert_contains "echo '$output'" "Lockfile written to"
+assert_contains_text "$output" "Targeting 7 platform(s)"
+assert_contains_text "$output" "Processing 1 tool(s)"
+assert_contains_text "$output" "Updated"
+assert_contains_text "$output" "Lockfile written to"
 
 # Verify lockfile was created with platform data
 assert "test -f mise.lock"
@@ -38,8 +38,8 @@ assert_contains "cat mise.lock" "github.com/jqlang/jq/releases"
 echo "=== Testing dry-run mode ==="
 rm -f mise.lock
 output=$(mise lock --dry-run 2>&1)
-assert_contains "echo '$output'" "Dry run - would update"
-assert_contains "echo '$output'" "aqua:jqlang/jq@1.7.1 for linux-x64"
+assert_contains_text "$output" "Dry run - would update"
+assert_contains_text "$output" "aqua:jqlang/jq@1.7.1 for linux-x64"
 # Lockfile should NOT be created in dry-run mode
 assert "test ! -f mise.lock"
 
@@ -47,9 +47,9 @@ echo "=== Testing platform filtering ==="
 rm -f mise.lock
 # Test filtering to specific platforms
 output=$(mise lock --platform linux-x64,macos-arm64 2>&1)
-assert_contains "echo '$output'" "Targeting 2 platform(s)"
-assert_contains "echo '$output'" "linux-x64"
-assert_contains "echo '$output'" "macos-arm64"
+assert_contains_text "$output" "Targeting 2 platform(s)"
+assert_contains_text "$output" "linux-x64"
+assert_contains_text "$output" "macos-arm64"
 
 # Verify lockfile only has the requested platforms
 assert_contains "cat mise.lock" "platforms.linux-x64"
@@ -65,7 +65,7 @@ cat <<EOF >mise.toml
 EOF
 
 output=$(mise lock --platform linux-x64 2>&1)
-assert_contains "echo '$output'" "Processing 2 tool(s)"
+assert_contains_text "$output" "Processing 2 tool(s)"
 assert_contains "cat mise.lock" "jqlang/jq"
 assert_contains "cat mise.lock" "mikefarah/yq"
 
@@ -73,7 +73,7 @@ echo "=== Testing tool filtering ==="
 rm -f mise.lock
 # Filter to only jq
 output=$(mise lock "aqua:jqlang/jq" --platform linux-x64 2>&1)
-assert_contains "echo '$output'" "Processing 1 tool(s)"
+assert_contains_text "$output" "Processing 1 tool(s)"
 assert_contains "cat mise.lock" "jqlang/jq"
 assert_not_contains "cat mise.lock" "mikefarah/yq"
 
@@ -102,11 +102,11 @@ backend = "aqua:jqlang/jq"
 EOF
 
 output=$(mise lock --minimum-release-age 2019-01-01 --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.7.1 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.6"
+assert_contains_text "$output" "jq@1.7.1 for linux-x64"
+assert_not_contains_text "$output" "jq@1.6"
 
 output=$(mise lock --before 2019-01-01 --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.7.1 for linux-x64"
+assert_contains_text "$output" "jq@1.7.1 for linux-x64"
 
 rm -f mise.lock
 mkdir -p "$MISE_DATA_DIR/installs/jq/1.7.1"
@@ -119,8 +119,8 @@ jq = "latest"
 EOF
 
 output=$(mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 cat <<EOF >mise.toml
 [tools]
@@ -128,8 +128,8 @@ jq = { version = "latest", install_before = "2019-01-01" }
 EOF
 
 output=$(mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 cat <<EOF >mise.toml
 [tools]
@@ -137,24 +137,24 @@ jq = { version = "latest", install_before = "2024-01-01" }
 EOF
 
 output=$(mise lock --minimum-release-age 2019-01-01 --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 output=$(mise lock --minimum-release-age 2019-01-01 --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 output=$(mise lock --minimum-release-age 2019-01-01 --platform linux-x64 --dry-run jq@latest 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 output=$(mise lock --minimum-release-age 2019-01-01 --platform linux-x64 --dry-run jq@1 2>&1)
-assert_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.7.1"
+assert_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "jq@1.7.1"
 
 output=$(mise lock --minimum-release-age 1d --platform linux-x64 --dry-run jq@latest 2>&1)
-assert_contains "echo '$output'" "jq@"
-assert_contains "echo '$output'" "for linux-x64"
+assert_contains_text "$output" "jq@"
+assert_contains_text "$output" "for linux-x64"
 rm -rf "$MISE_DATA_DIR/installs/jq/1.7.1"
 
 echo "=== Testing minimum release age filtering respects active lock scope ==="
@@ -171,8 +171,8 @@ jq = "1.7.1"
 EOF
 
 output=$(cd subdir && mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.7.1 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.6 for linux-x64"
+assert_contains_text "$output" "jq@1.7.1 for linux-x64"
+assert_not_contains_text "$output" "jq@1.6 for linux-x64"
 
 rm -rf subdir mise.lock
 cat <<EOF >mise.toml
@@ -187,9 +187,9 @@ jq = { version = "latest", install_before = "2024-01-01" }
 EOF
 
 output=$(cd subdir && mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "jq@1.7.1 for linux-x64"
-assert_not_contains "echo '$output'" "jq@1.6 for linux-x64"
-assert_not_contains "echo '$output'" "Processing 2 tool(s)"
+assert_contains_text "$output" "jq@1.7.1 for linux-x64"
+assert_not_contains_text "$output" "jq@1.6 for linux-x64"
+assert_not_contains_text "$output" "Processing 2 tool(s)"
 
 echo "=== Testing filtered dry-run skips prune lockfile read ==="
 cat <<EOF >mise.toml
@@ -212,8 +212,8 @@ EOF
 
 # With an explicit tool filter, dry-run should not show prune preview.
 output=$(mise lock "aqua:jqlang/jq" --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "Dry run - would update"
-assert_not_contains "echo '$output'" "Dry run - would prune"
+assert_contains_text "$output" "Dry run - would update"
+assert_not_contains_text "$output" "Dry run - would prune"
 
 echo "=== Testing help output ==="
 assert_contains "mise lock --help" "Create or refresh lockfile versions, checksums, and download URLs"

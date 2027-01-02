@@ -33,6 +33,8 @@ has a `global` link to the version global and system config select:
 mise updates it whenever it rebuilds the other runtime symlinks (`latest`, `3`),
 such as after `mise use -g` or `mise install`. Project config and `MISE_*_VERSION`
 variables do not change it, and a tool no global config selects has no link.
+Commands run with `--no-config` leave the link as it is, unless they uninstall
+the version it names.
 mise leaves a real directory named `global` alone.
 
 ## Put shims on PATH for GUI editors {#adding-shims-to-path-default-shell}

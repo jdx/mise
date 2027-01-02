@@ -173,7 +173,7 @@ class ReleaseAgeTests(unittest.TestCase):
                 ["bash", "-c", r'''
                     aws() { echo "$*" >>"$TEST_AWS_LOG"; }
                     curl() { :; }
-                    gh() { echo '[{"tag_name":"v2026.1.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}]'; }
+                    gh() { if [[ $2 == */latest ]]; then echo v2026.1.0; return; fi; echo '[{"tag_name":"v2026.1.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}]'; }
                     export -f aws curl gh
                     bash "$1" v2026.1.0
                 ''', "test", str(ROOT / "scripts/publish-version.sh")],
@@ -186,24 +186,31 @@ class ReleaseAgeTests(unittest.TestCase):
             self.assertLess(index, installer)
             self.assertIn("s3://mise/v2026.1.0/install.sh", calls[installer])
 
-    def publish_with_staged_keys(self, staged, missing=""):
+    def publish_with_staged_keys(self, staged, missing="", latest="v2026.1.0"):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "aws.log"
             env = os.environ.copy()
             env.update(CLOUDFLARE_ACCESS_KEY_ID="test", CLOUDFLARE_SECRET_ACCESS_KEY="test",
                        CLOUDFLARE_API_TOKEN="test", GITHUB_REPOSITORY="jdx/mise",
-                       TEST_AWS_LOG=str(log), TEST_STAGED=staged, TEST_MISSING=missing)
+                       TEST_AWS_LOG=str(log), TEST_STAGED=staged, TEST_MISSING=missing, TEST_LATEST=latest)
             result = subprocess.run(
                 ["bash", "-c", r'''
                     aws() { echo "$*" >>"$TEST_AWS_LOG"; case "$*" in *"head-object"*"--key $TEST_MISSING") [ -n "$TEST_MISSING" ] && return 254;; *list-objects-v2*) printf '%b\n' "$TEST_STAGED";; esac; }
                     curl() { :; }
-                    gh() { echo '[{"tag_name":"v2026.1.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}]'; }
+                    gh() { if [[ $2 == */latest ]]; then echo "$TEST_LATEST"; return; fi; echo '[{"tag_name":"v2026.1.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}]'; }
                     export -f aws curl gh
                     bash "$1" v2026.1.0
                 ''', "test", str(ROOT / "scripts/publish-version.sh")],
                 env=env, text=True, capture_output=True, check=False,
             )
             return result, log.read_text()
+
+    def test_stale_publication_stops_before_any_live_write(self):
+        result, calls = self.publish_with_staged_keys("v2026.1.0/promotion.json", latest="v2026.1.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to promote", result.stderr)
+        self.assertNotIn("s3 cp", calls)
+        self.assertNotIn("promotion.json", calls)
 
     def test_release_without_powershell_installer_still_publishes(self):
         result, calls = self.publish_with_staged_keys("None")

@@ -6,6 +6,8 @@
 //! hosts start in inventory order, at most `parallel` at a time, and no new
 //! host starts once `max_failures` hosts have failed.
 
+mod progress;
+pub use progress::{FleetProgress, highlights, totals};
 use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

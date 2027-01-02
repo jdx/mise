@@ -70,6 +70,15 @@ LUA
 chmod -R go-w system-plugins
 
 cat >mise.toml <<'TOML'
+[bootstrap.repeat.apps]
+for_each = ["alpha", "beta"]
+[bootstrap.repeat.apps.settings.desk.home]
+"{{ repeat.item }}" = "{{ repeat.item }}"
+TOML
+assert_contains "mise bootstrap settings status" "home.alpha"
+assert_contains "cat $HOME/desk.declared" "home.beta=beta"
+
+cat >mise.toml <<'TOML'
 [bootstrap.settings.desk.appearance]
 blur = true
 blur_strength = 4

@@ -67,6 +67,7 @@ pub struct UserServiceRequest {
     pub environment: IndexMap<String, String>,
     pub working_directory: Option<String>,
     pub requires_tools: bool,
+    pub requires_paths: Vec<String>,
     pub state: ServiceState,
     pub enabled: bool,
     pub origin: Option<ResourceOrigin>,
@@ -93,6 +94,12 @@ impl UserServiceRequest {
             bail!(
                 "user service name '{name}' must contain only letters, numbers, '.', '_', or '-'"
             );
+        }
+        if !config.requires_paths.is_empty() {
+            if !cfg!(target_os = "linux") {
+                bail!("user service '{name}': `requires_paths` needs systemd");
+            }
+            systemd::validate_required_paths(&name, &config.requires_paths)?;
         }
         if config.masked {
             bail!("user service '{name}' cannot be masked; use `state = \"absent\"` to remove it");
@@ -183,6 +190,7 @@ impl UserServiceRequest {
             environment: config.environment,
             working_directory: config.working_directory,
             requires_tools: config.requires_tools,
+            requires_paths: config.requires_paths,
             state: config.state,
             enabled: config.enabled,
             origin,
@@ -219,6 +227,7 @@ impl UserServiceRequest {
             ),
             restart_sec: Some("5s".to_string()),
             start: self.start(),
+            requires_paths: self.requires_paths.clone(),
             wanted_by: (!self.enabled).then(Vec::new),
             ..Default::default()
         };
@@ -324,25 +333,29 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     if requests.is_empty() {
         return Ok(requests);
     }
+    crate::unit_conflicts::check_services(
+        config,
+        requests.iter().filter_map(|request| {
+            let origin = request.origin.as_ref()?;
+            Some(crate::unit_conflicts::DeclaredService {
+                name: &request.name,
+                state: request.state,
+                gated: request.restart_when.is_some(),
+                origin,
+            })
+        }),
+    )?;
     // Names as declared, not the requests built from them: an entry that fails
-    // validation is skipped with a warning, but its unit or plist may already be
+    // validation is skipped with a warning, but its plist may already be
     // installed, and a service of the same name must not take it over. The same
     // goes for a `skip = true` entry, which leaves whatever is installed alone.
-    let mut units = std::collections::HashSet::new();
     let mut agents = std::collections::HashSet::new();
     for cf in config.config_files().values() {
         if let Some(sys) = cf.bootstrap_config() {
-            units.extend(sys.linux.systemd.units.into_iter().map(|(name, _)| name));
             agents.extend(sys.macos.launchd.agents.into_iter().map(|(name, _)| name));
         }
     }
     for request in &requests {
-        if units.contains(&request.name) {
-            bail!(
-                "user service '{}' is also declared in [bootstrap.linux.systemd.units]; declare it once",
-                request.name
-            );
-        }
         if agents.contains(&request.name) {
             bail!(
                 "user service '{}' is also declared in [bootstrap.macos.launchd.agents]; declare it once",
@@ -716,6 +729,12 @@ async fn status_one(request: &UserServiceRequest) -> Result<UserServiceStatus> {
         }
     };
     let mut out = UserServiceStatus::new(request, current.to_string(), action);
+    if action != ResourceAction::Noop
+        && (request.start() || request.enabled)
+        && let Some(path) = systemd::missing_path(&request.requires_paths)?
+    {
+        out.desired.push_str(&format!("; waiting for {path}"));
+    }
     out.path = Some(path);
     out.definition = Some(definition);
     Ok(out)
@@ -769,24 +788,33 @@ fn history_watcher_needs_restart(watch_lock_held: bool, failing_capture: Option<
         || failing_capture.is_some_and(crate::history::health::is_stale_watcher_schema_error)
 }
 
-/// Converge the given user services. Returns a reason when the platform's
-/// user service manager is unavailable and nothing was applied.
+#[derive(Default)]
+pub struct ApplyReport {
+    /// Why the whole section was skipped, if the manager was unavailable.
+    pub skipped_reason: Option<String>,
+    /// Services whose state could not be checked, even on a partial apply.
+    pub unchecked: Vec<String>,
+}
+
+/// Converge the given user services.
 pub async fn apply(
     requests: &[UserServiceRequest],
     dry_run: bool,
     yes: bool,
-) -> Result<Option<String>> {
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
     if requests.is_empty() {
-        return Ok(None);
+        return Ok(report);
     }
     if !is_available() {
         let reason = unavailable_reason();
         debug!("user services: skipping, {reason}");
-        return Ok(Some(reason));
+        report.skipped_reason = Some(reason);
+        report.unchecked = requests.iter().map(|req| req.name.clone()).collect();
+        return Ok(report);
     }
     let statuses = status(requests).await?;
     let mut targets = vec![];
-    let mut skipped = 0;
     for status in &statuses {
         match status.action {
             ResourceAction::Noop => {
@@ -801,7 +829,7 @@ pub async fn apply(
                 }
             }
             ResourceAction::Unknown => {
-                skipped += 1;
+                report.unchecked.push(status.name.clone());
                 warn!(
                     "user service {}: {}; not written",
                     status.name, status.current
@@ -810,12 +838,12 @@ pub async fn apply(
             _ => targets.push((status.request.clone(), Restart::Converge)),
         }
     }
-    let applied = statuses.len() - targets.len() - skipped;
+    let applied = statuses.len() - targets.len() - report.unchecked.len();
     if applied > 0 {
         info!("user services: {applied} service(s) already applied");
     }
     if targets.is_empty() {
-        return Ok(None);
+        return Ok(report);
     }
     let list = targets
         .iter()
@@ -825,7 +853,7 @@ pub async fn apply(
         let msg = format!("user services: apply {}?", list.join(", "));
         if !mise_ui::prompt::confirm(msg)?.is_yes() {
             info!("user services: skipped");
-            return Ok(None);
+            return Ok(report);
         }
     }
     // one of these may be the history watcher, which must not wait for the
@@ -834,7 +862,18 @@ pub async fn apply(
     // A service whose restart waits for its `restart_when` check is applied
     // after the others, as soon as its check passes.
     let mut gated = vec![];
-    for (request, restart) in targets {
+    let mut waiting = vec![];
+    for (request, mut restart) in targets {
+        if request.state != ServiceState::Absent
+            && !request.requires_paths.is_empty()
+            && request.systemd_request()?.stage_if_waiting(dry_run, true)?
+        {
+            waiting.push(request.name.clone());
+            if request.start() || !is_running(&request).await? {
+                continue;
+            }
+            restart = Restart::StopOnly;
+        }
         match &request.restart_when {
             Some(check) if is_running(&request).await? => gated.push(Gated {
                 name: request.name.clone(),
@@ -848,19 +887,32 @@ pub async fn apply(
         "user services",
         gated,
         dry_run,
-        |(request, restart)| async move { apply_one(&request, restart, dry_run).await },
+        async |(request, restart)| {
+            if restart != Restart::StopOnly
+                && request.state != ServiceState::Absent
+                && !request.requires_paths.is_empty()
+                && request.systemd_request()?.stage_if_waiting(dry_run, true)?
+            {
+                waiting.push(request.name.clone());
+                if !request.start() {
+                    systemd::stop_only(&request.systemd_request()?.unit, dry_run).await?;
+                }
+                return Ok(());
+            }
+            apply_one(&request, restart, dry_run).await
+        },
     )
     .await?;
     if !dry_run {
         let applied = list
             .into_iter()
-            .filter(|name| !outcome.held.contains(name))
+            .filter(|name| !outcome.held.contains(name) && !waiting.contains(name))
             .collect::<Vec<_>>();
         if !applied.is_empty() {
             info!("user services: applied {}", applied.join(", "));
         }
     }
-    Ok(None)
+    Ok(report)
 }
 
 /// Whether the service's process is running now, so that applying it would
@@ -883,6 +935,8 @@ enum Restart {
     Converge,
     /// Restart regardless: the registered process is not the wanted one.
     Forced,
+    /// Stop without changing enablement or the installed definition.
+    StopOnly,
 }
 
 async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool) -> Result<()> {
@@ -891,6 +945,9 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
         return Ok(());
     }
     if cfg!(target_os = "linux") {
+        if restart == Restart::StopOnly {
+            return systemd::stop_only(&request.systemd_request()?.unit, dry_run).await;
+        }
         // `systemctl restart` restarts a running unit whatever changed
         systemd::apply(&[request.systemd_request()?], dry_run)
             .await

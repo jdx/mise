@@ -70,6 +70,86 @@ pub(super) async fn forward(
     Ok(builder.body(Body::new(response.into_body()))?)
 }
 
+fn isolated_git(dir: &Path) -> tokio::process::Command {
+    let mut git = tokio::process::Command::new("git");
+    git.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "http")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir(dir)
+        .args(["-c", "http.followRedirects=false"])
+        .kill_on_drop(true);
+    git
+}
+
+async fn prepare_clone(
+    url: &str,
+    checkout: &Path,
+    git_ref: Option<&str>,
+) -> Result<tokio::process::Command> {
+    let parent = checkout
+        .parent()
+        .ok_or_else(|| jdx_err::err!("missing checkout parent"))?;
+    let mut git = isolated_git(parent);
+    // clone --branch accepts short names and prefers a branch over a tag
+    // with the same name. Fetch a fully qualified ref by its exact name
+    // into an empty repository, preserving it for the reviewed checkout.
+    if let Some(reference) = git_ref.filter(|name| name.starts_with("refs/")) {
+        if !isolated_git(parent)
+            .args(["check-ref-format", reference])
+            .status()
+            .await?
+            .success()
+        {
+            bail!("invalid full Git ref");
+        }
+        tokio::fs::create_dir(checkout).await?;
+        for args in [
+            &["init", "--quiet", "--template="][..],
+            &["config", "core.hooksPath", "/dev/null"],
+            &["remote", "add", "origin", "--", url],
+        ] {
+            if !isolated_git(checkout).args(args).status().await?.success() {
+                bail!("could not initialize paired checkout");
+            }
+        }
+        // The later checkout sets up tracking from the remote-tracking
+        // branch. Keep tags and other exact refs under their original names.
+        let destination = reference
+            .strip_prefix("refs/heads/")
+            .map(|branch| format!("refs/remotes/origin/{branch}"))
+            .unwrap_or_else(|| reference.to_owned());
+        git.current_dir(checkout).args([
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            "origin",
+            &format!("{reference}:{destination}"),
+        ]);
+    } else {
+        git.args([
+            "clone",
+            "--depth=1",
+            "--no-checkout",
+            "--template=",
+            "--config",
+            "core.hooksPath=/dev/null",
+        ]);
+        if let Some(reference) = git_ref {
+            git.args(["--branch", reference]);
+        }
+        git.args(["--", url]).arg(checkout);
+    }
+    Ok(git)
+}
+
 /// No checkout, hooks, global Git configuration, local credential helper,
 /// submodule fetches or transfer of the capability into the stored origin.
 pub async fn clone_git(
@@ -81,35 +161,7 @@ pub async fn clone_git(
     let url = format!("https://github.com/{}.git", repository(repo)?);
     let (sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
-    let mut git = tokio::process::Command::new("git");
-    git.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ALLOW_PROTOCOL", "http")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .current_dir(
-            checkout
-                .parent()
-                .ok_or_else(|| jdx_err::err!("missing checkout parent"))?,
-        )
-        .args([
-            "-c",
-            "http.followRedirects=false",
-            "clone",
-            "--depth=1",
-            "--no-checkout",
-            "--template=",
-            "--config",
-            "core.hooksPath=/dev/null",
-        ]);
-    if let Some(reference) = git_ref {
-        git.args(["--branch", reference]);
-    }
-    git.args(["--", &url]).arg(checkout);
+    let git = prepare_clone(&url, checkout, git_ref).await?;
     tokio::pin!(connection);
     tokio::select! {
         result = &mut connection => {
@@ -132,6 +184,69 @@ pub async fn clone_git(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn full_ref_chooses_between_branch_and_tag() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        for args in [
+            &["init", "--quiet", "--template=", "--initial-branch=live"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "Test"],
+            &["commit", "--allow-empty", "-m", "tag"],
+            &["tag", "live"],
+            &["commit", "--allow-empty", "-m", "branch"],
+        ] {
+            assert!(
+                isolated_git(source.path())
+                    .args(args)
+                    .status()
+                    .await?
+                    .success()
+            );
+        }
+        let url = source.path().to_str().unwrap();
+        for (reference, expected) in [("refs/tags/live", "tag"), ("refs/heads/live", "branch")] {
+            let checkout = source.path().join(expected);
+            let mut git = prepare_clone(url, &checkout, Some(reference)).await?;
+            assert!(
+                git.env("GIT_ALLOW_PROTOCOL", "file")
+                    .status()
+                    .await?
+                    .success()
+            );
+            if expected == "branch" {
+                assert!(
+                    isolated_git(&checkout)
+                        .args([
+                            "checkout",
+                            "-B",
+                            "live",
+                            "--track",
+                            "refs/remotes/origin/live"
+                        ])
+                        .status()
+                        .await?
+                        .success()
+                );
+                let upstream = isolated_git(&checkout)
+                    .args(["for-each-ref", "--format=%(upstream)", "refs/heads/live"])
+                    .stdout(Stdio::piped())
+                    .output()
+                    .await?;
+                assert_eq!(
+                    String::from_utf8(upstream.stdout)?.trim(),
+                    "refs/remotes/origin/live"
+                );
+            }
+            let output = isolated_git(&checkout)
+                .args(["log", "-1", "--format=%s", reference])
+                .stdout(Stdio::piped())
+                .output()
+                .await?;
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn only_git_reads_for_the_approved_repository() -> Result<()> {
         let mut upstream = mockito::Server::new_async().await;

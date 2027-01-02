@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+# The *_text assertions of assert.sh treat captured output as data. Nothing in it may end
+# a quoted string or run.
+
+text="it's line one
+it's \"line two\" with \`touch ran\` and \$(touch ran)
+\$HOME \\n 'quoted'"
+
+assert_text "$text" "$text"
+assert_contains_text "$text" "it's line one"
+assert_contains_text "$text" "one
+it's"
+assert_contains_text "$text" '$(touch ran)'
+assert_contains_text "$text" '`touch ran`'
+assert_contains_text "$text" "\$HOME \\n 'quoted'"
+assert_not_contains_text "$text" "$HOME"
+assert_not_contains_text "$text" "its line one"
+assert_not_contains_text "$text" "line two with"
+
+# fails ASSERTION TEXT EXPECTED: it does not hold, and says what the text was.
+fails() {
+  local message
+  message="$("$@" 2>&1)" && fail "$1 passed for '$3'"
+  [[ $message == *"$2"* ]] || fail "$1 did not show the text: $message"
+}
+fails assert_text "$text" "its line one"
+fails assert_text "$text" ""
+fails assert_contains_text "$text" "its line one"
+fails assert_contains_text "$text" "$HOME"
+fails assert_not_contains_text "$text" "it's line one"
+fails assert_not_contains_text "$text" '$(touch ran)'
+
+[[ ! -e ran ]] || fail "an assertion ran part of the text"

@@ -14,7 +14,7 @@ and enables and starts it with `systemctl --user`.
 Units run as you, in your systemd user manager. To run one program in the
 background on Linux, macOS, and Windows from a single declaration, use a
 [user service](/bootstrap/services.html#user-services) instead; a name cannot
-be declared in both places, because both write the same unit file. Use this
+be [declared in both places](#how-configs-combine). Use this
 section for systemd features such as timers, unit dependencies, hardening, and
 environment files. For units that the system manager runs, such as a database
 installed by a package, use [system services](/bootstrap/services.html#system-services).
@@ -195,7 +195,23 @@ To leave an inherited unit alone instead of replacing it, set
 [`skip = true`](/bootstrap.html#skip).
 
 If an entry changes between a service and a timer, apply stops, disables, and
-deletes the old unit. mise manages only unit files in `~/.config/systemd/user`
+deletes the old unit, so `dev.mise.<name>` is never both. A
+[user service](/bootstrap/services.html#user-services) uses that name too. When
+one is declared with the name of a unit here, `apply`, `status` and dry runs of
+either section fail before changing a unit, and name both entries. Give a timer
+a name of its own, and point it at the service with `unit`:
+
+```toml
+[bootstrap.services.agent]
+scope = "user"
+command = "~/.local/bin/agent"
+
+[bootstrap.linux.systemd.units.agent-timer]
+on_boot_sec = "5min"
+unit = "agent"
+```
+
+mise manages only unit files in `~/.config/systemd/user`
 whose names start with `dev.mise.`.
 
 ## Remove a unit
@@ -326,12 +342,13 @@ BusName=com.example.MyService
 
 `[Install]` and mise keys:
 
-| Key            | Effect                                                                                                                                                         |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wanted_by`    | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it                             |
-| `start`        | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                                                      |
-| `restart_when` | A check that must pass before mise restarts or stops the active unit; services only. See [Restart only when it is safe](/bootstrap/services.html#restart-when) |
-| `state`        | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                                                           |
+| Key              | Effect                                                                                                                                                         |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wanted_by`      | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it                             |
+| `start`          | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                                                      |
+| `requires_paths` | Absolute paths needed before starting a systemd service. See [Wait for registration](/bootstrap/services.html#requires-paths)                                  |
+| `restart_when`   | A check that must pass before mise restarts or stops the active unit; services only. See [Restart only when it is safe](/bootstrap/services.html#restart-when) |
+| `state`          | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                                                           |
 
 Unit names may contain letters, numbers, `.`, `_`, `-`, and `@`.
 

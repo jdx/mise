@@ -12,3 +12,34 @@ assert_fail "mise bootstrap --dry-run offer </dev/null" "--dry-run belongs"
 assert_fail "mise bootstrap setup --direct </dev/null" "interactive terminal"
 assert_fail "mise bootstrap offer --internet </dev/null" "interactive terminal"
 assert_fail "mise bootstrap offer --relay https://relay.example.org </dev/null" "interactive terminal"
+
+# An agent can prepare a handoff without a terminal. Neither command it
+# produces should carry an approval, and --dry-run still needs a person.
+plan="mise bootstrap setup --plan --repo example/workstation --branch stable --internet --dry-run </dev/null"
+assert "$plan | jq -r '.setup | join(\" \")'" "mise bootstrap setup --repo example/workstation --branch stable --internet --dry-run"
+assert "mise bootstrap setup --plan=true --local | jq -r '.setup | join(\" \")'" "mise bootstrap setup --local"
+assert "$plan | jq -r '.offer | join(\" \")'" "mise bootstrap offer --internet"
+assert "$plan | jq -r '.requires_terminal and (.ask_to_apply | not)'" true
+assert "mise bootstrap setup --plan --local --direct </dev/null | jq -r '.offer[-1]'" "--direct"
+assert "mise bootstrap setup --plan --repo a/b --rendezvous wss://invalid.example --relay https://relay.invalid | jq -r '.offer | join(\" \")'" "mise bootstrap offer --relay https://relay.invalid --rendezvous wss://invalid.example"
+assert_fail "mise bootstrap setup --repo example/workstation --dry-run --yes </dev/null" "interactive terminal"
+assert_fail "mise bootstrap setup --local --plan --internet" "local snapshots"
+assert_fail "mise bootstrap setup --plan --repo user/name.git" "without .git"
+assert_fail "mise bootstrap setup --plan --repo user/name --branch=bad:branch" "invalid branch"
+assert_fail "mise bootstrap setup --plan --local --rendezvous https://invalid.example" "wss://"
+assert_fail "mise bootstrap setup --plan" "--repo"
+
+pull="mise bootstrap setup --plan --repo example/workstation --pull"
+assert "$pull --user ops --interval 5m | jq -r '.pull | [.user, .interval, .ref, .runs_as_root, .verify_signatures] | @csv'" '"ops","5m","main",true,true'
+assert "$pull --branch live --skip-signature-verification | jq -r '.pull.verify_signatures'" false
+assert "$pull --direct | jq -r '.offer | join(\" \")'" 'mise bootstrap offer --direct'
+assert "$pull | jq -r '.setup | join(\" \")'" 'mise bootstrap setup --repo example/workstation --pull'
+assert_fail "mise --no-hooks bootstrap setup --plan --repo example/workstation --pull" "cannot preserve --no-hooks"
+assert_fail "MISE_NO_HOOKS=1 $pull" "cannot preserve --no-hooks"
+assert_fail "mise --no-env bootstrap setup --plan --repo example/workstation --pull" "cannot preserve --no-env"
+assert_fail "MISE_NO_ENV=1 $pull" "cannot preserve --no-env"
+assert_fail "$pull --interval 10s" "at least one minute"
+assert_fail "$pull --branch bad..ref" "valid branch"
+assert_fail "$pull --dry-run" "--dry-run"
+assert_fail "mise bootstrap setup --plan --local --pull"
+assert_fail "mise bootstrap setup --repo example/workstation --pull --yes </dev/null" "interactive terminal"

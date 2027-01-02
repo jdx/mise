@@ -25,6 +25,25 @@ to put mise's tool directories first for that invocation.
 env = "MISE_ACTIVATE_AGGRESSIVE"
 type = "Bool"
 
+[activate_completions]
+description = "Let `mise activate` register completions for mise and the active tools."
+docs = """
+With this set to `true`, `mise activate` registers shell completions in bash,
+zsh, fish and PowerShell, for `mise` and for the commands of the tools active in
+the current directory. `mise activate --completions` does the same for one shell,
+and `--no-completions` turns it off for one. Restart your shell after changing
+it.
+
+It is off by default because registering completions adds time to shell startup
+and to each directory change. mise never registers them in a shell that is not
+interactive or that an AI agent runs, whatever this is set to.
+
+Completions you install with `mise completion --install` do not need this. See
+[completions](/dev-tools/packslip-resources.html#completions).
+"""
+env = "MISE_ACTIVATE_COMPLETIONS"
+type = "Bool"
+
 [activate_shims]
 default = true
 description = "Let `mise activate` add the shims directories to `PATH` for auto-install and lazy tools."
@@ -739,6 +758,17 @@ every version shares [`dotnet.dotnet_root`](#dotnet.dotnet_root) and
 """
 env = "MISE_DOTNET_ISOLATED"
 type = "Bool"
+
+[dotnet.mirror_url]
+default_docs = "https://builds.dotnet.microsoft.com/dotnet"
+description = "Base URL for .NET release metadata and SDK and runtime downloads."
+docs = """
+Bypasses the mise versions host for .NET. To mirror the installer scripts too,
+see [Installing from a mirror](/lang/dotnet.html#installing-from-a-mirror).
+"""
+env = "MISE_DOTNET_MIRROR_URL"
+optional = true
+type = "Url"
 
 [dotnet.package_flags]
 default = []
@@ -3279,10 +3309,10 @@ type = "ListString"
 
 [packslip.compinit]
 default = true
-description = "Let zsh activation run `compinit -i` to register packslip completions when `compdef` is not defined yet."
+description = "Let zsh activation run `compinit -i` to register tool completions when `compdef` is not defined yet."
 docs = """
-Packslip completions are registered with zsh's `compdef`. When `compdef` does
-not exist yet, `mise activate zsh` runs `compinit -i` itself so registration
+This applies when [`activate_completions`](#activate_completions) is on. Tool
+completions are registered with zsh's `compdef`. When `compdef` does not exist yet, `mise activate zsh` runs `compinit -i` itself so registration
 can proceed. A plugin manager that defers `compinit` (zinit, for example) then
 runs it a second time, and mise's run writes the default `~/.zcompdump`.
 
@@ -4320,6 +4350,20 @@ the built-in one. See [The mise skill](/agents.html#mise-skill).
 env = "MISE_SKILLS_BUILTIN"
 type = "Bool"
 
+[skills.builtin_sync]
+default = true
+description = "Automatically link mise's own skill when skills.auto_sync is enabled."
+docs = """
+Set this to false if the mise agent plugin already provides the skill.
+Unlike [`skills.builtin`](#skills.builtin), this leaves the skill available to
+`mise skills ls` and explicit `mise skills sync --global` or `--dir` commands.
+It applies to all automatic sync destinations. Existing links stay in place
+unless [`skills.prune`](#skills.prune) is enabled. Skills declared in `[skills]`
+or supplied by tools still sync, even if named `mise`.
+"""
+env = "MISE_SKILLS_BUILTIN_SYNC"
+type = "Bool"
+
 [skills.dir]
 description = "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`."
 docs = """
@@ -5196,7 +5240,7 @@ env = "MISE_TASK_MONOREPO_RESPECT_GITIGNORE"
 type = "Bool"
 
 [task.output]
-default_docs = "`interleave` when tasks run one at a time, otherwise `prefix`"
+default_docs = "`prefix` with live terminal progress or parallel tasks, otherwise `interleave`"
 description = "Default output style for `mise run`."
 docs = """
 How much mise prints is a separate choice: [`task.quiet`](#task.quiet),

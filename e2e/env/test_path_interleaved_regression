@@ -33,10 +33,10 @@ eval "$(mise hook-env -s bash)"
 
 # Verify that all Homebrew paths are still present
 # The bug would cause paths after /usr/local/bin to be lost
-assert_contains "echo $PATH" "/opt/homebrew/opt/curl/bin"
-assert_contains "echo $PATH" "/opt/homebrew/opt/findutils/libexec/gnubin"
-assert_contains "echo $PATH" "/opt/homebrew/opt/grep/libexec/gnubin"
+assert_contains_text "$PATH" "/opt/homebrew/opt/curl/bin"
+assert_contains_text "$PATH" "/opt/homebrew/opt/findutils/libexec/gnubin"
+assert_contains_text "$PATH" "/opt/homebrew/opt/grep/libexec/gnubin"
 
 # Verify system paths are still present
-assert_contains "echo $PATH" "/usr/local/bin"
-assert_contains "echo $PATH" "/usr/bin"
+assert_contains_text "$PATH" "/usr/local/bin"
+assert_contains_text "$PATH" "/usr/bin"

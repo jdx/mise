@@ -230,6 +230,13 @@ it.
 complete mise's commands, flags, tools, versions and task names. The scripts are
 self-contained and do not need the separate `usage` CLI.
 
+Activation does not register completions unless you ask for it. With
+[`mise activate --completions`](/dev-tools/packslip-resources.html#use-completions)
+and `experimental = true`, it registers them for `mise` itself in bash, zsh,
+fish and PowerShell, so you can skip `--install`. In zsh, initialize completion
+with `compinit` as usual. To keep your own registration, set `mise = false`
+under `[completions]`.
+
 The Homebrew, Arch Linux (pacman), apt (extrepo and Ubuntu PPA) and COPR (dnf)
 packages install bash, zsh and fish completions for you. The yum and zypper
 repository and the mise.run installer do not.

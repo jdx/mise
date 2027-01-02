@@ -12,7 +12,7 @@ mkdir -p mod
 # Generated where the mise executable is not on PATH, so the module prepends its directory.
 env PATH=/usr/bin:/bin "$mise_bin" activate nu >mod/real.nu
 exe_dir="$(sed -n "s/^.*| prepend r#'\(.*\)'#)\$/\1/p" mod/real.nu | head -n1)"
-assert_contains "echo dir=$exe_dir" "dir=/"
+assert_contains_text "dir=$exe_dir" "dir=/"
 
 cat >stub-deactivate <<'SH'
 #!/bin/sh

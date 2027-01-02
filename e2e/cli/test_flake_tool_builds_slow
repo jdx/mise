@@ -103,8 +103,8 @@ done <../files
 echo again >notes
 new=$(run mise nix run .#first)
 built 1
-assert_contains "echo '$new'" "first "
-assert_not_contains "echo '$new'" "bad"
+assert_contains_text "$new" "first "
+assert_not_contains_text "$new" "bad"
 [[ $(sed -n 1p <<<"$new") != $(sed -n 1p <<<"$first") ]] || fail "a changed file was used"
 assert "sed -n 2p <<<'$new'" "$(sed -n 2p <<<"$first")"
 
@@ -125,7 +125,7 @@ not_built
 sed -i.bak 's/echo library /echo changed /' flake.nix
 rm flake.nix.bak
 changed=$(run mise nix run .#first)
-assert_contains "echo '$changed'" "changed "
+assert_contains_text "$changed" "changed "
 built 2
 
 # Another project builds for itself.

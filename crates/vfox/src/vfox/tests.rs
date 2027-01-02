@@ -43,6 +43,7 @@ impl Vfox {
             github_token: None,
             github_token_resolver: None,
             runtime_env_type: None,
+            tool_lookup: None,
             url_rewriter: None,
             http_headers_resolver: None,
             download_progress: None,

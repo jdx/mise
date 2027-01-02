@@ -3,6 +3,11 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/build-ubuntu.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed'
+        - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
     '.github/workflows/cloudflare-deploy.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/comment-release-fixes.yml': []
@@ -13,9 +18,8 @@ workflows:
         - 'jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
     '.github/workflows/dependency-updates.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
-        - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
+        - 'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
     '.github/workflows/docker.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -57,7 +61,7 @@ workflows:
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
     '.github/workflows/ppa-publish.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
     '.github/workflows/pr-closer.yml':
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/prune-r2-releases.yml':
@@ -77,12 +81,18 @@ workflows:
     '.github/workflows/release-notes-preview.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
+    '.github/workflows/release-macos.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
+        - 'jdx/workflows@v1'
     '.github/workflows/release-plz.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/release-preview.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -98,7 +108,7 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
         - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'
     '.github/workflows/runner-check.yml': []
     '.github/workflows/snapcraft-publish.yml':
@@ -110,14 +120,14 @@ workflows:
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
     '.github/workflows/test-impl.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'
@@ -125,7 +135,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+        - 'jdx/workflows@v1'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         - 'taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8'
     '.github/workflows/test-vfox-impl.yml':
@@ -233,11 +243,24 @@ dependencies:
         commit: 'sha1-186c1e6956aee58542de6e7351b962c1cfdb5f59'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f':
+        ref: 'v5.9.1'
+        commit: 'sha1-bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        owner_id: 216188
+        repo_id: 738284564
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
     'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed':
         ref: 'v1.10.2'
         commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         owner_id: 216188
         repo_id: 1345301886
+    'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e':
+        ref: 'v0.1.1'
+        commit: 'sha1-ff3c001d449283c2187fe657694486b99e0c840e'
+        owner_id: 216188
+        repo_id: 1518667104
     'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041':
         ref: 'v1.12.1'
         commit: 'sha1-9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
@@ -250,9 +273,9 @@ dependencies:
         commit: 'sha1-cfa2025cb55ac202d3e329fc4cc412449de884e2'
         owner_id: 216188
         repo_id: 1259594900
-    'jdx/workflows@70c416727cc1ecd495dfc01330b7c7a120ea0e03':
-        ref: 'v1.5.0'
-        commit: 'sha1-70c416727cc1ecd495dfc01330b7c7a120ea0e03'
+    'jdx/workflows@v1':
+        ref: 'v1'
+        commit: 'sha1-d915122ff3d01a653c5e3f791eca49f295acf762'
         owner_id: 216188
         repo_id: 1396646262
     'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9':

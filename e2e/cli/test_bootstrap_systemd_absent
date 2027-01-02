@@ -206,3 +206,127 @@ assert_fail "test -e $STATE/edit-on-check/dev.mise.backup-timer.timer"
 assert_succeed "test -f $UNITS/dev.mise.backup-timer.timer"
 assert_succeed "test -f $UNITS/dev.mise.backup-timer.service"
 assert_fail "test -e $UNITS/dev.mise.backup.service"
+
+# An unregistered service is installed but left disabled across applies.
+cat <<EOF >mise.toml
+[bootstrap.linux.systemd.units.runner]
+exec_start = "/bin/true"
+requires_paths = ["$STATE/registered"]
+
+[bootstrap.linux.systemd.units.runner-boot]
+unit = "runner"
+on_boot_sec = "5m"
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --dry-run" "waits for $STATE/registered"
+assert_contains "mise bootstrap linux systemd-units apply --yes" "waits for $STATE/registered"
+assert_succeed "test -f $UNITS/dev.mise.runner.service"
+assert_fail "test -e $STATE/enabled/dev.mise.runner.service"
+assert_fail "test -e $STATE/active/dev.mise.runner.service"
+assert_fail "test -e $STATE/enabled/dev.mise.runner-boot.timer"
+assert_fail "test -e $STATE/active/dev.mise.runner-boot.timer"
+touch "$STATE/registered"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -e $STATE/enabled/dev.mise.runner.service"
+assert_succeed "test -e $STATE/active/dev.mise.runner.service"
+
+assert_succeed "test -e $STATE/active/dev.mise.runner-boot.timer"
+
+# schema: invalid
+cat <<'EOF' >mise.toml
+[bootstrap.linux.systemd.units.runner]
+exec_start = "/bin/true"
+requires_paths = ["relative"]
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --dry-run 2>&1" "must be an absolute path"
+
+# Timers and transitive dependencies can also start a user service defined
+# in the other section. Ordering alone must not block unrelated units.
+cat <<EOF >mise.toml
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/true"
+requires_paths = ["$STATE/agent-ready"]
+
+[bootstrap.linux.systemd.units.agent-timer]
+unit = "agent"
+on_boot_sec = "5m"
+
+[bootstrap.linux.systemd.units.client]
+exec_start = "/bin/true"
+requires = ["dev.mise.agent.service"]
+
+[bootstrap.linux.systemd.units.frontend]
+exec_start = "/bin/true"
+wants = ["dev.mise.client.service"]
+
+[bootstrap.linux.systemd.units.other]
+exec_start = "/bin/true"
+after = ["dev.mise.agent.service"]
+EOF
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_fail "test -e $STATE/active/dev.mise.agent-timer.timer"
+assert_fail "test -e $STATE/active/dev.mise.client.service"
+assert_fail "test -e $STATE/active/dev.mise.frontend.service"
+assert_succeed "test -e $STATE/active/dev.mise.other.service"
+touch "$STATE/agent-ready"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -e $STATE/active/dev.mise.agent-timer.timer"
+assert_succeed "test -e $STATE/active/dev.mise.frontend.service"
+
+# Without Unit=, systemd targets the service with the timer's stem.
+cat <<EOF >mise.toml
+[bootstrap.services."dev.mise.cleanup.service"]
+scope = "user"
+requires_paths = ["$STATE/cleanup-ready"]
+
+[bootstrap.linux.systemd.units.cleanup]
+on_boot_sec = "5m"
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --yes" "waits for $STATE/cleanup-ready"
+assert_fail "test -e $STATE/active/dev.mise.cleanup.timer"
+touch "$STATE/cleanup-ready"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -e $STATE/active/dev.mise.cleanup.timer"
+
+# A managed user service inherits the paths of its adopted sibling timer
+# before any dependent units are selected.
+cat <<EOF >mise.toml
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/true"
+
+[bootstrap.services."dev.mise.agent.timer"]
+scope = "user"
+requires_paths = ["$STATE/timer-ready"]
+
+[bootstrap.linux.systemd.units.consumer]
+exec_start = "/bin/true"
+requires = ["dev.mise.agent.service"]
+EOF
+assert_contains "mise bootstrap linux systemd-units apply --yes" "waits for $STATE/timer-ready"
+assert_fail "test -e $STATE/active/dev.mise.consumer.service"
+
+# Conflicts in unrelated roots don't block a systemd-only command. Once a
+# declaration names the dependency, validate every declaration of its name.
+mkdir -p roots/a roots/b
+cat <<EOF >mise.toml
+[bootstrap]
+config_roots = ["roots/*"]
+
+[bootstrap.linux.systemd.units.consumer]
+exec_start = "/bin/true"
+requires = ["dev.mise.agent.service"]
+EOF
+echo '[bootstrap.services.agent]' >roots/a/mise.toml
+cat <<EOF >roots/b/mise.toml
+[bootstrap.services.agent]
+enabled = false
+EOF
+assert_succeed "mise bootstrap linux systemd-units apply --dry-run"
+cat <<EOF >roots/b/mise.toml
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/true"
+requires_paths = ["$STATE/ready"]
+EOF
+assert_fail "mise bootstrap linux systemd-units apply --dry-run" "conflicting bootstrap service declarations for agent"

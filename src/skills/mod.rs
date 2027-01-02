@@ -592,14 +592,6 @@ pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<D
     }
 }
 
-/// Whether `skills.auto_sync` links a skill that depends on no tool or
-/// `[skills]` entry: mise's own. An install with nothing to install has it to
-/// link all the same.
-pub fn auto_syncs_builtin() -> bool {
-    let settings = Settings::get();
-    settings.skills.auto_sync && settings.skills.builtin
-}
-
 /// Bring mise's own skill, if it was written before, up to date with this
 /// mise, so the links to it show this version's docs after an upgrade.
 pub fn refresh_builtin() {
@@ -968,7 +960,9 @@ async fn auto_sync_into(
                     unknown.append(&mut skills.unknown);
                     for skill in skills.found {
                         if builtin::is_builtin(&skill) {
-                            own.push(skill);
+                            if plan.settings.skills.builtin_sync {
+                                own.push(skill);
+                            }
                         } else if reserved.contains(&skill.name) {
                             debug!("skill {} is declared by another project", skill.name);
                         } else if !found.iter().any(|other| {

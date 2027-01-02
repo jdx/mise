@@ -66,9 +66,9 @@ mise deps --force 2>&1
 
 # dep-first must appear before dep-second
 output=$(cat prepare2.log)
-assert_contains "echo '$output'" "DEP-FIRST"
-assert_contains "echo '$output'" "DEP-SECOND"
-assert_contains "echo '$output'" "INDEPENDENT"
+assert_contains_text "$output" "DEP-FIRST"
+assert_contains_text "$output" "DEP-SECOND"
+assert_contains_text "$output" "INDEPENDENT"
 
 # Verify dep-first is before dep-second in the log
 dep_first_line=$(grep -n "DEP-FIRST" prepare2.log | head -1 | cut -d: -f1)

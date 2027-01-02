@@ -48,7 +48,7 @@ rm -rf "$MISE_DATA_DIR/downloads/terragrunt"
 OUTPUT=$(mise install 2>&1)
 
 # Should warn about the mismatch
-assert_contains "echo \"$OUTPUT\"" "doesn't match registry"
+assert_contains_text "$OUTPUT" "doesn't match registry"
 
 # Should successfully install
 assert "mise x terragrunt -- terragrunt --version" "terragrunt version v0.97.0"

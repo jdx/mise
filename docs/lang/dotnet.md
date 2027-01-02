@@ -202,6 +202,45 @@ installer. If mise behaves differently from this page, check
 [`mise plugins ls`](/cli/plugins/ls.html) and see
 [selecting another implementation](/core-tools.html#selecting-another-implementation).
 
+## Installing from a mirror
+
+For an air-gapped install, mirror both the .NET feed and the installer scripts.
+Use matching trailing slashes in the script replacement because mise replaces
+the prefix literally.
+
+```toml
+[settings]
+dotnet.mirror_url = "https://airgap-01.company.example/dotnet/"
+
+[settings.url_replacements]
+"https://dot.net/v1/" = "https://airgap-01.company.example/installers/dotnet/"
+```
+
+With this configuration, `mise install dotnet@lts` reads the following paths
+on the internal server. The examples assume the newest supported LTS channel
+on the mirror is 10.0.
+
+- `/dotnet/release-metadata/releases-index.json` lists the channels. Keep only
+  channels you serve. For each `channel-version`, mise reads a file such as
+  `/dotnet/release-metadata/10.0/releases.json`, ignoring public links in the
+  index. It skips the mise versions host for .NET.
+- `/installers/dotnet/dotnet-install.sh` (Windows uses `dotnet-install.ps1`)
+  must be a trusted copy of Microsoft's installer. Without the URL replacement,
+  mise still downloads the script from `dot.net`.
+- Copy the feed directories for your versions and platforms, including product
+  version files and archives. For example, `/dotnet/Sdk/10.0.100/` contains
+  `sdk-productVersion.txt` and `dotnet-sdk-10.0.100-linux-x64.tar.gz` or
+  `dotnet-sdk-10.0.100-win-x64.zip`. Runtime directories are
+  `/dotnet/Runtime/<version>/`, `/dotnet/aspnetcore/Runtime/<version>/` and
+  `/dotnet/WindowsDesktop/<version>/` (older desktop versions use `Runtime`).
+
+The mirror URL (also `MISE_DOTNET_MIRROR_URL`) accepts HTTP or HTTPS without
+credentials, query or fragment. mise passes it as both the Azure and uncached
+feeds. The script makes its own requests, so mise's URL replacements and HTTP
+headers do not apply to them. Keep redirects internal. This setting does not
+configure NuGet, workloads or other tools. Leave offline mode off so mise can
+reach the mirror.
+
 ## Tool options
 
 ### `runtime`

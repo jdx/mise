@@ -173,6 +173,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap pull", Read),
     // Installs a root service that applies a repository's bootstrap on a timer.
     ("bootstrap pull install", Destructive),
+    ("bootstrap pull key", Write),
     // Applies a pinned repository's bootstrap, hooks and tasks as root.
     ("bootstrap pull run", Destructive),
     ("bootstrap pull status", Read),
@@ -395,6 +396,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("tasks add", Write),
     ("tasks deps", Read),
     ("tasks edit", Write),
+    ("tasks explain", Read),
     ("tasks graph", Read),
     ("tasks history", Read),
     ("tasks info", Read),
@@ -485,6 +487,7 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "runs a container daemon's runtime until it is stopped",
     ),
     ("asdf", "proxies whatever asdf command a plugin invoked"),
+    ("bootstrap health", "runs user-defined health checks"),
     ("bootstrap __run-hook", "runs a user-defined bootstrap hook"),
     (
         "bootstrap dotfiles capture",

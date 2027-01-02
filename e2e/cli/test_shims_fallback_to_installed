@@ -17,13 +17,13 @@ assert_contains_text "$output" "No version is set for shim: rtx-tiny. Run "
 assert_contains_text "$output" "mise use -g tiny@3.1.0"
 assert_contains_text "$output" "mise x tiny@3.1.0 -- rtx-tiny"
 assert_contains_text "$output" " to run it once."
-assert_not_contains "echo '$output'" "Set a global default version"
-assert_not_contains "echo '$output'" "tiny@1.0.1"
+assert_not_contains_text "$output" "Set a global default version"
+assert_not_contains_text "$output" "tiny@1.0.1"
 
 # --verbose keeps the detail
 output="$(MISE_VERBOSE=1 rtx-tiny 2>&1 || true)"
-assert_contains "echo '$output'" "tiny@1.0.1"
-assert_contains "echo '$output'" "shims.fallback_to_installed"
+assert_contains_text "$output" "tiny@1.0.1"
+assert_contains_text "$output" "shims.fallback_to_installed"
 
 # opt-in: runs the latest installed version
 assert "MISE_SHIMS_FALLBACK_TO_INSTALLED=1 rtx-tiny" "rtx-tiny: v3.1.0 args:"
@@ -33,4 +33,4 @@ cd ../project || exit 1
 printf '[tools]\ntiny = "2.0.0"\n' >mise.toml
 mise trust
 output="$(MISE_SHIMS_FALLBACK_TO_INSTALLED=1 rtx-tiny 2>&1 || true)"
-assert_contains "echo '$output'" "Tool not installed for shim: rtx-tiny"
+assert_contains_text "$output" "Tool not installed for shim: rtx-tiny"

@@ -7,7 +7,7 @@ description = "Terminal UI helpers for mise: progress reports, prompts, tables, 
 repository = "https://github.com/jdx/mise"
 
 [dependencies]
-clx = "4"
+clx = "4.4"
 comfy-table = "8"
 console = "0.16"
 demand = "2"
@@ -17,6 +17,7 @@ log = "0.4"
 mise-settings = { path = "../mise-settings", version = "2026" }
 mise-util = { path = "../mise-util", version = "2026", default-features = false }
 regex = "1"
+serde_json = "1"
 shell-words = "1"
 strum = { version = "0.28", features = ["derive"] }
 tabled = { version = "0.22", features = ["ansi"] }

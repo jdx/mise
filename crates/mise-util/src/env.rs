@@ -1943,8 +1943,24 @@ pub fn set_mise_env(f: fn() -> &'static [String]) {
 /// absolute, so every consumer (PATH entries, link checks that resolve from
 /// `/`) sees the same directory.
 pub fn system_brew_prefix() -> PathBuf {
-    match var("MISE_SYSTEM_BREW_PREFIX") {
-        Ok(p) if !p.is_empty() => {
+    system_brew_prefix_from(var("MISE_SYSTEM_BREW_PREFIX").ok().as_deref())
+}
+
+/// A completion script is shell code. Neither an override set by an activated
+/// project nor a path relative to that project may select it.
+pub fn pristine_system_brew_prefix() -> Option<PathBuf> {
+    let prefix = PRISTINE_ENV
+        .get("MISE_SYSTEM_BREW_PREFIX")
+        .map(String::as_str);
+    if prefix.is_some_and(|p| !p.is_empty() && !Path::new(p).is_absolute()) {
+        return None;
+    }
+    Some(system_brew_prefix_from(prefix))
+}
+
+fn system_brew_prefix_from(prefix: Option<&str>) -> PathBuf {
+    match prefix {
+        Some(p) if !p.is_empty() => {
             let p = PathBuf::from(p);
             std::path::absolute(&p).unwrap_or(p)
         }

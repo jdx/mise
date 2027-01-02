@@ -33,6 +33,62 @@ pub(crate) struct Declared {
     pub(crate) source: PathBuf,
 }
 
+impl Declared {
+    // Only the file that won the per-command merge can authorize a script
+    // outside a tool installation. Never resolve it against the project.
+    fn global_file(&self, shell: &str) -> Option<PathBuf> {
+        let file = self.decl.file(shell)?;
+        // Recognize only this leading component. Rendering a template here
+        // would let project variables or commands choose shell code.
+        if let Some(suffix) = file.strip_prefix("{{ system_brew_prefix }}/") {
+            if !crate::config::is_global_config(&self.source)
+                || suffix.is_empty()
+                || suffix.contains("{{")
+                || !Path::new(suffix)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let prefix = crate::env::pristine_system_brew_prefix()?;
+            return Some(prefix.join(suffix.replace("{shell}", shell)));
+        }
+        (Path::new(file).is_absolute() && crate::config::is_global_config(&self.source))
+            .then(|| PathBuf::from(file.replace("{shell}", shell)))
+    }
+}
+
+pub(crate) fn global_script(config: &Config, command: &str, shell: &str) -> Option<Result<String>> {
+    let path = declared(config).get(command)?.global_file(shell)?;
+    Some(read_global_script(&path, command, shell))
+}
+
+fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<String> {
+    let missing = || {
+        NoScript(format!(
+            "no usable {shell} completion for {command} at {}",
+            path.display()
+        ))
+    };
+    if crate::config::config_is_on_share(path) {
+        return Err(missing().into());
+    }
+    match path.metadata() {
+        // A generator may still be writing this file. Its presence won't
+        // change when it finishes, so let the loader retry on the next Tab.
+        Ok(meta) if meta.is_file() => read_script_file(path, command, missing).map_err(|err| {
+            if is_no_script(&err) {
+                jdx_err::err!("{err}")
+            } else {
+                err
+            }
+        }),
+        Ok(_) => Err(missing().into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(missing().into()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// What `[completions]` says about each command. The nearest config file wins per command,
 /// so a project can replace or turn off what global config declares.
 pub(crate) fn declared(config: &Config) -> IndexMap<String, Declared> {
@@ -53,6 +109,14 @@ pub(crate) fn declared(config: &Config) -> IndexMap<String, Declared> {
         return IndexMap::new();
     }
     found
+}
+
+/// A config that declares a completion for `shell`, leaving out the ones that are turned off.
+pub fn declared_in(config: &Config, shell: &str) -> Option<PathBuf> {
+    declared(config)
+        .into_values()
+        .find(|d| d.decl.covers(shell) && !matches!(d.decl, CompletionDecl::Off(_)))
+        .map(|d| d.source)
 }
 
 /// What the registry says about completing `command` in `shell`, for a tool installed by its
@@ -142,6 +206,7 @@ pub(crate) async fn select_commands(
     ts: &Toolset,
     shell: &str,
     commands: &mut BTreeSet<String>,
+    session: &mut crate::hook_env::HookEnvSession,
 ) {
     // The directories active tools put on PATH. This runs at every prompt that changes
     // the environment, so they are listed once, and only when a command has to be looked
@@ -154,6 +219,14 @@ pub(crate) async fn select_commands(
         }
         if matches!(declared.decl, CompletionDecl::Off(_)) {
             commands.remove(command);
+            continue;
+        }
+        if let Some(path) = declared.global_file(shell) {
+            if session.watch_completion(path) {
+                commands.insert(command.clone());
+            } else {
+                commands.remove(command);
+            }
             continue;
         }
         if commands.contains(command) {
@@ -231,6 +304,9 @@ pub(crate) async fn script(
         return Ok(None);
     }
     ensure_not_off(config, command, shell)?;
+    if let Some(path) = declared.global_file(shell) {
+        return read_global_script(&path, command, shell).map(Some);
+    }
     if let Some(file) = declared.decl.file(shell) {
         return read_script(config, backend, tv, command, shell, file)
             .await
@@ -357,11 +433,19 @@ async fn read_script(
     if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
+    read_script_file(&path, command, missing)
+}
+
+fn read_script_file(
+    path: &Path,
+    command: &str,
+    missing: impl FnOnce() -> NoScript,
+) -> Result<String> {
     // The file may grow after the metadata check. Never hand a truncated
     // script to the shell, even if its prefix looks like a valid completion.
     let limit = crate::packslip::MAX_RESOURCE_BYTES;
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)?
+    std::fs::File::open(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {

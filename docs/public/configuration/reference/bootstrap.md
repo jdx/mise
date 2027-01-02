@@ -7,6 +7,10 @@ Type: `table`
 
 machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell).
 
+- `bootstrap.health` (`table`): Checks run only by `mise bootstrap health`.
+- `bootstrap.health.os_updates` (`boolean`): Warn about available updates in the local APT or macOS update list.
+- `bootstrap.health.<key>` (`table`): A command to run when checking machine health.
+- `bootstrap.health.<key>.run` (`string`): Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail.
 - `bootstrap.files` (`table`): Managed system files keyed by absolute target path.
 - `bootstrap.files.<key>` (`table`): file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path.
 - `bootstrap.files.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
@@ -128,6 +132,7 @@ is `success` or `failure`.
 - `bootstrap.services.<key>.restart_when.timeout` (`string`): how long to keep running the check before giving up, such as "15m". Default: `"15m"`.
 - `bootstrap.services.<key>.restart_when.interval` (`string`): how long to wait between checks, such as "10s". Default: `"10s"`.
 - `bootstrap.services.<key>.restart_when.on_timeout` (`string`): what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending. Choices: `"fail"`, `"skip"`.
+- `bootstrap.services.<key>.requires_paths` (`string[]`): absolute paths that must all exist before mise enables or starts a systemd service.
 - `bootstrap.compose` (`table`): Docker Compose projects managed with `mise bootstrap compose`, keyed by project name. Text fields support Tera templates.
 - `bootstrap.compose.<key>` (`table`): Docker Compose project that mise brings up, stops, or removes.
 - `bootstrap.compose.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
@@ -172,8 +177,8 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.packages.<key>.env` (`string | string[]`): mise environments in which this package is enabled.
 - `bootstrap.packages.<key>.adopt` (`boolean`): adopt an existing identical app artifact instead of replacing it (brew-cask and macos-app).
 - `bootstrap.packages.<key>.appdir` (`string`): brew-cask only: application directory for this cask and its cask dependencies; takes precedence over MISE_BREW_CASK_OPT_APPDIR.
-- `bootstrap.packages.<key>.url` (`string`): macos-app only: download URL for the app archive; {{version}} is replaced with the declared version.
-- `bootstrap.packages.<key>.sha256` (`string`): macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted.
+- `bootstrap.packages.<key>.url` (`string`): HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version).
+- `bootstrap.packages.<key>.sha256` (`string`): dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted.
 - `bootstrap.packages.<key>.artifact` (`string`): macos-app only: app bundle to install from the archive, e.g. Nuvio.app; required with url.
 - `bootstrap.packages.<key>.cask` (`string`): macos-app only: official Homebrew cask whose current version, download, checksum and app to install, e.g. figma; the cask must install only app bundles. Cannot be combined with url, sha256, artifact, or a version pin.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
@@ -204,6 +209,10 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.repeat.<key>.users.<key>` (`table`)
 - `bootstrap.repeat.<key>.tools` (`table`): [bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates.
 - `bootstrap.repeat.<key>.tools.<tool>` (`table`)
+- `bootstrap.repeat.<key>.settings` (`table`): [bootstrap.settings] plugin tables, one set per item, with templates in keys and strings.
+- `bootstrap.repeat.<key>.settings.<key>` (`table`)
+- `bootstrap.repeat.<key>.packages` (`table`): [bootstrap.packages] entries keyed by package name, with templates in keys and strings.
+- `bootstrap.repeat.<key>.packages.<key>` (`string | table`)
 - `bootstrap.repeat.<key>.macos` (`table`): macOS launchd agents and daemons, one set per item.
 - `bootstrap.repeat.<key>.macos.launchd` (`table`): macOS launchd agents and daemons, one set per item.
 - `bootstrap.repeat.<key>.macos.launchd.agents` (`table`): [bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates.
@@ -398,6 +407,7 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.linux.systemd.units.<key>.unit` (`string`): write Unit in the [Timer] section.
 - `bootstrap.linux.systemd.units.<key>.start` (`boolean`): restart the unit after writing it; when false, stop the unit after writing it. Default: `true`.
 - `bootstrap.linux.systemd.units.<key>.restart_when` (`table`): hold a restart or stop of the active unit until a check passes; services only. Same keys as `bootstrap.services.<key>.restart_when`.
+- `bootstrap.linux.systemd.units.<key>.requires_paths` (`string[]`): absolute paths that must all exist before mise enables or starts a systemd service.
 - `bootstrap.linux.systemd.units.<key>.wanted_by` (`string[]`): write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement.
 - `bootstrap.linux.systemd.units.<key>.state` (`string`): present writes and manages the unit; absent stops, disables, and removes both `dev.mise.<name>.service` and `dev.mise.<name>.timer`. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.windows` (`table`): Windows-specific machine bootstrap config.
@@ -646,6 +656,16 @@ url = "https://github.com/me/dotfiles.git"
 
 [tools]
 node = "24"
+```
+
+### `bootstrap.health`
+
+```toml
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
 ```
 
 ### `bootstrap.files`
@@ -979,6 +999,16 @@ owner = "ci"
 [bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
 user = "ci"
 program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+```
+
+### `bootstrap.repeat.<key>.packages.<key>`
+
+```toml
+[bootstrap.repeat.utilities]
+for_each = ["jq", "ripgrep"]
+
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = "latest"
 ```
 
 ### `bootstrap.repeat.<key>.macos`

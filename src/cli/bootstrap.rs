@@ -28,6 +28,7 @@ pub(super) use conf_d::folder_state;
 mod config_roots;
 mod dotfiles;
 mod fleet;
+mod health;
 mod internal;
 mod last_applied_record;
 mod linux;
@@ -41,6 +42,7 @@ mod pull;
 mod remote;
 mod repos;
 mod resources;
+mod restart_report;
 mod review;
 mod settings;
 mod shell;
@@ -61,7 +63,7 @@ use macos::{BootstrapLaunchdCompat, BootstrapMacos, BootstrapMacosDefaultsCompat
 use packages::{
     BootstrapPackages, BootstrapPackagesCommands, BootstrapPlugins, apply_bootstrap_plugins,
 };
-pub(in crate::cli) use packages::{plugin_updates, upgrade_plugin};
+pub(in crate::cli) use packages::{named_plugins, plugin_updates, upgrade_plugin};
 use parts::{
     BootstrapPart, BootstrapPartArg, bootstrap_part_name, bootstrap_prediction_has_skipped_change,
     warn_legacy_part_aliases,
@@ -615,6 +617,7 @@ enum Commands {
     Dotfiles(Dotfiles),
     Files(BootstrapFiles),
     Firewall(BootstrapFirewall),
+    Health(health::Health),
     #[usage(hide = true)]
     Launchd(BootstrapLaunchdCompat),
     Linux(BootstrapLinux),
@@ -786,6 +789,7 @@ impl Bootstrap {
             // may have cached config whose vars never had the chance to prompt.
             Config::reset().await?;
         }
+        let restart_result = restart_report::claim()?;
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
         let mut result = self.run_phases(pending_on_change).await;
         if !system::bootstrap_user::running_as_user() {
@@ -841,7 +845,8 @@ impl Bootstrap {
         {
             system::history::sync::run::bootstrap_completed();
         }
-        result.map(|_| ())
+        result?;
+        restart_report::finish(restart_result)
     }
 
     /// Every bootstrap part in order. Returns what ran for the generation
@@ -1309,13 +1314,18 @@ impl Bootstrap {
                 } else {
                     info!("bootstrap: system services");
                 }
-                let activity = mise_ui::activity::Activity::start("System services", None);
+                let mut activity = mise_ui::activity::Activity::start("System services", None);
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?
+                )
+                .inspect_err(|_| {
+                    if let Some(activity) = activity.take() {
+                        activity.finish(false);
+                    }
+                })?
                 .on_complete(move |success| {
                     if let Some(activity) = activity {
                         activity.finish(success);
@@ -1567,9 +1577,16 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: launchd agents");
                 let requested = agents.len();
+                let identities = agents
+                    .iter()
+                    .map(|req| format!("launchd: {req}"))
+                    .collect::<Vec<_>>();
                 let report =
                     install::apply_launchd_with_report(agents, self.dry_run, self.yes).await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("launchd: {requested} agent(s) skipped ({reason})"));
                 }
@@ -1587,6 +1604,10 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: launchd daemons");
                 let requested = daemons.len();
+                let identities = daemons
+                    .iter()
+                    .map(|req| format!("launchd: {req}"))
+                    .collect::<Vec<_>>();
                 // A daemon's user may come from [bootstrap.users], which
                 // step 1 created, or will create when this is a dry run.
                 let report = install::apply_launchd_daemons_with_report(
@@ -1598,6 +1619,9 @@ impl Bootstrap {
                 )
                 .await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("launchd: {requested} daemon(s) skipped ({reason})"));
                 }
@@ -1607,7 +1631,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Systemd) {
             debug!("bootstrap: systemd user services skipped");
         } else {
-            let units = system::systemd_from_config(&config);
+            let units = system::systemd_from_config(&config)?;
             if units.is_empty() {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
             } else if !cfg!(target_os = "linux") {
@@ -1623,9 +1647,16 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
+                let identities = system::systemd::resolve_absent(&units)
+                    .iter()
+                    .map(|req| format!("systemd: {req}"))
+                    .collect::<Vec<_>>();
                 let report =
                     install::apply_systemd_with_report(units, self.dry_run, self.yes).await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("systemd: {requested} unit(s) skipped ({reason})"));
                 }
@@ -1798,7 +1829,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Settings) {
             debug!("bootstrap: settings plugins skipped");
         } else {
-            for item in apply_bootstrap_settings(&config, &[], false, self.dry_run).await? {
+            for item in apply_bootstrap_settings(&config, &[], &[], false, self.dry_run).await? {
                 follow_up.add_skipped(item);
             }
         }
@@ -1896,8 +1927,14 @@ impl Bootstrap {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
         }
-        for held in system::restart_gate::take_held() {
+        let held = system::restart_gate::take_held();
+        let any_held = !held.is_empty();
+        for (identity, held) in held {
+            restart_report::pending(&identity);
             follow_up.add_skipped(held);
+        }
+        if any_held && let Some(hint) = restart_report::not_retried_by_pull() {
+            follow_up.add_skipped(hint.to_string());
         }
         follow_up.print()?;
         if let Some(err) = host_check_error {
@@ -2469,6 +2506,7 @@ impl Commands {
             Self::AsUser(cmd) => cmd.dry_run = true,
             Self::RunHook(cmd) => cmd.dry_run = true,
             Self::Unapply(cmd) => cmd.dry_run = true,
+            Self::Health(_) => no_dry_run("bootstrap health")?,
             Self::ConfigRoots(_)
             | Self::InspectFirewallPlan(_)
             | Self::InspectSystemFiles(_)
@@ -2543,6 +2581,7 @@ impl Commands {
             Self::Ssh(cmd) => Box::pin(cmd.run()),
             Self::Services(cmd) => Box::pin(cmd.run()),
             Self::Settings(cmd) => Box::pin(cmd.run()),
+            Self::Health(cmd) => Box::pin(cmd.run()),
             Self::Status(cmd) => Box::pin(cmd.run()),
             Self::Systemd(cmd) => {
                 warn_legacy_bootstrap_command(

@@ -239,7 +239,7 @@ HCL
 assert "mise deps upgrade terraform --dry-run" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
 assert_succeed "mise deps upgrade terraform"
 versions=$(awk -F'"' '/^provider/ {entry = $2} /^  version/ {print entry, $2}' deploy/.terraform.lock.hcl)
-assert "echo '$versions'" "registry.opentofu.org/hashicorp/azurerm 5.3.0
+assert_text "$versions" "registry.opentofu.org/hashicorp/azurerm 5.3.0
 registry.terraform.io/hashicorp/azurerm 5.1.0"
 
 # From a prerelease, --bump goes to the release, for the platform the lock had.

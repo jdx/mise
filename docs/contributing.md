@@ -88,8 +88,11 @@ needs.
 
 `mise.toml` puts `target/debug` and `node_modules/.bin` at the front of `PATH`
 for everything mise sets up in the checkout: tasks, `mise exec`, and an
-activated shell. A `mise` command that a task runs is therefore your
-development build once it exists. The `mise` shell function from `mise activate`
+activated shell. Directories your shell already had on `PATH` can still come
+before them, so a `mise` command in a task can be the installed one. The
+`render:*` tasks that run mise rule that out: they use the build in
+`target/debug` (or `$CARGO_TARGET_DIR/debug`) and fail when there is none. The
+`mise` shell function from `mise activate`
 still calls the binary that activated the shell. Run `target/debug/mise` when
 you need to be sure which binary you are testing. An old build in
 `target/debug` can fail the repository's `min_version` check; rebuild it or
@@ -377,6 +380,16 @@ Most helpers take the command as a string:
 | `assert_fail "cmd" "text"`                                  | `cmd` fails, and its output contains `text` when you pass it         |
 | `assert_fail_contains`, `assert_fail_matches`               | `cmd` fails and its output contains `text` or matches `regex`        |
 | `assert_directory_exists`, `assert_directory_not_exists`    | The directory does or does not exist                                 |
+
+To check output that the test captured already, pass it to `assert_text`,
+`assert_contains_text` or `assert_not_contains_text`. Don't pass it back through
+a shell with `assert_contains "echo '$output'"`: a quote in the output ends the
+string, and the rest runs as a command.
+
+```bash
+output="$(mise install 2>&1)"
+assert_contains_text "$output" "installed"
+```
 
 #### Requests to GitHub {#e2e-github-requests}
 
@@ -693,6 +706,26 @@ fallback that reads what an older mise wrote, uses
 `remove_by!("2027.1.0", "id")`. The build fails once mise reaches that version,
 until the code is removed.
 
+## Linux CI capacity incidents
+
+When Linux runners are saturated, maintainers with repository variable write
+access can run `mise run ci-freebsd pause` to save one Linux job per eligible
+run. This skips only the optional `check-freebsd` cross-compilation on trusted,
+same-repository pull requests to `main`. The classification job summary shows
+the skip and its UTC expiry. Required checks, forks, release branches, pushes,
+tags and manual runs keep their usual coverage.
+
+The task sets the Actions variable `MISE_CI_CAPACITY_STARTED` to the current
+Unix time in seconds. Each classification checks whether that timestamp is
+within the past hour. Repeat the task to start another hour or run
+`mise run ci-freebsd resume` to set it to `off` early. Missing, malformed,
+future and expired timestamps leave coverage unchanged.
+
+Treat changes as applying to new runs. Already queued workflows may use an
+earlier value. Once classification finishes, changing the variable cannot
+cancel a queued job or restore a skipped one. Push a new commit after
+restoring coverage to get a fresh run.
+
 ## Dependencies {#dependencies}
 
 Use the least specific version requirement that works in `Cargo.toml`: `"1"`
@@ -787,22 +820,57 @@ passed its tests, and makes the branch `release/<version>` from it with one rele
 commit and a pull request. It does nothing if there was no fix or feature since the
 last release. Merges to `main` don't change that branch.
 
-`release-plz.yml` then waits for the checks of that commit. Meanwhile Claude writes
+`release-plz.yml` then waits for the checks of that commit. The pull request runs
+them once, including every registry tool. Neither the push of the branch nor the
+tag repeats them. Meanwhile Claude writes
 the release notes and looks for obvious malware in what changed. @jdx confirms the
 release, and only then are the crates published and the tag pushed. The tag starts
-`release.yml`, which builds, signs and publishes the files. At the end, the release
-is merged back into `main` with a merge commit.
+`release.yml`, which reuses the Linux and FreeBSD archives and unsigned Windows
+zips built for that exact release commit during PR checks. Missing or expired
+artifacts are rebuilt. The workflow signs and publishes the files,
+then the release is merged back into `main` with a merge commit.
 
 - **Release sooner:** run `start-release.yml` by hand.
 - **A check failed:** merge the fix into `main`. The next start replaces the release.
 - **Replace a release whose checks passed:** run `start-release.yml` with `replace`,
   before it is confirmed.
+- **The build of a tag failed or was cancelled:** first look for a `release.yml`
+  run for the same tag that is newer or was started again. If one is
+  running, wait for it. Only if there is none and the release isn't published,
+  repeat the failed jobs of the newest run. Once the release is published, repeat
+  only the `Merge back` job of `release-plz.yml`, if the release isn't merged back
+  yet. Don't move the tag.
 - **A published release conflicts with `main`:** merge `main` into the release branch,
   resolve the conflicts and push. Then run `release-plz.yml` for that branch. Don't
   rebase: the tagged commit has to stay in the history.
 
 Don't merge a release pull request by hand, and don't run `mise run release-plz`
 locally.
+
+### macOS binaries {#macos-release-binaries}
+
+macOS is the one platform that is signed before the confirmation, because mise
+embeds two signed apps when it is compiled. `release-plz.yml` calls
+`release-macos.yml`, which signs both apps, compiles mise with them, then signs and
+notarizes the executable. It does this only if the release commit is a single commit
+on top of `main` that changes nothing but versions and release data, with the aqua registry exactly as
+upstream has it (`scripts/check-release-commit.py`). The jobs with the Developer ID key run
+scripts from `main` and never compile.
+
+The results are workflow artifacts named `unreleased-<target>-<commit>`, kept for
+three days. The tag build uses them only if `scripts/verify-macos.sh` confirms the
+commit, the checksums, the signatures of the executable and both embedded apps, and
+the notarization. Otherwise it warns and builds from source.
+
+The Apple secrets are repository secrets, which every branch can read. To limit them
+to these jobs, in this order:
+
+1. Create an environment that allows only the branch `main` and the tags `v*`. Don't
+   add reviewers, or signing would wait for them.
+2. Store all five `APPLE_*` secrets in it.
+3. Put its name in the repository variable `MACOS_SIGNING_ENVIRONMENT`.
+4. Once a release has been signed that way, delete the repository secrets. Until then,
+   nothing is limited.
 
 ## Packaging and self-update instructions {#packaging-and-self-update-instructions}
 

@@ -23,10 +23,10 @@ postinstall = { script = ['echo POST_SCRIPT_ONE', 'echo POST_SCRIPT_TWO'] }
 EOF
 
 output=$(mise install 2>&1)
-assert_contains "echo '$output'" "PRE_SCRIPT_ONE"
-assert_contains "echo '$output'" "PRE_SCRIPT_TWO"
-assert_contains "echo '$output'" "POST_SCRIPT_ONE"
-assert_contains "echo '$output'" "POST_SCRIPT_TWO"
+assert_contains_text "$output" "PRE_SCRIPT_ONE"
+assert_contains_text "$output" "PRE_SCRIPT_TWO"
+assert_contains_text "$output" "POST_SCRIPT_ONE"
+assert_contains_text "$output" "POST_SCRIPT_TWO"
 
 eval "$(mise hook-env)"
 

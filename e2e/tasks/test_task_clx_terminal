@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# A native progress display must not replace any of the child's tty streams.
+# Automatic progress can redraw around task lines. Direct output and prompts keep their tty.
 cat >mise.toml <<'TOML'
 [bootstrap.hooks.final]
 run = 'echo hook-start; sleep 0.35; echo hook-warning >&2; sleep 0.35; echo hook-end'
@@ -8,19 +8,31 @@ run = 'echo hook-start; sleep 0.35; echo hook-warning >&2; sleep 0.35; echo hook
 [tasks.build]
 run = "python3 child.py"
 
+[tasks.direct]
+output = "interleave"
+run = "python3 child.py"
+
 [tasks.prompt]
 interactive = true
 run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && read -r answer && echo "got:$answer"'
 
+[tasks.long]
+run = "python3 long.py"
+
+[tasks.quiet]
+quiet = true
+run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && echo quiet-ok'
+
 [tasks.plain]
-run = 'test -z "$CLX_PROGRESS_FD" && echo plain-ok'
+run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && echo plain-ok'
 TOML
 
 cat >child.py <<'PY'
-import json, os, time
+import json, os, sys, time
 
-if not os.environ.get("PREFIX"):
+if os.environ.get("DIRECT"):
     assert all(os.isatty(n) for n in range(3))
+    print("direct-start", flush=True)
 assert os.environ["CLX_PROTOCOL_VERSION"] == "1"
 def send(**event):
     os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(dict(id="child", **event)) + "\n").encode())
@@ -30,14 +42,36 @@ if secret:
     send(event="message", message=secret)
 send(event="advance")
 time.sleep(.6)
+print("child warning", file=sys.stderr, flush=True)
+send(event="advance")
+time.sleep(.6)
 send(event="finish", outcome="success")
-print("child finished")
+print("child finished", flush=True)
+if os.environ.get("DIRECT"):
+    # Leave time for a redraw that the last events cause.
+    time.sleep(.3)
+    print("direct-end", flush=True)
+PY
+
+cat >long.py <<'PY'
+import json, os, time
+def send(**event):
+    os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(event) + "\n").encode())
+parent = os.environ["CLX_PARENT_ID"]
+send(event="start", id="a", parent=parent, label="compile")
+send(event="message", id="a", message="", metrics=dict(hits=3, misses=1, saved_ms=9000))
+send(event="start", id="b", parent=parent, label="verify")
+send(event="waiting", id="b", on="a")
+time.sleep(5.1)
+send(event="finish", id="a", outcome="success")
+send(event="resume", id="b")
+send(event="finish", id="b", outcome="success")
 PY
 
 python3 - <<'PY'
-import fcntl, os, pty, select, struct, subprocess, termios, time
+import fcntl, glob, json, os, pty, select, struct, subprocess, termios, time
 
-def run(task, output_style="interleave", **overrides):
+def run(task, output_style=None, **overrides):
     env = {k:v for k,v in os.environ.items() if k.startswith(("MISE_", "XDG_")) or k in {"PATH", "HOME", "USER", "TMPDIR", "LANG"}}
     for k in ("MISE_CLX", "MISE_QUIET", "MISE_SILENT", "MISE_RAW", "MISE_VERBOSE", "MISE_DEBUG", "MISE_TRACE", "MISE_LOG_LEVEL", "MISE_CI", "MISE_TASK_OUTPUT"):
         env.pop(k, None)
@@ -46,7 +80,11 @@ def run(task, output_style="interleave", **overrides):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 64, 0, 0))
     output = b""
-    cmd = ["mise", "bootstrap", "--yes", "--only", "final-hook"] if task == "bootstrap" else ["mise", "run", "--output", output_style, task]
+    if task == "bootstrap":
+        cmd = ["mise", "bootstrap", "--yes", "--only", "final-hook"]
+    else:
+        flags = ["--output", output_style] if output_style else []
+        cmd = ["mise", "run", *flags, task]
     with subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave) as p:
         try:
             os.write(master, b"answer\n")
@@ -64,26 +102,62 @@ def run(task, output_style="interleave", **overrides):
             os.close(master)
     return output
 
+# The transcript, and the part of it from while the child owned the terminal. Progress may
+# be drawn before the child starts, so only the part between the child's markers is checked
+# for redraws.
+def direct(task, output_style=None, **overrides):
+    output = run(task, output_style, DIRECT="1", **overrides)
+    _, start, rest = output.partition(b"direct-start")
+    owned, end, _ = rest.partition(b"direct-end")
+    assert start and end and b"child warning" in owned and b"child finished" in owned, output
+    assert b"\x1b[?2026h" not in owned, output
+    return output, owned
+
 # Keep the test harness's isolated machine-wide record, even with passwordless sudo.
 hook = run("bootstrap", MISE_NO_HOOKS="0",
            __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR=os.environ["__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"])
 # No repaint or cursor movement while a raw hook owns the terminal.
 assert b"hook-start\nhook-warning\nhook-end\n" in hook.replace(b"\r", b""), hook
-frame = run("build")
-assert b"Nested checks" in frame and b"child finished" in frame, frame
+# A single task gets live updates without an output flag. The second frame
+# must be drawn after the warning, without waiting for the task to exit.
+live = run("build")
+before, warning, after = live.partition(b"child warning")
+between, finished, _ = after.partition(b"child finished")
+assert warning and finished, live
+assert b"\x1b[?2026h" in before and b"1/5" in before, live
+assert b"\x1b[?2026h" in between and b"2/5" in between, live
+assert b"\x1b[?2026h" in run("build", MISE_JOBS="1")
+direct("direct")
+direct("build", MISE_TASK_OUTPUT="interleave")
+frame, owned = direct("build", "interleave")
+assert b"Nested checks" in owned, frame
 assert b"\x1b]9;4;" in frame and b"\x1b]9;4;0;" in frame, frame
 assert b"\x1b]7501;state=working" in frame, frame
-assert b"\x1b[?2026h" not in frame, frame
-prefixed = run("build", "prefix", PREFIX="1")
+prefixed = run("build", "prefix")
 assert b"Nested checks" in prefixed and b"\x1b[?2026h" in prefixed, prefixed
 assert b"got:answer" in run("prompt")
+assert b"quiet-ok" in run("quiet")
 assert b"plain-ok" in run("plain", MISE_CLX="off")
 assert b"plain-ok" in run("plain", TERM="dumb")
 assert b"plain-ok" in run("plain", CI="true")
 assert b"plain-ok" in run("plain", AI_AGENT="1")
+# A run long enough to wonder about says where its time went, after the last line.
+# No CLX recording is needed for that.
+_, _, summary = run("long").partition(b"Finished in")
+assert b"slowest  long" in summary and b"compile  5." in summary, summary
+assert b"waited   verify  5." in summary and b"for compile" in summary, summary
+assert b"3 hits, 1 misses" in summary and b"9.00s of compiling saved" in summary, summary
+assert b"slowest" not in live, live
 assert b"\x1b]" not in run("build", MISE_TERMINAL_PROGRESS="0")
 with open("mise.toml", "a") as config:
     config.write('\n[env]\nCLX_TEST_SECRET = { value = "private-key", redact = true }\n')
-masked = run("build", "prefix", PREFIX="1")
+masked = run("build", CLX_HISTORY="1", CLX_HISTORY_DIR=os.path.abspath("runs"))
 assert b"private-key" not in masked and b"[redacted]" in masked, masked
+[recording] = glob.glob("runs/*/*.jsonl")
+with open(recording) as stream:
+    data = stream.read()
+assert "private-key" not in data and "[redacted]" in data, data
+last = json.loads(data.splitlines()[-1])
+assert last["exit_code"] == 0
+assert any("Nested checks" in row["label"] for row in last["activities"])
 PY

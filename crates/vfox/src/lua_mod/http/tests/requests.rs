@@ -272,3 +272,71 @@ async fn test_try_get_refuses_an_oversized_body() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn writes_return_http_errors_without_retrying_or_following_redirects() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("Content-Type", "application/json"))
+        .and(wiremock::matchers::body_string(r#"{"enabled":true}"#))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("busy")
+                .insert_header("Retry-After", "1"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wiremock::matchers::body_bytes(vec![0, 255]))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/café".as_bytes()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let lua = Lua::new();
+    mod_http(&lua).unwrap();
+    lua.load(mlua::chunk! {
+        local http = require("http")
+        local resp = http.request({
+            method = "POST", url = $url, headers = { ["Content-Type"] = "application/json" },
+            body = "{\"enabled\":true}", timeout = 10
+        })
+        assert(resp.status_code == 503 and resp.body == "busy" and resp.headers["retry-after"] == "1")
+        local put, err = http.try_request({ method = "PUT", url = $url, body = string.char(0,255) })
+        assert(err == nil and put.status_code == 307)
+        assert(put.headers.location == "/café")
+        assert(http.request({ method = "DELETE", url = $url }).status_code == 204)
+    }).exec_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn try_request_returns_timeout_and_validation_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let lua = Lua::new();
+    mod_http(&lua).unwrap();
+    lua.load(mlua::chunk! {
+        local http = require("http")
+        for _, opts in ipairs({
+            {method = "POST", url = $url, timeout = 0.05},
+            {method = "POST", url = $url, timeout = 0},
+            {method = "TRACE", url = $url},
+        }) do
+            local resp, err = http.try_request(opts)
+            assert(resp == nil and type(err) == "string")
+        end
+    })
+    .exec_async()
+    .await
+    .unwrap();
+}

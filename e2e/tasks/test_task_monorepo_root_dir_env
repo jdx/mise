@@ -33,6 +33,6 @@ assert "mise run -q //packages/a:at-root" "at-root: root=root pkg=unset"
 for first in here at-root; do
   if [[ $first == here ]]; then second=at-root; else second=here; fi
   output=$(mise run -q -j 1 "//packages/a:$first" ::: "//packages/a:$second")
-  assert_contains "echo '$output'" "here: root=root pkg=pkg"
-  assert_contains "echo '$output'" "at-root: root=root pkg=unset"
+  assert_contains_text "$output" "here: root=root pkg=pkg"
+  assert_contains_text "$output" "at-root: root=root pkg=unset"
 done

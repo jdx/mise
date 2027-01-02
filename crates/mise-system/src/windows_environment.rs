@@ -397,7 +397,7 @@ fn path_plans(
 
 /// Names that Windows sets to the same value for every account without keeping them with the
 /// variables of the machine.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const SAME_FOR_EVERYONE: &[&str] = &[
     "ALLUSERSPROFILE",
     "CommonProgramFiles",

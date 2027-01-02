@@ -226,6 +226,10 @@ pub(super) struct PrOptions {
     pub tools: bool,
     /// Whether those tasks declare are upgraded as well.
     pub task_tools: bool,
+    /// The tool and Cargo package whose resolved versions must agree.
+    pub same_version: Option<(String, String)>,
+    /// Cargo can also move a different group's crate as a transitive dependency.
+    pub other_paired_crates: BTreeSet<String>,
     pub upgrades: deps_upgrade::Upgrades,
     /// The run no longer plans this branch's update: a branch without an
     /// open pull request is left as it is.
@@ -297,11 +301,15 @@ pub(super) struct FixedAdvisory {
 
 /// The tool versions a toolset resolves, in the order it lists them.
 struct Snapshot {
+    /// Only a candidate for publication must resolve every paired request.
+    incomplete_pair: bool,
     /// The config the versions were resolved from.
     config: Arc<Config>,
     items: Vec<(ABackend, ToolVersion)>,
     /// The files where tasks declare tools, when those are upgraded too.
     task_files: BTreeSet<PathBuf>,
+    /// A task can declare the tool outside the config that owns its lock.
+    paired_task_files: BTreeSet<PathBuf>,
     /// The names of those tools, as they are shown.
     task_tools: BTreeSet<String>,
 }
@@ -331,11 +339,13 @@ impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
-        if !opts.tools {
+        if !opts.tools && opts.same_version.is_none() {
             return Ok(Self {
+                incomplete_pair: false,
                 config: config.clone(),
                 items: vec![],
                 task_files: Default::default(),
+                paired_task_files: Default::default(),
                 task_tools: Default::default(),
             });
         }
@@ -345,10 +355,24 @@ impl Snapshot {
         } else {
             builder
         };
+        let incomplete_pair = |ts: &crate::toolset::Toolset| {
+            opts.same_version.as_ref().is_some_and(|(tool, _)| {
+                ts.versions.values().any(|list| {
+                    list.backend.short == *tool
+                        && list.os_supported_versions().count()
+                            != list
+                                .requests
+                                .iter()
+                                .filter(|request| request.is_os_supported())
+                                .count()
+                })
+            })
+        };
         let ts = builder.build(config).await?;
         let root = canonical(root);
         let in_root = |path: &Path| canonical(path).starts_with(&root);
         let mut snapshot = Self {
+            incomplete_pair: incomplete_pair(&ts),
             config: config.clone(),
             items: ts
                 .list_current_versions()
@@ -356,6 +380,7 @@ impl Snapshot {
                 .filter(|(_, tv)| tv.request.source().path().is_some_and(in_root))
                 .collect(),
             task_files: Default::default(),
+            paired_task_files: Default::default(),
             task_tools: Default::default(),
         };
         if opts.task_tools {
@@ -369,8 +394,16 @@ impl Snapshot {
             snapshot.task_files = (tools.iter())
                 .map(|tool| tool.file().to_path_buf())
                 .collect();
+            if let Some((paired, _)) = &opts.same_version {
+                snapshot.paired_task_files = tools
+                    .iter()
+                    .filter(|tool| tool.ba().short == *paired && tool.request.is_os_supported())
+                    .map(|tool| tool.file().to_path_buf())
+                    .collect();
+            }
             let check = TaskCheck::new(config, tools, &defer_lazy).await?;
             for layer in &check.layers {
+                snapshot.incomplete_pair |= incomplete_pair(layer);
                 let versions = layer.list_current_versions();
                 let names = versions.iter().map(|(_, tv)| tool_name(tv));
                 snapshot.task_tools.extend(names);
@@ -1717,6 +1750,84 @@ where
         Some(release_notes) => release_notes,
         None => super::upgrade_groups::release_notes(&config)?,
     };
+    let mut verified_inputs = BTreeMap::new();
+    if let Some((tool, package)) = &opts.same_version {
+        if after.incomplete_pair {
+            bail!("same_version could not resolve every request for {tool}");
+        }
+        // A tools-only change may have no planned Cargo update. In
+        // that case use the same root as provider discovery.
+        let cargo = opts
+            .upgrades
+            .locks
+            .iter()
+            .find(|lock| lock.lockfile.ends_with("Cargo.lock"));
+        let lock = cargo
+            .map(|lock| lock.lockfile.clone())
+            .unwrap_or_else(|| PathBuf::from("Cargo.lock"));
+        if !lock.symlink_metadata()?.is_file() {
+            bail!("same_version needs a regular Cargo.lock");
+        }
+        // A deferred version echoes the request (possibly a range). Resolve
+        // only this pair, leaving unrelated lazy tools alone.
+        let mut versions = Vec::new();
+        for (_, tv) in after.items.iter().filter(|(_, tv)| tv.ba().short == *tool) {
+            let version = if tv.is_deferred() {
+                tv.request
+                    .resolve(&config, &ResolveOptions::default())
+                    .await?
+                    .version
+            } else {
+                tv.version.clone()
+            };
+            versions.push(version);
+        }
+        let contents = std::fs::read_to_string(&lock)?;
+        check_same_version(
+            tool,
+            versions.iter().map(String::as_str),
+            package,
+            &contents,
+        )?;
+        // A pinned dependency can stay vulnerable even after a successful
+        // cargo update. Do not publish a tool-only change as a security fix.
+        if opts.label == Some("security") {
+            let cargo = cargo.ok_or_else(|| err!("no Cargo update to verify for {package}"))?;
+            if !cargo.is_fixed_in(package, &contents).await? {
+                bail!(
+                    "the Cargo update did not fix the advisory for {package}, so no paired pull request was opened"
+                );
+            }
+        }
+        // Preserve the resolver's original check when it also verified age.
+        verified_cargo.get_or_insert((lock, contents));
+        // A clean filter can also rewrite a tool declaration or mise.lock.
+        // A smudge filter can leave an unchanged declaration different
+        // from HEAD too. Compare regular files under their real paths:
+        // the Git blob of a symlink holds the link name, not those bytes.
+        let mut inputs = after.paired_task_files.clone();
+        for (_, tv) in &after.items {
+            if tv.ba().short != *tool {
+                continue;
+            }
+            let source = tv.request.source();
+            if let Some(path) = source.path() {
+                inputs.insert(path.to_path_buf());
+            }
+            if let Some((path, _)) = crate::lockfile::lockfile_path_for_tool_source(&config, source)
+            {
+                inputs.insert(path);
+            }
+        }
+        for path in inputs {
+            if !path.is_file() {
+                continue;
+            }
+            let path = dunce::canonicalize(path)?;
+            let relative = path.strip_prefix(&root)?;
+            verified_inputs.insert(relative.to_owned(), std::fs::read_to_string(&path)?);
+        }
+    }
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
@@ -1810,6 +1921,21 @@ where
         );
         return Ok(None);
     }
+    // A requirement or the release age can hold every fix back while the package
+    // manager still rewrites its lockfile. That fixes nothing.
+    if opts.rebase.is_none()
+        && open.is_none()
+        && opts.label == Some("security")
+        && tools.is_empty()
+        && changes.is_empty()
+        && moves_no_versions(git, &start.head.commit, &files, &start.project.locks)
+    {
+        info!(
+            "the update moved no versions in {}, so it fixes no advisory and there is no pull request to open",
+            files.iter().map(display_path).join(", ")
+        );
+        return Ok(None);
+    }
     let body = pr_body(
         &tools,
         &located,
@@ -1854,11 +1980,27 @@ where
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
+    if !opts.other_paired_crates.is_empty() {
+        for path in files.iter().filter(|path| path.ends_with("Cargo.lock")) {
+            let path = path
+                .to_str()
+                .ok_or_else(|| err!("invalid Cargo.lock path"))?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let read = |rev: &str| git.git(&["cat-file", "blob", &format!("{rev}:{path}")]);
+            check_other_pairs(
+                &opts.other_paired_crates,
+                &read(&start.head.commit)?,
+                &read(&commit)?,
+            )?;
+        }
+    }
     if let Some((path, contents)) = verified_cargo {
         // Check the immutable blob, including any changes a later resolver
         // or Git clean filter might have introduced before staging.
         let path = canonical(&path);
-        let relative = path.strip_prefix(&root)?;
+        verified_inputs.insert(path.strip_prefix(&root)?.to_owned(), contents);
+    }
+    for (relative, contents) in verified_inputs {
         let mut object = std::ffi::OsString::from(format!("{commit}:"));
         for (index, component) in relative.iter().enumerate() {
             if index > 0 {
@@ -1868,7 +2010,10 @@ where
         }
         let blob = git.cmd().args(["cat-file", "blob"]).arg(object).output()?;
         if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
-            bail!("committed Cargo.lock differs from the release age check");
+            bail!(
+                "committed {} differs from the verified input",
+                relative.display()
+            );
         }
     }
 
@@ -2135,7 +2280,22 @@ where
             repo.disable_auto_merge(&open).await?;
         }
     }
-    git.push(repo, &commit, &target.branch, tip.as_deref())?;
+    // Reuse only mise's own tip, never a fixup or merge above it. Without
+    // a push there is no force-with-lease, so check the tip again before
+    // updating the pull request and use its actual SHA for checks and notes.
+    let commit = if opts.rebase.is_none()
+        && let Some(own) = &own
+        && tip.as_ref() == Some(&own.commit)
+        && git.same_update(&own.commit, &commit)?
+    {
+        if git.remote_tip(repo, &target.branch)? != tip {
+            bail!("{} changed during the upgrade", target.branch);
+        }
+        own.commit.clone()
+    } else {
+        git.push(repo, &commit, &target.branch, tip.as_deref())?;
+        commit
+    };
     let asked = opts.rebase.as_ref().map(|asked| asked.number);
     let known = asked.or(open.map(|pull| pull.number));
     let Some(pull) = repo
@@ -2564,6 +2724,56 @@ impl SavedFiles {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct PairLock {
+    package: Vec<PairPackage>,
+}
+#[derive(serde::Deserialize)]
+struct PairPackage {
+    name: String,
+    version: String,
+}
+
+impl PairLock {
+    fn versions(&self, package: &str) -> BTreeSet<&str> {
+        self.package
+            .iter()
+            .filter(|p| p.name == package)
+            .map(|p| p.version.as_str())
+            .collect()
+    }
+}
+
+fn check_other_pairs(packages: &BTreeSet<String>, before: &str, after: &str) -> Result<()> {
+    let before: PairLock = toml::from_str(before)?;
+    let after: PairLock = toml::from_str(after)?;
+    for package in packages {
+        if before.versions(package) != after.versions(package) {
+            bail!(
+                "Cargo changed {package} outside its same_version group, so no pull request was opened"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_same_version<'a>(
+    tool: &str,
+    versions: impl Iterator<Item = &'a str>,
+    package: &str,
+    lock: &str,
+) -> Result<()> {
+    let lock: PairLock = toml::from_str(lock)?;
+    let crates = lock.versions(package);
+    let tools: BTreeSet<_> = versions.map(|v| v.strip_prefix('v').unwrap_or(v)).collect();
+    if tools.len() != 1 || tools != crates {
+        bail!(
+            "same_version requires one matching version of {tool} ({tools:?}) and Cargo package {package} ({crates:?}), so no pull request was opened"
+        );
+    }
+    Ok(())
+}
+
 /// The tools whose versions differ between the two snapshots. A version in
 /// both is unchanged; nothing here decides which version is newer.
 fn tool_changes(before: &Snapshot, after: &Snapshot) -> Vec<ToolChange> {
@@ -2959,6 +3169,21 @@ fn only_relists_dependencies(
         && changed.iter().all(|(file, before, after)| {
             lock_changes::only_relists_dependencies(file, before, after)
         })
+}
+
+/// Whether all that changed since `base` is lockfiles that hold the same versions
+/// as before. One that cannot be read may hold others.
+fn moves_no_versions(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> bool {
+    let changed = changed_lockfiles(git, base, files, locks, lock_changes::is_supported);
+    changed.len() == files.len()
+        && changed
+            .iter()
+            .all(|(file, before, after)| lock_changes::moves_nothing(file, before, after))
 }
 
 /// Each lockfile that `is_wanted` and changed since `base`, as it was and as it
@@ -3588,8 +3813,7 @@ impl GitRepo {
         }
         let tree = self.read(with_index(&["write-tree"]), None)?;
         let mut commit = self.cmd();
-        // Unsigned: a signing prompt has no terminal here, and the commit is
-        // replaced by the next run anyway.
+        // Unsigned: a signing prompt has no terminal here.
         commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
         commit.envs(identity.iter().map(|(var, value)| (var, value)));
         self.read(commit, Some(&with_trailers(message, branch, &tree)))
@@ -3725,6 +3949,13 @@ impl GitRepo {
             to,
         ])?;
         Ok(changed.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    /// Ignore commit identities and dates. The NUL protects trailing
+    /// whitespace in the message from `read` trimming the command output.
+    fn same_update(&self, tip: &str, commit: &str) -> Result<bool> {
+        let update = |rev: &str| self.git(&["show", "-s", "--format=%T %P%n%B%x00", rev]);
+        Ok(update(tip)? == update(commit)?)
     }
 
     /// The message of the commit `tip`.
@@ -4040,6 +4271,37 @@ mod tests {
             b"version = 3\npackage = []\n",
             verified
         ));
+    }
+
+    #[test]
+    fn another_group_cannot_move_a_paired_crate_indirectly() {
+        let protected = BTreeSet::from([String::from("paired")]);
+        let before = "package = [{name='paired', version='1'}, {name='other', version='2'}]";
+        let unrelated = before.replace("'2'", "'3'");
+        assert!(check_other_pairs(&protected, before, &unrelated).is_ok());
+        let indirect = unrelated.replace("'1'", "'2'");
+        assert!(check_other_pairs(&protected, before, &indirect).is_err());
+        assert!(check_other_pairs(&protected, before, "package = []").is_err());
+    }
+
+    #[test]
+    fn same_version_checks_both_sides_even_when_only_one_moved() {
+        let lock = "[[package]]\nname='lib'\nversion='1.2.3'\n";
+        let check =
+            |versions: Vec<&str>| check_same_version("cli", versions.into_iter(), "lib", lock);
+        check(vec!["1.2.3", "v1.2.3"]).unwrap();
+        assert!(check(vec![]).is_err());
+        assert!(check(vec!["1.2.2"]).is_err());
+        assert!(check(vec!["1.2.3", "1.2.4"]).is_err());
+        assert!(
+            check_same_version(
+                "cli",
+                ["1.2.3"].into_iter(),
+                "lib",
+                &format!("{lock}{}", lock.replace("1.2.3", "1.2.2"))
+            )
+            .is_err()
+        );
     }
 
     #[test]

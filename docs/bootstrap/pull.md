@@ -1,25 +1,27 @@
 ---
-description: "Keep a host converged with a configuration repository: a root service fetches it on a timer and checks SSH commit signatures by default."
+description: "Keep a host converged with a configuration repository: a service fetches it on a timer and checks SSH commit signatures by default."
 socialDescription: "Keep hosts converged by pulling signed commits from a configuration repository."
 ---
 
 # Pull mode
 
-With pull mode, a host keeps itself up to date. A root service fetches a
+With pull mode, a host keeps itself up to date. A service fetches a
 configuration repository on a timer and runs `mise bootstrap` from each new
 commit. Nobody needs a terminal on the host or an SSH session into it. Use it
 for a fleet such as self-hosted CI runners, where
 [`mise bootstrap remote`](/bootstrap/remote.html) would need someone at a
 terminal for sudo on every apply.
 
-The service runs the repository's configuration as root. By default it applies
+The service runs the repository's configuration as root or, on Windows, as
+SYSTEM. By default it applies
 only commits signed by an SSH key you allowed when you set it up.
 
 ## Set up a host
 
 You need:
 
-- macOS or Linux with systemd, plus Git 2.34 or later and OpenSSH 8.8 or
+- macOS, Linux with systemd, or [Windows with Task Scheduler](#windows)
+- Git 2.34 or later and OpenSSH 8.8 or
   later (`ssh-keygen`), the versions that verify SSH signatures
 - a repository with a `mise.toml`, laid out like a
   [bootstrap project](/bootstrap/from-repository.html#a-bootstrap-project)
@@ -33,7 +35,7 @@ An allowed signers file has one key per line, in the same format as Git's
 ops@example.com namespaces="git" ssh-ed25519 AAAAC3Nza... ops
 ```
 
-On the host, as root:
+On macOS or Linux, run this as root:
 
 ```sh
 sudo mise bootstrap pull install \
@@ -57,9 +59,12 @@ sudo mise bootstrap pull install \
      `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist`
    - on Linux, `mise-bootstrap-pull.service` and `mise-bootstrap-pull.timer`
      in `/etc/systemd/system`
+   - on Windows, a scheduled task named `mise-bootstrap-pull-<hash>` for that
+     pull directory
 
-The pull directory is `/var/db/mise/bootstrap-pull` on macOS and
-`/var/lib/mise/bootstrap-pull` on Linux. Choose another with `--dir` or
+The pull directory is `/var/db/mise/bootstrap-pull` on macOS,
+`/var/lib/mise/bootstrap-pull` on Linux and `%ProgramData%\mise-bootstrap-pull`
+on Windows. Choose another with `--dir` or
 `MISE_BOOTSTRAP_PULL_DIR`. Add `--dry-run` to print the files without writing
 them.
 
@@ -91,6 +96,61 @@ Fetching a private repository uses root's Git credentials, such as a deploy
 key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
 error.
+
+### Use a dedicated GitHub deploy key
+
+On Linux and macOS, generate a key on the machine that needs access to the repository.
+
+```sh
+sudo mise bootstrap pull key --repo example/fleet
+```
+
+Add the printed public key under **Settings → Deploy keys** in the repository on
+GitHub. Leave **Allow write access** unchecked. Then enable that identity for pulls.
+
+```sh
+sudo mise bootstrap pull install --repo git@github.com:example/fleet.git \
+  --deploy-key --allowed-signers ./allowed_signers
+```
+
+The deploy key lets the service fetch the repository. Use **different** keys to
+sign the commits that authorize root to apply changes. The service pins GitHub's
+SSH host key and uses only the generated identity for these fetches. It ignores
+SSH config and agents. Use the same `--dir` for both commands if you change it.
+
+Repeating `pull key` prints the same public key. Reinstalling keeps the selection
+for that URL. Switching repositories clears the selection. The private key stays
+in the pull directory until you purge it. Removing the service or purging local
+files does **not** revoke access on GitHub. Delete the matching entry in
+**Settings → Deploy keys** when retiring a host or switching repositories.
+`pull status` shows the public key and the settings link.
+
+If you stop before installation, remove just that unused local key with
+`sudo mise bootstrap pull uninstall --deploy-key example/fleet`.
+This leaves the service and other keys alone. It refuses to remove a pinned key.
+
+### Windows {#windows}
+
+Open PowerShell as Administrator. Use a machine-wide copy of mise and put
+Git for Windows and OpenSSH on the system `PATH`. For example:
+
+```powershell
+$mise = "$env:ProgramFiles\mise\mise.exe"
+& $mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers .\allowed_signers --env win-ci --interval 30m
+& $mise bootstrap pull status
+```
+
+The task runs immediately, at startup and every interval (one minute to
+31 days), even when nobody is signed in. It runs as LocalSystem. Omit
+`--user`. A private repository needs non-interactive Git credentials available
+to SYSTEM. The signed-in user's profile and SSH agent won't be available.
+
+Let mise create the pull directory on a local drive. It grants access to
+SYSTEM and Administrators and disables inherited permissions. Elevated runs
+refuse paths that other users can replace, including reparse points such as
+junctions. This applies to the executable, the pull directory, the pin, the
+signers and local repository inputs. Use `--no-service` for a manual pull.
+To run without elevation, also choose a separate `--dir` you can write.
 
 ## Act for an account {#user}
 
@@ -167,7 +227,9 @@ The account never reads root's checkout, and root never writes into a directory
 the account owns, so root never works inside a Homebrew prefix or home
 directory that the account could redirect. The account's own global config is
 not loaded (only the verified checkout applies), and secret inputs that only
-root can read are not available to these parts.
+root can read are not available to these parts. For the same reason, these parts
+and hooks record no [dotfile history](/dotfiles/history.html): the account's
+watcher saves what they change in its tracked files.
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Package and settings plugins also run as
@@ -230,15 +292,16 @@ you ask. Pass `--self-update` to `install` to update it with each apply, and
 sudo mise bootstrap pull install --self-update
 ```
 
-Each run that applies a commit runs `mise bootstrap --self-update`, which
-installs the newest eligible mise release (one at least
-`self_update.minimum_release_age` old) over the pinned executable, after checking
-the release's signature, and then applies the commit with the new version.
+Each run that applies a commit first installs the newest eligible mise release
+(one at least `self_update.minimum_release_age` old) over the pinned executable,
+after checking the release's signature. It then hands the run over to the new
+version, which fetches and verifies the commit again, applies it, and records
+the result.
 
 A run with no new commit to apply checks for a new release too, once a day by
 default. When it installs one, it applies the current commit again with the new
-mise, so configuration that needs a newer mise takes effect without anyone
-pushing a commit. When there is no new release, it changes nothing.
+mise in the same way, so configuration that needs a newer mise takes effect
+without anyone pushing a commit. When there is no new release, it changes nothing.
 
 The check runs from the applied commit, verified again, with the pinned
 environments, so the repository's settings, such as
@@ -261,7 +324,9 @@ A failed update fails the run, like a failed apply: the host stays on the
 mise and the commit it has, and the update is retried on the next run, then
 with the same growing backoff. When the update succeeds but applying the
 commit with the new mise fails, that apply is retried the same way, until it
-succeeds. `run --force` retries at once. It needs a
+succeeds. That includes a new mise that does not start, and a run that stops
+between the update and the apply. A run updates mise and hands over at most
+once. `run --force` retries at once. Self-update needs a
 mise installed from a release binary, not one that a package manager such as
 Homebrew installed.
 
@@ -279,7 +344,8 @@ yourself. Each run:
    directory.
 2. Checks that the checkout's `origin` is still the pinned URL.
 3. Stops if the ref still names the commit that last applied, unless a
-   [scheduled mise update](#self-update) is due.
+   [scheduled mise update](#self-update) is due, the pin changed, or a
+   [service restart](./services.md) is pending.
 4. Checks the commit against the installed signature policy.
 5. Checks that the commit descends from the last commit that applied.
 6. Checks out the commit and runs `mise bootstrap --yes` from it. The
@@ -299,7 +365,17 @@ A run that takes longer than 4 hours, such as one stuck on a fetch or a hung
 bootstrap step, stops itself and the commands it started, and records the
 timeout as its error.
 
-A run applies a commit only when it is new. To apply the current commit again,
+If a service's `restart_when` times out with `on_timeout = "skip"`, the run
+succeeds and `mise bootstrap pull status` shows how many restarts are pending.
+The next pull retries the full bootstrap, including tasks and hooks. If the same
+restart is pending again, pull logs a warning. Failures still use the usual backoff.
+
+Only restarts that a pull skipped are retried. If `mise bootstrap remote` or a
+`mise bootstrap` run by hand skips one on this host, run it again once the
+service can restart, or use `run --force` if you want the pinned commit applied
+instead.
+
+To apply the current commit again by hand,
 for example after fixing something on the host by hand, run
 `sudo mise bootstrap pull run --force`. The installed signature policy still applies.
 
@@ -367,10 +443,15 @@ automation. Set `MISE_BOOTSTRAP_PULL_DIR` to monitor a custom pull directory.
 None of this includes the bootstrap's output, secret inputs, or environment
 values. Those stay in `pull.log`.
 
-`status` needs no root: the pin, the state, and the last-applied record are
-readable by every user. The log and the checkout are root's only, because a
-bootstrap's output and configuration can contain secrets. So is the run lock,
-so no other user can hold it and stop the runs. `--json` prints the
+On Windows, run `mise bootstrap pull status` in an Administrator terminal
+for a scheduled installation. Only SYSTEM and Administrators can read its
+pull directory.
+
+On macOS and Linux, every user can read the pin, state and last-applied
+record with `status`. Only root can read the log and checkout, which can
+contain secrets, or hold the run lock.
+
+`--json` prints the
 pin, `state.json`, and `last-applied.json` together, with the last apply as
 `state.last_apply`.
 
@@ -447,10 +528,12 @@ sudo mise bootstrap pull uninstall
 sudo mise bootstrap pull uninstall --purge
 ```
 
-`uninstall` stops the service first, which ends a run the service started,
+On macOS and Linux, `uninstall` stops the service first, which ends a run the service started,
 then waits for a run started by hand to finish, and then removes the service.
 If the service cannot be stopped, or a run still holds the lock after 5
-minutes, it removes nothing, so you can run it again. `--purge` also deletes the pull
+minutes, it removes nothing, so you can run it again. On Windows, `uninstall`
+unregisters the task first, then waits up to 5 minutes for any active run
+to finish before removing files. `--purge` also deletes the pull
 directory, and refuses a directory with no `pull.toml`. What the bootstrap installed stays on the host either way.
 
 ## Sign commits {#signing}
@@ -586,8 +669,8 @@ local repositories are accepted, and Git remote helpers are not.
 
 ## Compared with other ways to bootstrap
 
-| Command                                                    | Who starts it              | Runs as                          | Verifies commits |
-| ---------------------------------------------------------- | -------------------------- | -------------------------------- | ---------------- |
-| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host           | You, with sudo                   | No               |
-| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine  | The SSH user                     | No               |
-| `mise bootstrap pull`                                      | A root service, on a timer | root, and `--user` for its parts | Yes              |
+| Command                                                    | Who starts it             | Runs as                                                  | Verifies commits |
+| ---------------------------------------------------------- | ------------------------- | -------------------------------------------------------- | ---------------- |
+| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host          | You, with sudo                                           | No               |
+| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine | The SSH user                                             | No               |
+| `mise bootstrap pull`                                      | A scheduled service       | SYSTEM on Windows, root with optional `--user` elsewhere | Yes              |

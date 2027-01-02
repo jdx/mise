@@ -87,6 +87,22 @@ pub(crate) fn mod_http(lua: &Lua) -> Result<()> {
         "http",
         lua.create_table_from(vec![
             (
+                "request",
+                lua.create_async_function(|lua, input| async move { request(&lua, input).await })?,
+            ),
+            (
+                "try_request",
+                lua.create_async_function(|lua, input| async move {
+                    match request(&lua, input).await {
+                        Ok(response) => Ok(MultiValue::from_vec(vec![
+                            Value::Table(response),
+                            Value::Nil,
+                        ])),
+                        Err(err) => try_failure(&lua, err.to_string()),
+                    }
+                })?,
+            ),
+            (
                 "get",
                 lua.create_async_function(|lua: mlua::Lua, input| async move {
                     get(&lua, input).await
@@ -305,6 +321,61 @@ fn rewrite_url(lua: &Lua, url: &str) -> Result<String> {
     }
 }
 
+async fn text_response(
+    lua: &Lua,
+    resp: Response,
+    mut cancellation: crate::http::HttpCancellationReceiver,
+) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("status_code", resp.status().as_u16())?;
+    t.set("headers", get_headers(lua, resp.headers())?)?;
+    let body = cancel_on_signal(text_limited(resp), cancellation.cancelled())
+        .await?
+        .map_err(mlua::Error::RuntimeError)?;
+    t.set("body", body)?;
+    Ok(t)
+}
+
+async fn request(lua: &Lua, input: Value) -> Result<Table> {
+    let mut cancellation = http_cancellation().subscribe();
+    let Value::Table(input) = input else {
+        return Err(mlua::Error::runtime("http.request expects a table"));
+    };
+    let method = match input.get::<String>("method")?.to_ascii_uppercase().as_str() {
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err(mlua::Error::runtime("expected POST, PUT or DELETE")),
+    };
+    let url: String = input.get("url")?;
+    let target = Url::parse(&rewrite_url(lua, &url)?).into_lua_err()?;
+    // A body can itself carry credentials. Dropping sensitive headers as for
+    // GET would not be enough to make a cross-origin replacement safe.
+    if target.origin() != Url::parse(&url).into_lua_err()?.origin() {
+        return Err(mlua::Error::runtime(
+            "http.request cannot change origin through url_replacements",
+        ));
+    }
+    let client = crate::http::write_client().map_err(mlua::Error::RuntimeError)?;
+    let mut builder = client.request(method, target);
+    // Writes require explicit authorization, even on the GitHub API.
+    if let Some(headers) = input.get::<Option<Table>>("headers")? {
+        builder = builder.headers(into_headers(&headers)?);
+    }
+    if let Some(body) = input.get::<Option<mlua::LuaString>>("body")? {
+        builder = builder.body(body.as_bytes().to_vec());
+    }
+    if let Some(seconds) = input.get::<Option<f64>>("timeout")? {
+        let timeout = std::time::Duration::try_from_secs_f64(seconds)
+            .ok()
+            .filter(|d| !d.is_zero() && std::time::Instant::now().checked_add(*d).is_some())
+            .ok_or_else(|| mlua::Error::runtime("expected a positive timeout in seconds"))?;
+        builder = builder.timeout(timeout);
+    }
+    let resp = cancel_on_signal(builder.send(), cancellation.cancelled()).await?;
+    text_response(lua, resp, cancellation).await
+}
+
 async fn get(lua: &Lua, input: Table) -> Result<Table> {
     get_with_cancellation(lua, input, http_cancellation()).await
 }
@@ -328,14 +399,7 @@ async fn get_with_cancellation(
         cancellation.cancelled(),
     )
     .await?;
-    let t = lua.create_table()?;
-    t.set("status_code", resp.status().as_u16())?;
-    t.set("headers", get_headers(lua, resp.headers())?)?;
-    let body = cancel_on_signal(text_limited(resp), cancellation.cancelled())
-        .await?
-        .map_err(mlua::Error::RuntimeError)?;
-    t.set("body", body)?;
-    Ok(t)
+    text_response(lua, resp, cancellation).await
 }
 
 async fn download_file(lua: &Lua, input: MultiValue) -> Result<()> {
@@ -534,7 +598,7 @@ async fn try_download_file(lua: &Lua, input: MultiValue) -> Result<MultiValue> {
 fn get_headers(lua: &Lua, headers: &reqwest::header::HeaderMap) -> Result<Table> {
     let t = lua.create_table()?;
     for (name, value) in headers.iter() {
-        t.set(name.as_str(), value.to_str().into_lua_err()?)?;
+        t.set(name.as_str(), lua.create_string(value.as_bytes())?)?;
     }
     Ok(t)
 }

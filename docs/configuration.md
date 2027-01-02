@@ -652,7 +652,7 @@ _.source = "scripts/env.sh"
 | `[shell_alias]`                     | Shell aliases defined while you are in the directory; needs activation  | [Shell aliases](/shell-aliases.html)                                   |
 | `[wrappers]`                        | Commands that intercept a binary name                                   | [Command wrappers](/dev-tools/shims.html#command-wrappers)             |
 | `[upgrade_prs]` (experimental)      | Groups and settings for automated update pull requests                  | [Update pull requests](/dev-tools/upgrade-prs.html)                    |
-| `[completions]` (experimental)      | Shell completions for the commands of active tools; needs activation    | [Completions](/dev-tools/packslip-resources.html#declared-completions) |
+| `[completions]` (experimental)      | Shell completions for active tools; needs `activate_completions`        | [Completions](/dev-tools/packslip-resources.html#declared-completions) |
 | `include`                           | Config files merged into this one                                       | [`include`](#include)                                                  |
 | `min_version`                       | Oldest mise release that can use this file                              | [`min_version`](#minimum-mise-version)                                 |
 | `monorepo_root`, `[monorepo]`       | `//path:task` addressing; trusting the root trusts the configs below it | [Monorepo tasks](/tasks/monorepo.html)                                 |

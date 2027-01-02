@@ -18,10 +18,29 @@ fn build_notification_helper() -> Result<()> {
     println!("cargo:rerun-if-changed={info}");
     println!("cargo:rerun-if-changed={icon}");
     println!("cargo:rerun-if-env-changed=MISE_NOTIFICATION_SIGN_IDENTITY");
+    println!("cargo:rerun-if-env-changed=MISE_MACOS_HELPERS_DIR");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return Ok(());
     }
     let app = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mise-notify.app");
+    let identity = env::var("MISE_NOTIFICATION_SIGN_IDENTITY").unwrap_or_else(|_| "-".into());
+    println!(
+        "cargo:rustc-env=MISE_NOTIFICATION_RELEASE_SIGNED={}",
+        if identity == "-" { "0" } else { "1" }
+    );
+    if let Some(dir) = env::var_os("MISE_MACOS_HELPERS_DIR") {
+        // Already signed by scripts/sign-macos.sh. Copy it unchanged.
+        let source = PathBuf::from(dir).join("mise-notify.app");
+        println!("cargo:rerun-if-changed={}", source.display());
+        let copied = Command::new("/usr/bin/ditto")
+            .arg(&source)
+            .arg(&app)
+            .status()?;
+        if !copied.success() {
+            return Err(err!("failed to copy {}", source.display()));
+        }
+        return Ok(());
+    }
     let contents = app.join("Contents");
     let output = contents.join("MacOS/mise-notify");
     fs::create_dir_all(contents.join("MacOS"))?;
@@ -62,11 +81,6 @@ fn build_notification_helper() -> Result<()> {
     icns.extend_from_slice(&png);
     fs::write(contents.join("Resources/mise.icns"), icns)?;
 
-    let identity = env::var("MISE_NOTIFICATION_SIGN_IDENTITY").unwrap_or_else(|_| "-".into());
-    println!(
-        "cargo:rustc-env=MISE_NOTIFICATION_RELEASE_SIGNED={}",
-        if identity == "-" { "0" } else { "1" }
-    );
     let mut codesign = Command::new("/usr/bin/codesign");
     codesign
         .args(["--force", "--sign"])

@@ -154,28 +154,18 @@ fn append_available_tasks(
     let name_width = listed_tasks
         .iter()
         .map(|t| t.display_name.len())
-        .chain(once("Name".len()))
         .max()
-        .unwrap_or("Name".len());
+        .unwrap_or_default();
 
     if showing_all_tasks {
         err_msg.push_str("\n\nAvailable tasks (`mise tasks ls --all`):");
     } else {
         err_msg.push_str("\n\nAvailable tasks:");
     }
-    err_msg.push_str(&format!(
-        "\n  {:name_width$}  Description",
-        "Name",
-        name_width = name_width
-    ));
     for task in listed_tasks {
         let desc = task.description.lines().next().unwrap_or_default();
-        err_msg.push_str(&format!(
-            "\n  {:name_width$}  {}",
-            task.display_name,
-            desc,
-            name_width = name_width
-        ));
+        let line = format!("\n  {:name_width$}  {desc}", task.display_name);
+        err_msg.push_str(line.trim_end());
     }
 
     let remaining = visible_tasks

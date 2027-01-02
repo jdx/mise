@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+mkdir -p srv/dotnet/release-metadata/10.0 srv/installers/dotnet
+cat >srv/dotnet/release-metadata/releases-index.json <<'JSON'
+{"releases-index":[{"channel-version":"10.0","release-type":"lts","support-phase":"active","releases.json":"https://public.invalid/releases.json"}]}
+JSON
+cat >srv/dotnet/release-metadata/10.0/releases.json <<'JSON'
+{"releases":[{"release-date":"2025-11-11","sdk":{"version":"10.0.123"}}]}
+JSON
+cat >srv/installers/dotnet/dotnet-install.sh <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == --install-dir && $3 == --version && $4 == 10.0.123 && $5 == --no-path ]]
+[[ $6 == --azure-feed && $7 == "$EXPECTED_FEED" ]]
+[[ $8 == --uncached-feed && $9 == "$EXPECTED_FEED" && $# == 9 ]]
+mkdir -p "$2/sdk/$4"
+printf '#!/bin/sh\necho "%s [sdk]"\n' "$4" >"$2/dotnet"
+chmod +x "$2/dotnet"
+SH
+
+start_http_server --dir "$PWD/srv"
+unset MISE_URL_REPLACEMENTS
+export EXPECTED_FEED="http://127.0.0.1:$HTTP_PORT/dotnet"
+cat >mise.toml <<TOML
+[settings]
+dotnet.mirror_url = "$EXPECTED_FEED/"
+dotnet.isolated = true
+
+[settings.url_replacements]
+"https://dot.net/v1/" = "http://127.0.0.1:$HTTP_PORT/installers/dotnet/"
+TOML
+mise trust
+assert "mise latest dotnet@lts" "10.0.123"
+mise install dotnet@10
+assert "mise x dotnet@10.0.123 -- dotnet --list-sdks" "10.0.123 [sdk]"
+
+# A different mirror must not inherit the cached channel or SDK list.
+export MISE_DOTNET_MIRROR_URL="$EXPECTED_FEED/missing"
+assert_fail "mise latest dotnet@lts"
+assert_fail "mise ls-remote dotnet"

@@ -35,6 +35,19 @@ mise bootstrap settings status
 mise bootstrap settings apply
 ```
 
+To check or apply part of one section, name one plugin and repeat `--key`
+for each exact dotted key or prefix. Quote a trailing `.*` to match all keys
+below that prefix at any depth. Matching is case-sensitive and uses the keys
+shown by `status`. If any selector matches nothing, mise stops before writing.
+
+```sh
+mise bootstrap settings status desk --key 'appearance.*'
+mise bootstrap settings apply desk --key appearance.blur --key appearance.blur_strength
+```
+
+Only selected keys count toward `--missing` or appear in the output. The
+plugin still gets the full declared section so it can resolve dependencies.
+
 These commands do not install plugins. Run `mise bootstrap plugins apply` first,
 or include `plugins` with `--only`, so a plugin declared in
 [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html) is there to apply its

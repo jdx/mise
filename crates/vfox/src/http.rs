@@ -45,6 +45,21 @@ static NO_REDIRECT_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .map_err(|err| error_chain(&err))
 });
 
+/// Writes can have side effects, even when the server fails to respond.
+/// Disable reqwest's own protocol retries as well as redirect handling.
+pub(crate) fn write_client() -> Result<&'static Client, String> {
+    static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+        let timeout = http_timeout();
+        mise_tls::build_client(|| {
+            client_builder(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+        })
+        .map_err(|err| error_chain(&err))
+    });
+    initialized(&CLIENT)
+}
+
 pub(crate) fn client() -> Result<&'static Client, String> {
     initialized(&CLIENT)
 }

@@ -33,8 +33,8 @@ use tokio::task::JoinSet;
 
 mod static_shims;
 
-pub use static_shims::ensure_static_shims;
 use static_shims::{ProjectUse, Providers, StaticShims};
+pub use static_shims::{ensure_static_shims, register_trusted_configs};
 
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
@@ -1094,6 +1094,22 @@ fn resolved_symlink_target(path: &Path) -> Result<Option<PathBuf>> {
 
 fn symlink_target_names_mise(path: &Path) -> Result<bool> {
     Ok(resolved_symlink_target(path)?.is_some_and(|target| {
+        // After an install-script pin change the previous binary may already be gone.
+        // Only recognize pins in the default, localized and legacy cache locations, never
+        // arbitrary links to commands such as mise-wrapper.sh in a shared bin dir.
+        #[cfg(target_os = "linux")]
+        if is_bootstrap_binary(&target)
+            && let Some(parent) = target.parent()
+            && [
+                dirs::DATA.join("bootstrap"),
+                dirs::DATA.to_path_buf(),
+                env::XDG_CACHE_HOME.join("mise"),
+            ]
+            .iter()
+            .any(|dir| file::same_file(parent, dir))
+        {
+            return true;
+        }
         target
             .file_name()
             .and_then(|name| name.to_str())
@@ -1573,11 +1589,15 @@ async fn sync_command_wrapper_shims(
         desired.extend(platform_shim_names(mise_bin, name));
     }
     let actual = list_shims_in(wrappers_dir)?;
-    let to_publish: BTreeSet<&String> = if force {
-        desired.iter().collect()
-    } else {
-        desired.difference(&actual).collect()
-    };
+    let mut to_publish = BTreeSet::new();
+    for name in &desired {
+        if force
+            || !actual.contains(name)
+            || !is_current_owned_mise_shim(&wrappers_dir.join(name), mise_bin)?
+        {
+            to_publish.insert(name);
+        }
+    }
     if !to_publish.is_empty() {
         let staging = tempfile::Builder::new()
             .prefix(WRAPPER_STAGING_PREFIX)
@@ -1779,10 +1799,77 @@ fn shim_target() -> Result<Option<PathBuf>> {
 /// shims at the payload beneath its refresh-stable `current` symlink instead. For other package
 /// managers, retain the PATH-visible executable so their stable launcher survives upgrades.
 pub fn mise_bin_for_shims() -> PathBuf {
-    env::var_path("SNAP")
-        .as_deref()
-        .and_then(|snap| snap_mise_bin(&env::MISE_BIN, snap))
-        .unwrap_or_else(|| file::which_no_shims("mise").unwrap_or(env::MISE_BIN.clone()))
+    if let Some(snap) = env::var_path("SNAP")
+        && let Some(bin) = snap_mise_bin(&env::MISE_BIN, &snap)
+    {
+        return bin;
+    }
+    let Some(launcher) = file::which_no_shims("mise") else {
+        return env::MISE_BIN.clone();
+    };
+    // The generated install script runs mise-<version> with its own path as argv[0].
+    // A shim through that script fails Linux's same-file check in with_executed_name
+    // (#18210). Check the launcher itself: a shim-triggered install or re-exec
+    // can rebuild these links without passing through the wrapper again.
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = env::current_exe()
+        && is_bootstrap_binary(&exe)
+        && is_install_script(&launcher, &exe).unwrap_or(false)
+    {
+        return exe;
+    }
+    launcher
+}
+
+#[cfg(target_os = "linux")]
+fn is_bootstrap_binary(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix("mise-"))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_install_script(path: &Path, exe: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+
+    let script = file::open_regular_file(path)?;
+    let mut magic = [0; 2];
+    script.read_exact_at(&mut magic, 0)?;
+    if &magic != b"#!" {
+        return Ok(false);
+    }
+    // Only the final exec matters. Never evaluate the script or take a target path from it.
+    let len = script.metadata()?.len();
+    let mut tail = [0; 256];
+    let offset = len.saturating_sub(tail.len() as u64);
+    let tail = &mut tail[..(len - offset) as usize];
+    script.read_exact_at(tail, offset)?;
+    let last = tail
+        .trim_ascii_end()
+        .rsplit(|&c| c == b'\n')
+        .next()
+        .unwrap_or_default();
+    if last == br#"exec -a "$0" "$MISE_INSTALL_PATH" "$@""# {
+        return Ok(true);
+    }
+    // Vendored wrappers may spell out the cached executable directly.
+    let Some(words) = std::str::from_utf8(last)
+        .ok()
+        .and_then(|line| shell_words::split(line).ok())
+    else {
+        return Ok(false);
+    };
+    let [exec, flag, argv0, bin, args] = words.as_slice() else {
+        return Ok(false);
+    };
+    let bin = Path::new(bin);
+    Ok(exec == "exec"
+        && flag == "-a"
+        && argv0 == "$0"
+        && args == "$@"
+        && bin.is_absolute()
+        && file::same_file(bin, exe))
 }
 
 fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
@@ -2775,6 +2862,7 @@ impl ConfiguredTools {
                     })
                     .map(|path| static_shims::unread_project(path, &global_aliases)),
             );
+            static_shims::apply_path_aliases(&mut found, Some(config));
             static_shims::add_miserc_projects(&mut found, static_shims::listed_projects(shims_dir));
             projects = Some(found);
         }

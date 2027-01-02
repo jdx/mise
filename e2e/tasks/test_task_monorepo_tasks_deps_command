@@ -60,7 +60,7 @@ assert_contains "mise tasks deps --dot //mydir:child" "//mydir:child"
 
 # Test error message shows correct available tasks for monorepo context
 OUTPUT=$(mise tasks deps //mydir:nonexistent 2>&1 || true)
-assert_contains "echo '$OUTPUT'" "//mydir:child"
+assert_contains_text "$OUTPUT" "//mydir:child"
 
 # Test multiple tasks argument
 assert_contains "mise tasks deps //mydir:child //mydir:grandchild" "//mydir:child"
@@ -86,7 +86,7 @@ EOF
 
 # Without --hidden, secret task should not appear in deps output
 OUTPUT=$(mise tasks deps 2>&1)
-assert_not_contains "echo '$OUTPUT'" "secret"
+assert_not_contains_text "$OUTPUT" "secret"
 
 # With --hidden, secret task should appear
 assert_contains "mise tasks deps --hidden" "//mydir:secret"

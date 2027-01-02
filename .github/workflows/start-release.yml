@@ -43,7 +43,7 @@ jobs:
       queue: max
     timeout-minutes: 80
     # Release builds must never restore or save persistent caches.
-    runs-on: namespace-profile-endev-linux-amd64
+    runs-on: namespace-profile-endev-linux-amd64;github.run-id=${{ github.run_id }};job.priority=2
     permissions:
       contents: read
       actions: write # starts release-plz.yml
@@ -54,7 +54,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+      - uses: jdx/workflows/gpg-import@v1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true

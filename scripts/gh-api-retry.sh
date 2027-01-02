@@ -15,6 +15,9 @@
 # reset cannot park a runner indefinitely.
 MAX_RATE_LIMIT_WAIT=3900
 
+# GH_API_RETRY_SECONDS is the first pause after any other failure. It doubles
+# each time.
+
 wait_before_retry() {
 	local attempt="$1" status remaining="" reset="" now wait_for
 	if status=$(gh api rate_limit --jq '"\(.resources.core.remaining) \(.resources.core.reset)"' 2>/dev/null); then
@@ -30,7 +33,7 @@ wait_before_retry() {
 		fi
 		echo "::warning::GitHub API quota exhausted; waiting ${wait_for}s for the window to reset" >&2
 	else
-		wait_for=$((5 * 2 ** (attempt - 1)))
+		wait_for=$((${GH_API_RETRY_SECONDS:-5} * 2 ** (attempt - 1)))
 		echo "::warning::gh api failed (attempt $attempt/5); retrying in ${wait_for}s" >&2
 	fi
 	sleep "$wait_for"

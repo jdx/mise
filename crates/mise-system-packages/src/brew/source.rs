@@ -22,7 +22,7 @@ use super::resolve::ResolvedFormula;
 use super::tag;
 use jdx_err::Result;
 use mise_settings::Settings;
-use mise_ui::multi_progress_report::MultiProgressReport;
+use mise_ui::multi_progress_report::lend_terminal;
 use mise_ui::progress_report::SingleReport;
 use mise_util::cmd::CmdLineRunner;
 use mise_util::file::{ExtractOptions, ExtractionFormat};
@@ -255,10 +255,7 @@ pub(super) async fn build(
         );
     }
     // Keep the progress display from drawing over the question.
-    let _progress_pause = interactive
-        .then(MultiProgressReport::try_get)
-        .flatten()
-        .map(|report| report.pause_progress());
+    let _progress_pause = interactive.then(lend_terminal);
     let cmd = CmdLineRunner::new(&ruby)
         .raw(interactive)
         .arg(&shim_path)
@@ -2203,6 +2200,70 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             ),
             (format!("{module}.py"), body.into()),
         ]
+    }
+
+    /// An unknown release name compares as older than every Mac, so `MacOS.version
+    /// >= :golden_gate` was true on macOS 26 while the shim did not know it.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_runs_golden_gate_blocks_only_on_macos_27() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        for (host, expected) in [
+            ("27.1", "exact newer older system release"),
+            ("26.2", "older"),
+            ("28.0", "newer release"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let shim = tmp.path().join("shim.rb");
+            let formula_rb = tmp.path().join("example.rb");
+            let buildpath = tmp.path().join("build");
+            let cellar = tmp.path().join("Cellar");
+            mise_util::file::create_dir_all(&buildpath)?;
+            mise_util::file::write(&shim, format!("{}{SHIM_RB}", tag::fake_macos_host(host)))?;
+            mise_util::file::write(
+                &formula_rb,
+                r#"
+class Example < Formula
+  MATCHED = []
+  on_golden_gate { MATCHED << "exact" }
+  on_golden_gate(:or_newer) { MATCHED << "newer" }
+  on_golden_gate(:or_older) { MATCHED << "older" }
+  on_system(:linux, macos: :golden_gate) { MATCHED << "system" }
+
+  def install
+    MATCHED << "release" if MacOS.version >= :golden_gate
+    prefix.mkpath
+    (prefix/"matched").write MATCHED.join(" ")
+  end
+end
+"#,
+            )?;
+            let output = std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{host}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                mise_util::file::read_to_string(cellar.join("example/1.0.0/matched"))?,
+                expected,
+                "{host}"
+            );
+        }
+        Ok(())
     }
 
     /// `build.with?` follows the selected options and recommended dependencies.

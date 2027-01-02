@@ -45,6 +45,16 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Reject external pull requests before checkout
+        if: >-
+          github.event_name == 'pull_request' && !(
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+            (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+            (contains(fromJSON('["jdx","mise-en-dev"]'), github.event.pull_request.user.login) ||
+              (github.event.pull_request.user.id == 375777018 && startsWith(github.head_ref, 'mise/upgrade-')))
+          )
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false

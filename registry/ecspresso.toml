@@ -1,3 +1,8 @@
-backends = ["aqua:kayac/ecspresso"]
+backends = [
+  { full = "packslip:github.com/kayac/ecspresso", min_version = "3.0.0", options = { workflow = "tagpr-release.yml@refs/heads/v3" } },
+  "aqua:kayac/ecspresso",
+]
+bins = ["ecspresso"]
 description = "ecspresso is a deployment tool for Amazon ECS"
+test = { cmd = "ecspresso version", expected = "ecspresso v{{version}}" }
 version_order = "semver"

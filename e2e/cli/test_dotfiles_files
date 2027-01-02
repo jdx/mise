@@ -679,7 +679,7 @@ echo "live copy edit" >~/.copied
 assert_succeed "mise dotfiles add ~/.copied --yes"
 assert "cat copied-root/.copied" "live copy edit"
 mode_warn="$(mise dotfiles add --mode symlink ~/.copied --yes 2>&1)"
-assert_contains "echo \"$mode_warn\"" "--mode symlink was ignored"
+assert_contains_text "$mode_warn" "--mode symlink was ignored"
 
 # --changed captures every drifted copy-mode file, but remains read-only in dry-run.
 echo "bulk copy edit" >~/.copied

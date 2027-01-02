@@ -25,6 +25,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::last_applied::StepCounts;
 
+pub mod deploy;
+
+#[cfg(windows)]
+#[path = "windows_pull.rs"]
+pub mod windows;
+
+/// Only unprivileged, manual pulls can use user-owned files.
+pub fn is_privileged() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        Ok(crate::windows_security::is_administrator()?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(crate::sudo::is_root())
+    }
+}
+
 /// Overrides the directory pull mode keeps its pin, state and checkout in.
 pub const DIR_ENV: &str = "MISE_BOOTSTRAP_PULL_DIR";
 /// The launchd label and plist name of the pull daemon.
@@ -50,7 +68,10 @@ pub fn default_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(DIR_ENV).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
+            .join("mise-bootstrap-pull")
+    } else if cfg!(target_os = "macos") {
         PathBuf::from("/var/db/mise/bootstrap-pull")
     } else {
         PathBuf::from("/var/lib/mise/bootstrap-pull")
@@ -105,6 +126,8 @@ impl Paths {
 pub struct Pin {
     /// The repository URL, fetched by URL on every run.
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_key: Option<deploy::DeployKey>,
     /// A branch name, or a full ref such as `refs/tags/live`.
     #[serde(rename = "ref")]
     pub git_ref: String,
@@ -185,6 +208,9 @@ impl Pin {
         crate::remote_repository::validate_origin(&self.repository)?;
         local_repository_path(&self.repository)?;
         validate_ref(&self.git_ref)?;
+        if self.deploy_key.is_some() {
+            deploy::github_name(&self.repository)?;
+        }
         if self.skip_signature_verification {
             if !self.allowed_signers_sha256.is_empty() {
                 bail!("skip_signature_verification conflicts with allowed_signers_sha256");
@@ -213,6 +239,9 @@ impl Pin {
             bail!("the mise executable must be an absolute path");
         }
         if let Some(user) = &self.user {
+            if cfg!(windows) {
+                bail!("--user is not supported by bootstrap pull on Windows");
+            }
             crate::bootstrap_user::validate_name(user)?;
         }
         if let Some(env) = &self.env
@@ -482,6 +511,9 @@ pub fn parse_version_output(stdout: &str) -> Option<String> {
 /// What pull mode remembers between runs, in `state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Opaque identifiers for skipped restarts. Never persist check commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restarts: Vec<String>,
     /// The commit that last applied cleanly; the checkout is kept on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub good_commit: Option<String>,
@@ -513,8 +545,8 @@ pub struct State {
     /// with an apply or on the pin's self-update interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_update_checked_at: Option<u64>,
-    /// The applied commit, when a scheduled update installed a new mise and
-    /// the commit has not applied with it yet. Cleared only by an apply that
+    /// The applied commit, or the first one to apply, when an update
+    /// installed a new mise and the commit has not applied with it yet. Cleared only by an apply that
     /// succeeds, so a failed one is retried, with the backoff, even though
     /// the next check finds no newer release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -855,6 +887,8 @@ pub fn write_file(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<(
     temp.write_all(content.as_ref())?;
     temp.as_file().sync_all()?;
     set_mode(temp.path(), mode)?;
+    #[cfg(windows)]
+    windows::own_new_input(temp.path())?;
     temp.persist(path)
         .map_err(|err| err.error)
         .wrap_err_with(|| format!("writing {}", path.display()))?;
@@ -878,6 +912,10 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
 /// checked first, so a refused directory is never created into or changed,
 /// and only directories this creates get their mode set.
 pub fn create_dir(paths: &Paths) -> Result<()> {
+    #[cfg(windows)]
+    if is_privileged()? {
+        return windows::check_dir(&paths.dir, true);
+    }
     #[cfg(unix)]
     if nix::unistd::geteuid().is_root()
         && let Some(existing) = paths.dir.ancestors().find(|a| a.exists())
@@ -908,32 +946,32 @@ pub fn create_dir(paths: &Paths) -> Result<()> {
 ///
 /// Call it before reading the pin, and [`check_signers_root_owned`] once the
 /// pin names its signers file.
-#[cfg(unix)]
 pub fn check_root_owned(paths: &Paths) -> Result<()> {
-    if !nix::unistd::geteuid().is_root() {
+    if !is_privileged()? {
         return Ok(());
     }
+    #[cfg(windows)]
+    windows::check_dir(&paths.dir, false)?;
+    #[cfg(unix)]
     check_root_only_path(&paths.dir)?;
-    check_root_only_file(&paths.pin())?;
-    Ok(())
+    check_root_only_file(&paths.pin())
 }
 
-#[cfg(unix)]
 pub fn check_signers_root_owned(paths: &Paths, pin: &Pin) -> Result<()> {
-    if !nix::unistd::geteuid().is_root() {
+    if !is_privileged()? {
         return Ok(());
     }
     check_root_only_file(&paths.allowed_signers(pin))
 }
 
-#[cfg(not(unix))]
-pub fn check_signers_root_owned(_paths: &Paths, _pin: &Pin) -> Result<()> {
-    Ok(())
+#[cfg(windows)]
+pub fn check_root_only_path(path: &Path) -> Result<()> {
+    windows::check_admin_path(path)
 }
 
-#[cfg(not(unix))]
-pub fn check_root_owned(_paths: &Paths) -> Result<()> {
-    Ok(())
+#[cfg(windows)]
+pub fn check_root_only_file(path: &Path) -> Result<()> {
+    check_root_only_path(path)
 }
 
 /// Whether only root can change what `meta` describes: owned by root, and
@@ -1091,15 +1129,18 @@ pub fn local_repository_path(repository: &str) -> Result<Option<PathBuf>> {
 /// runs `git upload-pack` in that repository, before any signature is
 /// checked, and it reads the repository's own config: whoever could edit
 /// that could choose what root runs.
-#[cfg(unix)]
 pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
-    if !nix::unistd::geteuid().is_root() {
+    if !is_privileged()? {
         return Ok(());
     }
     let Some(repo) = local_repository_path(&pin.repository)? else {
         return Ok(());
     };
-    check_root_only_path(&repo)?;
+    check_repository(&repo)
+}
+
+fn check_repository(repo: &Path) -> Result<()> {
+    check_root_only_path(repo)?;
     let dot_git = repo.join(".git");
     let git_dir = match std::fs::symlink_metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => dot_git,
@@ -1107,7 +1148,8 @@ pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
             "refusing {}: it points to a Git directory elsewhere; pin a plain or bare repository",
             dot_git.display()
         ),
-        Err(_) => repo,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => repo.to_path_buf(),
+        Err(e) => return Err(e.into()),
     };
     check_root_only_path(&git_dir)?;
     for name in ["config", "config.worktree", "commondir"] {
@@ -1116,11 +1158,6 @@ pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
             check_root_only_file(&path)?;
         }
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn check_local_repository_root_owned(_pin: &Pin) -> Result<()> {
     Ok(())
 }
 
@@ -1138,16 +1175,32 @@ pub fn check_root_only_file(path: &Path) -> Result<()> {
     check_root_only_path(path)
 }
 
+/// Service definitions are host-wide, even for a custom pull directory.
+/// Only root takes this lock. Keep it outside directories purge can remove.
+#[cfg(unix)]
+pub fn try_service_lock() -> Result<Option<fslock::LockFile>> {
+    // macOS allows the daemon group to write /var/run.
+    let dir = if cfg!(target_os = "macos") {
+        Path::new("/var/db")
+    } else {
+        Path::new("/var/run")
+    };
+    #[cfg(unix)]
+    check_root_only_path(dir)?;
+    let mut lock = open_lock(&dir.join("mise-bootstrap-pull.lock"))?;
+    Ok(lock.try_lock()?.then_some(lock))
+}
+
 /// Holds the run lock until dropped. Returns `None` when another run holds it.
 pub fn try_lock(paths: &Paths) -> Result<Option<fslock::LockFile>> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     Ok(lock.try_lock()?.then_some(lock))
 }
 
 /// Waits for the run lock, so no run is fetching or applying while the
 /// caller changes the pull directory.
 pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     lock.lock()?;
     Ok(lock)
 }
@@ -1155,8 +1208,7 @@ pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
 /// Opens the lock file, which only its owner can open. `flock` needs no
 /// write access, so a lock file other users could read would let any of
 /// them hold the lock and stop every run.
-fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let path = paths.lock();
+fn open_lock(path: &Path) -> Result<fslock::LockFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1165,13 +1217,13 @@ fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
             .append(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&path)
+            .open(path)
             .wrap_err_with(|| format!("opening {}", path.display()))?;
         // a lock file an earlier version created may be readable by others
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .wrap_err_with(|| format!("restricting {}", path.display()))?;
     }
-    fslock::LockFile::open(&path).wrap_err_with(|| format!("opening {}", path.display()))
+    fslock::LockFile::open(path).wrap_err_with(|| format!("opening {}", path.display()))
 }
 
 /// Opens the log for appending, rotating it to `pull.log.1` first once it
@@ -1220,9 +1272,8 @@ fn tools() -> Result<&'static Tools> {
         .map_err(|err| err!("{err}"))
 }
 
-#[cfg(unix)]
 fn find_tools() -> Result<Tools> {
-    if !nix::unistd::geteuid().is_root() {
+    if !is_privileged()? {
         return Ok(Tools {
             git: "git".into(),
             ssh_keygen: "ssh-keygen".into(),
@@ -1231,22 +1282,29 @@ fn find_tools() -> Result<Tools> {
     }
     let dirs = root_only_path_dirs();
     let find = |name: &str| -> Result<PathBuf> {
-        find_root_only_program(&dirs, name).ok_or_else(|| {
-                err!(
-                    "pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin"
-                )
-            })
+        let program = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        find_root_only_program(&dirs, &program).ok_or_else(|| {
+            if cfg!(windows) {
+                err!("pull mode needs an administrator-protected {program} on the system PATH")
+            } else {
+                err!("pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin")
+            }
+        })
     };
+    let git = find("git")?;
+    #[cfg(windows)]
+    let ssh_keygen = windows::git_ssh_keygen(&git)?.map_or_else(|| find("ssh-keygen"), Ok)?;
+    #[cfg(unix)]
+    let ssh_keygen = find("ssh-keygen")?;
     Ok(Tools {
-        git: find("git")?,
-        ssh_keygen: find("ssh-keygen")?,
+        git,
+        ssh_keygen,
         path: Some(std::env::join_paths(&dirs)?),
     })
 }
 
 /// The directories on `PATH` (or the service's `PATH`) that only root can
 /// change.
-#[cfg(unix)]
 fn root_only_path_dirs() -> Vec<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_else(|| SERVICE_PATH.into());
     std::env::split_paths(&search)
@@ -1254,7 +1312,6 @@ fn root_only_path_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(unix)]
 fn find_root_only_program(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(name))
@@ -1290,15 +1347,6 @@ pub fn write_sudo_shim(paths: &Paths) -> Result<PathBuf> {
     Ok(paths.bin())
 }
 
-#[cfg(not(unix))]
-fn find_tools() -> Result<Tools> {
-    Ok(Tools {
-        git: "git".into(),
-        ssh_keygen: "ssh-keygen".into(),
-        path: None,
-    })
-}
-
 /// A Git command for the pull checkout. Git hooks, submodules, fsmonitor
 /// and redirects are off, only HTTPS, SSH and local repositories can be
 /// fetched, and Git never prompts.
@@ -1306,6 +1354,12 @@ fn git(checkout: &Path) -> Result<Command> {
     let tools = tools()?;
     let mut command = Command::new(&tools.git);
     mise_util::git::sanitize_git_command(&mut command);
+    #[cfg(windows)]
+    if is_privileged()? {
+        // SYSTEM and an elevated operator can alternate runs. Only exempt
+        // this ACL-checked checkout from Git's same-owner check.
+        windows::trust_repository(&mut command, checkout)?;
+    }
     if let Some(path) = &tools.path {
         command.env("PATH", path);
     }
@@ -1378,12 +1432,22 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
         .tempdir_in(&paths.dir)
         .wrap_err_with(|| format!("creating a directory in {}", paths.dir.display()))?;
     set_mode(staging.path(), 0o700)?;
+    #[cfg(windows)]
+    windows::own_new_input(staging.path())?;
     let mut init = git(staging.path())?;
     init.args(["init", "--quiet"]);
     git_output(init)?;
+    #[cfg(windows)]
+    {
+        windows::own_new_input(&staging.path().join(".git"))?;
+        windows::own_new_input(&staging.path().join(".git/config"))?;
+    }
     let mut remote = git(staging.path())?;
     remote.args(["remote", "add", "origin", "--", &pin.repository]);
     git_output(remote)?;
+    // Git replaces the config file when adding the remote.
+    #[cfg(windows)]
+    windows::own_new_input(&staging.path().join(".git/config"))?;
     // an empty or partial directory from an older mise is replaced
     if checkout.exists() {
         std::fs::remove_dir_all(&checkout)
@@ -1407,7 +1471,31 @@ pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
 
 /// Fetches the pinned ref from the pinned URL and returns the commit it names.
 pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
+    fetch_with_identity(paths, pin, paths)
+}
+
+/// Use the installed identity with a temporary checkout during enrollment.
+pub fn fetch_with_identity(paths: &Paths, pin: &Pin, identity: &Paths) -> Result<String> {
     let mut command = git(&paths.checkout())?;
+    #[cfg(windows)]
+    if is_privileged()?
+        && let Some(source) = local_repository_path(&pin.repository)?
+    {
+        windows::trust_repository(&mut command, &source)?;
+    }
+    if let Some(key) = &pin.deploy_key {
+        // Resolve insteadOf rules without contacting a remote. A rewrite
+        // could bypass SSH or fetch a different repository using this key.
+        let mut resolve = git(&paths.checkout())?;
+        resolve.args(["ls-remote", "--get-url", "--", &pin.repository]);
+        let resolved = resolve.output().wrap_err("resolving deploy key URL")?;
+        if !resolved.status.success()
+            || resolved.stdout != format!("{}\n", pin.repository).as_bytes()
+        {
+            bail!("Git must not rewrite the pinned deploy key URL");
+        }
+        key.configure(identity, &pin.repository, &mut command)?;
+    }
     command.args([
         "fetch",
         "--quiet",
@@ -1456,6 +1544,10 @@ pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
         .to_str()
         .ok_or_else(|| err!("the pull directory must be a UTF-8 path"))?;
     let ssh_program = format!("gpg.ssh.program={}", tools()?.ssh_keygen.display());
+    #[cfg(windows)]
+    let ssh_program = ssh_program.replace('\\', "/");
+    #[cfg(windows)]
+    let signers = signers.replace('\\', "/");
     let configure = |command: &mut Command| {
         command
             .args(["-c", "gpg.format=ssh"])
@@ -1614,6 +1706,78 @@ pub fn service_args(paths: &Paths) -> Vec<String> {
 pub const SERVICE_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Give each pull directory its own task. Uninstalling a manual pull must
+/// never unregister a different directory's service.
+pub fn windows_task_name(paths: &Paths) -> String {
+    use sha2::Digest;
+    let dir = paths
+        .dir
+        .to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("\\")
+        .to_lowercase();
+    let hash = hex::encode(sha2::Sha256::digest(dir));
+    format!(r"\mise-bootstrap-pull-{}", &hash[..16])
+}
+
+/// Task Scheduler expands environment variables and event parameters even
+/// in an Exec action. Only pass literal paths, with no shell in between.
+pub fn windows_task_xml(pin: &Pin, paths: &Paths) -> Result<String> {
+    use crate::scheduled_tasks::escape;
+
+    let literal = |path: &Path| -> Result<String> {
+        let value = path.to_str().ok_or_else(|| err!("invalid Windows path"))?;
+        if value.contains(['%', '"']) || value.contains("$(") || value.chars().any(char::is_control)
+        {
+            bail!("Task Scheduler needs a literal path: {value}");
+        }
+        Ok(escape(value))
+    };
+    let exe = literal(&pin.mise_bin)?;
+    let dir = literal(&paths.dir)?;
+    let dir = dir.trim_end_matches(['\\', '/']);
+    let seconds = pin.interval_secs;
+    if !(60..=31 * 86400).contains(&seconds) {
+        bail!("Task Scheduler needs an interval between one minute and 31 days");
+    }
+    let start = rfc3339(now_secs() + seconds);
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <BootTrigger/>
+    <TimeTrigger>
+      <Repetition><Interval>PT{seconds}S</Interval></Repetition>
+      <StartBoundary>{start}</StartBoundary>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="System">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT4H</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="System">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>bootstrap pull run --dir &quot;{dir}&quot;</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    ))
+}
+
 /// The LaunchDaemon plist for `/Library/LaunchDaemons`.
 pub fn launchd_plist(pin: &Pin, paths: &Paths) -> Result<Vec<u8>> {
     let mut dict = plist::Dictionary::new();
@@ -1721,6 +1885,7 @@ pub fn systemd_unit_paths() -> (PathBuf, PathBuf) {
 }
 
 /// The unit files of the installed service, if any exists.
+#[cfg(unix)]
 pub fn installed_service_files() -> Vec<PathBuf> {
     let (service, timer) = systemd_unit_paths();
     [launchd_plist_path(), service, timer]
@@ -2107,6 +2272,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
@@ -2253,10 +2419,11 @@ mod tests {
             interval_secs: 1800,
             // absolute on every platform, which validate requires
             mise_bin: std::env::current_exe().unwrap(),
-            user: Some("admin".into()),
+            user: (!cfg!(windows)).then(|| "admin".into()),
             self_update: true,
             self_update_interval_secs: Some(3600),
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let text = toml::to_string(&pin).unwrap();
@@ -2308,8 +2475,54 @@ mod tests {
             self_update: true,
             self_update_interval_secs: interval_secs,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         }
+    }
+
+    #[test]
+    fn managed_keys_only_on_supported_platforms() {
+        let mut pin = self_update_pin(None);
+        pin.repository = "git@github.com:example/fleet.git".into();
+        pin.validate().unwrap();
+        pin.deploy_key = Some(deploy::DeployKey {
+            public_key: "ssh-ed25519 example".into(),
+            github_id: None,
+        });
+        assert_eq!(pin.validate().is_ok(), cfg!(unix));
+        assert_eq!(deploy::github_url("example/fleet").is_ok(), cfg!(unix));
+    }
+
+    #[test]
+    fn windows_pull_task_runs_as_system_without_a_shell() {
+        let mut pin = self_update_pin(None);
+        pin.mise_bin = r"C:\Program Files\A & B\mise.exe".into();
+        let paths = Paths::new(r"C:\ProgramData\A & B\".into());
+        let xml = windows_task_xml(&pin, &paths).unwrap();
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<BootTrigger/>"));
+        assert!(xml.contains("<Interval>PT1800S</Interval>"));
+        assert!(xml.contains(r"<Command>C:\Program Files\A &amp; B\mise.exe</Command>"));
+        assert!(xml.contains(
+            r"<Arguments>bootstrap pull run --dir &quot;C:\ProgramData\A &amp; B&quot;</Arguments>"
+        ));
+        assert_eq!(
+            windows_task_name(&paths),
+            windows_task_name(&Paths::new("c:/programdata/a & b".into()))
+        );
+        assert_eq!(
+            windows_task_name(&paths),
+            windows_task_name(&Paths::new(r"C:\\ProgramData\.\A & B\\".into()))
+        );
+        assert_ne!(
+            windows_task_name(&paths),
+            windows_task_name(&Paths::new("C:/other".into()))
+        );
+        for path in [r"C:\%TEMP%", r"C:\$(Arg0)", "C:\\line\nbreak"] {
+            assert!(windows_task_xml(&pin, &Paths::new(path.into())).is_err());
+        }
+        pin.interval_secs = 32 * 86400;
+        assert!(windows_task_xml(&pin, &paths).is_err());
     }
 
     #[test]
@@ -2495,6 +2708,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());

@@ -85,8 +85,13 @@ pub(crate) async fn rebuild_for_backends(
 /// The tools global and system config select, resolved against what is
 /// installed. It backs the `global` link, which names the version in use
 /// outside any project, so project config and `MISE_*_VERSION` stay out of it.
-/// `None` when it could not be built, so the links already there are kept.
+/// `None` when it could not be built, or when `--no-config` skipped the config that
+/// says what is selected, so the links already there are kept.
 pub(crate) async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
+    if Settings::no_config() {
+        debug!("skipping global runtime symlink, config is not loaded");
+        return None;
+    }
     let built = ToolsetBuilder::new()
         .with_scope(scope)
         .without_runtime_env()
@@ -535,7 +540,7 @@ fn list_symlinks_for_dir(
                             .flatten()
                     })
             }
-            // Global config could not be read: keep the link as it is.
+            // Global config was skipped or could not be read: keep the link as it is.
             None => runtime_symlink_target(&global_link),
         };
         if let Some(to) = to {

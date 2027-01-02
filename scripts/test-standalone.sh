@@ -2,6 +2,7 @@
 set -euxo pipefail
 
 python3 scripts/test-install-release-age.py
+python3 -B scripts/test-release-bucket.py
 
 BASE_DIR="$(pwd)"
 RELEASE_DIR="$(pwd)/tmp"

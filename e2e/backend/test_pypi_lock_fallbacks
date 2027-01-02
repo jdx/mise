@@ -67,7 +67,7 @@ assert_fail 'mise lock --bump pipx:mise-lock-cli' 'dependency locking does not s
 args_output=$(mise install pipx:mise-lock-cli 2>&1)
 assert_contains_text "$args_output" 'dependency graph skipped because uvx_args or pipx_args are configured'
 args_path=$(mise where pipx:mise-lock-cli)
-assert_not_contains "echo '$args_path'" '~uv~'
+assert_not_contains_text "$args_path" '~uv~'
 assert_contains 'mise install pipx:mise-lock-cli 2>&1' 'already installed'
 assert_fail 'mise lock --bump pipx:mise-lock-cli' 'dependency locking does not support'
 
@@ -98,7 +98,7 @@ source_output=$(mise install 2>&1)
 assert_contains_text "$source_output" 'dependency graph unavailable; installing with version-only resolution'
 assert_contains "mise x -- source-cli" 'source-built'
 source_path=$(mise where pipx:mise-source-cli)
-assert_not_contains "echo '$source_path'" '~uv~'
+assert_not_contains_text "$source_path" '~uv~'
 assert_contains 'mise install 2>&1' 'already installed'
 assert "mise where pipx:mise-source-cli" "$source_path"
 assert_contains 'mise lock --bump pipx:mise-source-cli 2>&1' 'leaving the lock entry as it is'

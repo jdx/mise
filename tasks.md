@@ -13,6 +13,18 @@ Build the project
 
 Run all CI checks
 
+## `ci-freebsd`
+
+Pause optional FreeBSD checks on trusted mise PRs for an hour or resume early
+
+
+- **Usage:** `ci-freebsd <action>`
+
+### Arguments
+- **`<action>`**
+
+  **Choices:** `pause`, `resume`
+
 ## `clean`
 
 - **Usage:** `clean`
@@ -322,6 +334,12 @@ Run performance tests
 
 Test how the published registry archive gets top-level bins
 
+## `test:release-prebuilt`
+
+- **Usage:** `test:release-prebuilt`
+
+Test the selection of prebuilt release binaries
+
 ## `test:shuffle`
 
 - **Usage:** `test:shuffle`
@@ -339,3 +357,9 @@ run unit tests
 - **Usage:** `test:unit-ci`
 
 run unit tests with CI time limits
+
+## `test:windows-overflow`
+
+- **Usage:** `test:windows-overflow`
+
+Replay Windows runner selection with mock GitHub responses

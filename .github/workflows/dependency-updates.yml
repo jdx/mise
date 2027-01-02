@@ -1,25 +1,7 @@
-# Opens the dependency update pull requests that the [upgrade_prs] groups in
-# mise.toml describe, and redoes one whose rebase box someone ticked. A manual
-# run can name the groups to redo.
-#
-# A released mise that comments the box is redone from `issue_comment`, which
-# runs while a pull request has merge conflicts. An older one puts the box in
-# the description; drop the `pull_request` trigger once no open pull request
-# has that box.
-#
-# Written by `mise generate github-action --upgrade-pr --name
-# dependency-updates`, then changed for this repository:
-# it runs only in jdx/mise, at the times the earlier update workflow used,
-# publishes with the GitHub App token (so the pull requests start CI and may
-# change workflows), reads ghcr.io package dates, signs the gh CLI in for
-# gh-actions-lock, and has more time for the groups. Each group is its own
-# `--group`: the released mise takes one glob per value, so the comma-separated
-# value the generator writes matches no group.
 name: dependency-updates
 
-# An issue_comment run has the default branch's secrets, so the job runs for a
-# comment only when the pull request's own author's box was ticked, and checks
-# out a base branch of this repository, never the pull request's code.
+# The upgrade action verifies the branch, repository and base before
+# rebasing. It checks out main, never the pull request's code.
 # arbitre ignore=dangerous-triggers
 on:
   workflow_dispatch:
@@ -34,116 +16,42 @@ on:
     # `schedule` in mise.toml says what each day's run does. Keep the run in the
     # Chicago morning.
     - cron: "21 13 * * *"
-  # Someone ticked the rebase box of an upgrade pull request, in a comment or,
-  # from an older mise, in the description.
   issue_comment:
-    types: [edited]
-  pull_request:
     types: [edited]
 
 permissions: {}
 
-concurrency:
-  # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting.
-  group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number ||
-    github.event_name != 'issue_comment' && 'schedule' ||
-    github.event.comment.user.id == github.event.issue.user.id &&
-    contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
-    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
-    github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   dependency-updates:
-    # A schedule or a manual run publishes only from main. An edit runs only
-    # when it ticked the rebase box: in a comment by the pull request's author,
-    # or in the description of a pull request from this repository. mise checks
-    # the box again.
+    # Only a person ticking the box on jdx-octroi[bot]'s own PR can request a rebase.
     if: >-
-      github.repository == 'jdx/mise' && (
-        (github.event_name != 'pull_request' && github.event_name != 'issue_comment' &&
-          github.ref == 'refs/heads/main') || (
-          github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          github.event.comment.user.id == github.event.issue.user.id &&
-          github.event.sender.type != 'Bot' &&
-          github.event.changes.body &&
-          contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
-          !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')) || (
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
-          github.event.sender.type != 'Bot' &&
-          github.event.changes.body &&
-          contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
-          !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')))
+      github.repository == 'jdx/mise' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request &&
+        github.event.issue.user.id == 375777018 &&
+        github.event.comment.user.id == github.event.issue.user.id &&
+        github.event.sender.type != 'Bot' &&
+        github.event.changes.body &&
+        contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+        !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')))
+    concurrency:
+      group: dependency-updates-${{ github.event.issue.number || 'schedule' }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: read
       pull-requests: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name. Whoever opens a
-      # pull request picks its base, whose mise.toml runs here with the
-      # publishing token, so only the default branch is accepted.
-      - id: rebase
-        if: github.event_name == 'issue_comment' || github.event_name == 'pull_request'
-        run: |
-          set -o pipefail
-          base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith("mise/upgrade-")) and
-              .base.ref == .base.repo.default_branch) | .base.ref') || {
-            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
-            exit 1
-          }
-          echo "base=$base" >>"$GITHUB_OUTPUT"
-        env:
-          TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e # v0.1.1
+        id: octroi
         with:
-          ref: ${{ steps.rebase.outputs.base }}
-          persist-credentials: false
-      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
-      - name: Create the publishing token
-        id: app
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+          url: ${{ vars.OCTROI_URL }}
+          rule: dependency-updates
+      - uses: jdx/mise-action/upgrade@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
         with:
-          client-id: Iv23ct0esfAqqzDuwjhI
-          private-key: ${{ secrets.AUBE_LOCK_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
-      # `mise upgrade --pr` withholds the publishing token below from the tools it
-      # runs. gh-actions-lock needs some token, so it finds this read-only one.
-      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
-        env:
-          READ_TOKEN: ${{ github.token }}
-      - run: |
-          # One --group per name, so a name that matches no group fails the run.
-          GROUP=${GROUP//[[:space:]]/}
-          if [ -n "$REBASE" ]; then
-            set -- --pr-rebase "$REBASE"
-          elif [ -n "$GROUP" ]; then
-            IFS=, read -ra groups <<<"$GROUP"
-            for group in "${groups[@]}"; do
-              [ -z "$group" ] || set -- "$@" --group "$group"
-            done
-            if [ "$#" -eq 0 ]; then
-              echo "the group input names no group: $GROUP" >&2
-              exit 1
-            fi
-          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            # Every group, whatever day it is.
-            set -- --group '*'
-          fi
-          exec mise upgrade --pr "$@"
-        env:
-          MISE_EXPERIMENTAL: 1
-          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
-          REBASE: ${{ github.event.pull_request.number || github.event.issue.number }}
-          GROUP: ${{ inputs.group }}
+          token: ${{ steps.octroi.outputs.token }}
+          groups: ${{ github.event_name == 'workflow_dispatch' && (inputs.group || '*') || '' }}
+          min_version: 2026.12.23

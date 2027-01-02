@@ -19,6 +19,26 @@ mod zsh;
 pub use fish::escape as fish_escape;
 pub(crate) use pwsh::escape_sq as pwsh_escape_sq;
 
+/// Keep the same executable for the shell wrapper and completion callbacks.
+/// On Linux current_exe resolves symlinks, losing the path an upgrade updates.
+pub fn activation_path() -> PathBuf {
+    if !cfg!(target_os = "linux") {
+        return env::MISE_BIN.clone();
+    }
+    let argv0 = PathBuf::from(&*env::ARGV0);
+    if argv0.is_absolute() {
+        return argv0;
+    }
+    let path = which::which(&argv0).unwrap_or_else(|_| env::MISE_BIN.clone());
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| env::MISE_BIN.clone())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, usage_rs::ValueEnum)]
 pub enum ShellType {
     Bash,
@@ -150,6 +170,9 @@ pub struct ActivateOptions {
     pub exe: PathBuf,
     pub flags: String,
     pub no_hook_env: bool,
+    /// Ask `hook-env` for completions. The script still leaves them out where the shell is not
+    /// interactive, which only the shell itself can tell.
+    pub completions: bool,
     pub prelude: Vec<ActivatePrelude>,
 }
 

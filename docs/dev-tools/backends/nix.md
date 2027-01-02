@@ -1209,6 +1209,8 @@ tarballs that the cache lacks. It still downloads what it needs to evaluate a
   commit, with `builtins.fetchGit`. The commit ID, a SHA-1 hash, covers every file and submodule.
   Git LFS files stay pointers. With `lfs = true`, mise refuses the source without a request.
 
+It doesn't download [files from derivations](#pinned-files-in-evaluation) then.
+
 Unlike Nix, mise then refuses GitHub's archive of a commit without a `narHash`, as in
 `builtins.getFlake "github:owner/repo/<commit>"` or `builtins.fetchTree` with
 `type = "github"`, because it can't be checked against the commit. If an earlier run without
@@ -1223,11 +1225,24 @@ so do most mise commands that you type at a terminal. They download such sources
 ran `mise trust` there. [Paranoid mode](/paranoid.html#config) for `config` prevents this.
 To download nothing at all, use `MISE_OFFLINE=1`.
 
+#### Files that a flake reads during evaluation {#pinned-files-in-evaluation}
+
+Some flakes read a file that a derivation downloads, such as the list of Rust versions that
+fenix uses. If the flake pins the SHA-256 or SHA-512 hash of that file, mise downloads it for a
+[trusted](#prepare-flake) flake without asking, on Linux and macOS. The file must have that hash.
+mise uses HTTPS only, sends no credentials, never connects directly to an address in a private
+network, and runs no code to get the file. The flake chooses the hosts, and the URL can contain
+what it reads from the project.
+
+This covers `builtin:fetchurl` and `fetchurl` of nixpkgs without a script of the flake's own. All
+other outputs that a flake reads need the option below, also unpacked archives such as those of
+`fetchFromGitHub`.
+
 Some flakes require explicit opt-in flags because they build generated evaluation
 inputs or fetch additional external sources:
 
-- `--build-import <DRV^OUTPUT>` allows building one generated import during
-  evaluation on Linux, for this command only. `[flake]` and `--flake` can't use a
+- On Linux, `--build-import <DRV^OUTPUT>` allows downloading or building one generated import
+  during evaluation for this command only. `[flake]` and `--flake` can't use a
   flake that needs one yet. Use `mise nix dev` with this option instead.
 - `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
   evaluation or local builds.

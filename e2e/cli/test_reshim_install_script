@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+
+# The generated install script ends with exec -a, after caching a versioned mise.
+# Reproduce that handoff without downloading an installer or any tools (#18210).
+export MISE_OFFLINE=1
+shimdir="$MISE_DATA_DIR/shims"
+mkdir -p bin tool/bin "$shimdir" "$MISE_DATA_DIR/bootstrap"
+payload="$MISE_DATA_DIR/bootstrap/mise-2026.12.23"
+ln "$(command -v mise)" "$payload" 2>/dev/null || cp "$(command -v mise)" "$payload"
+cat >bin/mise <<'SH'
+#!/usr/bin/env bash
+export MISE_INSTALL_PATH="$MISE_DATA_DIR/bootstrap/mise-2026.12.23"
+exec -a "$0" "$MISE_INSTALL_PATH" "$@"
+SH
+cat >tool/bin/wrapped-tool <<'SH'
+#!/bin/sh
+echo "tool $*"
+SH
+chmod +x bin/mise tool/bin/wrapped-tool
+cat >mise.toml <<EOF2
+[tools]
+"github:jdx/localtool" = "path:$PWD/tool/bin"
+EOF2
+
+# Running a versioned mise directly still prefers the stable mise on PATH.
+"$payload" reshim
+assert "readlink $shimdir/wrapped-tool" "$(command -v mise)"
+
+export PATH="$shimdir:$PWD/bin:$PATH"
+ln -sf "$PWD/bin/mise" "$shimdir/wrapped-tool"
+mise reshim
+assert "wrapped-tool --version" "tool --version"
+assert "wrapped-tool pr list" "tool pr list"
+assert "mise --version" "$("$payload" --version)"
+
+# Re-execs and a change of directory must not put the wrapper links back.
+"$payload" reshim --force
+assert "wrapped-tool --version" "tool --version"
+./bin/mise -C tool reshim --force
+assert "wrapped-tool --version" "tool --version"
+
+# A shim can itself trigger a rebuild by installing a missing tool.
+mise install dummy@1.0.0
+cat >>mise.toml <<'TOML'
+dummy = "2.0.0"
+
+[wrappers.uname]
+command = "echo"
+args = ["wrapped uname"]
+TOML
+assert_contains "dummy 2>/dev/null" "This is Dummy 2.0.0!"
+assert "wrapped-tool --version" "tool --version"
+
+# A normal reshim must repair even a dangling link after a pin change.
+wrapper="$MISE_DATA_DIR/command-wrappers/bin/uname"
+mise reshim
+assert_contains "$wrapper" "wrapped uname"
+export XDG_CACHE_HOME="$PWD/cache"
+mkdir -p "$XDG_CACHE_HOME/mise"
+# Exercise the default, localized and legacy cache layouts, including a quoted literal.
+for next in "$MISE_DATA_DIR/mise-2027.1.1" "$XDG_CACHE_HOME/mise/mise-2027.1.2" "$MISE_DATA_DIR/bootstrap/mise-2027.1.3"; do
+  mv "$payload" "$next"
+  payload="$next"
+  cat >bin/mise <<SH
+#!/usr/bin/env bash
+exec -a "\$0" "$payload" "\$@"
+SH
+  mise reshim
+  assert "wrapped-tool --version" "tool --version"
+  assert_contains "$wrapper" "wrapped uname"
+done
+
+# A stable symlink to the versioned binary should survive upgrades.
+ln -sf "$payload" bin/mise
+mise reshim
+assert "readlink $shimdir/wrapped-tool" "$PWD/bin/mise"
+assert "wrapped-tool --version" "tool --version"

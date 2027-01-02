@@ -118,10 +118,47 @@ the same keys as the section itself:
 | `users`, `groups`                  | [`[bootstrap.users]`, `[bootstrap.groups]`](/bootstrap/accounts.html)   |
 | `tools`                            | [`[bootstrap.tools]`](/bootstrap/account-tools.html)                    |
 | `services`                         | [`[bootstrap.services]`](/bootstrap/services.html)                      |
+| `settings.<plugin>`                | [Settings plugins](/bootstrap/settings-plugins.html)                    |
+| `packages`                         | [`[bootstrap.packages]`](/bootstrap/packages/)                          |
 | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                        |
 | `repos`                            | [`[bootstrap.repos]`](/bootstrap/repos.html)                            |
 | `macos.launchd.agents`, `.daemons` | [`[bootstrap.macos.launchd]`](/bootstrap/launchd.html)                  |
 | `linux.systemd.units`              | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)            |
+
+## Settings plugins and packages
+
+One list can supply both a package manager and a settings plugin. For example,
+with the `ps5` package manager and the `ps5-config` settings plugin installed
+and experimental features enabled:
+
+```toml
+[bootstrap.repeat.console]
+for_each = ["ps5upload", "poords4"]
+
+[bootstrap.repeat.console.packages]
+"ps5:{{ repeat.item }}" = "latest"
+
+[bootstrap.repeat.console.settings.ps5-config.pldmgr.slot]
+"{{ repeat.item }}" = "{{ repeat.item }}"
+
+[bootstrap.repeat.console.settings.ps5-config.service]
+"{{ repeat.item }}" = "{{ repeat.item }}"
+```
+
+Each item declares a package and two settings. The plugin receives keys such as
+`pldmgr.slot.ps5upload` and `service.ps5upload`. Copies can share a table as
+long as each full dotted key is unique. Package keys must also be unique,
+whether the value is a version string or a table of options. Two spellings of
+the same manager, such as `flatpak_user` and `flatpak-user`, count as one, and
+WinGet IDs are case-insensitive. In a `macos-app`
+URL, mise leaves <code v-pre>{{version}}</code> for the package manager to
+replace with the expanded package version.
+
+To change a generated package, edit the repeat block. `mise bootstrap packages use`
+points you to the block and `mise bootstrap packages import` skips the generated
+key so that an explicit entry cannot hide its options.
+
+Keep the built-in `git`, `host`, and `macos` settings outside repeat blocks.
 
 ## How copies behave
 
@@ -133,7 +170,8 @@ files treat a copy exactly like an entry you wrote out by hand:
 - A more local config file replaces a copy the same way it replaces any entry
   with the same key.
 - An entry written outside the block wins over a copy with the same key, and
-  mise warns about the copy.
+  mise warns about the copy. A package with `skip = true` only overrides a
+  copy when its `os` and `env` selectors match.
 - A block in an [included config](/configuration.html#include) with the same
   name as one in the including file is not replaced: both expand, and the
   included block's copies fill in only the keys the including file does not

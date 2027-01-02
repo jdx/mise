@@ -25,7 +25,7 @@ complete -W original hyperfine
 eval "$(mise activate bash)"
 for version in 1 2 3; do
   cd "$FIXTURE_ROOT/project-$version"
-  eval "$(mise hook-env -s bash --force)"
+  eval "$(mise hook-env --completions -s bash --force)"
   __mise_complete_hyperfine || test "$?" = 124
   complete -p hyperfine
 done

@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname)" != "Darwin" && "$(uname)" != "Linux" ]]; then
+  exit 0
+fi
+
+# An Intel mise under Rosetta accepts both processors, so none is the wrong one.
+if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" == "1" ]]; then
+  exit 0
+fi
+
+# A cask for another processor is not installed, and an installed version stays
+# when the current one cannot run here. The other packages still get their turn.
+case "$(uname -m)" in
+  arm64 | aarch64)
+    OTHER=intel
+    OURS=arm
+    ;;
+  *)
+    OTHER=arm
+    OURS=intel
+    ;;
+esac
+
+WEB="$TMPDIR/web"
+mkdir -p "$WEB/api/cask"
+export MISE_SYSTEM_BREW_PREFIX="$PWD/brew-prefix"
+if [[ "$(uname)" == "Darwin" ]]; then
+  FONTS="$HOME/Library/Fonts"
+else
+  export XDG_DATA_HOME="$PWD/data"
+  FONTS="$XDG_DATA_HOME/fonts"
+fi
+
+cat >"$TMPDIR/make.py" <<'PYTHON'
+import json
+import sys
+import zipfile
+
+web, token, version, arch, port, *dependencies = sys.argv[1:]
+with zipfile.ZipFile(f"{web}/{token}-{version}.zip", "w") as archive:
+    archive.writestr(f"{token}.ttf", version)
+cask = {
+    "token": token,
+    "version": version,
+    "url": f"http://127.0.0.1:{port}/{token}-{version}.zip",
+    "sha256": "no_check",
+    "artifacts": [{"font": [f"{token}.ttf"]}],
+    "depends_on": {
+        "arch": [{"type": arch, "bits": 64}],
+        "macos": {},
+        "cask": dependencies,
+    },
+}
+with open(f"{web}/api/cask/{token}.json", "w") as file:
+    json.dump(cask, file)
+PYTHON
+
+start_http_server --dir "$WEB"
+MISE_URL_REPLACEMENTS="$(printf '{"https://formulae.brew.sh":"http://127.0.0.1:%s"}' "$HTTP_PORT")"
+export MISE_URL_REPLACEMENTS
+make_cask() {
+  python3 "$TMPDIR/make.py" "$WEB" "${@:1:3}" "$HTTP_PORT" "${@:4}"
+}
+
+make_cask font-helper 1 "$OURS"
+make_cask font-kept 1 "$OURS" font-helper
+make_cask font-new 1 "$OTHER"
+make_cask font-good 1 "$OURS"
+
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"brew-cask:font-kept" = "latest"
+"brew-cask:font-new" = "latest"
+"brew-cask:font-good" = "latest"
+TOML
+
+# A new machine: a warning names the requirement, and the rest is installed.
+output="$(mise bootstrap packages apply --yes 2>&1)"
+assert_contains_text "$output" "brew-cask:font-new: 1 needs a processor of type"
+assert "cat '$FONTS/font-kept.ttf' '$FONTS/font-good.ttf'" "11"
+assert_fail "test -e '$FONTS/font-new.ttf'"
+assert_contains "mise bootstrap packages status" "skipped (brew-cask:font-new: 1 needs a processor of type"
+assert_succeed "mise bootstrap packages status --missing"
+
+# Asking for it by name is an error.
+assert_fail "mise bootstrap packages apply --yes brew-cask:font-new" "needs a processor of type"
+
+# The next versions: one that runs here, and one that does not.
+make_cask font-kept 2 "$OTHER"
+make_cask font-good 2 "$OURS"
+rm "$WEB/font-kept-2.zip"
+mise cache clear
+
+assert_contains "mise bootstrap packages outdated" "held (needs a processor of type"
+assert_contains "mise bootstrap packages outdated --json | jq -c '.\"brew-cask\".packages[] | [.package, .state, .available_version]'" '["font-kept","held","2"]'
+assert_contains "mise bootstrap packages outdated --json | jq -r '.\"brew-cask\".packages[] | select(.package == \"font-kept\").reason'" "needs a processor of type"
+assert_contains "mise bootstrap packages status" "installed (upgrade held: 2 needs a processor of type"
+assert_contains "mise bootstrap packages status --json | jq -r '.\"brew-cask\".packages[] | select(.package == \"font-kept\") | .state, .reason'" "2 needs a processor of type"
+assert_contains "mise bootstrap status --json | jq -r '.packages.\"brew-cask\".packages[] | select(.package == \"font-kept\").reason'" "2 needs a processor of type"
+
+assert_contains "mise bootstrap packages upgrade --dry-run --yes 2>&1" "brew-cask:font-kept: kept the installed version: 2 needs a processor of type"
+assert_not_contains "mise bootstrap packages upgrade --dry-run --yes 2>&1" "install cask font-kept"
+assert_contains "mise bootstrap packages upgrade --dry-run --yes 2>&1" "install cask font-good/2"
+
+output="$(mise bootstrap packages upgrade --yes 2>&1)"
+assert_contains_text "$output" "brew-cask:font-kept: kept the installed version: 2 needs a processor of type"
+assert_contains_text "$output" "upgraded font-good 1 -> 2"
+assert_succeed "test -f '$MISE_SYSTEM_BREW_PREFIX/Caskroom/font-kept/1/.mise-cask.toml'"
+assert "cat '$FONTS/font-kept.ttf' '$FONTS/font-good.ttf'" "12"
+assert_contains "mise bootstrap packages upgrade --yes brew-cask:font-kept 2>&1" "nothing upgraded"
+
+# The kept version depends on font-helper, and the current one no longer does.
+# Prune cannot tell, so it leaves the cask alone unless it is forced.
+prune="mise bootstrap packages prune --manager brew-cask"
+assert_contains "$prune --yes 2>&1" "font-helper: skipped: the installed version of font-kept may depend on it"
+assert_succeed "test -f '$FONTS/font-helper.ttf'"
+assert_contains "$prune --force --dry-run" "remove brew-cask:font-helper@1"

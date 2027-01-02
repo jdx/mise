@@ -9,7 +9,7 @@ use jdx_err::{Context, Result, bail, err};
 use crate::host::Config;
 pub use mise_config::remote::DEFAULT_INSTALL_MISE_PATH;
 pub use mise_config::remote::{InstallMiseTomlConfig, RemoteHostTomlConfig, RemoteTomlConfig};
-use mise_ui::multi_progress_report::MultiProgressReport;
+use mise_ui::multi_progress_report::{MultiProgressReport, TerminalLoan, lend_terminal};
 use mise_util::http::HTTP;
 
 /// The running mise's version. Not `env!("CARGO_PKG_VERSION")`: that is this crate's version.
@@ -1151,8 +1151,13 @@ async fn run_staged(
         sudo_env,
     )?;
     argv.extend(provisioned.durable_env());
+    // A host that has the terminal draws its own progress there, around its own
+    // prompts. Records sent here would leave it without a display, while the
+    // one here is off. A supervisor (`MISE_CLX`) still takes them.
     #[cfg(unix)]
-    let progress = if !options.dry_run {
+    let host_draws = session.has_terminal() && mise_ui::terminal_host::enabled();
+    #[cfg(unix)]
+    let progress = if !options.dry_run && !host_draws {
         start_progress(session, staging).await
     } else {
         None
@@ -3487,6 +3492,28 @@ pub(crate) struct SshSession<'a> {
 }
 
 impl SshSession<'_> {
+    /// Whether commands on the host write straight to this terminal, and may
+    /// ask something on it.
+    fn has_terminal(&self) -> bool {
+        self.prefix.is_none() && !self.quiet && !self.batch_mode && console::user_attended_stderr()
+    }
+
+    /// Keep this machine's progress display off the terminal while a command
+    /// with inherited streams has it.
+    fn lend_terminal(&self) -> Option<TerminalLoan> {
+        self.has_terminal().then(lend_terminal)
+    }
+
+    /// [`Self::lend_terminal`] for a command whose output is captured. Only
+    /// `ssh` itself can then ask something (a passphrase, a new host key), and
+    /// only until the control connection is open.
+    pub(crate) fn lend_terminal_to_connect(&self) -> Option<TerminalLoan> {
+        let connected = self.control_path.as_ref().is_some_and(|path| path.exists());
+        let may_ask =
+            !connected && !self.quiet && !self.batch_mode && console::user_attended_stderr();
+        may_ask.then(lend_terminal)
+    }
+
     pub(crate) async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
         if let Some(prefix) = &self.prefix {
             return self
@@ -3503,6 +3530,7 @@ impl SshSession<'_> {
                 })
                 .await;
         }
+        let _terminal = self.lend_terminal();
         #[cfg(unix)]
         let status = mise_util::github_relay::unix::wait_command(&mut command, None).await?;
         #[cfg(not(unix))]
@@ -3668,6 +3696,7 @@ impl SshSession<'_> {
         let args = self.args(false, remote_argv);
         let shown = self.shown(&args);
         debug!("$ {shown}");
+        let _terminal = self.lend_terminal_to_connect();
         let mut child = tokio::process::Command::new(&self.ssh)
             .args(args)
             .stdin(Stdio::null())
@@ -3755,6 +3784,7 @@ impl SshSession<'_> {
                 })
                 .await;
         }
+        let _terminal = self.lend_terminal();
         let status = command.status().await?;
         if !status.success() {
             bail!(
@@ -3808,6 +3838,7 @@ impl SshSession<'_> {
         if self.prefix.is_some() {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
+        let _terminal = self.lend_terminal();
         let mut child = command.spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         // a write error is reported after the exit status, which says more
@@ -3867,6 +3898,7 @@ impl SshSession<'_> {
         if self.quiet {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
+        let _terminal = self.lend_terminal();
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), command.status())
             .await
             .map_err(|_| err!("remote cleanup timed out"))??;

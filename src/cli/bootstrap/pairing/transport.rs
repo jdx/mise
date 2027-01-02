@@ -1,24 +1,28 @@
-//! Discovery supplies a route only. Compare the TLS exporter on both terminals
-//! before revealing the repository, including when the peer came from mDNS.
-use super::{ask, choice, confirm, relay};
+//! Discovery supplies a route only. Compare a name bound to the TLS exporter on
+//! both terminals before revealing the repository, including when the peer came
+//! from mDNS.
+use super::{ask, confirm, relay, wizard::Cancel};
+use crate::ui::theme::get_theme;
+use demand::{DemandOption, Select};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use jdx_err::{Result, WrapErr, bail, err};
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use sha2::{Digest, Sha256};
 use std::{
     net::{SocketAddr, SocketAddrV6},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
 const SERVICE: &str = "_mise-setup._udp.local.";
-const ALPN: &[u8] = b"mise/bootstrap/1";
-type Stream = tokio::io::Join<RecvStream, SendStream>;
+const ALPN: &[u8] = b"mise/bootstrap/2";
+pub(super) type Stream = tokio::io::Join<RecvStream, SendStream>;
 
 pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
     const ADJ: [&str; 64] = [
@@ -47,7 +51,55 @@ pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
     )
 }
 
+fn hash(label: &[u8], parts: [&[u8; 32]; 3]) -> [u8; 32] {
+    let mut hash = Sha256::new_with_prefix(label);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+
+/// The name that both screens show for the connection with this exporter.
+///
+/// The name is short, so a machine in the middle could try handshakes until its
+/// two connections give the same one. Each side therefore adds a nonce, and offer
+/// commits to its own before it sees setup's. Whoever is in the middle has to fix
+/// its nonce on each connection before it can know the name, which leaves one
+/// guess for each pairing. Never reveal offer's nonce before setup's arrives.
+async fn comparison(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    setup: bool,
+    exporter: &[u8; 32],
+) -> Result<String> {
+    const COMMIT: &[u8] = b"mise-bootstrap-v2 commitment";
+    const NAME: &[u8] = b"mise-bootstrap-v2 comparison";
+    let own: [u8; 32] = rand::random();
+    let commitment = |nonce| hash(COMMIT, [exporter, nonce, &[0; 32]]);
+    let mut peer = [0; 32];
+    let (offer_nonce, setup_nonce) = if setup {
+        let mut committed = [0; 32];
+        stream.read_exact(&mut committed).await?;
+        stream.write_all(&own).await?;
+        stream.flush().await?;
+        stream.read_exact(&mut peer).await?;
+        if commitment(&peer) != committed {
+            bail!("could not verify connection: the other computer changed its commitment");
+        }
+        (peer, own)
+    } else {
+        stream.write_all(&commitment(&own)).await?;
+        stream.flush().await?;
+        stream.read_exact(&mut peer).await?;
+        stream.write_all(&own).await?;
+        stream.flush().await?;
+        (own, peer)
+    };
+    let [a, b, c, d, e, ..] = hash(NAME, [exporter, &offer_nonce, &setup_nonce]);
+    Ok(name([a, b, c, d, e]))
+}
+
 pub(super) struct Network<'a> {
+    pub(super) deadline: std::time::Instant,
     direct: bool,
     mode: RelayMode,
     server: Option<&'a str>,
@@ -83,6 +135,7 @@ impl<'a> Network<'a> {
             bail!("--direct cannot use a relay");
         }
         Ok(Self {
+            deadline: std::time::Instant::now() + super::WINDOW,
             direct,
             mode,
             server,
@@ -136,6 +189,11 @@ async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Resu
             .wrap_err("iroh relay unavailable")?;
     }
     if setup {
+        if network.direct {
+            safe_eprintln!("Run mise bootstrap offer --direct on the other computer.");
+        } else if matches!(network.mode, RelayMode::Default) {
+            safe_eprintln!("Run mise bootstrap offer --internet on the other computer.");
+        }
         let addr = endpoint.addr();
         if network.direct {
             if addr.ip_addrs().next().is_none() {
@@ -153,7 +211,7 @@ async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Resu
         }
         return accept(endpoint).await;
     }
-    let input = ask("Invitation from setup").await?;
+    let input = ask("Invitation from setup", network.deadline).await?;
     let (id, target) = input
         .split_once('@')
         .ok_or_else(|| err!("expected ID@address"))?;
@@ -197,7 +255,7 @@ pub(super) async fn pair(
         let invitation = if setup {
             name(rand::random())
         } else {
-            ask("Invitation from setup").await?
+            ask("Invitation from setup", network.deadline).await?
         };
         relay::exchange(server, &invitation, setup, &network.mode, network).await?
     } else {
@@ -208,12 +266,25 @@ pub(super) async fn pair(
         } else if setup {
             listen(&endpoint, anonymous).await?
         } else {
-            discover(&endpoint).await?
+            discover(&endpoint, network.deadline).await?
         }
     };
-    let mut key = [0; 5];
-    conn.export_keying_material(&mut key, b"EXPORTER-mise-bootstrap-v1", b"")
+    let mut exporter = [0; 32];
+    conn.export_keying_material(&mut exporter, b"EXPORTER-mise-bootstrap-v2", b"")
         .map_err(|_| err!("could not verify connection"))?;
+    let (mut stream, comparison) = timeout(Duration::from_secs(15), async {
+        // Offer writes first, which is what makes the stream appear at setup.
+        let (send, recv) = if setup {
+            conn.accept_bi().await?
+        } else {
+            conn.open_bi().await?
+        };
+        let mut stream = tokio::io::join(recv, send);
+        let comparison = comparison(&mut stream, setup, &exporter).await?;
+        Ok::<_, jdx_err::Report>((stream, comparison))
+    })
+    .await
+    .wrap_err("the other computer did not finish verifying the connection")??;
     if network.internet() && (network.server.is_none() || !direct(&conn)) {
         let _ = timeout(Duration::from_secs(4), async {
             while !direct(&conn) {
@@ -226,14 +297,11 @@ pub(super) async fn pair(
             if direct(&conn) { "Direct" } else { "Relayed" }
         );
     }
-    safe_eprintln!("Compare on both screens    {}", name(key));
-    confirm("Do both screens show exactly the same comparison name?").await?;
-    let (send, recv) = if setup {
-        conn.accept_bi().await?
-    } else {
-        conn.open_bi().await?
-    };
-    let mut stream = tokio::io::join(recv, send);
+    safe_eprintln!("Compare on both screens    {}", comparison);
+    tokio::select! {
+        _ = conn.closed() => bail!("other computer disconnected"),
+        answer = confirm("Do both screens show exactly the same comparison name?", network.deadline) => answer?,
+    }
     stream.write_u8(1).await?;
     if stream.read_u8().await? != 1 {
         bail!("pairing declined");
@@ -308,18 +376,60 @@ async fn listen(endpoint: &Endpoint, anonymous: bool) -> Result<Connection> {
     accept(endpoint).await
 }
 
-async fn discover(endpoint: &Endpoint) -> Result<Connection> {
+type Choice = (String, EndpointId);
+struct Picker {
+    choices: demand::OptionsHandle<Choice>,
+    _cancel: Cancel,
+    worker: tokio::task::JoinHandle<std::io::Result<Choice>>,
+}
+
+struct Peer {
+    option: DemandOption<Choice>,
+    addresses: Vec<SocketAddr>,
+}
+
+fn options(peers: &std::collections::BTreeMap<String, Peer>) -> Vec<DemandOption<Choice>> {
+    peers.values().map(|peer| peer.option.clone()).collect()
+}
+
+async fn discover(endpoint: &Endpoint, deadline: std::time::Instant) -> Result<Connection> {
     let mdns = Discovery(ServiceDaemon::new()?);
     let events = mdns.0.browse(SERVICE)?;
     safe_eprintln!("Looking for computers running mise bootstrap setup…");
-    let mut peers = std::collections::BTreeMap::new();
+    let mut peers = std::collections::BTreeMap::<String, Peer>::new();
     let mut until = None;
-    loop {
-        let event = if let Some(deadline) = until {
-            let Ok(event) = tokio::time::timeout_at(deadline, events.recv_async()).await else {
-                break;
-            };
-            event?
+    let mut picker: Option<Picker> = None;
+    let selected = loop {
+        // Keep the single-peer shortcut. Once the picker is on screen
+        // always wait for a choice, even if only one computer remains.
+        let event = if let Some(picker) = &mut picker {
+            tokio::select! {
+                choice = &mut picker.worker => break choice??,
+                event = events.recv_async() => event?,
+            }
+        } else if let Some(end) = until {
+            match tokio::time::timeout_at(end, events.recv_async()).await {
+                Ok(event) => event?,
+                Err(_) if peers.len() == 1 => {
+                    break peers.values().next().unwrap().option.item.clone();
+                }
+                Err(_) => {
+                    let mut select = Select::new("Which computer are you setting up?")
+                        .description("Discovering computers on the local network")
+                        .deadline(deadline);
+                    let choices = select.options_handle();
+                    choices.set_options(options(&peers));
+                    let cancel = Cancel(select.handle());
+                    let worker =
+                        tokio::task::spawn_blocking(move || select.theme(&get_theme()).run());
+                    picker = Some(Picker {
+                        choices,
+                        _cancel: cancel,
+                        worker,
+                    });
+                    continue;
+                }
+            }
         } else {
             events.recv_async().await?
         };
@@ -359,7 +469,15 @@ async fn discover(endpoint: &Endpoint) -> Result<Connection> {
                 }
                 addresses.sort();
                 if !addresses.is_empty() {
-                    peers.insert(info.get_fullname().to_owned(), (name, addresses, id));
+                    let service = info.get_fullname().to_owned();
+                    let option = peers
+                        .get(&service)
+                        .filter(|p| p.option.item.1 == id)
+                        .map(|p| p.option.clone())
+                        .unwrap_or_else(|| DemandOption::with_label(&name, (service.clone(), id)))
+                        .label(&name)
+                        .description(&addresses[0].to_string());
+                    peers.insert(service, Peer { option, addresses });
                     until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
                 }
             }
@@ -369,31 +487,87 @@ async fn discover(endpoint: &Endpoint) -> Result<Connection> {
                     until = None;
                 }
             }
-            _ => {}
+            _ => continue,
         }
-    }
-    let peers: Vec<_> = peers.into_values().collect();
-    let index = if peers.len() == 1 {
-        0
-    } else {
-        choice(
-            "Computer",
-            &peers
-                .iter()
-                .map(|(n, a, _)| format!("{n} ({})", a[0]))
-                .collect::<Vec<_>>(),
-        )
-        .await?
+        if let Some(picker) = &picker {
+            picker.choices.set_options(options(&peers));
+        }
     };
-    let (name, addresses, id) = &peers[index];
+    let Peer { option, addresses } = peers
+        .remove(&selected.0)
+        .filter(|p| p.option.item == selected)
+        .ok_or_else(|| err!("that computer is no longer available"))?;
     drop(mdns);
-    safe_eprintln!("Connecting to {name}…");
+    safe_eprintln!("Connecting to {}…", option.label);
     let peer = addresses
         .iter()
-        .fold(EndpointAddr::new(*id), |peer, ip| peer.with_ip_addr(*ip));
+        .fold(EndpointAddr::new(selected.1), |peer, ip| {
+            peer.with_ip_addr(*ip)
+        });
     Ok(
         timeout(Duration::from_secs(15), endpoint.connect(peer, ALPN))
             .await
             .wrap_err("could not connect; try --internet on both computers")??,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn names(offer: [u8; 32], setup: [u8; 32]) -> (String, String) {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let (a, b) = tokio::join!(
+            comparison(&mut a, false, &offer),
+            comparison(&mut b, true, &setup)
+        );
+        (a.unwrap(), b.unwrap())
+    }
+
+    #[tokio::test]
+    async fn both_sides_show_a_fresh_name() {
+        let (offer, setup) = names([7; 32], [7; 32]).await;
+        assert_eq!(offer, setup);
+        // The nonces count, not only the exporter.
+        assert_ne!(offer, names([7; 32], [7; 32]).await.0);
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_a_nonce_chosen_after_its_own() {
+        let (mut peer, mut stream) = tokio::io::duplex(256);
+        let attack = async {
+            let committed = hash(
+                b"mise-bootstrap-v2 commitment",
+                [&[7; 32], &[1; 32], &[0; 32]],
+            );
+            peer.write_all(&committed).await.unwrap();
+            peer.read_exact(&mut [0; 32]).await.unwrap();
+            peer.write_all(&[2; 32]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(comparison(&mut stream, true, &[7; 32]), attack);
+        assert!(result.unwrap_err().to_string().contains("commitment"));
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_a_commitment_from_another_connection() {
+        let (mut offer, mut setup) = tokio::io::duplex(256);
+        let (_, result) = tokio::join!(
+            comparison(&mut offer, false, &[7; 32]),
+            comparison(&mut setup, true, &[8; 32])
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn offer_keeps_its_nonce_until_setup_sends_one() {
+        let (mut peer, mut stream) = tokio::io::duplex(256);
+        let offer = tokio::spawn(async move { comparison(&mut stream, false, &[7; 32]).await });
+        peer.read_exact(&mut [0; 32]).await.unwrap();
+        let mut early = [0; 1];
+        let wait = Duration::from_millis(50);
+        assert!(timeout(wait, peer.read_exact(&mut early)).await.is_err());
+        peer.write_all(&[1; 32]).await.unwrap();
+        peer.read_exact(&mut [0; 32]).await.unwrap();
+        offer.await.unwrap().unwrap();
+    }
 }

@@ -9,7 +9,7 @@ EOF2
 mise install
 
 install_dir="$(mise where npm:cowsay)"
-assert_contains "echo '$install_dir'" "installs/npm-cowsay/1.6.0~aube~"
+assert_contains_text "$install_dir" "installs/npm-cowsay/1.6.0~aube~"
 node_dir="$MISE_DATA_DIR/installs/node/20.11.1"
 assert_succeed "test -x '$node_dir/bin/node'"
 assert_contains "cat '$install_dir/.mise-node.json'" '"request": "20.11.1"'
@@ -38,7 +38,7 @@ cat >mise.toml <<'EOF2'
 EOF2
 mise install
 install_dir="$(mise where npm:cowsay)"
-assert_not_contains "echo '$install_dir'" "$first_dir"
+assert_not_contains_text "$install_dir" "$first_dir"
 assert_contains "cat '$first_dir/.mise-node.json'" '"request": "20.11.1"'
 assert_contains "cat '$install_dir/.mise-node.json'" '"request": "20.12.2"'
 assert_contains "cat '$install_dir/node_modules/.bin/cowsay'" "$MISE_DATA_DIR/installs/node/20.12.2/bin/node"

@@ -59,10 +59,10 @@ strip_npm_marker() {
 mise oci push --from scratch --no-mise "$REGISTRY/e2e/npm:v1" >push1.log 2>&1
 assert_contains "cat push1.log" "pushed sha256:"
 v1_path="$(image_path "$REGISTRY/e2e/npm:v1")"
-assert_contains "echo $v1_path" "npm-argon2/0.44.0/bin"
-assert_not_contains "echo $v1_path" "node_modules"
+assert_contains_text "$v1_path" "npm-argon2/0.44.0/bin"
+assert_not_contains_text "$v1_path" "node_modules"
 v1_manifest="$(mise x crane@latest -- crane manifest --insecure "$REGISTRY/e2e/npm:v1")"
-assert_contains "echo '$v1_manifest'" '"dev.mise.npm.path":"bun-bin-only"'
+assert_contains_text "$v1_manifest" '"dev.mise.npm.path":"bun-bin-only"'
 
 # The same layout is reused.
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:v1 $REGISTRY/e2e/npm:v2" \
@@ -76,14 +76,14 @@ mise x crane@latest -- crane mutate --insecure \
   -t "$REGISTRY/e2e/npm:old" "$REGISTRY/e2e/npm:v1" >/dev/null
 strip_npm_marker old
 old_path="$(image_path "$REGISTRY/e2e/npm:old")"
-assert_contains "echo $old_path" "node_modules"
+assert_contains_text "$old_path" "node_modules"
 
 # Its argon2 layer is rebuilt from the local install; bun's is still reused.
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old $REGISTRY/e2e/npm:v3" \
   "1 tool layer(s) reused from previous image"
 v3_path="$(image_path "$REGISTRY/e2e/npm:v3")"
-assert_not_contains "echo $v3_path" "node_modules"
-assert_contains "echo $v3_path" "npm-argon2/0.44.0/bin"
+assert_not_contains_text "$v3_path" "node_modules"
+assert_contains_text "$v3_path" "npm-argon2/0.44.0/bin"
 
 # Without a local install the layer is reused, and only bin/ of the two cached
 # entries stays on PATH.
@@ -91,8 +91,8 @@ assert_succeed "mise uninstall npm:argon2@0.44.0"
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old $REGISTRY/e2e/npm:v4" \
   "2 tool layer(s) reused from previous image"
 v4_path="$(image_path "$REGISTRY/e2e/npm:v4")"
-assert_not_contains "echo $v4_path" "node_modules"
-assert_contains "echo $v4_path" "npm-argon2/0.44.0/bin"
+assert_not_contains_text "$v4_path" "node_modules"
+assert_contains_text "$v4_path" "npm-argon2/0.44.0/bin"
 
 # A layer built with the fix whose PATH lists both directories (a `mise link`ed
 # project's layout) keeps both.
@@ -102,7 +102,7 @@ mise x crane@latest -- crane mutate --insecure \
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:linked $REGISTRY/e2e/npm:v5" \
   "2 tool layer(s) reused from previous image"
 v5_path="$(image_path "$REGISTRY/e2e/npm:v5")"
-assert_contains "echo $v5_path" "npm-argon2/0.44.0/node_modules/.bin"
+assert_contains_text "$v5_path" "npm-argon2/0.44.0/node_modules/.bin"
 
 # A `mise link`ed project with both directories gives the same PATH as the
 # older bun layer, but its files differ, so that layer is rebuilt from it.
@@ -118,4 +118,4 @@ strip_npm_marker old-both
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old-both $REGISTRY/e2e/npm:v6" \
   "1 tool layer(s) reused from previous image"
 v6_path="$(image_path "$REGISTRY/e2e/npm:v6")"
-assert_contains "echo $v6_path" "npm-argon2/0.44.0/node_modules/.bin"
+assert_contains_text "$v6_path" "npm-argon2/0.44.0/node_modules/.bin"

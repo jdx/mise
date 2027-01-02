@@ -388,7 +388,11 @@ fn session_files_changed(
             return true;
         }
     }
-    if stale || skipped_include_readable(session) || have_trust_state_dirs_been_modified(session) {
+    if stale
+        || session.completions_changed()
+        || skipped_include_readable(session)
+        || have_trust_state_dirs_been_modified(session)
+    {
         return true;
     }
     // Check if data dir has been modified (new tools installed, etc.)
@@ -480,7 +484,8 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if skipped_include_readable(&PREV_SESSION)
+    if PREV_SESSION.completions_changed()
+        || skipped_include_readable(&PREV_SESSION)
         || deps_sources_changed(&PREV_SESSION)
         || flake_changed(&PREV_SESSION)
         || deps_reminder_due(&PREV_SESSION)
@@ -635,7 +640,7 @@ fn has_only_prompt_options(args: &[String]) -> bool {
         !arg.starts_with('-')
             || matches!(
                 name,
-                "-s" | "--shell" | "--shell-pid" | "--reason" | "--status"
+                "-s" | "--shell" | "--shell-pid" | "--reason" | "--status" | "--completions"
             )
     })
 }
@@ -675,6 +680,9 @@ pub struct HookEnvSession {
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
     pub watch_files: Vec<PathBuf>,
+    /// Only presence matters for global scripts. Tab reads their current contents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    completion_files: Vec<(PathBuf, bool)>,
     /// Which of the files above led to a network share when the session was written, in safe
     /// mode on Windows. See [`HookEnvSession::moved_to_share`].
     #[serde(default, with = "session_paths", skip_serializing_if = "Vec::is_empty")]
@@ -708,6 +716,9 @@ pub struct HookEnvSession {
     /// Whether `hook-env --env-only` wrote it, which sets up no aliases and runs no hooks.
     #[serde(default)]
     pub env_only: bool,
+    /// Whether completions were asked for, as `mise activate --completions` does.
+    #[serde(default)]
+    pub completions: bool,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -716,6 +727,18 @@ pub struct HookEnvSession {
 }
 
 impl HookEnvSession {
+    pub(crate) fn watch_completion(&mut self, path: PathBuf) -> bool {
+        let present = !config_is_on_share(&path) && path.is_file();
+        self.completion_files.push((path, present));
+        present
+    }
+
+    fn completions_changed(&self) -> bool {
+        self.completion_files
+            .iter()
+            .any(|(path, present)| *present != (!config_is_on_share(path) && path.is_file()))
+    }
+
     /// Whether `path`, one of the files the session was built from, was edited or removed since.
     fn file_changed(&self, path: &Path) -> bool {
         self.moved_to_share(path)
@@ -1047,6 +1070,7 @@ pub async fn build_session(
         version_filenames: Some(version_filenames),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
+        completion_files: Vec::new(),
         missing_includes: crate::config::skipped_include_files(),
         deps_reminder_at: deps_sources
             .remind_after
@@ -1063,6 +1087,7 @@ pub async fn build_session(
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
+        completions: false,
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms(&settings) == 0,
     })
 }

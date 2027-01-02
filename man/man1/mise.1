@@ -215,6 +215,9 @@ Apply the firewall config for this platform
 \fBbootstrap firewall status\fR
 Show the state of the firewall that the config declares for this platform
 .TP
+\fBbootstrap health\fR
+Run the machine checks declared in `[bootstrap.health]`
+.TP
 \fBbootstrap linux\fR
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
 .TP
@@ -285,7 +288,7 @@ Write mise activation into the configured shell startup files
 Show the state of the configured shell activation
 .TP
 \fBbootstrap offer\fR
-Help a computer running mise bootstrap setup fetch its project once
+Help a computer running mise bootstrap setup fetch a project or enroll for updates
 .TP
 \fBbootstrap packages\fR
 Manage packages from `[bootstrap.packages]`
@@ -354,7 +357,10 @@ Install package manager plugins declared in `[bootstrap.plugins]`
 Show whether declared package manager plugins are installed and whether their git checkouts match the config
 .TP
 \fBbootstrap pull\fR
-Keep this host converged with a configuration repository, as root
+Keep this host converged with a configuration repository as root or SYSTEM
+.TP
+\fBbootstrap pull key\fR
+Create or show the public half of a repository\-specific GitHub deploy key
 .TP
 \fBbootstrap pull install\fR
 Pin a repository and its signers, and install the service that applies it
@@ -1112,6 +1118,9 @@ Show the dependency tree of tasks
 \fBtasks edit\fR
 Open a task in your editor
 .TP
+\fBtasks explain\fR
+Explain where a task's last run spent its time
+.TP
 \fBtasks graph\fR
 Show the monorepo project graph
 .TP
@@ -1251,6 +1260,14 @@ directories.
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-completions\fR
+Register completions for mise and the active tools
+
+Works in bash, zsh, fish and PowerShell, and only in an interactive shell that no AI agent runs. Registering them adds time to shell startup and to each directory change. To always do this, set `activate_completions = true`. See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#completions.
+.TP
+\fB\-\-no\-completions\fR
+Do not register completions, even with `activate_completions = true`
 .TP
 \fB\-q, \-\-quiet\fR
 Suppress non\-error messages from the hook that runs at each prompt
@@ -2389,6 +2406,28 @@ Exit with status 1 if the firewall differs from the config
 .RS 4
 mise bootstrap firewall status \-\-missing
 .RE
+.SH "MISE BOOTSTRAP HEALTH"
+Run the machine checks declared in `[bootstrap.health]`
+
+Checks run only on request. Each has 15 seconds. Custom programs run without a shell and their output is discarded. Exit 0 means healthy, 1 means warning and 2 means failure. Other exits count as failures. The command exits with the highest severity after printing every result.
+.PP
+\fBUsage:\fR mise bootstrap health [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Print a JSON array with name, state and text for each check
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Report each check as JSON
+.PP
+.RS 4
+mise bootstrap health \-\-json
+.RE
 .SH "MISE BOOTSTRAP LINUX"
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
 
@@ -2874,7 +2913,7 @@ Exit with status 1 if any activation differs
 mise bootstrap mise\-shell\-activate status \-\-missing
 .RE
 .SH "MISE BOOTSTRAP OFFER"
-Help a computer running mise bootstrap setup fetch its project once
+Help a computer running mise bootstrap setup fetch a project or enroll for updates
 
 On Linux and macOS. Approve a single read\-only GitHub repository or select a local directory to send. The GitHub credential stays here.
 .PP
@@ -2894,6 +2933,9 @@ Use this iroh relay instead of the public relays (implies \-\-internet)
 .TP
 \fB\-\-rendezvous\fR \fI<WSS_URL>\fR
 Use a short invitation and try direct via Cloudflare STUN before relaying
+.TP
+\fB\-\-signer\fR \fI<FILE>\fR
+SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)
 .TP
 \fB\-\-exclude\fR \fI<GLOB>\fR
 Exclude an additional glob from a local project snapshot
@@ -3653,11 +3695,11 @@ Exit with status 1 if any plugin is missing or differs
 mise bootstrap plugins status \-\-missing
 .RE
 .SH "MISE BOOTSTRAP PULL"
-Keep this host converged with a configuration repository, as root
+Keep this host converged with a configuration repository as root or SYSTEM
 
 By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
-its commits, then installs a LaunchDaemon (macOS) or a systemd timer
-(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+its commits, then installs a LaunchDaemon (macOS), a systemd timer (Linux)
+or a scheduled task (Windows) that runs `mise bootstrap pull run`. Each run
 fetches the ref from the pinned URL and applies its commit with
 `mise bootstrap \-\-yes` only if the commit's SSH signature verifies against
 the pinned signers and it fast\-forwards the last commit that applied.
@@ -3674,19 +3716,39 @@ See https://mise.jdx.dev/bootstrap/pull.html.
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE BOOTSTRAP PULL KEY"
+Create or show the public half of a repository\-specific GitHub deploy key
+
+Run as root before installing the service. Register the printed key as read\-only in the repository's Settings > Deploy keys. Repeating this command prints the same key. The private key stays in the pull directory.
+.PP
+\fBUsage:\fR mise bootstrap pull key [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-repo\fR \fI<OWNER/REPO>\fR
+GitHub repository name without the .git suffix
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Pull directory
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP PULL INSTALL"
 Pin a repository and its signers, and install the service that applies it
 
-Run as root. Copies `\-\-allowed\-signers` into the pull directory and writes
+Run as root or as Administrator on Windows. Copies `\-\-allowed\-signers` into the pull directory and writes
 `pull.toml` there with the URL, ref, environments and interval; nothing in
 the repository can change them later. Then writes
 `/Library/LaunchDaemons/dev.mise.bootstrap\-pull.plist` and loads it, or
 writes `mise\-bootstrap\-pull.service` and `.timer` to `/etc/systemd/system`
-and enables the timer. The first run starts right away.
+and enables the timer. On Windows, registers a scheduled task as SYSTEM
+at startup and on the interval. The first run starts right away.
 
 The service runs the mise executable that first ran `install`, or
 `\-\-mise\-bin`. It must be owned by root and writable only by root, as must every
-directory above it.
+directory above it. On Windows use an administrator\-protected copy in
+Program Files and omit `\-\-user`.
 
 Installing again changes only what it is given and keeps the rest of the
 pin, including its signers, so `sudo mise bootstrap pull install
@@ -3704,6 +3766,17 @@ head. Different `\-\-env` or `\-\-user` values apply the current commit again.
 The repository to apply: an HTTPS or SSH URL, or a local path
 
 Required the first time; installing again keeps the pinned one.
+.TP
+\fB\-\-deploy\-key\fR
+Use the identity created by mise bootstrap pull key for this GitHub SSH URL
+.TP
+\fB\-\-deploy\-key\-id\fR \fI<DEPLOY_KEY_ID>\fR
+GitHub deploy key ID to show in status and removal instructions
+.TP
+\fB\-\-review\fR
+Preview a new installation and ask before enabling the service on Linux or macOS
+
+Requires \-\-deploy\-key and conflicts with \-\-no\-service. Verifies commit signatures unless explicitly disabled.
 .TP
 \fB\-\-ref\fR \fI<REF>\fR
 The branch to follow, or a full ref such as `refs/tags/live`
@@ -3762,7 +3835,7 @@ Such as `12h` or `7d`; `1d` when self\-update is turned on, and installing again
 \fB\-\-dir\fR \fI<DIR>\fR
 Directory for the pin, state, log and checkout
 
-Defaults to /var/db/mise/bootstrap\-pull on macOS and /var/lib/mise/bootstrap\-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+Defaults to /var/db/mise/bootstrap\-pull on macOS, /var/lib/mise/bootstrap\-pull on Linux or %ProgramData%/mise\-bootstrap\-pull on Windows. Override with `MISE_BOOTSTRAP_PULL_DIR`.
 .TP
 \fB\-\-no\-service\fR
 Write the pin, but no service; run `mise bootstrap pull run` yourself
@@ -3871,7 +3944,7 @@ mise bootstrap pull status \-\-json
 .SH "MISE BOOTSTRAP PULL UNINSTALL"
 Stop and remove the pull service
 
-Unloads and deletes the LaunchDaemon or the systemd units. The pull
+Removes the LaunchDaemon, systemd units or Windows scheduled task. The pull
 directory stays unless `\-\-purge` is given. What the bootstrap applied
 stays on the host either way.
 .PP
@@ -3882,6 +3955,9 @@ stays on the host either way.
 .TP
 \fB\-\-dir\fR \fI<DIR>\fR
 Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-deploy\-key\fR \fI<OWNER/REPO>\fR
+Remove only an unused local deploy key, leaving the service alone
 .TP
 \fB\-\-purge\fR
 Also delete the pull directory: the pin, state, log and checkout
@@ -4762,6 +4838,9 @@ It does not ask for confirmation.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-key\fR \fI<PATTERN>\fR
+Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)
+.TP
 \fB\-n, \-\-dry\-run\fR
 Show which settings would change without changing them
 .TP
@@ -4793,6 +4872,9 @@ Show each setting in `[bootstrap.settings]` and its current value
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-key\fR \fI<PATTERN>\fR
+Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)
+.TP
 \fB\-\-missing\fR
 Exit with status 1 if a setting differs from the config or its plugin cannot run
 .TP
@@ -4822,12 +4904,38 @@ mise bootstrap settings status git \-\-missing
 .SH "MISE BOOTSTRAP SETUP"
 Receive and review a project from a computer running mise bootstrap offer
 
-On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. One\-time access is the default. Use \-\-pull to review and install automatic updates as root.
 .PP
 \fBUsage:\fR mise bootstrap setup [OPTIONS]
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-repo\fR \fI<OWNER/REPO>\fR
+Fetch this GitHub repository, skipping the source questions
+.TP
+\fB\-\-branch\fR \fI<REF>\fR
+Fetch a branch or tag
+
+One\-time setup follows the repository default branch. Recurring pulls default to main and treat short names as branches. For a tag with \-\-pull, use the full ref, such as refs/tags/live.
+.TP
+\fB\-\-local\fR
+Receive a local snapshot, skipping the source questions
+.TP
+\fB\-\-plan\fR
+Print both computers' commands as JSON without pairing. Use with \-\-repo or \-\-local.
+.TP
+\fB\-\-pull\fR
+Enroll in recurring GitHub updates using a root\-owned mise executable
+.TP
+\fB\-\-interval\fR \fI<DURATION>\fR
+Check for updates this often (default 30m, minimum 1m)
+.TP
+\fB\-\-user\fR \fI<NAME>\fR
+Account to act for during updates (defaults to the current user)
+.TP
+\fB\-\-skip\-signature\-verification\fR
+Let everyone who can update the ref run code as root
 .TP
 \fB\-\-internet\fR
 Use iroh's public relays to connect across networks with a pasted invitation
@@ -9973,7 +10081,7 @@ version, or set MISE_NIX_AUTO_GC=0.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-output\fR \fI<NAME>\fR
 Select one output instead of the package’s default output
@@ -10096,7 +10204,7 @@ If you cannot identify it, leave it in place.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-no\-build\fR
 Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
@@ -10185,7 +10293,7 @@ Neither flake.lock nor mise.lock is written.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-dev\-shell\fR
 Select a development shell using the nix develop search order
@@ -10302,7 +10410,7 @@ A sandbox error stops the command without retrying it on the host.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-no\-build\fR
 Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
@@ -14407,6 +14515,48 @@ Print the build task's file path
 .PP
 .RS 4
 mise tasks edit \-\-path build
+.RE
+.SH "MISE TASKS EXPLAIN"
+Explain where a task's last run spent its time
+
+Compares the run with how long the task usually takes, from the history that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`, this shows what the task waited for, the slow steps inside it, and what changed since its last successful recording with the same arguments.
+
+Recordings belong to the directory that `mise run` was started in, so explain a run from there. They are made on Linux and macOS only.
+.PP
+\fBUsage:\fR mise tasks explain [OPTIONS] [<TASK>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TASK>\fR
+Task to explain; defaults to the one that ran last
+\fBExamples:\fR
+.PP
+Explain the last task that ran in this project
+.PP
+.RS 4
+mise tasks explain
+.RE
+.PP
+Record a run, then see which of its steps were slow
+.PP
+.RS 4
+CLX_HISTORY=1 mise run build
+mise tasks explain build
+.RE
+.PP
+Get the same for scripts and agents
+.PP
+.RS 4
+mise tasks explain build \-\-json
 .RE
 .SH "MISE TASKS GRAPH"
 Show the monorepo project graph
