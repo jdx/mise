@@ -99,6 +99,30 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
+#[test]
+fn continue_setup_keeps_the_answers() {
+    let setup = Setup {
+        repo: Some("example/workstation".into()),
+        branch: Some("main".into()),
+        local: false,
+        plan: false,
+        pull: true,
+        interval: Some("30m".into()),
+        user: Some("operator".into()),
+        skip_signature_verification: true,
+        internet: false,
+        direct: true,
+        relay: None,
+        rendezvous: None,
+        anonymous: false,
+        dry_run: false,
+    };
+    assert_eq!(
+        setup.pull_args().join(" "),
+        "setup --pull --skip-signature-verification --direct --repo example/workstation --branch main --interval 30m --user operator"
+    );
+}
+
 enum Receipt {
     Snapshot(String),
     Clone,
@@ -106,6 +130,46 @@ enum Receipt {
 }
 
 impl Setup {
+    /// This setup, with the answers already given, run by another mise.
+    pub(super) fn continue_command(&self, bin: &std::path::Path) -> String {
+        let args = crate::env::ARGS.read().unwrap();
+        let mut words = vec![bin.to_string_lossy().into_owned()];
+        words.extend(child_args(&args).into_iter().map(String::from));
+        words.extend(self.pull_args());
+        shell_words::join(words)
+    }
+
+    fn pull_args(&self) -> Vec<String> {
+        let mut args = vec!["setup".to_string()];
+        for (flag, on) in [
+            ("--pull", true),
+            (
+                "--skip-signature-verification",
+                self.skip_signature_verification,
+            ),
+            ("--internet", self.internet),
+            ("--direct", self.direct),
+            ("--anonymous", self.anonymous),
+        ] {
+            if on {
+                args.push(flag.to_string());
+            }
+        }
+        for (flag, value) in [
+            ("--repo", &self.repo),
+            ("--branch", &self.branch),
+            ("--interval", &self.interval),
+            ("--user", &self.user),
+            ("--relay", &self.relay),
+            ("--rendezvous", &self.rendezvous),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value.clone()]);
+            }
+        }
+        args
+    }
+
     pub(in crate::cli::bootstrap) async fn run(mut self) -> Result<()> {
         if !self.plan {
             terminal()?;
@@ -122,7 +186,7 @@ impl Setup {
             return self.print_plan();
         }
         if self.pull {
-            Self::privileged()?;
+            self.privileged()?;
             if let Some(user) = &self.user {
                 crate::system::bootstrap_user::BootstrapUser::lookup(user)?;
             }

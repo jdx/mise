@@ -17,6 +17,8 @@ use crate::system::pull::{
     RunRecord, SelfUpdateCheck, State,
 };
 
+#[cfg(unix)]
+pub(super) mod executable;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -92,7 +94,8 @@ impl BootstrapPullKey {
 ///
 /// The service runs the mise executable that first ran `install`, or
 /// `--mise-bin`. It must be owned by root and writable only by root, as must every
-/// directory above it. On Windows use an administrator-protected copy in
+/// directory above it. When it is not, such as a mise in a home directory,
+/// `install` prints the commands that install a copy for the service. On Windows use an administrator-protected copy in
 /// Program Files and omit `--user`.
 ///
 /// Installing again changes only what it is given and keeps the rest of the
@@ -513,6 +516,11 @@ impl BootstrapPullInstall {
         // The service runs this executable as root, so another user who could
         // replace it could run anything as root.
         if privileged || !self.no_service {
+            #[cfg(unix)]
+            executable::check(&pin.mise_bin, |bin| {
+                executable::install_command(&crate::env::ARGS.read().unwrap(), bin, &paths)
+            })?;
+            #[cfg(windows)]
             check_executable_is_root_owned(&pin.mise_bin)?;
         }
         if pin.self_update_interval_secs.is_some() {
@@ -1114,18 +1122,6 @@ fn repository(repo: &str) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| err!("{} is not valid UTF-8", path.display()))
-}
-
-/// The executable, and every directory above it, must be root's alone.
-#[cfg(unix)]
-fn check_executable_is_root_owned(bin: &Path) -> Result<()> {
-    pull::check_root_only_path(bin).wrap_err_with(|| {
-        format!(
-            "the pull service runs {} as root; install a root-owned copy, for example with `sudo install -d -o root -m 755 /usr/local/libexec && sudo install -o root -m 755 {} /usr/local/libexec/mise`, and pass --mise-bin",
-            bin.display(),
-            bin.display()
-        )
-    })
 }
 
 /// Holds the run lock, waiting for a run in progress to finish first, for
@@ -2187,7 +2183,7 @@ fn bootstrap_mise_version(pin: &Pin, pinned_exe: bool) -> Option<String> {
 }
 
 /// What `mise --version` reports for `bin`.
-fn version_of(bin: &Path) -> Result<String> {
+pub(super) fn version_of(bin: &Path) -> Result<String> {
     let output = Command::new(bin)
         .arg("--version")
         // this process is already in that directory, which may be relative

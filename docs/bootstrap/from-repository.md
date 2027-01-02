@@ -61,8 +61,9 @@ start with the repository, branch and schedule on the new computer.
 mise bootstrap setup --pull --repo example/workstation --branch main --interval 30m
 ```
 
-Use a [root-owned mise executable](/bootstrap/pull.html#set-up-a-host) on Linux
-with systemd or on macOS. This is for a new installation. Change an existing
+Use a [root-owned mise executable](/bootstrap/pull.html#root-owned-mise) on Linux
+with systemd or on macOS. If yours is not, setup prints the commands that
+install one. This is for a new installation. Change an existing
 service with `mise bootstrap pull install`. Pull mode follows `main` by default.
 Use a full ref for tags. By default the service acts for the current user.
 Use `--user NAME` for another account. Parts of bootstrap still run as root.

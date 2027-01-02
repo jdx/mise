@@ -21,7 +21,8 @@ at startup and on the interval. The first run starts right away.
 
 The service runs the mise executable that first ran `install`, or
 `--mise-bin`. It must be owned by root and writable only by root, as must every
-directory above it. On Windows use an administrator-protected copy in
+directory above it. When it is not, such as a mise in a home directory,
+`install` prints the commands that install a copy for the service. On Windows use an administrator-protected copy in
 Program Files and omit `--user`.
 
 Installing again changes only what it is given and keeps the rest of the

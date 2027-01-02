@@ -78,14 +78,8 @@ The service runs the mise executable that first ran `install`. Pass
 `--mise-bin` to choose another. The executable and every directory above it must be owned
 by root and writable only by root, and on macOS no access control list may
 let another user change them. Otherwise another user could replace the
-program that root runs. A `~/.local/bin/mise` therefore does not qualify, so
-copy it first:
-
-```sh
-sudo install -d -o root -m 755 /usr/local/libexec
-sudo install -o root -m 755 ~/.local/bin/mise /usr/local/libexec/mise
-sudo /usr/local/libexec/mise bootstrap pull install --repo ... --allowed-signers ...
-```
+program that root runs. A `~/.local/bin/mise` therefore does not qualify; see
+[Install a root-owned mise](#root-owned-mise).
 
 A local `--repo` path must be root's alone, like the mise executable: Git
 reads the source repository's own config when it fetches from it, before any
@@ -96,6 +90,65 @@ Fetching a private repository uses root's Git credentials, such as a deploy
 key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
 error.
+
+### Install a root-owned mise {#root-owned-mise}
+
+On Linux and macOS, when mise is in a home directory or anywhere else a user can
+change, `pull install` and `mise bootstrap setup --pull` stop, name the file or
+directory that is the problem, and print the commands for this machine. mise
+does not run them for you. They look like this:
+
+```sh
+sudo install -d -o root -g 0 -m 755 /usr/local/libexec
+curl -fsSL https://mise.run | sudo env MISE_VERSION=v2026.10.4 MISE_INSTALL_PATH=/usr/local/libexec/mise MISE_INSTALL_HELP=0 sh
+ls -l /usr/local/libexec/mise
+/usr/local/libexec/mise --version
+sudo /usr/local/libexec/mise bootstrap pull install --repo ... --allowed-signers ...
+```
+
+The [install script](/installing-mise.html#mise-run) downloads the release
+and checks its SHA-256, so the service's copy does not depend on the file in your
+home directory, which anything running as you could have replaced. To check the
+script itself first, see
+[Verify the install script](/installing-mise.html#verify-the-install-script).
+
+If something else is already at `/usr/local/libexec/mise`, the printed commands
+use `/opt/mise/bin/mise` and leave the existing file alone. If a root-owned mise
+is already there, they use it.
+
+The service's copy and your own mise are then separate, and `mise self-update`
+updates only the one you run it with. To update the service's copy, run
+`sudo /usr/local/libexec/mise self-update`, or let the service
+[keep it up to date](#self-update).
+
+#### Automate it {#automate-root-owned-mise}
+
+A [hook that runs as root](/bootstrap.html#run-as-root) can install the copy and
+update it on every `mise bootstrap`:
+
+```toml
+[bootstrap.hooks.pre-packages]
+description = "Install or update the root-owned mise for pull mode"
+run_as = "root"
+run = '''
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+install -d -o root -g 0 -m 755 /usr/local/libexec
+script=$(curl -fsSL https://mise.run)
+printf '%s\n' "$script" | env MISE_INSTALL_PATH=/usr/local/libexec/mise MISE_INSTALL_HELP=0 sh
+'''
+```
+
+Without `MISE_VERSION`, the script installs the newest release that is at least
+24 hours old and keeps a copy that is already as new, so the hook never
+downgrades one that `--self-update` updated. The hook creates only the
+executable: run `pull install` with it once afterwards. Don't call
+`pull install` from a hook in the repository that the service applies, because
+it waits for the run that started it.
+
+On Debian, Ubuntu, Fedora, and RHEL, mise from the
+[apt or dnf repository](/installing-mise.html) also qualifies, as
+`/usr/bin/mise`. The package manager then updates it, so leave `--self-update` off.
 
 ### Use a dedicated GitHub deploy key
 
