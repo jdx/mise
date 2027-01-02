@@ -65,6 +65,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def git(self):
         path, _, query = self.path.partition("?")
+        if query == "service=git-receive-pack":
+            with open(LOG + ".push", "a") as f:
+                print(path, file=f)
         length = int(self.headers.get("Content-Length") or 0)
         env = dict(
             os.environ,
@@ -284,7 +287,7 @@ assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
 
 # The upgrade is committed to mise/upgrade and pushed, a pull request is opened,
 # and the checkout is left as it was.
-assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert_contains "GIT_COMMITTER_DATE=2020-01-01T00:00:00Z mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade dummy to 2.0.0"
@@ -300,7 +303,24 @@ assert_contains "grep '\"POST\"' $API_LOG" '| dummy | 1.0.0 | 2.0.0 |'
 assert_contains "grep '\"POST\"' $API_LOG" '### Files'
 assert_contains "grep '\"POST\"' $API_LOG" 'mise.lock'
 
-# A second run updates the open pull request. Other files the verification
+# Even at a different commit time the same update keeps the tip and never
+# contacts git-receive-pack. Changing just the title below must still push.
+tip=$(git -C "$REMOTE" rev-parse mise/upgrade)
+assert "git -C $REMOTE log -1 --format=%ct mise/upgrade" "1577836800"
+: >"$API_LOG.push"
+assert_contains "GIT_COMMITTER_DATE=2020-01-02T00:00:00Z mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$tip"
+assert "cat $API_LOG.push" ""
+assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "Upgrade dummy to 2.0.0"'
+
+# A new parent alone requires a push, even with the same tree and message.
+git commit -q --allow-empty -m "advance main"
+assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
+assert "cat $API_LOG.push" "/acme/app.git/info/refs"
+: >"$API_LOG.push"
+
+# A changed title updates the open pull request. Other files the verification
 # task writes, stages or changes are neither committed nor left as it left
 # them, and a file .gitignore hid stays when the task empties .gitignore.
 assert_contains "mise upgrade --bump --pr --pr-verify writes --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
@@ -314,6 +334,7 @@ assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
+assert "cat $API_LOG.push" "/acme/app.git/info/refs"
 
 # mise comments one rebase box, which the second run kept, and --pr-rebase runs
 # only once someone ticks it, before anything is upgraded.
