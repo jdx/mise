@@ -1,0 +1,68 @@
+name: "Get GitHub tokens from the mise-versions pool"
+description: >-
+  Gets up to `count` tokens, so that tests don't use up the hourly API limit that all
+  workflows of this repository share. Volunteers lend these tokens. Give them only to the
+  step that needs them, in runs of maintainers. An output stays empty if there is no token,
+  so callers need a fallback.
+inputs:
+  key:
+    description: "Key of mise-versions that can only check out tokens"
+    required: true
+  count:
+    description: "How many tokens, from 1 to 8"
+    required: false
+    default: "1"
+outputs:
+  token_0:
+    description: "Token 0"
+    value: ${{ steps.get.outputs.token_0 }}
+  token_1:
+    description: "Token 1"
+    value: ${{ steps.get.outputs.token_1 }}
+  token_2:
+    description: "Token 2"
+    value: ${{ steps.get.outputs.token_2 }}
+  token_3:
+    description: "Token 3"
+    value: ${{ steps.get.outputs.token_3 }}
+  token_4:
+    description: "Token 4"
+    value: ${{ steps.get.outputs.token_4 }}
+  token_5:
+    description: "Token 5"
+    value: ${{ steps.get.outputs.token_5 }}
+  token_6:
+    description: "Token 6"
+    value: ${{ steps.get.outputs.token_6 }}
+  token_7:
+    description: "Token 7"
+    value: ${{ steps.get.outputs.token_7 }}
+runs:
+  using: "composite"
+  steps:
+    - id: get
+      shell: bash
+      env:
+        POOL_KEY: ${{ inputs.key }}
+        COUNT: ${{ inputs.count }}
+      run: |
+        if [[ -z "$POOL_KEY" ]]; then
+          echo "No key for the token pool, using the job's own token"
+          exit 0
+        fi
+        [[ "$COUNT" =~ ^[1-8]$ ]] || { echo "::error::count must be from 1 to 8" && exit 1; }
+        got=0
+        # One after the other, so that the pool hands out different tokens. It only
+        # lends those with enough of their own limit left.
+        for ((i = 0; i < COUNT; i++)); do
+          answer=$(curl -sf --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $POOL_KEY" https://mise-versions.jdx.dev/api/token) || continue
+          # Bash alone, because not every runner has jq. The pattern also keeps line
+          # breaks out of the output file.
+          [[ "$answer" =~ \"token\"[[:space:]]*:[[:space:]]*\"(gh[a-z]_[A-Za-z0-9_]{20,})\" ]] || continue
+          echo "::add-mask::${BASH_REMATCH[1]}"
+          echo "token_$i=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          got=$((got + 1))
+        done
+        echo "Got $got of $COUNT tokens from the pool"
+        ((got == COUNT)) || echo "::warning::The token pool lent only $got of $COUNT tokens. The rest use the job's own token"

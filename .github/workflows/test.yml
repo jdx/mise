@@ -37,6 +37,8 @@ jobs:
       BOAT_LIMITS_KEY: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' && secrets.BOAT_LIMITS_KEY || '' }}
       FORGEJO_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.FORGEJO_TOKEN || '' }}
       MISE_CI_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.head_ref, 'release/')) && secrets.MISE_CI_GH_TOKEN || '' }}
+      # Volunteers lend the tokens behind this key, so only PRs of maintainers get it.
+      TOKEN_POOL_SECRET: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && secrets.TOKEN_POOL_SECRET || '' }}
 
   # Dependency automation still needs GitHub-hosted jobs without secrets.
   hosted:
