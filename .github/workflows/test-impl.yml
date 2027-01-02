@@ -634,10 +634,42 @@ jobs:
           /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
       - run: mise run test:unit-ci
 
+  linux-overflow:
+    # Decide when the build finishes. The queue can change during a build.
+    needs: build-ubuntu
+    if: inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    # Bound the steps individually so a scan timeout cannot cancel downstream checks.
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      lint: ${{ steps.route.outputs.lint }}
+      e2e: ${{ steps.route.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/linux_overflow.py
+          sparse-checkout-cone-mode: false
+      - id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
+
+  # The scan avoids busy groups. Only Actions enforces mutual exclusion
+  # when concurrent scans see the same free group. Keep pending jobs.
   lint:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
+    concurrency:
+      group: ${{ needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      queue: max
+    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
-    needs: [classify-changes, build-ubuntu]
+    needs: [classify-changes, build-ubuntu, linux-overflow]
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
@@ -725,6 +757,9 @@ jobs:
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
+          - run: python3 -B scripts/test-linux-overflow.py
+            # Release PRs check out a frozen head that may predate this script.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
           # Nothing builds the packaged crates, and releases publish them with
           # --no-verify, so a file missing from `include` breaks `cargo install`.
           - run: python3 scripts/test-check-crate-includes.py
@@ -776,9 +811,12 @@ jobs:
       contents: read
     # The release PR runs the full suite against the packaged release tarball.
     # Keep that stronger signal instead of also testing the debug artifact.
-    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
-    needs: [build-ubuntu, classify-changes]
+    if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' && needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    concurrency:
+      group: ${{ needs.linux-overflow.outputs.e2e || format('linux-e2e-{0}-{1}', github.run_id, github.run_attempt) }}
+      queue: max
+    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.e2e) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    needs: [build-ubuntu, classify-changes, linux-overflow]
     timeout-minutes: 125
     env:
       MBX_DISABLE: "1"
