@@ -24,7 +24,7 @@ rules:
 # action) and says why, so it keeps working when mise bumps a pinned ref.
 ignores:
   # xtasks/release-plz pushes the release tags with `git push`, using the credential
-  # that this checkout (with MISE_GH_TOKEN) leaves in the git config.
+  # that this checkout (with octroi's token) leaves in the git config.
   - rule: artipacked
     file: .github/workflows/release-plz.yml
     job: publish

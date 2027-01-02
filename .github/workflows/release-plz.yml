@@ -156,13 +156,22 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      id-token: write # crates.io trusted publishing
+      id-token: write # crates.io trusted publishing and octroi
     steps:
+      # Pushes the tags. `v*` tags can read the environment macos-signing, so a ruleset
+      # is meant to let only this app and administrators make them. octroi's rule asks
+      # for the environment `release`, so only this job gets the token. It lasts an
+      # hour, like this job.
+      - uses: jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e # v0.1.1
+        id: octroi
+        with:
+          url: ${{ vars.OCTROI_URL }}
+          rule: release-tags
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.commit }}
           fetch-depth: 0
-          token: ${{ secrets.MISE_GH_TOKEN }}
+          token: ${{ steps.octroi.outputs.token }}
       # start-release may have replaced the release while this waited.
       - name: Check that the branch still has this commit
         run: |
