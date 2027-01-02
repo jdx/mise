@@ -117,6 +117,46 @@ pub(crate) async fn bootstrap_plugin_env() -> Result<IndexMap<String, String>> {
     Ok(env)
 }
 
+/// Called only by a bootstrap hook that asks for a tool. Accept configured
+/// names (including aliases), never a new request from the hook.
+pub(crate) async fn bootstrap_tool_versions(
+    name: String,
+) -> Result<Vec<vfox::BootstrapTool>, String> {
+    // Dynamic aliases consult the offline setting independently of ResolveOptions.
+    mise_util::network::scope_offline(lookup_tool(&name))
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+async fn lookup_tool(name: &str) -> Result<Vec<vfox::BootstrapTool>> {
+    use crate::toolset::{ResolveOptions, ToolRequest};
+
+    let config = Config::get().await?;
+    let tools = ToolsetBuilder::new().build_unresolved(&config)?;
+    let key = crate::args::strip_opts(name);
+    let name = crate::backend::unalias_backend(&key);
+    let Some((_, list)) = tools.versions.iter().find(|(ba, _)| ba.short == name) else {
+        return Ok(Vec::new());
+    };
+    let opts = ResolveOptions {
+        offline: true,
+        ..Default::default()
+    };
+    let mut versions = Vec::new();
+    for request in list.requests.iter().filter(|r| r.is_os_supported()) {
+        let tv = request.resolve(&config, &opts).await?;
+        let installed = tv.backend()?.is_version_installed(&config, &tv, true);
+        let has_path = installed && !matches!(request, ToolRequest::System { .. });
+        versions.push(vfox::BootstrapTool {
+            requested_version: request.version(),
+            version: (installed || !tv.is_unconfirmed()).then(|| tv.version.clone()),
+            installed,
+            install_path: has_path.then(|| tv.install_path().to_string_lossy().into_owned()),
+        });
+    }
+    Ok(versions)
+}
+
 /// Removes the variable `key` names, under any casing on Windows.
 fn remove_var(env: &mut IndexMap<String, String>, key: &str) {
     env.retain(|name, _| !env_key_eq(name, key));
@@ -302,6 +342,7 @@ impl PackagePluginManager {
         if let Some(dir) = self.plugin.plugin_path.parent() {
             vfox.plugin_dir = dir.to_path_buf();
         }
+        vfox.set_tool_lookup(bootstrap_tool_versions);
         vfox.cmd_env = Some(env.clone());
         Ok(vfox)
     }

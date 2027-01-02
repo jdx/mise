@@ -206,6 +206,22 @@ impl Plugin {
         Ok(())
     }
 
+    pub(crate) fn set_tool_lookup(&self, lookup: crate::vfox::ToolLookup) -> Result<()> {
+        use mlua::LuaSerdeExt;
+        let module = self.lua.create_table()?;
+        let versions = self.lua.create_async_function(move |lua, name: String| {
+            let result = lookup(name);
+            async move {
+                let versions = result.await.map_err(mlua::Error::runtime)?;
+                lua.to_value(&versions)
+            }
+        })?;
+        module.set("versions", versions)?;
+        let loaded: Table = get_package(&self.lua)?.get("loaded")?;
+        loaded.set("mise.tools", module)?;
+        Ok(())
+    }
+
     /// Register the URL rewriter used by the Lua http module.
     pub(crate) fn set_url_rewriter(&self, rewriter: UrlRewriter) -> Result<()> {
         let func = self

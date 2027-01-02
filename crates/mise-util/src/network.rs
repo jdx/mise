@@ -134,10 +134,23 @@ impl Drop for HeldOffline {
     }
 }
 
+tokio::task_local! {
+    static LOCAL_OFFLINE: ();
+}
+
+/// Use offline caches only for this future, leaving concurrent work online.
+/// Like `hold_offline`, this does not change the lifetime of shared caches.
+pub async fn scope_offline<F: Future>(future: F) -> F::Output {
+    LOCAL_OFFLINE.scope((), future).await
+}
+
 /// Returns true if offline mode is enabled via setting or CLI flag/env var, or while
 /// the network is [`suspend`]ed or [held offline](hold_offline).
 pub fn offline(settings: &Settings) -> bool {
-    offline_configured(settings) || is_suspended() || HELD_OFFLINE.load(Ordering::SeqCst) > 0
+    offline_configured(settings)
+        || is_suspended()
+        || HELD_OFFLINE.load(Ordering::SeqCst) > 0
+        || LOCAL_OFFLINE.try_with(|_| ()).is_ok()
 }
 
 fn offline_configured(settings: &Settings) -> bool {
@@ -151,4 +164,23 @@ pub fn prefer_offline(settings: &Settings) -> bool {
     offline_configured(settings)
         || settings.prefer_offline
         || crate::env::PREFER_OFFLINE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scoped_lookup_leaves_other_tasks_online() {
+        let settings = Settings::default();
+        let before = offline(&settings);
+        scope_offline(async {
+            assert!(offline(&settings));
+            let other = tokio::spawn(async { offline(&Settings::default()) });
+            assert_eq!(other.await.unwrap(), before);
+            assert!(offline(&settings));
+        })
+        .await;
+        assert_eq!(offline(&settings), before);
+    }
 }

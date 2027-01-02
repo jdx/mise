@@ -177,6 +177,35 @@ config. It does not get the project's tools or `_.path` entries. `[env]`
 directives with `tools = true` are not applied, because the tools they need may
 not be installed yet.
 
+### Look up project tools {#project-tools}
+
+Package manager and settings hooks can look up a configured tool without
+running a second mise process or adding the tool to `PATH`.
+
+```lua
+local tools = require("mise.tools")
+for _, tool in ipairs(tools.versions("artifact")) do
+    if tool.install_path then
+        print(tool.version, tool.install_path)
+    end
+end
+```
+
+Pass the name in `[tools]`, including an alias defined in `[tool_alias]`.
+Each call returns a fresh list of active versions for this platform in
+configuration order. An unknown name returns an empty list. The lookup uses
+local resolution and the lockfile without installing tools or listing remote
+versions. A resolution error raises a Lua error.
+
+- `requested_version` is the version request, such as `"20"`.
+- `version` is the resolved version from an installation, a lockfile pin or
+  a request that names a release. For an unresolved request it is `nil`.
+  For example, with `node = "20"` and no matching installation or pin, a
+  cached list of available Node releases does not select a version for the hook.
+- `installed` tells you whether mise considers the version installed.
+- `install_path` is the installation directory. Missing versions and
+  `system` requests have no installation directory from mise.
+
 ## Hooks {#hooks}
 
 | Hook               | File                          | Required | mise calls it                                                         |

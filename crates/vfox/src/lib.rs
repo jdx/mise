@@ -25,6 +25,7 @@ pub use hooks::package::{
 pub use hooks::pre_install::VerifiedAttestation;
 pub use metadata::{Metadata, SystemDependency};
 pub use plugin::Plugin;
+pub use vfox::BootstrapTool;
 pub use vfox::GithubTokenResolver;
 pub use vfox::InstallResult;
 pub use vfox::LockedUrl;
