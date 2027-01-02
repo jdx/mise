@@ -2081,7 +2081,7 @@ On Linux and macOS. Approve a single read-only GitHub repository or select a loc
         flag --rendezvous help="Use a short invitation and try direct via Cloudflare STUN before relaying" conflicts=--direct {
             arg <WSS_URL>
         }
-        flag --signer help="SSH signing public key (.pub) to offer for signed pulls (default Git user.signingKey)" {
+        flag --signer help="SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)" {
             arg <FILE>
         }
         flag --exclude help="Exclude an additional glob from a local project snapshot" var=#true {
@@ -2552,7 +2552,13 @@ Required the first time; installing again keeps the pinned one.
             flag --deploy-key-id help="GitHub deploy key ID to show in status and removal instructions" requires=--deploy-key {
                 arg <DEPLOY_KEY_ID>
             }
-            flag --review help="Preview a new installation and ask before enabling the service. Verify signatures unless disabled." conflicts=--no-service requires=--deploy-key
+            flag --review help="Preview a new installation and ask before enabling the service on Linux or macOS" conflicts=--no-service requires=--deploy-key {
+                long_help #"""
+Preview a new installation and ask before enabling the service on Linux or macOS
+
+Requires --deploy-key and conflicts with --no-service. Verifies commit signatures unless explicitly disabled.
+"""#
+            }
             flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
                 long_help #"""
 The branch to follow, or a full ref such as `refs/tags/live`
@@ -3340,7 +3346,7 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
         flag --repo help="Fetch this GitHub repository, skipping the source questions" conflicts=--local {
             arg "<OWNER/REPO>"
         }
-        flag --branch help="Fetch this branch or tag instead of the default branch" requires=--repo {
+        flag --branch help="Fetch a branch or tag. Defaults to main for recurring pulls and the repository default branch for one-time setup." requires=--repo {
             arg <REF>
         }
         flag --local help="Receive a local snapshot, skipping the source questions"

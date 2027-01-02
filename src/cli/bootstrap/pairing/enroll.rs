@@ -290,7 +290,7 @@ impl Setup {
         .await?;
         let Access::Ongoing { signer } = read(stream)
             .await
-            .wrap_err("pull enrollment requires an updated offer")?
+            .wrap_err("could not read the pull offer. Check the other terminal for errors and confirm both computers support pull enrollment")?
         else {
             confirm(
                 "Only one-time access was offered. Continue without automatic updates?",

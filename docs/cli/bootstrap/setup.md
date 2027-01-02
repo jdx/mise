@@ -15,7 +15,7 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
 
 ## Flags
 - **`--repo <OWNER/REPO>`** — Fetch this GitHub repository, skipping the source questions
-- **`--branch <REF>`** — Fetch this branch or tag instead of the default branch
+- **`--branch <REF>`** — Fetch a branch or tag. Defaults to main for recurring pulls and the repository default branch for one-time setup.
 - **`--local`** — Receive a local snapshot, skipping the source questions
 - **`--plan`** — Print both computers' commands as JSON without pairing. Use with --repo or --local.
 - **`--pull`** — Enroll in recurring GitHub updates using a root-owned mise executable

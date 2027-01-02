@@ -132,7 +132,10 @@ struct BootstrapPullInstall {
     #[usage(long, requires = "deploy_key")]
     deploy_key_id: Option<u64>,
 
-    /// Preview a new installation and ask before enabling the service. Verify signatures unless disabled.
+    /// Preview a new installation and ask before enabling the service on Linux or macOS
+    ///
+    /// Requires --deploy-key and conflicts with --no-service.
+    /// Verifies commit signatures unless explicitly disabled.
     #[usage(long, requires = "deploy_key", conflicts = "no_service")]
     review: bool,
 
@@ -680,9 +683,7 @@ impl BootstrapPullInstall {
         }
         if let Err(error) = install_service(&pin, &paths) {
             if self.review {
-                return Err(error).wrap_err(
-                    "the new pin was written but service installation failed. Inspect mise bootstrap pull status. To discard this installation before retrying setup, use sudo mise bootstrap pull uninstall --purge (deletes all local pull state)"
-                );
+                return Err(error).wrap_err(review_recovery(&paths));
             }
             return Err(error);
         }
@@ -954,6 +955,14 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     .filter(|(_, old, new)| old != new)
     .map(|(key, old, new)| format!("{key}: {old} -> {new}"))
     .collect()
+}
+
+fn review_recovery(paths: &Paths) -> String {
+    let dir = paths.dir.to_string_lossy();
+    let dir = shell_words::quote(&dir);
+    format!(
+        "the new pin was written but service installation failed. Inspect the installation with\n  sudo mise bootstrap pull status --dir {dir}\nTo discard this installation before retrying setup, delete all pull state in that directory with\n  sudo mise bootstrap pull uninstall --purge --dir {dir}"
+    )
 }
 
 // A preview can execute arbitrary project code. Fetch and verify in a
@@ -2546,6 +2555,14 @@ mod tests {
         assert!(!finished.status.success());
         assert!(finished.output.contains("first"));
         assert!(finished.output.contains("second"));
+    }
+
+    #[test]
+    fn review_recovery_targets_the_selected_directory() {
+        let paths = Paths::new("/srv/pull config".into());
+        let message = review_recovery(&paths);
+        assert!(message.contains("pull status --dir '/srv/pull config'"));
+        assert!(message.contains("pull uninstall --purge --dir '/srv/pull config'"));
     }
 
     #[cfg(unix)]

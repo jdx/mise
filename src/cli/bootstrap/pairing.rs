@@ -13,7 +13,7 @@ pub(super) struct Setup {
     /// Fetch this GitHub repository, skipping the source questions
     #[usage(long, value_name = "OWNER/REPO", conflicts = "local")]
     repo: Option<String>,
-    /// Fetch this branch or tag instead of the default branch
+    /// Fetch a branch or tag. Defaults to main for recurring pulls and the repository default branch for one-time setup.
     #[usage(long, requires = "repo", value_name = "REF")]
     branch: Option<String>,
     /// Receive a local snapshot, skipping the source questions
@@ -72,7 +72,7 @@ pub(super) struct Offer {
     /// Use a short invitation and try direct via Cloudflare STUN before relaying
     #[usage(long, conflicts = "direct", value_name = "WSS_URL")]
     rendezvous: Option<String>,
-    /// SSH signing public key (.pub) to offer for signed pulls (default Git user.signingKey)
+    /// SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)
     #[usage(long, value_name = "FILE")]
     signer: Option<std::path::PathBuf>,
     /// Exclude an additional glob from a local project snapshot

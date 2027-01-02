@@ -18,7 +18,7 @@ On Linux and macOS. Approve a single read-only GitHub repository or select a loc
 - **`--direct`** — Use a pasted ID@HOST:PORT with no discovery or relay
 - **`--relay <HTTPS_URL>`** — Use this iroh relay instead of the public relays (implies --internet)
 - **`--rendezvous <WSS_URL>`** — Use a short invitation and try direct via Cloudflare STUN before relaying
-- **`--signer <FILE>`** — SSH signing public key (.pub) to offer for signed pulls (default Git user.signingKey)
+- **`--signer <FILE>`** — SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)
 - **`--exclude <GLOB>`** — Exclude an additional glob from a local project snapshot
 - **`-h --help`** — Print help
 
