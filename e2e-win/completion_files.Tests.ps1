@@ -26,6 +26,40 @@ powershell = "_probe.ps1"
         }
     }
 
+    It 'lets a script load a file next to itself' {
+        $bin = Join-Path $TestDrive 'neartool'
+        $share = Join-Path $bin "it's shared"
+        New-Item -ItemType Directory -Path $share -Force | Out-Null
+        Set-Content (Join-Path $bin 'nearprobe.cmd') '@exit /b 1'
+        # Not named .ps1, so PowerShell could not dot-source it by its path.
+        Set-Content (Join-Path $share 'nearprobe.completion') ". (Join-Path `$PSScriptRoot 'neighbor.ps1')"
+        Set-Content (Join-Path $share 'neighbor.ps1') "Register-ArgumentCompleter -Native -CommandName nearprobe -ScriptBlock { 'from-neighbor' }"
+        @'
+[settings]
+experimental = true
+
+[tools]
+node = "path:./neartool"
+
+[completions.nearprobe.files]
+powershell = "it's shared/../it's shared/nearprobe.completion"
+'@ | Set-Content (Join-Path $TestDrive 'mise.toml')
+        Push-Location $TestDrive
+        try {
+            mise trust | Out-Null
+            mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
+            $line = 'nearprobe '
+            # twice, as the loader is put back after each completion
+            foreach ($i in 1, 2) {
+                (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText | Should -Be 'from-neighbor'
+            }
+            $env:__MISE_COMPLETION_LOADER | Should -BeNullOrEmpty
+        } finally {
+            if (Test-Path Function:__mise_clear_completions) { __mise_clear_completions }
+            Pop-Location
+        }
+    }
+
     It 'keeps the existing generator when the tool name matches an interpreter script' {
         $bin = Join-Path $TestDrive 'generator'
         New-Item -ItemType Directory -Path $bin -Force | Out-Null

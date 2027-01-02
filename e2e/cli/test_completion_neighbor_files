@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+
+# A completion script may read files next to itself, which it finds by asking the shell
+# where it was loaded from, as git's zsh completion does. mise has the shell load a declared
+# file by its path, so that the shell can tell.
+# https://github.com/jdx/mise/issues/18316
+
+export MISE_OFFLINE=1 MISE_EXPERIMENTAL=1
+dir="$PWD/it's a dir"
+mkdir -p "$MISE_CONFIG_DIR" "$dir" tool/bin tool/share project
+
+# $1: directory, $2: command, $3: what the neighboring file completes
+write_scripts() {
+  echo "_$2_neighbor() { compadd -- $3; }" >"$1/neighbor.zsh"
+  echo '. "$(dirname "${BASH_SOURCE[0]}")/neighbor.bash"' >"$1/$2.bash"
+  echo "complete -W '$3' $2" >"$1/neighbor.bash"
+  echo 'source (dirname (status filename))/neighbor.fish' >"$1/$2.fish"
+  echo "complete -c $2 -f -a '$3'" >"$1/neighbor.fish"
+  # Not named .ps1, so PowerShell could not dot-source it by its path.
+  echo ". (Join-Path \$PSScriptRoot 'neighbor.ps1')" >"$1/$2.powershell"
+  echo "Register-ArgumentCompleter -Native -CommandName $2 -ScriptBlock { '$3' }" >"$1/neighbor.ps1"
+}
+
+# In global config by an absolute path. The zsh script completes in place, as git's does.
+write_scripts "$dir" globalprobe from-global
+cat >"$dir/globalprobe.zsh" <<'EOF'
+#compdef globalprobe
+local script="$(dirname "${funcsourcetrace[1]%:*}")/neighbor.zsh"
+. "$script"
+_globalprobe() { _globalprobe_neighbor; }
+_globalprobe
+EOF
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[completions]
+globalprobe = { file = "$dir/globalprobe.{shell}" }
+EOF
+
+# In a project, from the tool's installation. This zsh script registers a function.
+write_scripts tool/share toolprobe from-tool
+cat >tool/share/toolprobe.zsh <<'EOF'
+#compdef toolprobe
+. "${${(%):-%x}:h}/neighbor.zsh"
+_toolprobe() { _toolprobe_neighbor; }
+compdef _toolprobe toolprobe
+EOF
+# Links to scripts elsewhere in the installation. The neighbors are beside the links.
+mkdir tool/scripts
+for shell in bash zsh fish powershell; do
+  mv "tool/share/toolprobe.$shell" tool/scripts/
+  ln -s "../scripts/toolprobe.$shell" "tool/share/toolprobe.$shell"
+done
+printf '#!/bin/sh\nexit 1\n' >tool/bin/toolprobe
+chmod +x tool/bin/toolprobe
+mise link http:tool@1 "$PWD/tool"
+cat >project/mise.toml <<'EOF'
+[tools]
+"http:tool" = "1"
+
+[completions]
+toolprobe = { file = "../share/toolprobe.{shell}" }
+EOF
+
+# Asked for by hand, the script itself is printed, so that it can be read or saved.
+for shell in bash zsh fish powershell; do
+  assert "mise completion $shell --tool globalprobe" "$(cat "$dir/globalprobe.$shell")"
+  assert "mise -C project completion $shell --tool toolprobe" "$(cat "tool/share/toolprobe.$shell")"
+done
+
+cd project || exit 1
+
+zsh -f <<'ZSH' >../zsh.out 2>../zsh.err
+autoload -Uz compinit
+compinit -i -D
+eval "$(mise activate zsh)"
+eval "$(mise hook-env --completions -s zsh --force)"
+# A stand-in for zsh's completion context
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; (( compstate[nmatches]++ )); }
+# twice, as the stub is put back after each completion
+_globalprobe; _globalprobe
+_toolprobe; _toolprobe
+ZSH
+assert "cat ../zsh.out" $'-- from-global\n-- from-global\n-- from-tool\n-- from-tool'
+assert "cat ../zsh.err" ""
+
+bash --noprofile --norc <<'BASH' >../bash.out 2>../bash.err
+set -eu
+eval "$(mise activate bash)"
+eval "$(mise hook-env --completions -s bash --force)"
+for command in globalprobe toolprobe; do
+  "__mise_complete_$command" "$command" '' || test "$?" = 124
+  complete -p "$command"
+done
+BASH
+assert "cat ../bash.out" $'complete -W \'from-global\' globalprobe\ncomplete -W \'from-tool\' toolprobe'
+assert "cat ../bash.err" ""
+
+if command -v fish >/dev/null; then
+  fish --no-config -c '
+    mise activate fish | source
+    mise hook-env --completions -s fish --force | source
+    complete --do-complete "globalprobe "
+    complete --do-complete "toolprobe "
+  ' >../fish.out 2>../fish.err
+  assert "cat ../fish.out" $'from-global\nfrom-tool'
+  assert "cat ../fish.err" ""
+fi
+
+if command -v pwsh >/dev/null; then
+  cat >../complete.ps1 <<'PS'
+mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
+foreach ($line in 'globalprobe ', 'toolprobe ') {
+    (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText
+}
+"left=$env:__MISE_COMPLETION_LOADER"
+PS
+  assert "pwsh -NoProfile -File ../complete.ps1" $'from-global\nfrom-tool\nleft='
+fi
+
+# A tool that prints its completion is not told that a loader asked, so a mise it runs
+# in turn prints a script.
+mkdir -p ../nested/bin
+cat >../nested/bin/nested <<'EOF'
+#!/bin/sh
+echo "complete -W 'loader<$__MISE_COMPLETION_LOADER>' nested"
+EOF
+chmod +x ../nested/bin/nested
+mise link http:nested@1 "$PWD/../nested"
+cat >mise.toml <<'EOF'
+[tools]
+"http:nested" = "1"
+
+[completions]
+nested = "nested {shell}"
+EOF
+assert "__MISE_COMPLETION_LOADER=1 mise completion bash --tool nested" "complete -W 'loader<>' nested"

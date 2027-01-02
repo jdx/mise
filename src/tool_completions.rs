@@ -26,6 +26,77 @@ use crate::registry::{CompletionSource, RegistryCompletion};
 use crate::task::task_source_checker::sources_fingerprint;
 use crate::toolset::{ToolVersion, Toolset};
 
+/// Set by the loaders that [`crate::packslip::stub`] writes when they ask for a script. They
+/// run what mise prints at once, so mise can have the shell load a file by its path. Without
+/// it `mise completion --tool` prints the script itself, which someone may be saving.
+///
+/// An environment variable rather than a flag, because a loader may reach a mise that does
+/// not know it, which then prints the script.
+pub const LOADER_ENV: &str = "__MISE_COMPLETION_LOADER";
+
+/// A completion script, and the file it is where a declaration or the registry names one.
+pub struct Script {
+    pub text: String,
+    file: Option<PathBuf>,
+}
+
+impl From<String> for Script {
+    fn from(text: String) -> Self {
+        Self { text, file: None }
+    }
+}
+
+impl Script {
+    /// The script as the file at `path`. Its directory is resolved, so that no `..` is left
+    /// for a shell to read differently than mise did (PowerShell drops the component before
+    /// it, also where that is a link). The file itself is not: a script that is a link has its
+    /// neighbors beside the link, not beside its target.
+    fn at(mut self, path: &Path) -> Self {
+        self.file = path
+            .parent()
+            .and_then(|dir| dunce::canonicalize(dir).ok())
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(name));
+        self
+    }
+
+    /// What a loader evaluates. For a file that is a line that loads it from where it is, so
+    /// that a script which reads files next to itself can ask the shell for its own location
+    /// (`funcsourcetrace`, `BASH_SOURCE`, `status filename`, `$PSScriptRoot`).
+    pub fn for_loader(self, shell: &str) -> String {
+        self.file
+            .as_deref()
+            .and_then(Path::to_str)
+            .and_then(|path| load_line(path, shell))
+            .unwrap_or(self.text)
+    }
+}
+
+/// The line that has `shell` load the completion script at `path`.
+fn load_line(path: &str, shell: &str) -> Option<String> {
+    let posix = || crate::windows_posix::executable_for_shell(path);
+    match shell {
+        "bash" | "zsh" => Some(format!(
+            "builtin source {}",
+            shell_escape::unix::escape(posix())
+        )),
+        "fish" => Some(format!(
+            "builtin source {}",
+            crate::shell::fish_escape(posix())
+        )),
+        // Dot-sourcing the path would subject the file to the execution policy and need a
+        // `.ps1` name. Parsing its text under its own name needs neither, and sets
+        // $PSScriptRoot all the same.
+        "powershell" => {
+            let path = crate::shell::pwsh_escape_sq(path);
+            Some(format!(
+                "$__mise_tokens = $__mise_errors = $null; . ([System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText('{path}'), '{path}', [ref]$__mise_tokens, [ref]$__mise_errors).GetScriptBlock())"
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// What a config file says about completing one command.
 pub(crate) struct Declared {
     pub(crate) decl: CompletionDecl,
@@ -58,12 +129,12 @@ impl Declared {
     }
 }
 
-pub(crate) fn global_script(config: &Config, command: &str, shell: &str) -> Option<Result<String>> {
+pub(crate) fn global_script(config: &Config, command: &str, shell: &str) -> Option<Result<Script>> {
     let path = declared(config).get(command)?.global_file(shell)?;
     Some(read_global_script(&path, command, shell))
 }
 
-fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<String> {
+fn read_global_script(path: &Path, command: &str, shell: &str) -> Result<Script> {
     let missing = || {
         NoScript(format!(
             "no usable {shell} completion for {command} at {}",
@@ -296,7 +367,7 @@ pub(crate) async fn script(
     command: &str,
     shell: &str,
     lookup: Lookup,
-) -> Result<Option<String>> {
+) -> Result<Option<Script>> {
     let Some(declared) = declared(config).swap_remove(command) else {
         return Ok(None);
     };
@@ -325,7 +396,7 @@ pub(crate) async fn script(
     };
     generate(config, backend, tv, command, shell, &line, lookup)
         .await
-        .map(Some)
+        .map(|script| Some(script.into()))
 }
 
 /// Fails where `[completions]` turns the completions of `command` off in `shell`.
@@ -351,7 +422,7 @@ pub(crate) async fn registry_script(
     command: &str,
     shell: &str,
     lookup: Lookup,
-) -> Result<Option<String>> {
+) -> Result<Option<Script>> {
     let Some(completion) = registry_default(tv, command, shell) else {
         return Ok(None);
     };
@@ -359,7 +430,7 @@ pub(crate) async fn registry_script(
         CompletionSource::Run(run) => run,
         CompletionSource::File(file) => {
             let script = read_script(config, backend, tv, command, shell, file).await?;
-            if !looks_like_script(shell, &script) {
+            if !looks_like_script(shell, &script.text) {
                 return Err(NoScript(format!(
                     "{file} does not contain a {shell} completion for {command}"
                 ))
@@ -377,7 +448,7 @@ pub(crate) async fn registry_script(
     };
     generate(config, backend, tv, command, shell, &line, lookup)
         .await
-        .map(Some)
+        .map(|script| Some(script.into()))
 }
 
 /// Resolve both symlinks (the executable and the script) against the same
@@ -389,7 +460,7 @@ async fn read_script(
     command: &str,
     shell: &str,
     file: &str,
-) -> Result<String> {
+) -> Result<Script> {
     let name = file.replace("{shell}", shell);
     let missing = || {
         NoScript(format!(
@@ -424,23 +495,19 @@ async fn read_script(
     {
         return Err(missing().into());
     }
-    let path = executable
-        .parent()
-        .ok_or_else(missing)?
-        .join(relative)
-        .canonicalize()
-        .map_err(read_error)?;
+    let declared = executable.parent().ok_or_else(missing)?.join(relative);
+    let path = declared.canonicalize().map_err(read_error)?;
     if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
-    read_script_file(&path, command, missing)
+    Ok(read_script_file(&path, command, missing)?.at(&declared))
 }
 
 fn read_script_file(
     path: &Path,
     command: &str,
     missing: impl FnOnce() -> NoScript,
-) -> Result<String> {
+) -> Result<Script> {
     // The file may grow after the metadata check. Never hand a truncated
     // script to the shell, even if its prefix looks like a valid completion.
     let limit = crate::packslip::MAX_RESOURCE_BYTES;
@@ -451,11 +518,11 @@ fn read_script_file(
     if bytes.len() > limit {
         return Err(NoScript(format!("completion for {command} exceeds {limit} bytes")).into());
     }
-    let script = String::from_utf8(bytes)?;
-    if script.trim().is_empty() {
+    let text = String::from_utf8(bytes)?;
+    if text.trim().is_empty() {
         return Err(missing().into());
     }
-    Ok(script)
+    Ok(Script { text, file: None }.at(path))
 }
 
 /// mise has no completion script to give for the active version of a tool, and asking
@@ -775,7 +842,7 @@ pub async fn check_registry(
                 CompletionSource::Run(run) => run,
                 CompletionSource::File(file) => {
                     let script = read_script(config, backend, tv, command, shell, file).await?;
-                    if !looks_like_script(shell, &script) {
+                    if !looks_like_script(shell, &script.text) {
                         bail!("completions.{command}: {file} is not a {shell} completion script");
                     }
                     ran.push(file.replace("{shell}", shell));
@@ -921,6 +988,49 @@ mod tests {
             resolve_env([("SHELL", "{shell}")], "fish"),
             BTreeMap::from([("SHELL".to_string(), "fish".to_string())])
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_script_is_loaded_from_its_resolved_directory_by_its_own_name() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("deep/dir")).unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        std::fs::write(root.join("target"), "").unwrap();
+        symlink("../target", root.join("deep/script")).unwrap();
+        symlink("../deep/dir", root.join("bin/jump")).unwrap();
+        let script = Script::from(String::new()).at(&root.join("bin/jump/../script"));
+        assert_eq!(script.file, Some(root.join("deep/script")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_loader_gets_a_line_that_loads_the_file() {
+        let script = |file: Option<&str>| Script {
+            text: "the script".to_string(),
+            file: file.map(PathBuf::from),
+        };
+        let path = Some("/it's a dir/_git");
+        for shell in ["bash", "zsh"] {
+            assert_eq!(
+                script(path).for_loader(shell),
+                r"builtin source '/it'\''s a dir/_git'"
+            );
+        }
+        assert!(
+            script(path)
+                .for_loader("fish")
+                .starts_with("builtin source ")
+        );
+        assert!(
+            script(path)
+                .for_loader("powershell")
+                .contains("ReadAllText('/it''s a dir/_git')")
+        );
+        // what a tool prints is no file
+        assert_eq!(script(None).for_loader("zsh"), "the script");
     }
 
     #[test]
