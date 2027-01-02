@@ -614,6 +614,11 @@ go.mod: github.com/google/go-github/v60 v60.0.0 -> github.com/google/go-github/v
 
 - `--bump` takes only new major versions, the newest one that is old
   enough and needs nothing that is too young. Updates within a major version stay with `mise deps upgrade go`.
+- mise looks for three major versions after the last one it found, so a project
+  can skip one or two. A longer gap ends the search. When Go finds no such major
+  version, mise does not ask again for as long as
+  [`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache)
+  says, 1 hour by default. `mise cache clear` has it ask again.
 - Each of them counts as breaking. mise changes the paths, not the code that uses
   the module, so build and test the result. In pull requests,
   the [`verify`](/dev-tools/update-groups.html#group-keys) key of a group can do that.

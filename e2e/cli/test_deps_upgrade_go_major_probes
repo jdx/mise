@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# How often mise asks for new major versions of Go modules. By default Go asks the
+# repository for one the proxy does not have, and then lists no versions without an
+# error. The search has to end there, and still find a version after a gap.
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[tools]
+go = "1.25.5"
+TOML
+mise install go
+source "$ROOT/e2e/fixtures/go/proxy.sh"
+old=2020-01-01T00:00:00Z
+LOG="$HOME/listed.log"
+python3 "$ROOT/e2e/fixtures/go/empty_proxy.py" "$PROXY" "$LOG" "$HOME/port" &
+trap 'kill %1' EXIT
+for _ in $(seq 100); do
+  [ -f "$HOME/port" ] && break
+  sleep 0.1
+done
+
+release example.com/only v1.0.0 $old
+# The repository skips v2 and v3, and v5 and v6.
+release example.com/gap v1.0.0 $old
+release example.com/gap/v4 v4.0.0 $old
+release example.com/gap/v7 v7.0.0 $old
+GOPROXY="http://127.0.0.1:$(cat "$HOME/port")"
+
+mkdir repo && cd repo || exit 1
+# app DIR [DIRECTIVE]
+app() {
+  mkdir "$1"
+  printf 'package app\n\nimport (\n\t_ "example.com/gap"\n\t_ "example.com/only"\n)\n' >"$1/app.go"
+  go_mod example.com/gap v1.0.0 example.com/only v1.0.0 >"$1/go.mod"
+  echo "${2:-}" >>"$1/go.mod"
+  (cd "$1" && mise x -- go mod tidy)
+}
+listed='sort "$LOG" | uniq -c | awk '"'"'{print $2, $1}'"'"
+export LOG
+
+# Each path is asked for once, up to three after the last one found.
+app a
+: >"$LOG"
+alone="timeout 120 mise deps upgrade go --bump --dry-run"
+assert "cd a && $alone" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v7 v7.0.0"
+assert "$listed" "example.com/gap 1
+example.com/gap/v10 1
+example.com/gap/v2 1
+example.com/gap/v3 1
+example.com/gap/v4 1
+example.com/gap/v5 1
+example.com/gap/v6 1
+example.com/gap/v7 1
+example.com/gap/v8 1
+example.com/gap/v9 1
+example.com/only 1
+example.com/only/v2 1
+example.com/only/v3 1
+example.com/only/v4 1"
+
+# Another directory with the same modules does not ask again for a major version
+# that is not there, and neither does the next run. The ones that are there can
+# have new releases.
+app b
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.a]
+dir = "a"
+go = ["*"]
+bump = true
+
+[upgrade_prs.groups.b]
+dir = "b"
+go = ["*"]
+bump = true
+TOML
+mise trust -q
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm before
+cat >"$HOME/plan" <<'BASH'
+timeout 120 mise upgrade --pr --dry-run --json |
+  jq -r '.[] | .branch as $b | .packages[] | select(.to) | "\($b) \(.name) \(.to)"'
+BASH
+both="mise/upgrade-a example.com/gap v7.0.0
+mise/upgrade-b example.com/gap v7.0.0"
+mise cache clear
+: >"$LOG"
+assert "bash $HOME/plan" "$both"
+assert "$listed" "example.com/gap 2
+example.com/gap/v10 1
+example.com/gap/v2 1
+example.com/gap/v3 1
+example.com/gap/v4 2
+example.com/gap/v5 1
+example.com/gap/v6 1
+example.com/gap/v7 2
+example.com/gap/v8 1
+example.com/gap/v9 1
+example.com/only 2
+example.com/only/v2 1
+example.com/only/v3 1
+example.com/only/v4 1"
+: >"$LOG"
+assert "bash $HOME/plan" "$both"
+assert "$listed" "example.com/gap 2
+example.com/gap/v4 2
+example.com/gap/v7 2
+example.com/only 2"
+
+# A new one is found once the answer is as old as a list of versions can get.
+release example.com/only/v3 v3.0.0 $old
+only="cd a && $alone --package example.com/only"
+assert_empty "$only"
+assert "MISE_FETCH_REMOTE_VERSIONS_CACHE=0s; export MISE_FETCH_REMOTE_VERSIONS_CACHE; $only" "go.mod: example.com/only v1.0.0 -> example.com/only/v3 v3.0.0"
+
+# What one go.mod excludes is there for the others.
+mise cache clear
+rm -r b
+app b "exclude example.com/gap/v7 v7.0.0"
+gap="$alone --package example.com/gap"
+assert "cd b && $gap" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v4 v4.0.0"
+assert "cd a && $gap" "go.mod: example.com/gap v1.0.0 -> example.com/gap/v7 v7.0.0"
