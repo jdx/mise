@@ -92,7 +92,9 @@ impl TasksExplain {
             miseprintln!();
             print_recording(&recording)?;
         } else if without_task {
-            hint("its recording says nothing about this task, as for a quiet one");
+            hint(
+                "its recording has nothing under this task's name: the task is quiet, or its name holds a secret",
+            );
         } else if run.clx_run_id.is_some() {
             hint(
                 "its recording isn't here: it was started in another directory, or newer recordings replaced it",
@@ -167,46 +169,28 @@ fn recorded(id: &str, run: &TaskRun) -> Option<Option<Value>> {
     Some(Some(result))
 }
 
-/// The activities of the task `name`, one for each time it ran. Recorded labels are
-/// redacted, so a name that contains a secret matches what is left of it, unless that
-/// could be more than one task.
+/// The activities of the task `name`, one for each time it ran, without steps inside it that
+/// have the same name. Labels are redacted when they are recorded, so a task whose name holds
+/// a secret isn't found: a label with a part missing can't say which task it was.
 #[cfg(unix)]
 fn named<'a>(all: &'a Value, name: &str) -> Vec<&'a Value> {
-    let activities = || all["activities"].as_array().into_iter().flatten();
-    let exact: Vec<_> = activities().filter(|a| a["label"] == name).collect();
-    if !exact.is_empty() {
-        return exact;
-    }
-    let redacted: Vec<_> = activities()
+    let mut inside = std::collections::HashSet::new();
+    all["activities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        // A step always comes after the one it is part of.
         .filter(|a| {
-            a["label"]
-                .as_str()
-                .is_some_and(|label| is_redacted(label, name))
+            let nested = a["parent"].as_u64().is_some_and(|id| inside.contains(&id));
+            let same = a["label"] == name;
+            if (nested || same)
+                && let Some(id) = a["id"].as_u64()
+            {
+                inside.insert(id);
+            }
+            same && !nested
         })
-        .collect();
-    if redacted.iter().any(|a| a["label"] != redacted[0]["label"]) {
-        return vec![];
-    }
-    redacted
-}
-
-/// Whether `label` is `name` with parts replaced by `[redacted]`.
-#[cfg(unix)]
-fn is_redacted(label: &str, name: &str) -> bool {
-    let parts: Vec<_> = label.split("[redacted]").collect();
-    let [first, middle @ .., last] = parts.as_slice() else {
-        return false;
-    };
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    for part in middle {
-        let Some((_, after)) = rest.split_once(part) else {
-            return false;
-        };
-        rest = after;
-    }
-    rest.ends_with(last)
+        .collect()
 }
 
 /// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to one of them and
@@ -302,13 +286,22 @@ mod tests {
     }
 
     #[test]
-    fn a_task_is_found_by_its_redacted_name() {
+    fn a_step_with_the_name_of_its_task_is_not_another_run() {
         let all = json!({"activities": [
-            {"id": 2, "label": "deploy-[redacted]"}, {"id": 3, "label": "[redacted]-a-[redacted]"},
-            {"id": 4, "label": "x[redacted]"}, {"id": 5, "label": "[redacted]y"}]});
-        assert_eq!(named(&all, "deploy-dev")[0]["id"], 2);
-        assert_eq!(named(&all, "one-a-two")[0]["id"], 3);
-        assert!(named(&all, "build").is_empty());
-        assert!(named(&all, "x-y").is_empty(), "could be either");
+            {"id": 2, "parent": 1, "label": "build"}, {"id": 3, "parent": 2, "label": "cargo"},
+            {"id": 4, "parent": 3, "label": "build"}, {"id": 5, "parent": 1, "label": "build"}]});
+        let ids: Vec<_> = named(&all, "build")
+            .iter()
+            .map(|a| a["id"].clone())
+            .collect();
+        assert_eq!(ids, [2, 5]);
+    }
+
+    #[test]
+    fn a_redacted_label_is_not_taken_for_another_task() {
+        let all = json!({"activities": [
+            {"id": 2, "parent": 1, "label": "deploy-[redacted]"},
+            {"id": 3, "parent": 1, "label": "[redacted]"}]});
+        assert!(named(&all, "deploy-dev").is_empty());
     }
 }
