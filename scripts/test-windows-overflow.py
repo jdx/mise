@@ -79,7 +79,7 @@ running = dict(status="in_progress", labels=pool)
 queued = dict(status="queued", labels=pool, created_at=stamp(900))
 old = dict(queued, created_at=stamp(901))
 stale = [dict(old, status="completed")]
-classifier = dict(name="trusted / classify-changes", status="in_progress")
+classifier = dict(name="maintainer / classify-changes", status="in_progress")
 overflow = "windows-self-hosted=false\n"
 
 assert replay([stale] * 8 + [[queued]])[0] == ""
@@ -89,13 +89,16 @@ assert replay([[old]] + [stale] * 45)[0] == overflow
 assert replay([stale] * 45 + [[old]])[0] == overflow
 assert replay([[running] * 4 + [queued]])[0] == overflow
 assert replay([[classifier]] * 2)[0] == overflow
+legacy = dict(classifier, name="trusted / classify-changes")
+assert replay([[legacy], [classifier]])[0] == overflow
+assert replay([[dict(classifier, name="hosted / classify-changes")]] * 2)[0] == ""
 assert replay([stale] * 8 + [[classifier]] * 3)[0] == ""  # ignore self and later runs
 done = dict(
     classifier, status="completed", conclusion="success", completed_at=stamp(10)
 )
 assert replay([[done], [classifier]])[0] == overflow
 for name in ["build-windows", "windows-unit", "windows-lint"]:
-    visible = dict(running, name="trusted / " + name)
+    visible = dict(running, name="maintainer / " + name)
     out, log = replay([[done, visible], [running]])
     assert out == "" and "pending_jobs=2" in log
     assert replay([[done, visible], [running] * 2])[0] == overflow

@@ -435,14 +435,16 @@ jobs:
             counts=$(jq -er --argjson earlier "$((id < GITHUB_RUN_ID))" --argjson now "$now" '
               if (.jobs | type) != "array" or .total_count != (.jobs | length) then error("partial job list") else
               def pool: (.labels // []) | index("jdx-win-trusted-v1") != null;
-              ["trusted / build-windows", "trusted / windows-unit", "trusted / windows-lint"] as $batch |
+              # Runs started before the caller rename still use trusted.
+              .jobs |= map(.name |= ((. // "") | sub("^trusted / "; "maintainer / "))) |
+              ["maintainer / build-windows", "maintainer / windows-unit", "maintainer / windows-lint"] as $batch |
               [.jobs[] | select(.name as $name | $batch | index($name))] as $visible |
               [.jobs[] | select(pool)] as $pool |
               [$pool[] | select(.status == "queued")] as $queue |
               [($queue | length), ([$pool[] | select(.status == "in_progress")] | length),
                ([$queue[] | $now - (.created_at | fromdateiso8601)] | max // 0),
                (if $earlier == 1 and
-                   (any(.jobs[]; .name == "trusted / classify-changes" and
+                   (any(.jobs[]; .name == "maintainer / classify-changes" and
                      (.status == "in_progress" or (.conclusion == "success" and
                        $now - (.completed_at | fromdateiso8601) <= 30)))) and
                    (all($visible[]; pool and .conclusion != "skipped"))
@@ -774,7 +776,7 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
-          - run: python3 scripts/test-windows-overflow.py
+          - run: mise run test:windows-overflow
           - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
