@@ -31,6 +31,9 @@ pub struct SettingsSection {
     pub values: IndexMap<String, Json>,
     /// The complete section for Lua when the user selected a subset of keys.
     declared: Option<IndexMap<String, Json>>,
+    /// A local hostname template may leave the hostname alone. The key still
+    /// matches a selector, but must stay out of status and writes.
+    unchanged_hostname: bool,
 }
 
 impl SettingsSection {
@@ -43,7 +46,7 @@ impl SettingsSection {
         let declared = self.declared.as_ref().unwrap_or(&self.values);
         let mut selected = std::collections::HashSet::new();
         for selector in selectors {
-            let mut found = false;
+            let mut found = self.unchanged_hostname && selector == "hostname";
             for key in declared.keys() {
                 let matches = match selector.strip_suffix(".*") {
                     Some(prefix) if !prefix.is_empty() => key
@@ -96,6 +99,7 @@ type KeyedValues = IndexMap<String, (String, Json)>;
 /// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
 /// spells it.
 pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<SettingsSection>> {
+    let mut hostname_declared = false;
     let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
@@ -107,6 +111,7 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
                 if plugin == host_settings::NAME {
+                    hostname_declared |= table.contains_key("hostname");
                     continue;
                 }
                 if plugin == git_settings::NAME {
@@ -165,6 +170,7 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
         .map(|(plugin, values)| SettingsSection {
             plugin,
             declared: None,
+            unchanged_hostname: false,
             values: values.into_values().collect(),
         })
         .collect();
@@ -177,6 +183,7 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
         sections.push(SettingsSection {
             plugin: host_settings::NAME.to_string(),
             declared: None,
+            unchanged_hostname: hostname_declared && host.hostname.is_none(),
             values: host
                 .entries()
                 .into_iter()
