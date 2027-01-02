@@ -228,12 +228,12 @@ jobs:
       # Overflow to hosted runners when a self-hosted queue is deep, for each label
       # whose self-hosted decision above is 'true'. GitHub has no "queued jobs by
       # label" API and listing runners needs admin rights, so walk the oldest
-      # in-flight runs of the test workflow (2 + MAX_RUNS requests, plus one for
+      # in-flight runs of the test workflow (2 + up to 40 job requests, plus one for
       # every 100 runs in flight past the first 100 of a status) and measure, per
       # label, how long the oldest job still queued for it has waited. Each run's
-      # jobs are read once for both labels.
-      # A failed request, an empty result or a parse failure ends the step without
-      # an override, which leaves the self-hosted decisions above. So does a
+      # jobs are read once and shared across platforms.
+      # A shared lookup failure leaves the original choices in place. Extra
+      # Windows lookups cannot undo a Linux or Mac decision. Bound a
       # request that stalls: the step's own time limit fails the step, which
       # continue-on-error passes over, where the job's limit would cancel the job
       # and skip every job that needs it.
@@ -281,18 +281,17 @@ jobs:
             fi
             echo "Bamboo routing reason=$reason active=$active scanned=$scanned complete=$complete occupied=$occupied pending=$pending incomplete=$incomplete elapsed_s=$(($(date +%s) - now))"
           }
-          # Every failure ends here, before anything is written to GITHUB_OUTPUT.
+          # A shared lookup failure leaves all choices unchanged.
           keep_self_hosted() {
             log_bamboo "${2:-api_error}"
             echo "$1: keeping the original Windows and macOS choices and hosted Linux"
             exit 0
           }
 
-          # Each checked label, the output it overrides and where its jobs go instead.
-          declare -A output=([jdx-win-trusted-v1]=windows-self-hosted [jdx-mac-trusted-v1]=macos-self-hosted)
-          declare -A hosted=([jdx-win-trusted-v1]=windows-latest [jdx-mac-trusted-v1]="the Namespace macOS runners")
+          declare -A job_cache=()
+          declare -A output=([jdx-mac-trusted-v1]=macos-self-hosted)
+          declare -A hosted=([jdx-mac-trusted-v1]="the Namespace macOS runners")
           labels=()
-          [ "$WINDOWS_SELF_HOSTED" = true ] && labels+=(jdx-win-trusted-v1)
           [ "$MACOS_SELF_HOSTED" = true ] && labels+=(jdx-mac-trusted-v1)
 
           boat=false
@@ -339,6 +338,7 @@ jobs:
           for id in $runs; do
             jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
               keep_self_hosted "Could not read the jobs of run $id"
+            job_cache[$id]=$jobs
             all_past=true
             if $boat; then
               # Inspect the whole sample before inferring a free slot.
@@ -438,6 +438,67 @@ jobs:
               echo "The oldest job queued for $label has waited $shown (<= ${MAX_WAIT_MINUTES}m): using the self-hosted runners"
             fi
           done
+
+          # Windows alone can scan beyond the shared sample. Old runs can
+          # outlive their Windows jobs, but even a very old run can still
+          # have a genuinely queued job. Keep the oldest eight and fill the
+          # rest of the 40-request budget from the newest end for bursts.
+          [ "$WINDOWS_SELF_HOSTED" = true ] || exit 0
+          mapfile -t candidates < <(grep -E '^[0-9]+$' <<<"$all_runs")
+          scanned=0 queued=0 running=0 pending=0 waited=0 active=0
+          windows_fallback() {
+            echo "Windows: $1 after $scanned/${#candidates[@]} runs, keeping self-hosted"
+            exit 0
+          }
+          if (( ${#candidates[@]} > 40 )); then
+            sample=("${candidates[@]:0:8}" "${candidates[@]: -32}")
+          else
+            sample=("${candidates[@]}")
+          fi
+          # Five runners (three win-ci, two xps). Allow one batch to
+          # straddle capacity, then overflow new arrivals.
+          runner=self-hosted
+          for id in "${sample[@]}"; do
+            jobs=${job_cache[$id]}
+            if [ -z "$jobs" ]; then
+              jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
+                windows_fallback "could not read run $id"
+            fi
+            # Three jobs fan out after a trusted classifier. Reserve for
+            # earlier classifiers only so simultaneous runs have a stable
+            # order. Bridge the brief gap before GitHub publishes the jobs.
+            counts=$(jq -er --argjson earlier "$((id < GITHUB_RUN_ID))" --argjson now "$now" '
+              if (.jobs | type) != "array" or .total_count != (.jobs | length) then error("partial job list") else
+              def pool: (.labels // []) | index("jdx-win-trusted-v1") != null;
+              # Runs started before the caller rename still use trusted.
+              .jobs |= map(.name |= ((. // "") | sub("^trusted / "; "maintainer / "))) |
+              ["maintainer / build-windows", "maintainer / windows-unit", "maintainer / windows-lint"] as $batch |
+              [.jobs[] | select(.name as $name | $batch | index($name))] as $visible |
+              [.jobs[] | select(pool)] as $pool |
+              [$pool[] | select(.status == "queued")] as $queue |
+              [($queue | length), ([$pool[] | select(.status == "in_progress")] | length),
+               ([$queue[] | $now - (.created_at | fromdateiso8601)] | max // 0),
+               (if $earlier == 1 and
+                   (any(.jobs[]; .name == "maintainer / classify-changes" and
+                     (.status == "in_progress" or (.conclusion == "success" and
+                       $now - (.completed_at | fromdateiso8601) <= 30)))) and
+                   (all($visible[]; pool and .conclusion != "skipped"))
+                then ($batch - [$visible[].name] | length) else 0 end)] | @tsv end' <<<"$jobs") ||
+              windows_fallback "invalid jobs for run $id"
+            read -r q r age p <<<"$counts"
+            ((scanned+=1, queued+=q, running+=r, pending+=p))
+            if (( q + r + p > 0 )); then ((active+=1)); fi
+            if (( age > waited )); then waited=$age; fi
+            # No later sample can reverse an overflow decision.
+            if (( waited > max_wait || queued + running + pending >= 5 )); then
+              runner=windows-latest
+              break
+            fi
+          done
+          if [ "$runner" = windows-latest ]; then
+            echo "windows-self-hosted=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Windows: scanned=$scanned/${#candidates[@]} active=$active queued=$queued running=$running pending_jobs=$pending oldest=${waited}s runner=$runner"
 
   build-ubuntu:
     needs: classify-changes
@@ -784,6 +845,9 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: mise run test:windows-overflow
+            # Release PRs may check out a frozen head from before this task.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-windows-overflow.py') != '' }}
           - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
