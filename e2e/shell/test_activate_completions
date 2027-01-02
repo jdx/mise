@@ -93,42 +93,32 @@ if command -v fish >/dev/null; then
 fi
 
 if command -v pwsh >/dev/null; then
-  cat >probe.ps1 <<'PS'
-$flag = if ($env:PROBE_FLAG) { $env:PROBE_FLAG } else { '--completions' }
-& (Get-Command mise -CommandType Application)[0].Source activate pwsh $flag | Out-String | Invoke-Expression
+  cat >activate.ps1 <<'PS'
+& (Get-Command mise -CommandType Application)[0].Source activate pwsh @args | Out-String | Invoke-Expression
+PS
+  cat >check.ps1 <<'PS'
 "complete=$((TabExpansion2 'mise activ' 10).CompletionMatches.CompletionText)"
 PS
-  cp probe.ps1 probe
-  mkdir dir.ps1
-  encoded="$(printf './probe.ps1' | iconv -t UTF-16LE | base64)"
-  assert_contains "echo ./probe.ps1 | pwsh -NoProfile -ExecutionPolicy Bypass" "complete=activate"
-  # stays open
+  printf './activate.ps1 --completions\n./check.ps1\n' >script.ps1
+
+  # PowerShell shows a prompt before it reads each of these lines
+  printf './check.ps1\n' >typed
+  assert_contains "pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete=activate"
+  assert_contains "pwsh -NoProfile -NoExit -Command './activate.ps1 --completions; cd /' <<<'$PWD/check.ps1'" "complete=activate"
+  assert_contains "MISE_ACTIVATE_COMPLETIONS=1 pwsh -NoProfile -NoExit -File activate.ps1 <typed" "complete=activate"
+  assert_contains "pwsh -NoProfile -NoExit -Command './activate.ps1; ./activate.ps1 --completions' <typed" "complete=activate"
   for args in \
-    "-NoExit -File probe.ps1" \
-    "-NoExit -File probe.ps1 -NonInteractive" \
-    "-ExecutionPolicy Bypass -NoExit -Command ./probe.ps1" \
-    "-WorkingDirectory $PWD/dir.ps1 -NoExit -Command ../probe.ps1" \
-    "-EncodedCommand $encoded -NoExit"; do
-    assert_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
+    "-NoExit -File activate.ps1" \
+    "-NoExit -Command './activate.ps1 --completions; ./activate.ps1 --no-completions'"; do
+    assert_contains "pwsh -NoProfile $args <typed" "complete="
+    assert_not_contains "pwsh -NoProfile $args <typed" "complete=activate"
   done
-  # runs and exits, or never asks for input
-  for args in \
-    "-File probe.ps1" \
-    "-File probe.ps1 -NoExit" \
-    "probe.ps1" \
-    "./probe" \
-    "-ExecutionPolicy Bypass $PWD/probe" \
-    "-c ./probe.ps1" \
-    "-co ./probe.ps1" \
-    "-com ./probe.ps1" \
-    "--command ./probe.ps1" \
-    "-EncodedCommand $encoded" \
-    "-NoExit -EncodedCommand $encoded -NonInteractive" \
-    "-NonInteractive -NoExit -File probe.ps1"; do
-    # the script has to have run for its answer to mean anything
+  assert_contains "AI_AGENT=test pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete="
+  assert_not_contains "AI_AGENT=test pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete=activate"
+
+  # a script or a command never shows a prompt
+  for args in "-File script.ps1" "script.ps1" "-Command ./script.ps1"; do
     assert_contains "pwsh -NoProfile $args </dev/null" "complete="
     assert_not_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
   done
-  assert_not_contains "PROBE_FLAG=--no-completions pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"
-  assert_not_contains "AI_AGENT=test pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"
 fi

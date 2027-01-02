@@ -27,35 +27,16 @@ impl Shell for Pwsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
-        // Set by every activation, also without completions: the command-not-found handler of an
-        // earlier one stays and reads it.
-        out.push_str("$Global:__mise_completions = @()\n");
-        if opts.completions {
-            // PowerShell has no variable for this, so read the options it was started with, as it
-            // does: in order, each in any of its short forms. A command, or a script with or
-            // without `-File`, runs and exits unless `-NoExit` came before it, and the arguments
-            // after it are its own. `-EncodedCommand` takes one value and more options can follow.
-            out.push_str(indoc::indoc! {r#"
-                $Global:__mise_completions = @(& {
-                    $arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
-                    $runs = $false
-                    $keepOpen = $false
-                    for ($i = 0; $i -lt $arguments.Count; $i++) {
-                        $option = if ($arguments[$i] -match '^(?:--?|/)(\w+)$') { $Matches[1] } else { '' }
-                        if ($option -match '^noni\w*$') { return }
-                        if ($option -match '^noe\w*$') { $keepOpen = $true; continue }
-                        if ($option -match '^(e|ec|en\w*)$') { $runs = $true; $i++; continue }
-                        # options with a value
-                        if ($option -match '^(ex\w*|ep|w|wd|wi\w*|wo\w*|config\w*|cu\w*|o|of|ou\w*|inp\w*|if|se\w*|v|ve\w*|psc\w*)$') { $i++; continue }
-                        if ($option -match '^(c|co|com|comm\w*|cwa|f|fi\w*)$' -or $arguments[$i] -notmatch '^-.') {
-                            $runs = $true
-                            break
-                        }
-                    }
-                    if ($keepOpen -or -not $runs) { '--completions' }
-                })
-            "#});
-        }
+        // PowerShell has no variable that says whether it is interactive, but it calls the prompt
+        // only in a session that stays open. So the first prompt turns completions on, and a script
+        // or command that runs and exits never gets there. Every activation sets both variables,
+        // because the prompt and the command-not-found handler of an earlier one stay.
+        out.push_str(&formatdoc! {r#"
+            $Global:__mise_completions = @()
+            $Global:__mise_prompt_completions = @({})
+            "#,
+            if opts.completions { "'--completions'" } else { "" }
+        });
         out.push_str(&formatdoc! {r#"
             $env:MISE_SHELL = 'pwsh'
             if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {{
@@ -271,6 +252,11 @@ impl Shell for Pwsh {
                             }}
                             if (Test-Path variable:global:__mise_pwsh_chpwd_handled) {{
                                 $Global:__mise_pwsh_chpwd_handled = $null
+                            }}
+                            # The first prompt registers the completions that activation left out.
+                            if ($Global:__mise_completions.Count -ne $Global:__mise_prompt_completions.Count) {{
+                                $Global:__mise_completions = $Global:__mise_prompt_completions
+                                $handled = $null
                             }}
                             if (
                                 $null -eq $handled -or
