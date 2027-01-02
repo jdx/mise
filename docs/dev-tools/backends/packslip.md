@@ -368,13 +368,16 @@ job that skipped those rules is refused. The name must match exactly.
 
 Releases signed before the project moved the job into the environment name none
 and are refused too. Set the option only when every version you install was
-signed there. The [registry](/contributing/registry.html) sets it per version
-range for projects it knows.
+signed there.
+
+For some tools the [registry](/contributing/registry.html#signing-environment)
+already names the environment and the first version signed in it, and mise
+requires it without this option. Your own `environment` replaces the registry's,
+and so does a signer of your own, such as `workflow` or `identity`, which leaves
+the environment unchecked unless you name one.
 
 A release list isn't held to the environment. The option cannot be combined with
-`pubkey`, because a key-signed bundle has no certificate. When the registry
-supplies an `environment` and you set your own signer, such as `workflow` or
-`identity`, the registry's environment no longer applies.
+`pubkey`, because a key-signed bundle has no certificate.
 
 ### `list_identity_prefix` {#list-identity-prefix}
 

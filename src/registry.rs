@@ -216,7 +216,21 @@ pub struct RegistryBackend {
     /// a version list, so unlike `min_version` any `version_order` works: a
     /// version that is neither semver nor a list of numbers is not required.
     pub attestations_since: Option<&'static str>,
+    /// The deployment environment the project signs its releases in.
+    /// `packslip:` backends only. Not one of `options`, which older mise
+    /// releases reading the floating registry refuse when they don't know one.
+    pub signing_environment: Option<SigningEnvironment>,
     pub options: &'static [(&'static str, &'static str)],
+}
+
+/// A backend's `signing_environment`: what the signing certificate of a
+/// release must name, from the version the project started signing that way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigningEnvironment {
+    pub name: &'static str,
+    /// The first version held to it, compared as `attestations_since` is;
+    /// every version when missing.
+    pub since: Option<&'static str>,
 }
 
 /// `parts`, each a string of ASCII digits, padded with `0` to `len` and keyed
@@ -230,12 +244,13 @@ fn padded_numbers<'a>(parts: &[&'a str], len: usize) -> Vec<(usize, &'a str)> {
         .collect()
 }
 
-/// Whether `version` is at or after an `attestations_since` boundary. A
+/// Whether `version` is at or after the boundary of an `attestations_since` or
+/// a `signing_environment`. A
 /// semantic version is compared with it, and so is a version made only of
 /// dot-separated numbers (`0.72`, `2.50.0.1`), a missing number counting as 0.
 /// Anything else (a ref, a channel, a pre-release the boundary can't place) is
 /// not: the boundary never orders opaque versions.
-pub(crate) fn version_requires_attestations(since: &semver::Version, version: &str) -> bool {
+pub(crate) fn version_is_at_or_after(since: &semver::Version, version: &str) -> bool {
     let version = version.trim_start_matches(['v', 'V']);
     if let Ok(version) = semver::Version::parse(version) {
         return !version.cmp_precedence(since).is_lt();
@@ -258,13 +273,25 @@ pub(crate) fn version_requires_attestations(since: &semver::Version, version: &s
 
 impl RegistryBackend {
     /// Whether the concrete, installed `version` must carry GitHub artifact
-    /// attestations (see [`version_requires_attestations`]).
+    /// attestations (see [`version_is_at_or_after`]).
     fn requires_github_attestations(&self, version: &str) -> bool {
         let Some(since) = self.attestations_since else {
             return false;
         };
         let since = semver::Version::parse(since).expect("validated registry attestations_since");
-        version_requires_attestations(&since, version)
+        version_is_at_or_after(&since, version)
+    }
+
+    /// The deployment environment the concrete `version` must have been signed in.
+    fn required_signing_environment(&self, version: &str) -> Option<&'static str> {
+        let environment = self.signing_environment?;
+        let required = self.supports_version(version)
+            && environment.since.is_none_or(|since| {
+                let since =
+                    semver::Version::parse(since).expect("validated registry signing_environment");
+                version_is_at_or_after(&since, version)
+            });
+        required.then_some(environment.name)
     }
 
     /// Whether this entry's version range shares any version with `other`'s.
@@ -748,6 +775,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
             min_version: None,
             max_version: None,
             attestations_since: None,
+            signing_environment: None,
             options: &[],
         }),
         toml::Value::Table(table) => {
@@ -795,6 +823,38 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                     Ok::<_, jdx_err::Report>(leak_string(value.to_string()))
                 })
                 .transpose()?;
+            let signing_environment = table
+                .get("signing_environment")
+                .map(|value| {
+                    ensure!(
+                        full.starts_with("packslip:"),
+                        "backend signing_environment is only supported for packslip: backends"
+                    );
+                    let name = value
+                        .get("name")
+                        .and_then(toml::Value::as_str)
+                        .filter(|name| !name.trim().is_empty())
+                        .ok_or_else(|| {
+                            jdx_err::err!("backend signing_environment must have a name")
+                        })?;
+                    let since = value
+                        .get("since")
+                        .map(|since| {
+                            let since = since.as_str().ok_or_else(|| {
+                                jdx_err::err!("backend signing_environment since must be a string")
+                            })?;
+                            semver::Version::parse(since).wrap_err(
+                                "backend signing_environment since must be a semantic version",
+                            )?;
+                            Ok::<_, jdx_err::Report>(leak_string(since.to_string()))
+                        })
+                        .transpose()?;
+                    Ok::<_, jdx_err::Report>(SigningEnvironment {
+                        name: leak_string(name.to_string()),
+                        since,
+                    })
+                })
+                .transpose()?;
             let options = table
                 .get("options")
                 .and_then(toml::Value::as_table)
@@ -816,6 +876,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                 min_version,
                 max_version,
                 attestations_since,
+                signing_environment,
                 options: leak_vec(options),
             })
         }
@@ -1372,6 +1433,22 @@ pub(crate) fn requires_github_attestations(full: &str, version: &str) -> bool {
         })
 }
 
+/// The deployment environment the mise registry says `version` of `full` (a
+/// backend, without options) was signed in, with the entry that says so. As for
+/// attestations, every entry that lists the backend counts, and a floating
+/// registry that says nothing does not drop what this mise release ships.
+pub(crate) fn required_signing_environment(
+    full: &str,
+    version: &str,
+) -> Option<(&'static str, &'static RegistryBackend)> {
+    REGISTRY
+        .iter()
+        .chain(BAKED_REGISTRY.iter())
+        .flat_map(|(_, tool)| tool.backends)
+        .filter(|backend| backend.full.eq_ignore_ascii_case(full))
+        .find_map(|backend| Some((backend.required_signing_environment(version)?, backend)))
+}
+
 /// Whether installing `tv` from `full` must carry GitHub artifact attestations.
 /// The requested version counts as well as the resolved one: the release
 /// metadata that resolves a request comes from the forge, or from a mirror
@@ -1524,6 +1601,7 @@ mod tests {
             min_version: Some("1.58.1"),
             max_version: None,
             attestations_since: None,
+            signing_environment: None,
             options: &[],
         };
         for request in [
@@ -1568,6 +1646,7 @@ mod tests {
             min_version: None,
             max_version: Some("2.0.0"),
             attestations_since: None,
+            signing_environment: None,
             options: &[],
         };
         for request in [
@@ -1909,6 +1988,7 @@ backends = [
             min_version: None,
             max_version: None,
             attestations_since: Some("2.50.0"),
+            signing_environment: None,
             options: &[],
         };
         for version in ["2.50.0", "v2.50.0", "V2.51.3", "3.0.0", "2.50.0+build.1"] {
@@ -1946,6 +2026,7 @@ backends = [
         }
         let unset = super::RegistryBackend {
             attestations_since: None,
+            signing_environment: None,
             ..backend
         };
         assert!(!unset.requires_github_attestations("9.9.9"));
@@ -1977,6 +2058,41 @@ backends = [{{ full = "{full}", attestations_since = {since} }}]
         let (tool, _) = parse("semver", "aqua:example/tool", r#""2.50.0""#).unwrap();
         assert_eq!(tool.backends[0].attestations_since, Some("2.50.0"));
         assert!(parse("semver", "npm:example-tool", r#""2.50.0""#).is_err());
+    }
+
+    #[test]
+    fn registry_signing_environment_parsing_and_boundaries() {
+        use super::*;
+        let parse = |full: &str, environment: &str| {
+            let source = format!(
+                r#"backends = [{{ full = "{full}", signing_environment = {environment} }}]"#
+            );
+            parse_registry_tool("example", &toml::from_str::<toml::Value>(&source).unwrap())
+        };
+        let packslip = "packslip:github.com/example/tool";
+        let (tool, _) = parse(packslip, r#"{ name = "release", since = "2.20.0" }"#).unwrap();
+        let required = |version| tool.backends[0].required_signing_environment(version);
+        for version in ["2.20.0", "v2.20.0", "2.20", "3.0.0", "2.21.0-rc.1"] {
+            assert_eq!(required(version), Some("release"), "{version}");
+        }
+        for version in ["2.19.9", "2.20.0-rc.1", "nightly"] {
+            assert_eq!(required(version), None, "{version}");
+        }
+        let (tool, _) = parse(packslip, r#"{ name = "release" }"#).unwrap();
+        let required = |version| tool.backends[0].required_signing_environment(version);
+        assert_eq!(required("0.1.0"), Some("release"));
+        assert_eq!(required("nightly"), Some("release"));
+
+        for environment in [
+            r#""release""#,
+            r#"{ since = "2.20.0" }"#,
+            r#"{ name = "" }"#,
+            r#"{ name = "release", since = "2.20" }"#,
+            r#"{ name = "release", since = 2 }"#,
+        ] {
+            assert!(parse(packslip, environment).is_err(), "{environment}");
+        }
+        assert!(parse("github:example/tool", r#"{ name = "release" }"#).is_err());
     }
 
     #[test]
@@ -2751,6 +2867,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
             RegistryBackend {
@@ -2759,6 +2876,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
             RegistryBackend {
@@ -2767,6 +2885,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
             RegistryBackend {
@@ -2775,6 +2894,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
         ];
@@ -2796,6 +2916,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             min_version: None,
             max_version: None,
             attestations_since: None,
+            signing_environment: None,
             options: &[],
         };
         assert!(!backend_matches_platform(
@@ -2827,6 +2948,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             min_version: None,
             max_version: None,
             attestations_since: None,
+            signing_environment: None,
             options: OPTIONS,
         }];
         let tool = RegistryTool {
@@ -2896,6 +3018,7 @@ version_order = "source"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
             RegistryBackend {
@@ -2904,6 +3027,7 @@ version_order = "source"
                 min_version: None,
                 max_version: None,
                 attestations_since: None,
+                signing_environment: None,
                 options: &[],
             },
         ];

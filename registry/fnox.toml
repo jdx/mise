@@ -1,5 +1,5 @@
 backends = [
-  { full = "packslip:github.com/jdx/fnox", min_version = "1.35.1", options = { workflow = [
+  { full = "packslip:github.com/jdx/fnox", min_version = "1.35.1", signing_environment = { name = "release", since = "1.60.0" }, options = { workflow = [
     "release.yml",
     "release.yml@refs/heads/main",
   ] } },

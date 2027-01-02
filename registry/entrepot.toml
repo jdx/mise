@@ -4,7 +4,7 @@ backends = [
     "linux-x64",
     "macos-arm64",
     "=windows-x64",
-  ], options = { workflow = "release.yml@refs/heads/main" } },
+  ], signing_environment = { name = "release" }, options = { workflow = "release.yml@refs/heads/main" } },
   { full = "github:jdx/entrepot", platforms = [
     "linux-arm64",
     "linux-x64",

@@ -1,9 +1,5 @@
 backends = [
-  { full = "packslip:github.com/aubepkg/aube", min_version = "2.14.0", options = { environment = "release", workflow = [
-    "release-plz.yml@refs/heads/main",
-    "release.yml@refs/heads/main",
-  ] } },
-  { full = "packslip:github.com/aubepkg/aube", min_version = "2.2.11", max_version = "2.14.0", options = { workflow = [
+  { full = "packslip:github.com/aubepkg/aube", min_version = "2.2.11", signing_environment = { name = "release", since = "2.14.0" }, options = { workflow = [
     "release-plz.yml@refs/heads/main",
     "release.yml@refs/heads/main",
   ] } },

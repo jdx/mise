@@ -1,9 +1,5 @@
 backends = [
-  { full = "packslip:github.com/jdx/jdix", min_version = "1.14.0", options = { environment = "release", workflow = [
-    "release-plz.yml@refs/heads/main",
-    "release.yml@refs/heads/main",
-  ] } },
-  { full = "packslip:github.com/jdx/jdix", min_version = "1.0.0", max_version = "1.14.0", options = { workflow = [
+  { full = "packslip:github.com/jdx/jdix", min_version = "1.0.0", signing_environment = { name = "release", since = "1.14.0" }, options = { workflow = [
     "release-plz.yml@refs/heads/main",
     "release.yml@refs/heads/main",
   ] } },

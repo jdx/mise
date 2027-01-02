@@ -203,8 +203,41 @@ impl<'a> PackslipOptions<'a> {
         Ok(BundleChecks {
             require_log: !self.allow_unlogged(),
             trusted_root: self.trusted_root_text()?,
-            environment: self.environment(project)?,
+            environment: None,
         })
+    }
+
+    /// [`Self::checks`] for the bundle of release `version`, which is also
+    /// held to the deployment environment it must have been signed in: the
+    /// `environment` option's, or else the mise registry's. A release list is
+    /// signed by a job of its own, so it is not.
+    async fn release_checks(&self, project: &str, version: &str) -> Result<BundleChecks> {
+        let environment = match self.environment(project)? {
+            Some(name) => Some(name),
+            None => self.registry_environment(project, version),
+        };
+        Ok(BundleChecks {
+            environment,
+            ..self.checks(project).await?
+        })
+    }
+
+    /// The environment the mise registry says `version` was signed in. It is
+    /// one of the repository whose workflow the registry names, so a signer
+    /// of the user's own retires it.
+    fn registry_environment(&self, project: &str, version: &str) -> Option<String> {
+        let (name, backend) =
+            crate::registry::required_signing_environment(&format!("packslip:{project}"), version)?;
+        let own_signer = crate::toolset::SIGNER_OPTION_KEYS.iter().any(|key| {
+            self.raw.opts.get(*key).is_some_and(|value| {
+                let registered = backend.options.iter().find(|(name, _)| name == key);
+                registered
+                    .and_then(|(_, value)| value.parse::<toml::Value>().ok())
+                    .as_ref()
+                    != Some(value)
+            })
+        });
+        (!own_signer).then(|| name.to_string())
     }
 
     /// `vendor` takes the vendor's own manifest with no stamp from the
@@ -1247,8 +1280,8 @@ pub(crate) struct BundleChecks {
     /// The text of the `trusted_root.json` the `trusted_root` option names;
     /// none for the root built into packslip, Sigstore's public one.
     pub(crate) trusted_root: Option<String>,
-    /// What the `environment` option names. Only releases are held to it: a
-    /// release list is signed by a job of its own.
+    /// The deployment environment a release must have been signed in; none
+    /// for a release list.
     pub(crate) environment: Option<String>,
 }
 
@@ -1284,10 +1317,10 @@ impl BundleChecks {
         match signed_in {
             Some(name) if name == *expected => Ok(()),
             Some(name) => bail!(
-                "the packslip was signed in the deployment environment {name:?}, not {expected:?} as `environment` requires"
+                "the packslip was signed in the deployment environment {name:?}, but {expected:?} is required"
             ),
             None => bail!(
-                "the packslip was signed by a job that ran in no deployment environment, and `environment` requires {expected:?}"
+                "the packslip was signed by a job that ran in no deployment environment, but {expected:?} is required"
             ),
         }
     }
@@ -1712,7 +1745,6 @@ fn resolution_verification_key(
         "identity_prefix",
         "issuer",
         "workflow",
-        "environment",
         "allow_unlogged",
         "trusted_root",
     ] {
@@ -1729,6 +1761,9 @@ fn resolution_verification_key(
     // changes in between cannot file one root's verdict under another's key.
     if let Some(text) = &checks.trusted_root {
         signer.insert("trusted_root_file", trusted_root_digest(Some(text)));
+    }
+    if let Some(name) = &checks.environment {
+        signer.insert("environment", name.clone());
     }
     let key = ResolutionVerificationKey {
         project,
@@ -2200,7 +2235,7 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<(Statement, Accepted)> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
-        let checks = opts.checks(project).await?;
+        let checks = opts.release_checks(project, &tv.version).await?;
         self.verified_vendor_release(project, tv, pin, &checks, stamp, vendor)
             .await
     }
@@ -2403,7 +2438,7 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<ResolutionVerification> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
-        let checks = opts.checks(project).await?;
+        let checks = opts.release_checks(project, &tv.version).await?;
         let key = resolution_verification_key(
             project,
             &tv.version,
@@ -2820,7 +2855,7 @@ impl PackslipBackend {
         let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let pin = pin(&project, &opts)?;
-        let checks = opts.checks(&project).await?;
+        let checks = opts.release_checks(&project, &tv.version).await?;
 
         // A stamp first, when the settings ask for one: it says this exact
         // manifest is admitted, and points at it. Then the manifest: nothing
@@ -4788,7 +4823,6 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 &Vendor::NoList,
             ),
             key(&opts(&[("allow_unlogged", "true")]), &Vendor::NoList),
-            key(&opts(&[("environment", "release")]), &Vendor::NoList),
             key(&opts(&[]), &Vendor::Unlisted),
             key(&opts(&[]), &listed("aaaa")),
         ] {
@@ -4798,6 +4832,22 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             key(&opts(&[]), &listed("aaaa")),
             key(&opts(&[]), &listed("bbbb"))
         );
+        // The environment counts wherever it comes from, the option or the
+        // registry, so the key takes it from the checks.
+        let held_to_environment = resolution_verification_key(
+            project,
+            "1.0.0",
+            &PackslipOptions::new(&opts(&[])),
+            &BundleChecks {
+                environment: Some("release".into()),
+                ..BundleChecks::public()
+            },
+            None,
+            &Vendor::NoList,
+            "pins".into(),
+        )
+        .unwrap();
+        assert_ne!(base, held_to_environment);
 
         let stamp = |digest: &str| crate::packslip_stamps::Stamp {
             host: "stamps.example.com".into(),
@@ -5401,7 +5451,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             let opts = PackslipOptions::new(&raw);
             let pin = pin(project, &opts).unwrap();
             let forge = pin.forge(project, [], bundle).await.unwrap();
-            let checks = opts.checks(project).await.unwrap();
+            let checks = opts.release_checks(project, "1.0.0").await.unwrap();
             verify_bundle(bundle, &pin, forge.as_ref(), &checks, &[])
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -5420,7 +5470,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                     .await
                     .unwrap_err();
                 assert!(
-                    err.contains(r#"deployment environment "release", not"#),
+                    err.contains(r#"deployment environment "release", but"#),
                     "{err}"
                 );
             }
@@ -5444,10 +5494,56 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         ] {
             let raw: ToolVersionOptions = toml::from_str(options).unwrap();
             let err = PackslipOptions::new(&raw)
-                .checks(communique)
+                .release_checks(communique, "1.0.0")
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{options}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registry_holds_releases_to_their_signing_environment() {
+        let _config = Config::get().await.unwrap();
+        let project = "github.com/jdx/communique";
+        let registry = crate::registry::REGISTRY
+            .get("communique")
+            .unwrap()
+            .backend_options(&format!("packslip:{project}"), None);
+        assert!(registry.opts.contains_key("workflow"));
+        let environment = async |raw: &ToolVersionOptions, version: &str| {
+            PackslipOptions::new(raw)
+                .release_checks(project, version)
+                .await
+                .unwrap()
+                .environment
+        };
+        let release = Some("release".to_string());
+        // `communique`, and the backend written out, which has no options.
+        for raw in [&registry, &ToolVersionOptions::default()] {
+            assert_eq!(environment(raw, "1.18.2").await, release);
+            assert_eq!(environment(raw, "1.19.0").await, release);
+            // Signed before the project used an environment.
+            assert_eq!(environment(raw, "1.18.1").await, None);
+        }
+        // The release list is signed elsewhere.
+        let checks = PackslipOptions::new(&registry).checks(project).await;
+        assert_eq!(checks.unwrap().environment, None);
+
+        // A signer of the user's own retires the registry's environment, and
+        // an environment of their own replaces it.
+        let raw = |options: &str| toml::from_str::<ToolVersionOptions>(options).unwrap();
+        for own in [
+            r#"workflow = "mine.yml""#,
+            r#"pubkey = "key.pub""#,
+            r#"identity_prefix = "https://github.com/me/""#,
+        ] {
+            assert_eq!(environment(&raw(own), "1.19.0").await, None, "{own}");
+        }
+        for version in ["1.18.1", "1.19.0"] {
+            assert_eq!(
+                environment(&raw(r#"environment = "production""#), version).await,
+                Some("production".to_string())
+            );
         }
     }
 

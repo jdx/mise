@@ -56,7 +56,9 @@ pub use tool_version_options::{
     ToolOptions, ToolVersionOptions, parse_toml_keeping_float_spelling, parse_tool_options,
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
-pub(crate) use tool_version_options::{fill_registry_defaults, without_credential_opts};
+pub(crate) use tool_version_options::{
+    SIGNER_OPTION_KEYS, fill_registry_defaults, without_credential_opts,
+};
 pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;

@@ -656,7 +656,7 @@ impl ResolvedToolOptions {
 /// signer options are one policy, so a user's own signer option replaces all
 /// of them: packslip rejects `workflow` next to any other, and a registry
 /// `identity` beside a user's `workflow` would be rejected the same way.
-const SIGNER_OPTION_KEYS: [&str; 5] = [
+pub(crate) const SIGNER_OPTION_KEYS: [&str; 5] = [
     "workflow",
     "pubkey",
     "identity",
@@ -665,16 +665,14 @@ const SIGNER_OPTION_KEYS: [&str; 5] = [
 ];
 
 /// The registry options that go with its signer: the release list's signer is
-/// judged by the bundle signer's issuer, so it cannot outlive the issuer, and
-/// the environment is one of the repository whose workflow the signer names.
-const REGISTRY_SIGNER_POLICY_KEYS: [&str; 7] = [
+/// judged by the bundle signer's issuer, so it cannot outlive the issuer.
+const REGISTRY_SIGNER_POLICY_KEYS: [&str; 6] = [
     "workflow",
     "pubkey",
     "identity",
     "identity_prefix",
     "issuer",
     "list_identity_prefix",
-    "environment",
 ];
 
 /// Whether `user` sets a signer option, which retires the registry's.
@@ -1844,28 +1842,6 @@ mod tests {
             user.opts.keys().collect::<Vec<_>>(),
             vec!["list_identity_prefix", "issuer", "identity_prefix"]
         );
-    }
-
-    #[test]
-    fn user_signer_drops_the_registry_environment_too() {
-        let registry = || opts(&[("workflow", "release.yml"), ("environment", "release")]);
-        for (key, value) in [("identity", "mine"), ("workflow", "mine.yml")] {
-            let mut resolved = ResolvedToolOptions::default();
-            resolved.apply_overrides(&registry(), ToolOptionSource::Registry);
-            resolved.apply_overrides(&opts(&[(key, value)]), ToolOptionSource::Config);
-            assert_eq!(
-                resolved.effective().opts.keys().collect::<Vec<_>>(),
-                vec![key]
-            );
-            let mut user = opts(&[(key, value)]);
-            fill_registry_defaults(&mut user, registry());
-            assert_eq!(user.opts.keys().collect::<Vec<_>>(), vec![key]);
-        }
-        // A user's own environment leaves the registry's workflow in place.
-        let mut user = opts(&[("environment", "production")]);
-        fill_registry_defaults(&mut user, registry());
-        assert_eq!(user.get("environment"), Some("production"));
-        assert_eq!(user.get("workflow"), Some("release.yml"));
     }
 
     #[test]

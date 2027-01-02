@@ -2,7 +2,7 @@ backends = [
   { full = "packslip:github.com/jdx/guichet", platforms = [
     "linux-x64",
     "macos-arm64",
-  ], options = { workflow = "release.yml@refs/heads/main" } },
+  ], signing_environment = { name = "release" }, options = { workflow = "release.yml@refs/heads/main" } },
   { full = "github:jdx/guichet", platforms = [
     "linux-x64",
     "macos-arm64",
