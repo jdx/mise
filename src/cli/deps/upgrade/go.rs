@@ -362,24 +362,20 @@ impl<'a> Go<'a> {
         Ok(found)
     }
 
-    /// What decides where `go` looks for a module: its settings, and the variables
-    /// that say which configuration Git reads, as that can send a module's path to
-    /// another repository.
-    fn source(&self) -> Result<Vec<String>> {
+    /// What decides where `go` looks for a module: its settings, and the rules
+    /// by which Git goes to another repository than the one a path names.
+    fn source(&self) -> Result<[String; 2]> {
         let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
-        let inherited = std::env::vars_os().filter_map(|(key, value)| {
-            let key = key.into_string().ok()?;
-            let kept = !self.remove.contains(&key);
-            kept.then(|| (key, value.to_string_lossy().into_owned()))
-        });
-        let mut env: BTreeMap<String, String> = inherited.collect();
-        env.extend(self.env.clone());
-        env.extend(self.cmd.env.clone());
-        env.retain(|key, _| {
-            key.starts_with("GIT_") || matches!(key.as_str(), "HOME" | "XDG_CONFIG_HOME")
-        });
-        let env = env.into_iter().map(|(key, value)| format!("{key}={value}"));
-        Ok(std::iter::once(settings).chain(env).collect())
+        let git = DepsCommand {
+            program: "git".into(),
+            ..self.cmd.clone()
+        };
+        let rules = ["config", "--get-regexp", r"^url\..*\.insteadof$"];
+        // Without Git, Go has no repositories to look in.
+        let rules = probe(&git, self.env, self.remove, &self.root, &rules)
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        Ok([settings, rules])
     }
 
     /// The modules at `paths`, which name new major versions, with their releases.

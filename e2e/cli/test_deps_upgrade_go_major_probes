@@ -111,9 +111,9 @@ example.com/gap/v4 2
 example.com/gap/v7 2
 example.com/only 2"
 
-# With another Git configuration, a path can be in another repository.
+# With other rules for Git, a path can be in another repository.
 : >"$LOG"
-touch "$HOME/other.gitconfig"
+git config --file "$HOME/other.gitconfig" url.https://example.org/.insteadOf https://example.com/
 assert_empty "cd a && GIT_CONFIG_GLOBAL=$HOME/other.gitconfig $alone --package example.com/only"
 assert "$listed" "example.com/only 1
 example.com/only/v2 1
