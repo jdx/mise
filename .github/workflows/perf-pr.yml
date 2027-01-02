@@ -29,7 +29,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MBX_DISABLE: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TAK_RUNNER: jdx-perf-v1-ubuntu24.04-x64-mise-rust1.97.1-img89269c5f
@@ -85,7 +84,7 @@ jobs:
     runs-on: [self-hosted, jdx-perf-v1]
     container:
       image: ghcr.io/jdx/perf-runner:jdx-perf-v1@sha256:89269c5fae629364246413e2cbd9334fa620a3c61e875b0d36e8e56139a16daa
-      options: --cpuset-cpus 0-7
+      options: --cpuset-cpus 0-7 --mount type=volume,src=jdx-perf-mbx-pr,dst=/var/cache/mbx
     # Room for a second release build when the base has to be measured too.
     timeout-minutes: 75
     permissions:
@@ -109,6 +108,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The runner sets this volume up afresh for every job, as an overlay on the
+      # store that `perf` fills: builds read what main compiled, and everything
+      # they write is thrown away with the job. Docker creates an ordinary volume
+      # when the overlay is missing, and that one would outlive the job, so build
+      # with an empty cache inside the container then.
+      - name: Use main's build cache read-only
+        run: |
+          mount="$(findmnt --noheadings --mountpoint /var/cache/mbx --output FSTYPE,OPTIONS || true)"
+          if [[ "$mount" == overlay*lowerdir=/var/cache/jdx-perf/mbx,* ]]; then
+            cache=/var/cache/mbx
+          else
+            echo "::warning::main's build cache is not mounted as an overlay; building without it"
+            cache="$(mktemp -d /tmp/mbx.XXXXXX)"
+          fi
+          {
+            echo "MBX_CACHE_DIR=$cache"
+            echo "MBX_REMOTE_URL="
+          } >> "$GITHUB_ENV"
+
       # Compile inside the pinned job container. Restoring target/ could relabel
       # a binary built on another runner class as a jdx-perf-v1 measurement.
       - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
@@ -127,6 +145,8 @@ jobs:
             uname -a
             lscpu
             mise --version
+            mbx --version
+            mbx cache dir
             rustc --version
             cargo --version
             valgrind --version
