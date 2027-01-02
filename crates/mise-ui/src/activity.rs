@@ -51,8 +51,11 @@ impl Activity {
             Some(activity) => CURRENT.scope(activity.id.clone(), work).await,
             None => work.await,
         };
+        // The caller also uses this callback to account for finished
+        // work. A missing or rejected child must still release its slot.
+        let success = succeeded(&result);
         if let Some(child) = child {
-            child.finish(succeeded(&result));
+            child.finish(success);
         }
         if let Some(parent) = parent {
             parent.advance();
@@ -140,4 +143,16 @@ impl Drop for Activity {
     fn drop(&mut self) {
         let _ = protocol::Frame::finish(&self.id, self.result).send();
     }
+}
+
+#[tokio::test]
+async fn track_accounts_for_completion_without_a_child_activity() {
+    let mut completed = 0;
+    let result = Activity::track(None, "", async { false }, |ok| {
+        completed += 1;
+        *ok
+    })
+    .await;
+    assert!(!result);
+    assert_eq!(completed, 1);
 }

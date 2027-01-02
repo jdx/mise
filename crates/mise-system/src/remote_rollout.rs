@@ -248,7 +248,7 @@ where
 {
     let batches = batches(names.len(), batch_size);
     let total = batches.len();
-    let fleet = mise_ui::activity::Activity::start("Fleet", Some(names.len()));
+    let fleet = crate::remote_fleet::FleetProgress::new(names.len(), batch_size);
     let mut outcomes = Vec::with_capacity(names.len());
     let mut stopped_after = None;
     for (number, batch) in batches.into_iter().enumerate() {
@@ -273,14 +273,13 @@ where
             parallel: batch.len(),
             max_failures: None,
         };
-        if let Some(fleet) = &fleet {
-            fleet.message(format!("batch {}/{total}", number + 1));
-        }
         let ran = run_hosts(&names[batch], schedule, &fatal, |index| {
-            mise_ui::activity::Activity::track(
-                fleet.as_ref(),
+            fleet.track(
                 &names[start + index],
-                job(start + index),
+                Some((number + 1, total)),
+                // The SSH apply and health-check futures are large in debug
+                // builds. Keep them out of the buffered scheduler stack.
+                Box::pin(job(start + index)),
                 |result| result.as_ref().is_ok_and(|checked| checked.health.is_ok()),
             )
         })
@@ -311,9 +310,7 @@ where
             stopped_after = Some(number + 1);
         }
     }
-    if let Some(fleet) = fleet {
-        fleet.finish(outcomes.iter().all(|host| host.result == HostResult::Ok));
-    }
+    fleet.finish(outcomes.iter().all(|host| host.result == HostResult::Ok));
     Ok(Rolled {
         outcomes,
         batches: total,
