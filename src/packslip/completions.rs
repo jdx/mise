@@ -75,7 +75,12 @@ pub(crate) fn clear(shell: &str) -> &'static str {
     }
 }
 
-pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
+pub async fn activate(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    shell: &str,
+    session: &mut crate::hook_env::HookEnvSession,
+) -> String {
     let Some(completion_shell) = Shell::from_name(shell) else {
         return String::new();
     };
@@ -113,8 +118,14 @@ pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String
         }
     }
     // What `[completions]` declares for a command replaces what the release ships for it.
-    crate::tool_completions::select_commands(config, ts, completion_shell.as_str(), &mut commands)
-        .await;
+    crate::tool_completions::select_commands(
+        config,
+        ts,
+        completion_shell.as_str(),
+        &mut commands,
+        session,
+    )
+    .await;
     registration(
         shell,
         completion_shell,

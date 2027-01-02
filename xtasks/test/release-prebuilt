@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Test the selection of prebuilt release binaries"
+set -euo pipefail
+
+exec bash scripts/test-release-prebuilt.sh

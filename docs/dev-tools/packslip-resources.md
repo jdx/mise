@@ -135,8 +135,8 @@ the registration when you leave the project. Without activation,
 `mise completion zsh --tool kubectl --install` installs a completion file as in
 [manual setup](#manual-setup-without-shell-activation).
 
-Each key is a command, not a tool, and an entry does nothing until an active
-tool provides that command. So you can declare the commands you use once, in
+Each key names a command. Unless you specify an [absolute script path](#system-completions),
+an entry does nothing until an active tool provides that command. So you can declare the commands you use once, in
 your global config, and each completes in the projects that have its tool.
 Files combine per command and the nearest file wins, so a project can replace
 an entry of your global config.
@@ -179,7 +179,7 @@ powershell = "autocomplete/_hyperfine.ps1"
 zsh = "autocomplete/_hyperfine"
 ```
 
-Paths are relative to the directory containing the active executable after
+For tool completions, paths are relative to the directory containing the active executable after
 following symlinks. Both the executable and the script must resolve inside the
 tool installation. When you press Tab, mise reads the script for that version
 without running the tool. If the file is missing, the shell keeps its previous
@@ -296,6 +296,46 @@ provides the completed command, in a temporary directory with no stdin and
 under the [limits of a publisher's command](#resource-selection-and-command-execution).
 [Safe mode](/security.html#safe-mode) ignores `[completions]` in project
 config.
+
+### Completions for system commands {#system-completions}
+
+For a command installed by [bootstrap packages](/bootstrap/packages/) or
+another package manager, give the absolute path to a trusted completion
+script in your **global** `~/.config/mise/config.toml`. For example, if the
+Docker Desktop cask linked `_docker` under the default macOS prefix, use
+
+```toml
+[settings]
+experimental = true
+
+[completions.docker.files]
+zsh = "/opt/homebrew/share/zsh/site-functions/_docker"
+```
+
+With mise activated, zsh loads the script on Tab. You can inspect it with
+`mise completion zsh --tool docker`. Both `file` and `files` accept absolute
+paths in global config. The script applies wherever the file exists, even if
+a project provides a different `docker` or the command is missing. A project
+can override the entry or disable it with `docker = false` in `[completions]`.
+
+To share a global config between macOS and Linux, start a `file` or `files`
+path with <code v-pre>{{ system_brew_prefix }}/</code>. For example, for a
+Brew installation of `gh` that includes its zsh completion, use
+
+```toml
+[completions.gh.files]
+zsh = "{{ system_brew_prefix }}/share/zsh/site-functions/_gh"
+```
+
+This selects `/opt/homebrew` on macOS and `/home/linuxbrew/.linuxbrew` on Linux
+by default. An override from the original shell must be absolute. Changing
+directories or activating a project's environment cannot redirect the prefix.
+Only this leading placeholder and `{shell}` are expanded. Use a path under the
+prefix without `..`.
+
+Your shell runs the contents of the file, so check who can change it and
+any symlink target. mise does not search `PATH` for a generator or check
+which package owns the file.
 
 ## Agent skills
 

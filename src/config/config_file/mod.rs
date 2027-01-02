@@ -3732,7 +3732,13 @@ fn path_is_disabled_registry_idiomatic(
     path: &Path,
     settings: &IdiomaticVersionFileSettings,
 ) -> bool {
-    let active_filenames = REGISTRY
+    path_matches_registry_idiomatic(path)
+        && matching_idiomatic_filenames(path, enabled_registry_files(settings)).is_empty()
+}
+
+/// Version files to consider for shim registration without starting plugin backends.
+pub(crate) fn enabled_registry_files(settings: &IdiomaticVersionFileSettings) -> Vec<&'static str> {
+    REGISTRY
         .values()
         .filter(|rt| settings.enable_tools.contains(rt.short))
         .flat_map(|rt| {
@@ -3747,9 +3753,7 @@ fn path_is_disabled_registry_idiomatic(
                 })
                 .map(|file| file.path)
         })
-        .collect::<Vec<_>>();
-    path_matches_registry_idiomatic(path)
-        && matching_idiomatic_filenames(path, active_filenames).is_empty()
+        .collect()
 }
 
 enum IdiomaticBackendDetection {

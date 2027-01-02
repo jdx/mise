@@ -259,8 +259,29 @@ jobs:
           set -o pipefail
           now=$(date +%s)
           max_wait=$((MAX_WAIT_MINUTES * 60))
+          active=unknown
+          scanned=0
+          occupied=0
+          pending=0
+          incomplete=0
+          # Counts cover only the job lists inspected for Bamboo. A pending
+          # job or a truncated list blocks admission without occupying two slots.
+          log_bamboo() {
+            local reason=$1 complete=false
+            # Match the downstream startsWith gate regardless of capacity.
+            if [[ "$BAMBOO" != true ]]; then
+              reason=disabled
+            elif [[ "${GITHUB_HEAD_REF,,}" == release/* ]]; then
+              reason=release_excluded
+            fi
+            if [[ "$active" == "$scanned" && "$scanned" -gt 0 && "$incomplete" == 0 ]]; then
+              complete=true
+            fi
+            echo "Bamboo routing reason=$reason active=$active scanned=$scanned complete=$complete occupied=$occupied pending=$pending incomplete=$incomplete elapsed_s=$(($(date +%s) - now))"
+          }
           # A shared lookup failure leaves all choices unchanged.
           keep_self_hosted() {
+            log_bamboo "${2:-api_error}"
             echo "$1: keeping the original Windows and macOS choices and hosted Linux"
             exit 0
           }
@@ -303,14 +324,14 @@ jobs:
           # A platform backlog can leave dozens of test runs open even when
           # both Linux slots are idle. Expand the scan only when we can
           # cover every run within 40 job-list requests (two-minute limit).
-          if [ "$BAMBOO" = true ] && [ "$(wc -l <<<"$all_runs")" -le 40 ]; then
+          active=$(grep -c . <<<"$all_runs")
+          if [ "$BAMBOO" = true ] && [ "$active" -le 40 ]; then
             MAX_RUNS=40
           fi
           runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
           # Sampling the oldest runs works for wait times, but a newer run
           # may already be using a slot. Never infer free slots from a sample.
           if [ "$runs" != "$all_runs" ]; then
-            BAMBOO=false
             boat=false
             echo "Partial queue scan: no Linux overflow"
           elif ! grep -Fxq "$GITHUB_RUN_ID" <<<"$runs"; then
@@ -322,7 +343,6 @@ jobs:
           # Opt in only on a successful scan. A queued build or two active
           # builds send new work straight to Namespace. The runner itself
           # checks host pressure again before it checks out any code.
-          bamboo_busy=0
           declare -A oldest=()
           for id in $runs; do
             jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
@@ -351,20 +371,26 @@ jobs:
                 pressure) pressure=true ;;
               esac
             fi
-            if [ "$BAMBOO" = true ]; then
-              busy=$(jq -er 'if (.total_count // 0) > (.jobs | length) then 2 else
-                  [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1"))) | if .status == "in_progress" then 1 else 2 end] | add // 0 end' <<<"$jobs") ||
-                keep_self_hosted "Could not read Linux jobs"
-              bamboo_busy=$((bamboo_busy + busy))
-              [ "$bamboo_busy" -ge 2 ] || all_past=false
+            if [[ "$BAMBOO" == true && "$runs" == "$all_runs" ]]; then
+              counts=$(jq -er '
+                [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1")))] as $local_jobs |
+                ($local_jobs | map(select(.status == "in_progress")) | length) as $running |
+                [$running, (($local_jobs | length) - $running), (if (.total_count // 0) > (.jobs | length) then 1 else 0 end)] | @tsv' <<<"$jobs") ||
+                keep_self_hosted "Could not read Linux jobs" parse_error
+              read -r running waiting truncated <<<"$counts"
+              scanned=$((scanned + 1))
+              occupied=$((occupied + running))
+              pending=$((pending + waiting))
+              incomplete=$((incomplete + truncated))
+              (( occupied >= 2 || pending || incomplete )) || all_past=false
             fi
             for label in "${labels[@]}"; do
               created=$(jq -r --arg label "$label" \
                 '[.jobs[] | select(.status == "queued" and ((.labels // []) | index($label))) | .created_at] | min // empty' <<<"$jobs") ||
-                keep_self_hosted "Could not read the jobs of run $id"
+                keep_self_hosted "Could not read the jobs of run $id" parse_error
               if [ -n "$created" ]; then
                 queued_at=$(date -d "$created" +%s) ||
-                  keep_self_hosted "Could not parse the queue time of a job in run $id"
+                  keep_self_hosted "Could not parse the queue time of a job in run $id" parse_error
                 if [ -z "${oldest[$label]}" ] || [ "$queued_at" -lt "${oldest[$label]}" ]; then
                   oldest[$label]=$queued_at
                 fi
@@ -380,7 +406,25 @@ jobs:
             fi
           done
 
-          if [ "$BAMBOO" = true ] && [ "$bamboo_busy" -lt 2 ] && [ -n "$runs" ]; then
+          selected=false
+          if [[ "$BAMBOO" != true ]]; then
+            log_bamboo disabled
+          elif [[ "$runs" != "$all_runs" ]]; then
+            log_bamboo scan_limit
+          elif [[ -z "$runs" ]]; then
+            log_bamboo empty
+          elif (( incomplete )); then
+            log_bamboo incomplete_jobs
+          elif (( pending )); then
+            log_bamboo pending
+          elif (( occupied >= 2 )); then
+            log_bamboo occupied
+          else
+            selected=true
+            log_bamboo selected
+          fi
+
+          if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
           elif $boat && $pressure; then
             echo "Sending this Linux build to boat-large"
@@ -695,10 +739,42 @@ jobs:
           /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
       - run: mise run test:unit-ci
 
+  linux-overflow:
+    # Decide when the build finishes. The queue can change during a build.
+    needs: build-ubuntu
+    if: inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    # Bound the steps individually so a scan timeout cannot cancel downstream checks.
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      lint: ${{ steps.route.outputs.lint }}
+      e2e: ${{ steps.route.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/linux_overflow.py
+          sparse-checkout-cone-mode: false
+      - id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
+
+  # The scan avoids busy groups. Only Actions enforces mutual exclusion
+  # when concurrent scans see the same free group. Keep pending jobs.
   lint:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
+    concurrency:
+      group: ${{ needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      queue: max
+    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
-    needs: [classify-changes, build-ubuntu]
+    needs: [classify-changes, build-ubuntu, linux-overflow]
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
@@ -783,9 +859,13 @@ jobs:
             run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
           - run: bash scripts/test-ci-freebsd.sh
           - run: bash scripts/test-release-preview.sh
+          - run: mise run test:release-prebuilt
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
+          - run: python3 -B scripts/test-linux-overflow.py
+            # Release PRs check out a frozen head that may predate this script.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
           # Nothing builds the packaged crates, and releases publish them with
           # --no-verify, so a file missing from `include` breaks `cargo install`.
           - run: python3 scripts/test-check-crate-includes.py
@@ -837,9 +917,12 @@ jobs:
       contents: read
     # The release PR runs the full suite against the packaged release tarball.
     # Keep that stronger signal instead of also testing the debug artifact.
-    if: ${{ needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
-    needs: [build-ubuntu, classify-changes]
+    if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' && needs.classify-changes.outputs.full-ci == 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    concurrency:
+      group: ${{ needs.linux-overflow.outputs.e2e || format('linux-e2e-{0}-{1}', github.run_id, github.run_attempt) }}
+      queue: max
+    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.e2e) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    needs: [build-ubuntu, classify-changes, linux-overflow]
     timeout-minutes: 125
     env:
       MBX_DISABLE: "1"

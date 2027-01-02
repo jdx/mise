@@ -54,14 +54,14 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Machine setup
 
-- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (610 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
+- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (612 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
 - [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md): dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target path or a logical name when every variant overrides the target; an omitted source for the latter resolves the relative key under dotfiles.root (33 keys). Guide: [Dotfiles](https://mise.jdx.dev/dotfiles.html)
 - [`dotfile_groups`](https://mise.jdx.dev/configuration/reference/dotfile_groups.md): named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise bootstrap` while [bootstrap] dotfile_groups selects them (or is unset) (39 keys). Guide: [Dotfile groups](https://mise.jdx.dev/dotfiles/groups.html)
 - [`history`](https://mise.jdx.dev/configuration/reference/history.md): dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html) (11 keys). Guide: [Dotfiles history](https://mise.jdx.dev/dotfiles/history.html)
 
 ## Other
 
-- [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (9 keys)
+- [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions keyed by command, registered for active tools or absolute script paths in global config (9 keys)
 - [`daemon_templates`](https://mise.jdx.dev/configuration/reference/daemon_templates.md): Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs. (1 key)
 - [`flake`](https://mise.jdx.dev/configuration/reference/flake.md): the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config (1 key)
 - [`packages`](https://mise.jdx.dev/configuration/reference/packages.md): native packages for this project, keyed by name or `provider:name` with provider-specific version requirements (1 key)

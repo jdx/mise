@@ -1498,7 +1498,11 @@ impl BootstrapPullRun {
                 || record.user != pin.user
                 || (!pin.skip_signature_verification && record.signer.is_none())
         });
-        if matches!(decision, Decision::UpToDate) && env_changed {
+        // A successful apply can leave a busy service on its old definition.
+        // Reverify the commit and respect backoff just as for a changed pin.
+        if matches!(decision, Decision::UpToDate)
+            && (env_changed || !state.pending_restarts.is_empty())
+        {
             decision = match state.retry_after {
                 Some(until)
                     if until > now && state.failed_commit.as_deref() == Some(commit.as_str()) =>
@@ -1646,26 +1650,44 @@ impl BootstrapPullRun {
                 &commit,
                 apply_started,
                 version_before,
-                applied.as_ref().ok().map(|()| run_id.as_str()),
+                applied.as_ref().ok().map(|_| run_id.as_str()),
                 log,
             );
             applied_version = apply.mise_version.clone();
             state.last_apply = Some(apply);
         }
-        if let Err(error) = applied {
-            // counted from when the bootstrap stopped, not from when the run began
-            state.record_failure(&commit, pin.interval(), pull::now_secs());
-            // the files on disk stay those of the last good commit
-            if let Some(good) = state.good_commit.clone()
-                && let Err(err) = pull::check_out(paths, &good)
-            {
-                log.line(&format!(
-                    "could not restore the checkout to {good}: {err:#}"
-                ));
+        let report = match applied {
+            Ok(report) => report,
+            Err(error) => {
+                // counted from when the bootstrap stopped, not from when the run began
+                state.record_failure(&commit, pin.interval(), pull::now_secs());
+                // the files on disk stay those of the last good commit
+                if let Some(good) = state.good_commit.clone()
+                    && let Err(err) = pull::check_out(paths, &good)
+                {
+                    log.line(&format!(
+                        "could not restore the checkout to {good}: {err:#}"
+                    ));
+                }
+                return Err(failed(error));
             }
-            return Err(failed(error));
-        }
+        };
+        // An older pinned mise cannot confirm that a pending restart cleared.
+        let pending = match report {
+            Some(report) => report.pending_after(&state.pending_restarts),
+            None => state.pending_restarts.clone(),
+        };
         pull::mark_good(paths, &commit).map_err(failed)?;
+        if !pending.is_empty() {
+            if pending.iter().any(|id| state.pending_restarts.contains(id)) {
+                log.line("warning: a service restart is still pending after repeated applies");
+            }
+            log.line(&format!(
+                "pending restarts: {}; the next pull will retry",
+                pending.len()
+            ));
+        }
+        state.pending_restarts = pending;
         state.good_commit = Some(commit.clone());
         state.good_at = Some(pull::rfc3339(pull::now_secs()));
         state.failed_commit = None;
@@ -1929,7 +1951,12 @@ struct RunFailure {
 /// `how` says whether it self-updates and which executable runs it, the run
 /// ID that goes into the record the bootstrap writes, and the flag set once
 /// the bootstrap has started.
-fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>) -> Result<()> {
+fn run_bootstrap(
+    pin: &Pin,
+    paths: &Paths,
+    log: &mut RunLog,
+    how: Bootstrap<'_>,
+) -> Result<Option<super::restart_report::Report>> {
     let Bootstrap {
         self_update,
         pinned_exe,
@@ -1975,13 +2002,15 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>)
     }
     in_checkout(&mut command, pin, &checkout);
     command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    let result = tempfile::tempdir_in(&paths.dir)?;
+    command.env(super::restart_report::DIR, result.path());
     #[cfg(unix)]
     if let Some(progress) = &log.progress {
         progress.attach(&mut command);
     }
     run_logged(command, paths, log, "mise bootstrap", spawned)?;
     log.line("bootstrap finished");
-    Ok(())
+    super::restart_report::Report::read(result.path())
 }
 
 /// Runs `command` from the verified checkout, trusted, with the pinned
@@ -2162,6 +2191,12 @@ impl BootstrapPullStatus {
                 ))
                 .unwrap_or_else(none)
         );
+        if !state.pending_restarts.is_empty() {
+            miseprintln!(
+                "pending restarts: {} (retry on next pull)",
+                state.pending_restarts.len()
+            );
+        }
         if let Some(apply) = &state.last_apply {
             miseprintln!("last apply:  {}", apply.describe());
             if let Some(steps) = apply.describe_steps() {

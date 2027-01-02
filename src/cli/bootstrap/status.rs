@@ -1227,7 +1227,7 @@ impl BootstrapStatus {
         config: &Arc<Config>,
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
-        let units = system::systemd_from_config(config);
+        let units = system::systemd_from_config(config)?;
         if units.is_empty() {
             report
                 .json

@@ -2401,6 +2401,9 @@ async fn find_completion(
     shell: &str,
     lookup: Lookup,
 ) -> Result<String> {
+    if let Some(script) = crate::tool_completions::global_script(config, tool, shell) {
+        return script;
+    }
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
     // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The

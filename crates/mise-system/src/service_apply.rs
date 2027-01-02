@@ -22,6 +22,10 @@ pub(crate) trait Action: Send + 'static {
     fn notified(&self) -> bool;
     /// Whether it is made without asking, because of a managed file.
     fn dependency_changed(&self) -> bool;
+    /// Recheck prerequisites after a potentially long restart gate.
+    fn ready(&mut self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// The manager and the service that an action changes.
@@ -65,12 +69,26 @@ pub(crate) struct Changes<A> {
     pub(crate) configured: Vec<String>,
 }
 
-/// Make `changes` with `apply_now`. `notifications` are those of this run.
+/// A prerequisite can disappear while the operator reads the prompt.
+/// Filter before dispatch so a held notification is never marked applied.
+pub(crate) fn ready_actions<A: Action>(actions: Vec<A>) -> Result<Vec<A>> {
+    let mut ready = Vec::with_capacity(actions.len());
+    for mut action in actions {
+        if action.ready()? {
+            ready.push(action);
+        }
+    }
+    Ok(ready)
+}
+
+/// Make `changes` with `apply_now`. A false result means the manager
+/// deferred activation. Notified actions always run individually, so a
+/// deferred change never acknowledges its pending notification.
 pub(crate) fn run<A: Action>(
     changes: Changes<A>,
     notifications: &ServiceNotifications,
     yes: bool,
-    apply_now: fn(Vec<A>) -> Result<()>,
+    apply_now: fn(Vec<A>) -> Result<bool>,
 ) -> Result<GatedServices> {
     let Changes {
         mut actions,
@@ -128,6 +146,7 @@ pub(crate) fn run<A: Action>(
     let (gated, actions): (Vec<_>, Vec<_>) = actions
         .into_iter()
         .partition(|action| gates.contains_key(&key(action)));
+    let actions = ready_actions(actions)?;
     let gated = gated
         .into_iter()
         .map(|action| crate::restart_gate::Gated {
@@ -146,10 +165,14 @@ pub(crate) fn run<A: Action>(
                     "services",
                     gated,
                     false,
-                    |action| {
+                    |mut action| {
+                        if !action.ready()? {
+                            return Ok(());
+                        }
                         let done = action.notified().then(|| action.name().to_string());
-                        apply_now(vec![action])?;
-                        if let Some(name) = done {
+                        if apply_now(vec![action])?
+                            && let Some(name) = done
+                        {
                             mark_applied(&name);
                         }
                         Ok(())
@@ -165,8 +188,12 @@ pub(crate) fn run<A: Action>(
         // restart its service again in the next run. The others go in
         // batches between them, and every change keeps its place in order.
         let mut result: Result<()> = Ok(());
-        let mut record = |outcome: Result<()>| match outcome {
-            Ok(()) => true,
+        let mut applied = false;
+        let mut record = |outcome: Result<bool>| match outcome {
+            Ok(complete) => {
+                applied |= complete;
+                complete
+            }
             Err(err) => {
                 if result.is_ok() {
                     result = Err(err);
@@ -203,7 +230,9 @@ pub(crate) fn run<A: Action>(
             // a later run to replay
             return gated.wait_after(Err(err));
         }
-        info!("services: applied changes");
+        if applied {
+            info!("services: applied changes");
+        }
     }
     Ok(gated)
 }

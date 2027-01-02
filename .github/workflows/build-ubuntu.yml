@@ -50,9 +50,10 @@ jobs:
         run: |
           until=$(cat /capacity/until 2>/dev/null || true)
           if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
+            echo "Bamboo permit result=admitted"
             echo "admitted=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No fresh capacity permit. Using Namespace."
+            echo "Bamboo permit result=refused No fresh capacity permit. Using Namespace."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.capacity.outputs.admitted == 'true'

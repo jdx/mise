@@ -334,6 +334,12 @@ Run performance tests
 
 Test how the published registry archive gets top-level bins
 
+## `test:release-prebuilt`
+
+- **Usage:** `test:release-prebuilt`
+
+Test the selection of prebuilt release binaries
+
 ## `test:shuffle`
 
 - **Usage:** `test:shuffle`

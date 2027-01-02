@@ -124,8 +124,8 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
     host.run(cmd).map(Some)
 }
 
-// Keep the controlling terminal and all three standard streams intact.
-// In particular a task can decide to prompt after mise has parsed its flags.
+// Keep the controlling terminal available to raw and interactive tasks.
+// The task output handler decides which commands use line buffering.
 #[cfg(unix)]
 fn terminal_host(args: &[String]) -> Option<mise_ui::terminal_host::Host> {
     use std::io::IsTerminal;

@@ -1,0 +1,8 @@
+backends = [
+  # Earlier native releases have attestations for npm tags.
+  { full = "github:Fission-AI/OpenSpec", min_version = "2.4.1", attestations_since = "2.4.1" },
+]
+bins = ["openspec"]
+description = "Spec-driven development CLI for AI coding assistants"
+test = { cmd = "openspec --version", expected = "{{version}}" }
+version_order = "semver"

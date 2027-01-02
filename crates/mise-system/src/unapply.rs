@@ -239,13 +239,13 @@ pub async fn plan(
         unapply.user_services.push(status.name);
     }
 
-    let base_units = crate::systemd_from_config(&base)
+    let base_units = crate::raw_systemd_units(&base)
         .into_iter()
         .filter(|request| !request.is_absent())
         .map(|request| request.name)
         .collect::<HashSet<_>>();
     let units_available = systemd::is_available();
-    for request in crate::systemd_from_config(config) {
+    for request in crate::raw_systemd_units(config) {
         if base_units.contains(&request.name) {
             continue;
         }

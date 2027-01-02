@@ -2123,6 +2123,10 @@
               "description": "Install each .NET SDK version in its own isolated directory.",
               "type": "boolean"
             },
+            "mirror_url": {
+              "description": "Base URL for .NET release metadata and SDK and runtime downloads.",
+              "type": "string"
+            },
             "package_flags": {
               "default": [],
               "description": "[deprecated] Flags for every `dotnet:` tool; the only flag, `prerelease`, includes prereleases.",
@@ -7746,7 +7750,7 @@
     },
     "completions": {
       "type": "object",
-      "description": "[experimental] shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in",
+      "description": "[experimental] shell completions keyed by command, registered for active tools or absolute script paths in global config",
       "additionalProperties": {
         "oneOf": [
           {
@@ -7811,7 +7815,7 @@
             "properties": {
               "file": {
                 "type": "string",
-                "description": "script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell",
+                "description": "script relative to the resolved executable's directory inside the tool installation, or an absolute path in global config for a trusted script independent of tools. {shell} stands for bash, zsh, fish or powershell",
                 "pattern": ".*\\S.*"
               },
               "shells": {
@@ -7834,7 +7838,7 @@
             "properties": {
               "files": {
                 "type": "object",
-                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation",
+                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation or, in global config, an absolute path to a trusted script independent of tools",
                 "additionalProperties": {
                   "type": "string",
                   "pattern": ".*\\S.*"
@@ -10795,6 +10799,15 @@
                   }
                 },
                 "required": ["run"]
+              },
+              "requires_paths": {
+                "type": "array",
+                "description": "absolute paths that must all exist before mise enables or starts a systemd service",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?:/|\\{[{%])"
+                }
               }
             },
             "not": {
@@ -12572,6 +12585,15 @@
                         },
                         "required": ["run"]
                       },
+                      "requires_paths": {
+                        "type": "array",
+                        "description": "absolute paths that must all exist before mise enables or starts a systemd service",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|\\{[{%])"
+                        }
+                      },
                       "wanted_by": {
                         "type": "array",
                         "description": "write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement",
@@ -12732,6 +12754,15 @@
                             },
                             {
                               "required": ["restart_when"]
+                            },
+                            {
+                              "required": ["requires_paths"],
+                              "properties": {
+                                "requires_paths": {
+                                  "type": "array",
+                                  "minItems": 1
+                                }
+                              }
                             },
                             {
                               "required": ["standard_output"]

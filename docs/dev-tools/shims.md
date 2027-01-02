@@ -486,10 +486,16 @@ A project that declares the tool still gets its own version. The script lists th
 projects mise knows of that declare the tool, declare another tool with the same
 command, wrap the command, or have a
 [`[flake]` shell](/dev-tools/backends/nix.html#project-flake), and goes through
-mise anywhere inside them. A project mise has not seen gets the global version until you run a mise command
-there, such as `mise install` or `mise exec`, or enter it in an activated shell.
-The same goes for a project whose `.miserc.toml` selects
-[environments](/configuration/environments.html). What counts is the directory
+mise anywhere inside them. In a new project the shim runs the global version
+until mise updates the script. If you use shims without shell activation, run
+`mise trust` in the project after reviewing its config. With the requested
+version already installed, the first invocation then uses the project version.
+You can repeat `mise trust` in an already trusted project. Run it in each
+checkout or nested project you use, even if it inherits trust. Running `mise install`,
+`mise exec` or `mise reshim` there or entering it in an activated shell also
+updates the script.
+The same goes for a project whose `.miserc.toml` overrides config filenames or
+selects [environments](/configuration/environments.html). What counts is the directory
 the command starts in.
 
 Outside those projects the shim does not load any config, so it:
@@ -500,8 +506,8 @@ Outside those projects the shim does not load any config, so it:
 
 It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV`, `MISE_FLAKE` or the tool's
 `MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
-you edit global config by hand, it starts the previous version until you run one
-of the mise commands above or `mise reshim`.
+you edit global config by hand, run `mise reshim` to refresh the global version.
+`mise trust` only registers projects with existing shims.
 
 A tool keeps its ordinary shims when one of its commands is a script, as with
 `npm`, when mise sets environment variables for it, as with Go and Java, or when

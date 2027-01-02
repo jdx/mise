@@ -42,6 +42,7 @@ mod pull;
 mod remote;
 mod repos;
 mod resources;
+mod restart_report;
 mod review;
 mod settings;
 mod shell;
@@ -788,6 +789,7 @@ impl Bootstrap {
             // may have cached config whose vars never had the chance to prompt.
             Config::reset().await?;
         }
+        let restart_result = restart_report::claim()?;
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
         let mut result = self.run_phases(pending_on_change).await;
         if !system::bootstrap_user::running_as_user() {
@@ -843,7 +845,8 @@ impl Bootstrap {
         {
             system::history::sync::run::bootstrap_completed();
         }
-        result.map(|_| ())
+        result?;
+        restart_report::finish(restart_result)
     }
 
     /// Every bootstrap part in order. Returns what ran for the generation
@@ -1574,9 +1577,16 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: launchd agents");
                 let requested = agents.len();
+                let identities = agents
+                    .iter()
+                    .map(|req| format!("launchd: {req}"))
+                    .collect::<Vec<_>>();
                 let report =
                     install::apply_launchd_with_report(agents, self.dry_run, self.yes).await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("launchd: {requested} agent(s) skipped ({reason})"));
                 }
@@ -1594,6 +1604,10 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: launchd daemons");
                 let requested = daemons.len();
+                let identities = daemons
+                    .iter()
+                    .map(|req| format!("launchd: {req}"))
+                    .collect::<Vec<_>>();
                 // A daemon's user may come from [bootstrap.users], which
                 // step 1 created, or will create when this is a dry run.
                 let report = install::apply_launchd_daemons_with_report(
@@ -1605,6 +1619,9 @@ impl Bootstrap {
                 )
                 .await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("launchd: {requested} daemon(s) skipped ({reason})"));
                 }
@@ -1614,7 +1631,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Systemd) {
             debug!("bootstrap: systemd user services skipped");
         } else {
-            let units = system::systemd_from_config(&config);
+            let units = system::systemd_from_config(&config)?;
             if units.is_empty() {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
             } else if !cfg!(target_os = "linux") {
@@ -1630,9 +1647,16 @@ impl Bootstrap {
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
+                let identities = system::systemd::resolve_absent(&units)
+                    .iter()
+                    .map(|req| format!("systemd: {req}"))
+                    .collect::<Vec<_>>();
                 let report =
                     install::apply_systemd_with_report(units, self.dry_run, self.yes).await?;
                 if let Some(reason) = report.skipped_reason {
+                    for id in identities {
+                        restart_report::unchecked(&id);
+                    }
                     follow_up
                         .add_skipped(format!("systemd: {requested} unit(s) skipped ({reason})"));
                 }
@@ -1903,7 +1927,8 @@ impl Bootstrap {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
         }
-        for held in system::restart_gate::take_held() {
+        for (identity, held) in system::restart_gate::take_held() {
+            restart_report::pending(&identity);
             follow_up.add_skipped(held);
         }
         follow_up.print()?;

@@ -647,11 +647,9 @@ fn a_refused_file_system_is_named_with_those_that_work() -> Result<()> {
 #[test]
 fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
     let f = Fixture::new()?;
-    for first in ["a", "b"] {
-        for letter in "abcdfghijklmnpqrsvwxyz123456789".chars() {
-            let rest = String::from(letter).repeat(31);
-            f.add_hash(&format!("{first}{rest}"), &[])?;
-        }
+    // One more than a full batch forces a second round of collection.
+    for i in 1..=BATCH + 1 {
+        f.add_hash(&format!("{i:032}"), &[])?;
     }
     let lease = f.registry.lease(&f.object)?;
     let list = |f: &Fixture| -> Result<Vec<(String, u64)>> {

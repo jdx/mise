@@ -51,8 +51,8 @@ concurrency:
 permissions: {}
 
 jobs:
-  trusted:
-    if: ${{ github.event_name == 'release' || ((github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev')))) }}
+  maintainer:
+    if: ${{ github.event_name == 'release' || ((github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || ((github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev')))) }}
     permissions:
       contents: read
       # The showreel job reads earlier runs' showreel artifacts.
@@ -68,13 +68,21 @@ jobs:
       CLOUDFLARE_SECRET_ACCESS_KEY: ${{ ((github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main')) && secrets.CLOUDFLARE_SECRET_ACCESS_KEY || '' }}
       MISE_GH_TOKEN: ${{ (github.event_name == 'release' || github.ref == 'refs/heads/main') && secrets.MISE_GH_TOKEN || '' }}
 
-  untrusted:
-    if: ${{ github.event_name != 'release' && ((github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')))) }}
+  # Dependency automation still needs GitHub-hosted jobs without secrets.
+  hosted:
+    if: >-
+      (github.event_name != 'release' && github.event_name != 'pull_request' && github.actor != 'jdx' && github.actor != 'mise-en-dev') || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+        (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+        github.event.pull_request.user.login == 'jdx-aube-lock[bot]'
+      )
     permissions:
       contents: read
       # GitHub checks every called job's permissions before it skips any, so this
       # caller has to allow the showreel job's actions: read, though that job
-      # never runs untrusted. It only lists and downloads this public repository's
+      # never runs here. It only lists and downloads this public repository's
       # workflow artifacts.
       actions: read
     uses: $/.github/workflows/docs-impl.yml
@@ -83,20 +91,20 @@ jobs:
 
   docs:
     name: docs
-    if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
+    if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' && needs.maintainer.result != 'cancelled' && needs.hosted.result != 'cancelled' }}
     permissions: {}
-    needs: [trusted, untrusted]
+    needs: [maintainer, hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Check selected workflow result
         env:
-          TRUSTED_RESULT: ${{ needs.trusted.result }}
-          UNTRUSTED_RESULT: ${{ needs.untrusted.result }}
+          MAINTAINER_RESULT: ${{ needs.maintainer.result }}
+          HOSTED_RESULT: ${{ needs.hosted.result }}
         run: |
-          if [[ "$TRUSTED_RESULT" == success && "$UNTRUSTED_RESULT" == skipped ]] ||
-             [[ "$TRUSTED_RESULT" == skipped && "$UNTRUSTED_RESULT" == success ]]; then
+          if [[ "$MAINTAINER_RESULT" == success && "$HOSTED_RESULT" == skipped ]] ||
+             [[ "$MAINTAINER_RESULT" == skipped && "$HOSTED_RESULT" == success ]]; then
             exit 0
           fi
-          echo "trusted=$TRUSTED_RESULT untrusted=$UNTRUSTED_RESULT"
+          echo "maintainer=$MAINTAINER_RESULT hosted=$HOSTED_RESULT"
           exit 1

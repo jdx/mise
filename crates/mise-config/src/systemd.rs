@@ -69,6 +69,10 @@ use serde::{Deserialize, Serialize};
                 {"required": ["restart"]},
                 {"required": ["restart_sec"]},
                 {"required": ["restart_when"]},
+                {
+                    "required": ["requires_paths"],
+                    "properties": {"requires_paths": {"type": "array", "minItems": 1}}
+                },
                 {"required": ["standard_output"]},
                 {"required": ["standard_error"]}
             ]
@@ -212,6 +216,10 @@ pub struct SystemdTomlConfig {
     /// hold a restart or stop of the active unit until a check passes; services only
     #[serde(default)]
     pub restart_when: Option<crate::restart_when::RestartWhenTomlConfig>,
+    /// absolute paths that must all exist before mise enables or starts a systemd service
+    #[serde(default)]
+    #[schemars(inner(length(min = 1), regex(pattern = r"^(?:/|\{[{%])")))]
+    pub requires_paths: Vec<String>,
     /// write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement
     #[serde(default)]
     pub wanted_by: Option<Vec<String>>,

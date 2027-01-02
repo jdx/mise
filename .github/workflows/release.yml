@@ -40,16 +40,29 @@ jobs:
     # merges to main don't change that branch, so its tarballs are built once.
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      prebuilt-run: ${{ steps.prebuilt.outputs.run-id }}
+      targets: ${{ steps.prebuilt.outputs.targets || '[]' }}
       release-run: ${{ steps.gate.outputs.release-run }}
       build: ${{ steps.gate.outputs.build }}
       finish-draft: ${{ steps.gate.outputs.finish-draft }}
       finish-draft-tag: ${{ steps.gate.outputs.finish-draft-tag }}
     steps:
+      - name: Reject external pull requests before checkout
+        if: >-
+          github.event_name == 'pull_request' && !(
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
+            (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
+            contains(fromJSON('["jdx","mise-en-dev","jdx-aube-lock[bot]"]'), github.event.pull_request.user.login)
+          )
+        run: exit 1
       - id: gate
         env:
-          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository) }}
+          RELEASE_RUN: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'jdx-aube-lock[bot]') }}
           FINISH_DRAFT_TAG: ${{ inputs.finish_draft_tag }}
         run: |
           if [[ -n "$FINISH_DRAFT_TAG" ]]; then
@@ -71,6 +84,31 @@ jobs:
           echo "build=$RELEASE_RUN" >> "$GITHUB_OUTPUT"
           echo "finish-draft=false" >> "$GITHUB_OUTPUT"
           echo "release-run=$RELEASE_RUN"
+      # Every build and signing job needs this gate. Only tag builds stage
+      # assets in R2. PRs, branch dry runs and draft recovery skip staging.
+      - name: Verify R2 release access
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && steps.gate.outputs.build == 'true'
+        env:
+          AWS_REGION: auto
+          AWS_ENDPOINT_URL: https://6e243906ff257b965bcae8025c2fc344.r2.cloudflarestorage.com
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_SECRET_ACCESS_KEY }}
+        run: |
+          set -eu
+          aws s3api head-object --bucket mise --key VERSION >/dev/null
+          key="_checks/release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          touch "$RUNNER_TEMP/empty"
+          aws s3api put-object --bucket mise --key "$key" --body "$RUNNER_TEMP/empty" --if-none-match '*' >/dev/null
+          aws s3api delete-object --bucket mise --key "$key"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.gate.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          persist-credentials: false
+      - id: prebuilt
+        if: steps.gate.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-prebuilt.sh
   # Namespace schedules lower numbers first under contention. Keep tag builds
   # ahead of rehearsals and isolate runner pickup between workflow runs.
   # https://namespace.so/docs/solutions/github-actions/runner-controls/job-ordering
@@ -78,7 +116,12 @@ jobs:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-${{matrix.name}}
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
+    env:
+      PREBUILT: ${{ contains(fromJSON(needs.gate.outputs.targets), matrix.target) }}
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ${{ contains(fromJSON(needs.gate.outputs.targets), matrix.target) && 'ubuntu-latest' || github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
     # PGO and cross-built release tarballs can exceed 90 minutes on
     # loaded runners, especially once archive generation is included. The
     # linux-x64 PGO build normally takes about 82 minutes. The job limit
@@ -109,29 +152,40 @@ jobs:
           - name: linux-armv7-musl
             target: armv7-unknown-linux-musleabi
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PREBUILT == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.gate.outputs.prebuilt-run }}
+          name: tarball-${{ matrix.target }}
+          path: dist
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.PREBUILT != 'true'
         with:
           # A release pull request must test the commit that gets published, not
           # its merge with main. Empty for a tag, which is that commit already.
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install cross
+        if: env.PREBUILT != 'true'
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
       # cross builds with the host's default toolchain. The runner image's
       # default lags behind the workspace rust-version, so move it to stable.
       - name: Setup Rust toolchain
+        if: env.PREBUILT != 'true'
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install llvm-tools (PGO)
-        if: matrix.pgo
+        if: env.PREBUILT != 'true' && matrix.pgo
         run: rustup component add llvm-tools
       - name: Install BOLT
-        if: matrix.bolt
+        if: env.PREBUILT != 'true' && matrix.bolt
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bolt-19
       - name: build-tarball ${{matrix.target}}
+        if: env.PREBUILT != 'true'
         uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
@@ -157,21 +211,37 @@ jobs:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-freebsd-x64
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
+    env:
+      PREBUILT: ${{ contains(fromJSON(needs.gate.outputs.targets), 'x86_64-unknown-freebsd') }}
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ${{ contains(fromJSON(needs.gate.outputs.targets), 'x86_64-unknown-freebsd') && 'ubuntu-latest' || github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-xlarge;github.run-id={0};job.priority={1}', github.run_id, startsWith(github.ref, 'refs/tags/v') && '1' || '2') }}
     timeout-minutes: 150
     continue-on-error: true
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PREBUILT == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.gate.outputs.prebuilt-run }}
+          name: tarball-x86_64-unknown-freebsd
+          path: dist
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.PREBUILT != 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install cross
+        if: env.PREBUILT != 'true'
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
       - name: Setup Rust toolchain
+        if: env.PREBUILT != 'true'
         run: rustup update stable --no-self-update && rustup default stable
       - name: build-tarball x86_64-unknown-freebsd
+        if: env.PREBUILT != 'true'
         timeout-minutes: 120
         run: scripts/build-tarball.sh x86_64-unknown-freebsd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -313,20 +383,18 @@ jobs:
             dist/mise-*.tar.gz
             dist/mise-*.tar.zst
           if-no-files-found: error
-  # The release PR's dry run builds the Windows zips in this run. Nothing is signed there, so
-  # sharing a run with the Namespace jobs is fine.
+  # Manual dry runs can share the Namespace run. For release PRs and tags,
+  # keep both the Windows build and signing on GitHub-hosted runners only.
   build-windows:
+    permissions:
+      contents: read
+      actions: read
     needs: [gate]
-    if: needs.gate.outputs.build == 'true' && !startsWith(github.ref, 'refs/tags/v')
+    if: needs.gate.outputs.build == 'true' && github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/release-windows.yml
-  # A real release signs the Windows zips with SignPath, which rejects any run containing a
-  # non-GitHub-hosted job, and this run builds on Namespace runners. Run release-windows.yml as its
-  # own run instead and carry its signed zips over under the names the release job expects. The run
-  # can take up to 150 minutes to build and then wait up to an hour on a manual approval in SignPath, so
-  # the timeout covers both plus queueing and the artifact copy.
   sign-windows:
     needs: [gate]
-    if: needs.gate.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+    if: needs.gate.outputs.build == 'true' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 300
     permissions:
@@ -338,16 +406,17 @@ jobs:
       - name: Dispatch release-windows
         id: dispatch
         env:
-          REF_NAME: ${{ github.ref_name }}
-          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          REF_NAME: ${{ github.head_ref || github.ref_name }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           gh workflow run release-windows.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" -f "request_id=$REQUEST_ID"
           run_id=""
           for _ in $(seq 1 30); do
             sleep 10
             run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release-windows.yml --event workflow_dispatch \
-              --limit 50 --json databaseId,displayTitle \
-              --jq "[.[] | select(.displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")" || run_id=""
+              --limit 50 --json databaseId,displayTitle,headSha \
+              --jq "[.[] | select(.headSha == \"$EXPECTED_SHA\" and .displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")" || run_id=""
             [ -n "$run_id" ] && break
           done
           if [ -z "$run_id" ]; then

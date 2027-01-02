@@ -1,5 +1,4 @@
-//! `[completions]`: how mise completes a command that an active tool provides, keyed by the
-//! command.
+//! `[completions]`: how mise completes each command.
 
 use std::collections::BTreeMap;
 use std::fmt::Formatter;
@@ -69,7 +68,7 @@ pub struct CompletionOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompletionFile {
-    /// script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell
+    /// script relative to the resolved executable's directory inside the tool installation, or an absolute path in global config for a trusted script independent of tools. {shell} stands for bash, zsh, fish or powershell
     #[schemars(regex(pattern = r".*\S.*"))]
     pub file: String,
     /// shells to load the script in, all four when omitted
@@ -80,7 +79,7 @@ pub struct CompletionFile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompletionFiles {
-    /// scripts by shell, each relative to the resolved executable's directory inside the tool installation
+    /// scripts by shell, each relative to the resolved executable's directory inside the tool installation or, in global config, an absolute path to a trusted script independent of tools
     #[schemars(with = "IndexMap<String, String>", extend("minProperties" = 1, "propertyNames" = {"enum": SHELLS}, "additionalProperties" = {"type":"string", "pattern":r".*\S.*"}))]
     pub files: IndexMap<CompletionShell, String>,
 }
