@@ -139,12 +139,23 @@ impl PluginPin {
     }
 
     /// A mixed legacy lockfile can still supply a pin when its native
-    /// packages prevent migration and no shared lockfile exists yet.
+    /// packages prevent migration to a missing or older shared lockfile.
     pub fn ensure_replaceable(&self, config: &Config) -> Result<()> {
-        if self.locked.is_some() && !self.can_write(config) {
+        if self.locked.is_none() {
+            return Ok(());
+        }
+        if !self.can_write(config) {
             bail!(
                 "cannot update the existing pin for plugin {} in {}",
                 self.name,
+                display_path(&self.lockfile)
+            );
+        }
+        if lockfile::lockfile_exists(&self.lockfile)
+            && !Lockfile::read(&self.lockfile)?.can_record_plugins()
+        {
+            bail!(
+                "{} cannot record plugins in its lockfile revision; run `mise lock --upgrade`",
                 display_path(&self.lockfile)
             );
         }
