@@ -227,6 +227,19 @@ active=0
 completed=0
 printed=0
 
+# Docker shares the log with the host, but not the summary file. Read the
+# last matching SKIP line after run_test exits, in case an earlier attempt failed.
+summarize_docker_skip() {
+  local line prefix="SKIP: $1 (" reason=skipped
+  while IFS= read -r line; do
+    if [[ $line == "$prefix"*")" ]]; then
+      reason="${line#"$prefix"}"
+      reason="${reason%)}"
+    fi
+  done <"$2"
+  summary "$1" "-" ":zap: $reason"
+}
+
 start_test() {
   local index="$1"
   local test_name="${RUN_FILES[$index]}"
@@ -274,9 +287,7 @@ start_test() {
       if [[ -n ${GITHUB_STEP_SUMMARY:-} && ! -s $GITHUB_STEP_SUMMARY ]]; then
         if [[ $test_status == 0 ]]; then
           summary "$test_name" "-" ":white_check_mark:"
-        elif [[ $test_status == "$SKIPPED_STATUS" ]]; then
-          summary "$test_name" "-" ":zap: skipped"
-        else
+        elif [[ $test_status != "$SKIPPED_STATUS" ]]; then
           summary "$test_name" "-" ":x:"
         fi
       fi
@@ -330,6 +341,9 @@ while [[ $completed -lt $total ]]; do
     test_status="${test_status:-1}"
     if [[ $test_status == "$SKIPPED_STATUS" ]]; then
       skipped_count=$((skipped_count + 1))
+      if [[ -n $ORIGINAL_GITHUB_STEP_SUMMARY && ! -s ${SUMMARY_FILES[$printed]} ]]; then
+        GITHUB_STEP_SUMMARY="${SUMMARY_FILES[$printed]}" summarize_docker_skip "${RUN_FILES[$printed]}" "${LOG_FILES[$printed]}"
+      fi
       cat "${LOG_FILES[$printed]}" >&2
       printed=$((printed + 1))
       continue

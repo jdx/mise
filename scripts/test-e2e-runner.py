@@ -892,6 +892,19 @@ class E2EDockerSlotTests(unittest.TestCase):
         self.assertFalse(inside.startswith(("/tmp/", "/root/", "/home/", "/dev/")), mount)
         self.assertIn(f" -e MISE_TEST_PITCHFORK={inside} ", self.exec_calls(calls)[0])
 
+    def test_real_container_skip_reason_reaches_host_summary(self):
+        real = self.real_docker()
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            result, _ = self.run_runner(
+                {"test_plugin": 'chmod g+w "$HOME"\nskip_unless_system_plugin_path_is_trusted\nexit 1'},
+                real=real,
+                GITHUB_STEP_SUMMARY=str(summary),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(":zap: mise does not trust /", summary.read_text())
+            self.assertIn("to hold system plugins", summary.read_text())
+
     def test_real_container_is_clean_for_the_next_test(self):
         real = self.real_docker()
         # A mounted file cannot be removed, so one inside /tmp, /root or /home
