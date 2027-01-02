@@ -54,10 +54,10 @@ goto loop
             $saved = @(Get-ProcessHandles $descendants)
 
             # Opened now, while both are running, so their exit times can still be read once they
-            # are gone. Reading Handle is what makes .NET open the process handle.
-            $miseX = Get-CimInstance Win32_Process -Filter "ParentProcessId = $shimPid" | Select-Object -First 1
+            # are gone. Reading Handle is what makes .NET open the process handle. Direct children
+            # come first in the list, so the first descendant is `mise x`.
             $shimProcess = Get-Process -Id $shimPid
-            $childProcess = Get-Process -Id $miseX.ProcessId
+            $childProcess = Get-Process -Id $descendants[0]
             $null = $shimProcess.Handle, $childProcess.Handle
 
             [MiseConsoleCtrl]::Interrupt($shimPid)

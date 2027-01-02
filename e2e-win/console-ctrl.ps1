@@ -198,14 +198,32 @@ public static class MiseConsoleCtrl
 '@
 }
 
+# Windows keeps the parent PID of a process whose parent has exited, and reuses PIDs. So a PID
+# that matches is a child only if it is not older than its parent. Without that check, a
+# descendant that reuses the PID of an ancestor's dead parent makes the walk go in circles.
 function Get-Descendants([int]$Root) {
-    $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId
+    $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate `
+        -OperationTimeoutSec 60 -ErrorAction Stop
+    $started = @{}
+    foreach ($process in $all) { $started[[int]$process.ProcessId] = $process.CreationDate }
+    # A root that has exited still bounds its children: the tests started it after this host.
+    if (-not $started.ContainsKey($Root)) { $started[$Root] = (Get-Process -Id $PID).StartTime }
+
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    $null = $seen.Add($Root)
+    $pending = [Collections.Generic.Queue[int]]::new()
+    $pending.Enqueue($Root)
     $found = @()
-    $frontier = @($Root)
-    while ($frontier.Count -gt 0) {
-        $children = $all | Where-Object { $frontier -contains $_.ParentProcessId }
-        $frontier = @($children | ForEach-Object { $_.ProcessId })
-        $found += $frontier
+    while ($pending.Count -gt 0) {
+        $parent = $pending.Dequeue()
+        foreach ($process in $all) {
+            $id = [int]$process.ProcessId
+            if ($process.ParentProcessId -eq $parent -and
+                $process.CreationDate -ge $started[$parent] -and $seen.Add($id)) {
+                $found += $id
+                $pending.Enqueue($id)
+            }
+        }
     }
     return $found
 }
