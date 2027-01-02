@@ -610,12 +610,12 @@ mod tests {
             let (out, warnings, errors) = expand_with(
                 bootstrap(&format!(
                     r#"
-                    [services.web-1]
+                    [services.web]
                     skip = true
                     os = "{os}"
-                    [repeat.web]
-                    for_each = 1
-                    [repeat.web.services."web-{{{{ repeat.index }}}}"]
+                    [repeat.servers]
+                    for_each = ["web"]
+                    [repeat.servers.services."{{{{ repeat.item }}}}"]
                     "#
                 )),
                 &ctx(None),
