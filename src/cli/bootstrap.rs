@@ -1927,9 +1927,14 @@ impl Bootstrap {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
         }
-        for (identity, held) in system::restart_gate::take_held() {
+        let held = system::restart_gate::take_held();
+        let any_held = !held.is_empty();
+        for (identity, held) in held {
             restart_report::pending(&identity);
             follow_up.add_skipped(held);
+        }
+        if any_held && let Some(hint) = restart_report::not_retried_by_pull() {
+            follow_up.add_skipped(hint.to_string());
         }
         follow_up.print()?;
         if let Some(err) = host_check_error {

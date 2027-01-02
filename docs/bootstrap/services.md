@@ -522,8 +522,16 @@ entries are applied. With `"skip"`, mise warns, lists the service in the
 summary at the end of `mise bootstrap`, and succeeds. Either way, status still
 reports the service as changed, so the next apply checks again.
 
-In [pull mode](./pull.md), a skipped restart makes the next pull apply the
-full bootstrap again even if the commit hasn't changed.
+In [pull mode](./pull.md), a restart that a pull skipped makes the next pull
+apply the full bootstrap again even if the commit hasn't changed. Pull does not
+retry a restart that another run skipped, such as `mise bootstrap remote` or a
+`mise bootstrap` you start on the host: that run may have applied a different
+commit, other environments, or uncommitted files. The summary of such a run
+says so; run the same command again once the service can restart.
+
+mise cannot always tell that a host uses pull mode with a custom `--dir`: on
+Windows, and after `pull install --no-service`. Set `MISE_BOOTSTRAP_PULL_DIR` to
+that directory for the other runs to get the note there too.
 
 To skip the checks, pass `--force-restart` to `mise bootstrap`,
 `mise bootstrap remote`, or the section's `apply` command. Every service that

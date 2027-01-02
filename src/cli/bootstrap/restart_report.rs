@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use jdx_err::Result;
@@ -19,6 +20,8 @@ pub(super) struct Report {
     unavailable: BTreeSet<String>,
 }
 
+/// Whether a pull reads what this run reports.
+static CLAIMED: AtomicBool = AtomicBool::new(false);
 static REPORT: LazyLock<Mutex<Report>> = LazyLock::new(Default::default);
 
 fn id(identity: &str) -> String {
@@ -45,7 +48,10 @@ pub(super) fn claim() -> Result<Option<File>> {
         return Ok(None);
     }
     match File::create_new(Path::new(&dir).join(FILE)) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => {
+            CLAIMED.store(true, Ordering::Relaxed);
+            Ok(Some(file))
+        }
         // A hook can outlive pull and inherit a directory already removed.
         // The owning pull checks its directory again when reading the result.
         Err(err)
@@ -58,6 +64,34 @@ pub(super) fn claim() -> Result<Option<File>> {
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// What to tell the person who ran this bootstrap when it left services
+/// waiting on a host in pull mode, unless it was a pull that ran it. Pull
+/// retries only what its own runs skip: this run may have applied another
+/// commit, other environments or files that are in no commit, which applying
+/// pull's commit again could undo.
+pub(super) fn not_retried_by_pull() -> Option<&'static str> {
+    (!CLAIMED.load(Ordering::Relaxed) && pull_installed()).then_some(
+        "pull mode on this host does not retry what this run left waiting; \
+         run this bootstrap again once the services can restart",
+    )
+}
+
+/// Whether this host is in pull mode, as far as this account can see.
+fn pull_installed() -> bool {
+    use crate::system::pull;
+    // every user can see the service, whatever `--dir` it was installed with
+    #[cfg(unix)]
+    if !pull::installed_service_files().is_empty() {
+        return true;
+    }
+    // only administrators can look into the directory on Windows, so a pin
+    // that cannot be checked is one
+    pull::Paths::new(pull::default_dir())
+        .pin()
+        .try_exists()
+        .unwrap_or(true)
 }
 
 pub(super) fn finish(result: Option<File>) -> Result<()> {

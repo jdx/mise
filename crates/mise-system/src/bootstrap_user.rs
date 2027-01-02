@@ -233,6 +233,8 @@ const PASSED_ENV: &[&str] = &[
     "MISE_JOBS",
     // which project the copy of the configuration is of
     crate::merge_records::PROJECT_ENV,
+    // where pull mode is, for the note about restarts it does not retry
+    crate::pull::DIR_ENV,
 ];
 
 /// Writes `root` as a tar stream to `out`, without its top-level `.git`.
