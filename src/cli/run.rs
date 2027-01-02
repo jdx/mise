@@ -2698,6 +2698,9 @@ impl Run {
             }
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 finish_task_run(history, &task, id, &result, panicked, stopped).await;
+                if this.quiet(Some(&task)) {
+                    history.hide_slow(&task.name);
+                }
             }
             if let (Some(report), Some(id)) = (&this.run_report, report_id) {
                 let (status, exit_code) = report_status(&result, panicked, stopped);

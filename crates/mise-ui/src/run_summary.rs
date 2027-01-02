@@ -40,6 +40,8 @@ pub(crate) fn take(run: &Value, baseline: Option<&Value>) -> Vec<String> {
 
 /// One line of the summary, with its name in a column of its own.
 pub fn line(name: &str, text: &str) -> String {
+    // CLX strips these from labels; a task name can still hold them.
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
     format!("  {name:<8} {text}")
 }
 

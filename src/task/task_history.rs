@@ -415,6 +415,11 @@ impl TaskHistory {
         slow
     }
 
+    /// Don't report the runs of a task whose timings the user asked not to see.
+    pub fn hide_slow(&self, task: &str) {
+        self.slow.lock().unwrap().retain(|run| run.task != task);
+    }
+
     /// Every recorded run, or only `task`'s, oldest first.
     pub fn runs(&self, task: Option<&str>) -> Result<Vec<TaskRun>> {
         let mut runs = vec![];
@@ -501,8 +506,11 @@ fn median(mut durations: Vec<u64>) -> Option<u64> {
 
 /// How long `run`'s task usually takes: the median of the `earlier` runs that executed,
 /// succeeded and had the same arguments. `None` with fewer than five of them, when one
-/// slow run would decide it.
+/// slow run would decide it, or if an argument was redacted: different secrets look the same.
 pub fn usual_ms(earlier: &[TaskRun], run: &TaskRun) -> Option<u64> {
+    if run.args.iter().any(|arg| arg.contains("[redacted]")) {
+        return None;
+    }
     let durations: Vec<_> = earlier
         .iter()
         .filter(|r| r.status == RunStatus::Ok && r.args == run.args && r.task == run.task)
@@ -607,6 +615,15 @@ mod tests {
             }]
         );
         assert_eq!(history.take_slow(), vec![]);
+        history.record(run("build", 9, 9_000, RunStatus::Ok));
+        history.hide_slow("build");
+        assert_eq!(history.take_slow(), vec![], "a quiet task");
+        for i in 0..6 {
+            let mut secret = run("login", i, if i < 5 { 1_000 } else { 9_000 }, RunStatus::Ok);
+            secret.args = vec!["--token=[redacted]".into()];
+            history.record(secret);
+        }
+        assert_eq!(history.take_slow(), vec![], "maybe other secrets");
     }
 
     #[test]

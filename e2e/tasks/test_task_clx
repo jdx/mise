@@ -160,6 +160,12 @@ assert_contains "mise tasks explain steps" "steps → compile"
 assert "mise tasks explain --json | jq -r '.run.task, .recording.critical_path.activities[0].path'" $'steps\nsteps → compile'
 CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
 assert "mise tasks explain steps --json | jq '.recording.baseline_id != null'" "true"
+# One recording holds every task of the run; each is explained alone.
+CLX_HISTORY=1 MISE_CLX=agent mise run steps ::: plain >out
+assert_contains "mise tasks explain steps --json | jq -c .recording" "steps → compile"
+assert_not_contains "mise tasks explain plain --json | jq -c .recording" "steps"
+assert "mise tasks explain plain --json | jq '.recording != null'" "true"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
 mkdir -p elsewhere
 assert_contains "cd elsewhere && mise tasks explain steps 2>&1" "its recording isn't here"
 MISE_CLX=agent mise run steps >out
