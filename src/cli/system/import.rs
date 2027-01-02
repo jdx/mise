@@ -153,14 +153,21 @@ impl SystemImport {
         let configured_taps = configured_brew_taps(&path).await?;
         let configured_packages = system::package_configs_for_target(&config, &path);
         let target_taps = target_brew_taps(&path)?;
-        let target_packages = target_bootstrap_packages(&path)?;
+        let mut cf = if path.exists() {
+            MiseToml::from_file(&path)?
+        } else {
+            MiseToml::init(&path)
+        };
+        let target = cf.bootstrap_config().unwrap_or_default();
+        let repeated = system::repeat::package_blocks(&target, &path)?;
+        let target_packages = target.packages;
         // A skipped formula is left as it is, not recorded: skipped by the file
         // written to or one below it, under its own key or one that resolves to
         // it.
         let skipped = system::skipped_packages_for_import(
             &config,
             &path,
-            &target_packages.clone().into_iter().collect(),
+            &target_packages,
             // an override config ranks above the files import writes
             |path| {
                 crate::config::is_global_config(path) && !crate::config::is_override_config(path)
@@ -173,7 +180,8 @@ impl SystemImport {
                 let target_skips = target_packages
                     .get(&key)
                     .is_some_and(PackageTomlConfig::is_skip);
-                !target_skips
+                !repeated.contains_key(&key)
+                    && !target_skips
                     && key.split_once(':').is_none_or(|(manager, name)| {
                         !skipped.contains(&(manager.to_string(), name.to_string()))
                     })
@@ -216,11 +224,9 @@ impl SystemImport {
             return Ok(());
         }
 
-        let mut cf = if path.exists() {
-            MiseToml::from_file(&path)?
-        } else {
-            MiseToml::init(&path)
-        };
+        if formulae.is_empty() {
+            return Ok(());
+        }
         for (tap, url) in &taps {
             cf.update_bootstrap_brew_tap(tap, url)?;
         }
@@ -252,7 +258,8 @@ impl SystemImport {
         }
         let mut paths = IndexSet::new();
         let mut existing = BTreeSet::new();
-        for (path, cf) in &config.config_files {
+        let files = system::bootstrap_host::view_map_of(config, &config.config_files);
+        for (path, cf) in &files {
             if !crate::config::is_global_config(path)
                 || crate::config::is_system_config(path)
                 || crate::config::is_override_config(path)
@@ -353,20 +360,6 @@ fn target_brew_taps(path: &Path) -> Result<BTreeMap<String, String>> {
         }
     }
     Ok(taps)
-}
-
-#[cfg(unix)]
-fn target_bootstrap_packages(path: &Path) -> Result<BTreeMap<String, PackageTomlConfig>> {
-    let mut packages = BTreeMap::new();
-    if path.exists() {
-        let cf = MiseToml::from_file(path)?;
-        if let Some(sys) = cf.bootstrap_config() {
-            for (spec, package) in sys.packages {
-                packages.insert(spec, package);
-            }
-        }
-    }
-    Ok(packages)
 }
 
 #[cfg(all(test, unix))]

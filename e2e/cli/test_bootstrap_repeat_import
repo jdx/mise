@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64 | Linux-aarch64 | Darwin-arm64) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_SYSTEM_BREW_PREFIX="$PWD/brew"
+mkdir -p brew/opt
+for name in jq curl; do
+  mkdir -p "brew/Cellar/$name/1"
+  ln -s "../Cellar/$name/1" "brew/opt/$name"
+done
+
+cat >mise.toml <<'TOML'
+[bootstrap.repeat.utilities]
+for_each = ["jq"]
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = { version = "latest", os = "macos" }
+TOML
+
+assert_not_contains "mise bootstrap packages import --manager brew --all --dry-run" "brew:jq"
+assert_contains "mise bootstrap packages import --manager brew --all --dry-run" "brew:curl"
+assert_succeed "mise bootstrap packages import --manager brew --all"
+assert_not_contains "cat mise.toml" "brew:jq"
+assert_contains "cat mise.toml" "brew:curl"
+assert_contains "cat mise.toml" 'os = "macos"'

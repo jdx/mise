@@ -177,6 +177,34 @@ fn expand_with(
     (bootstrap, warnings, errors)
 }
 
+/// Packages owned by repeat blocks in an edit target. Writers cannot edit a single
+/// generated entry without shadowing the block and losing its options.
+pub fn package_blocks(
+    bootstrap: &BootstrapTomlConfig,
+    path: &Path,
+) -> Result<IndexMap<String, String>> {
+    let mut owners = IndexMap::new();
+    if bootstrap.repeat.is_empty() {
+        return Ok(owners);
+    }
+    let ctx = context(path, None);
+    for (name, block) in &bootstrap.repeat {
+        for block in std::iter::once(block).chain(&block.included) {
+            if block.packages.is_empty() {
+                continue;
+            }
+            let generated = expand_block(name, block, &ctx, path, &mut vec![])
+                .map_err(|err| err!("[bootstrap.repeat.{name}] in {}: {err}", path.display()))?;
+            for key in generated.packages.into_keys() {
+                if !bootstrap.packages.contains_key(&key) {
+                    owners.entry(key).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+    Ok(owners)
+}
+
 /// Render and parse one copy of the block per item, all of them together.
 fn expand_block(
     name: &str,

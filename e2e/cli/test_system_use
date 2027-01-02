@@ -50,3 +50,15 @@ assert_not_contains "cat mise.toml" "windows_capability"
 rm mise.toml
 assert_succeed "mise bootstrap packages use --no-install flatpak_user:org.gnome.Maps@1 flatpak-user:org.gnome.Maps@2"
 assert "grep org.gnome.Maps mise.toml" '"flatpak_user:org.gnome.Maps" = "2"'
+
+# A writer must not shadow the generated entry and drop its selectors.
+cat >mise.toml <<'TOML'
+[bootstrap.repeat.tools]
+for_each = ["jq"]
+[bootstrap.repeat.tools.packages]
+"apt:{{ repeat.item }}" = { version = "latest", os = "linux" }
+TOML
+cp mise.toml before
+assert_fail "mise bootstrap packages use --dry-run apt:jq" "[bootstrap.repeat.tools]"
+assert_fail "mise bootstrap packages use --no-install apt:curl apt:jq" "[bootstrap.repeat.tools]"
+assert_succeed "cmp before mise.toml"

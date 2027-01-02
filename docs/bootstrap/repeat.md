@@ -152,6 +152,10 @@ whether the value is a version string or a table of options. In a `macos-app`
 URL, mise leaves <code v-pre>{{version}}</code> for the package manager to
 replace with the expanded package version.
 
+To change a generated package, edit the repeat block. `mise bootstrap packages use`
+points you to the block and `mise bootstrap packages import` skips the generated
+key so that an explicit entry cannot hide its options.
+
 Keep the built-in `git`, `host`, and `macos` settings outside repeat blocks.
 
 ## How copies behave
