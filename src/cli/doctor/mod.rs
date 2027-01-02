@@ -833,25 +833,20 @@ impl Doctor {
     /// Activation leaves out `[completions]` in a shell that did not ask for completions. It says
     /// nothing about it itself, since that would repeat for every shell.
     fn analyze_completions(&mut self, config: &Config) {
-        let supported = matches!(
-            *env::MISE_SHELL,
-            Some(ShellType::Bash | ShellType::Zsh | ShellType::Fish | ShellType::Pwsh)
-        );
-        if !supported
-            || !env::is_activated()
-            || *env::AI_AGENT
-            || crate::hook_env::PREV_SESSION.completions
-        {
+        let shell = match *env::MISE_SHELL {
+            Some(ShellType::Bash) => "bash",
+            Some(ShellType::Zsh) => "zsh",
+            Some(ShellType::Fish) => "fish",
+            Some(ShellType::Pwsh) => "powershell",
+            _ => return,
+        };
+        if !env::is_activated() || *env::AI_AGENT || crate::hook_env::PREV_SESSION.completions {
             return;
         }
-        let declared = config
-            .config_files
-            .values()
-            .find(|cf| !cf.completions().is_empty());
-        if let Some(cf) = declared {
+        if let Some(source) = crate::tool_completions::declared_in(config, shell) {
             self.warnings.push(format!(
                 "activation did not register the [completions] in {}. Use `mise activate --completions` or `mise settings activate_completions=true`, then restart the shell. Completions installed with `mise completion --install` work without it",
-                display_path(cf.get_path())
+                display_path(&source)
             ));
         }
     }

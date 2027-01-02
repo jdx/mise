@@ -75,6 +75,8 @@ assert_contains "run_bash -i -c 'eval \"\$(mise activate bash)\"; mise doctor ||
 assert_not_contains "run_bash -i -c 'eval \"\$(mise activate bash --completions)\"; mise doctor || true'" "did not register the [completions]"
 assert_contains "run_bash -i -c 'eval \"\$(mise activate bash)\"; mise doctor --json || true'" "did not register the [completions]"
 assert_not_contains "run_bash -i -c 'eval \"\$(mise activate bash)\"; MISE_SHELL=elvish mise doctor || true'" "did not register the [completions]"
+printf '[completions]\nprobe = false\n' >mise.toml
+assert_not_contains "run_bash -i -c 'eval \"\$(mise activate bash)\"; mise doctor || true'" "did not register the [completions]"
 cd ..
 
 if command -v fish >/dev/null; then
@@ -99,7 +101,9 @@ PS
   assert_contains "pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"
   assert_contains "pwsh -NoProfile -ExecutionPolicy Bypass -NoExit -Command ./probe.ps1 </dev/null" "complete=activate"
   assert_contains "echo ./probe.ps1 | pwsh -NoProfile -ExecutionPolicy Bypass" "complete=activate"
-  for args in "-File probe.ps1" "probe.ps1" "-c ./probe.ps1" "-co ./probe.ps1" "-com ./probe.ps1" "-NonInteractive -NoExit -File probe.ps1"; do
+  # what follows the script is for the script
+  assert_contains "pwsh -NoProfile -NoExit -File probe.ps1 -NonInteractive </dev/null" "complete=activate"
+  for args in "-File probe.ps1" "probe.ps1" "-c ./probe.ps1" "-co ./probe.ps1" "-com ./probe.ps1" "-NonInteractive -NoExit -File probe.ps1" "-File probe.ps1 -NoExit"; do
     assert_not_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
   done
   assert_not_contains "PROBE_FLAG=--no-completions pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "complete=activate"

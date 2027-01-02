@@ -33,15 +33,20 @@ impl Shell for Pwsh {
         if opts.completions {
             // PowerShell has no variable for this. `-Command`, `-File`, a script given without
             // `-File` and the like run something and exit, unless `-NoExit` keeps the session
-            // open. Every option can be shortened. `-NonInteractive` always wins.
+            // open. What follows belongs to the script or command. Every option can be shortened.
             out.push_str(indoc::indoc! {r#"
-                $__mise_arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
-                if (@($__mise_arguments -match '^[-/]noni\w*$').Count -eq 0 -and (
-                    @($__mise_arguments -match '^[-/]noe\w*$').Count -gt 0 -or
-                    @($__mise_arguments -match '^[-/](c|co|com|comm\w*|cwa|e|ec|en\w*|f|fi\w*)$|\.ps1$').Count -eq 0)) {
-                    $Global:__mise_completions = @('--completions')
-                }
-                Remove-Variable -Name __mise_arguments
+                $Global:__mise_completions = @(& {
+                    $keepOpen = $false
+                    foreach ($argument in [Environment]::GetCommandLineArgs() | Select-Object -Skip 1) {
+                        if ($argument -match '^[-/]noni\w*$') { return }
+                        if ($argument -match '^[-/]noe\w*$') { $keepOpen = $true }
+                        if ($argument -match '^[-/](c|co|com|comm\w*|cwa|e|ec|en\w*|f|fi\w*)$|\.ps1$') {
+                            if ($keepOpen) { break }
+                            return
+                        }
+                    }
+                    '--completions'
+                })
             "#});
         }
         out.push_str(&formatdoc! {r#"
