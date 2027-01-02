@@ -548,8 +548,13 @@ impl BootstrapPullInstall {
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
-        // what this pin kept must be what is pinned now, not what another
-        // install replaced while this one waited
+        // Recheck both the pin and the key under the lock. Removing or
+        // replacing an unused key leaves the pin snapshot unchanged.
+        if let Some(key) = &pin.deploy_key
+            && pull::deploy::DeployKey::load(&paths, &pin.repository)?.public_key != key.public_key
+        {
+            bail!("the deploy key does not match the pinned public key");
+        }
         if read_pin_bytes(&paths) != snapshot {
             bail!(
                 "{} changed while waiting for the run in progress; run install again",
