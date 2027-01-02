@@ -25,8 +25,9 @@ use super::{
 };
 use crate::args::{BackendArg, ProjectTools};
 use crate::backend::ABackend;
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::config_root::project_by_name;
+use crate::config::config_file::{self, ConfigFile};
+use crate::config::settings::{IdiomaticVersionFileSettings, SettingsLoadPolicy};
 use crate::config::{
     AliasMap, Config, Settings, SettingsExt, config_path_is_ignored, global_config_files_for_task,
     is_global_config, is_global_config_for_any_env, load_command_wrappers,
@@ -97,6 +98,9 @@ impl Index {
 /// The global config that static shims go by.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct GlobalConfig {
+    /// Names only. Backend specifications can contain credentials. Older indexes lack this list.
+    #[serde(default)]
+    backend_aliases: Option<BTreeSet<String>>,
     /// A hash of where mise looks for it, which a variable can change for one command.
     place: String,
     /// The files it includes, where mise keeps its copies of them.
@@ -125,7 +129,14 @@ impl GlobalConfig {
                 own.into_iter().chain(cf.included_texts())
             })
             .collect();
-        Self::read(included, &loaded)
+        let mut made_from = Self::read(included, &loaded);
+        made_from.backend_aliases = Some(
+            super::global_aliases(config)
+                .into_iter()
+                .filter_map(|(name, alias)| alias.backend.map(|_| name))
+                .collect(),
+        );
+        made_from
     }
 
     /// As it is now, for a command that selects no environment. A change of what it includes is
@@ -159,18 +170,23 @@ impl GlobalConfig {
             .chain(locks)
             .chain(included.iter().map(PathBuf::from))
             .collect();
+        Self {
+            // `MISE_USE_TOML=0` adds `~/.tool-versions`.
+            place: Self::place(),
+            backend_aliases: None,
+            included,
+            contents: hash_contents(&paths, loaded),
+        }
+    }
+
+    fn place() -> String {
         let place: [Option<&Path>; 4] = [
             Some(&dirs::CONFIG),
             Some(&dirs::SYSTEM_CONFIG),
             env::MISE_GLOBAL_CONFIG_FILE.as_deref(),
             env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
         ];
-        Self {
-            // `MISE_USE_TOML=0` adds `~/.tool-versions`.
-            place: hash::hash_to_str(&(place, *env::MISE_USE_TOML)),
-            included,
-            contents: hash_contents(&paths, loaded),
-        }
+        hash::hash_to_str(&(place, *env::MISE_USE_TOML))
     }
 }
 
@@ -445,18 +461,22 @@ pub(super) fn listed_projects(shims_dir: &Path) -> BTreeSet<PathBuf> {
 }
 
 /// Add the directories, of `projects`, `listed` and the current one, where a `.miserc.toml`
-/// selects other environments than apply elsewhere. The global config of those can say anything
-/// about any tool. mise does not track these files, so only `listed` has the ones seen before.
-pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, listed: BTreeSet<PathBuf>) {
+/// selects other environments or filenames. Their configs can change any command.
+/// mise does not track these files, so only `listed` has the ones seen before.
+pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>, mut listed: BTreeSet<PathBuf>) {
+    listed.extend(dirs::CWD.iter().cloned());
+    add_miserc_projects_for_dirs(projects, listed);
+}
+
+fn add_miserc_projects_for_dirs(projects: &mut Vec<ProjectUse>, listed: BTreeSet<PathBuf>) {
     let dirs: BTreeSet<&Path> = projects
         .iter()
         .map(|project| project.dir.as_path())
         .chain(listed.iter().map(PathBuf::as_path))
-        .chain(dirs::CWD.as_deref())
         .collect();
     let selecting: BTreeSet<PathBuf> = dirs
         .into_iter()
-        .flat_map(miserc::dirs_selecting_environments)
+        .flat_map(miserc::dirs_selecting_other_configs)
         .collect();
     projects.extend(selecting.iter().map(|dir| ProjectUse {
         any: true,
@@ -950,10 +970,138 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
         );
     }
     add_miserc_projects(&mut projects, BTreeSet::new());
+    update_projects(shims_dir, index, &projects).await
+}
+
+/// Find the declarations a command in this directory will see. Read settings afresh
+/// because the caller can be outside the project or have just granted it trust.
+fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<ProjectUse>) {
+    let settings = IdiomaticVersionFileSettings::resolve_from_foreign_root(
+        dir,
+        SettingsLoadPolicy::TRUSTED_HIERARCHY,
+    )
+    .unwrap_or_else(|_| IdiomaticVersionFileSettings::current());
+    let versions = config_file::enabled_registry_files(&settings);
+    let is_version = |path: &Path| versions.iter().any(|name| path.ends_with(name));
+    // Explicit trust also accepts env files and task scripts.
+    if let Some(path) = named
+        && !crate::config::has_own_config_filename(path)
+        && !is_version(path)
+    {
+        // A custom name can be selected by the project's miserc. Never treat its
+        // contents as config here. Only route an independently trusted file.
+        if config_file::is_path_trusted(path)
+            && !config_path_is_ignored(path, false)
+            && !is_global(path)
+            && miserc::selects_config_file(path)
+        {
+            projects.push(ProjectUse {
+                any: true,
+                ..ProjectUse::at(path)
+            });
+        }
+        return;
+    }
+    let mut filenames = crate::config::DEFAULT_CONFIG_FILENAMES.clone();
+    filenames.extend(versions.iter().map(|name| name.to_string()));
+    let mut paths = crate::config::load_config_paths_from(dir, &filenames, false);
+    if let Some(path) = named
+        && !paths.iter().any(|p| p == path)
+    {
+        paths.push(path.to_path_buf());
+    }
+    for path in paths {
+        if is_global(&path) || config_path_is_ignored(&path, false) || !path.is_file() {
+            continue;
+        }
+        if is_version(&path) {
+            // Outside paranoid mode these files need no trust. Never read them or
+            // start a backend here. Let the ordinary shim interpret the file.
+            if !config_file::is_skipped_version_file_link(&path, &versions)
+                && (!Settings::get().paranoid.config() || config_file::is_path_trusted(&path))
+            {
+                projects.push(ProjectUse {
+                    any: true,
+                    ..ProjectUse::at(&path)
+                });
+            }
+        } else if config_file::is_path_trusted(&path)
+            || (!Settings::get().paranoid.config() && !config_file::config_requires_trust(&path))
+        {
+            projects.push(unread_project(&path, &AliasMap::default()));
+        }
+    }
+}
+
+/// Explicit trust can precede the first invocation of a static shim. Inspect declarations
+/// without rendering templates or resolving versions. The ordinary shim still checks trust
+/// when the command actually runs.
+pub async fn register_trusted_configs(target: Option<&Path>, descendants: &[PathBuf]) {
+    if cfg!(windows) || Settings::no_config() {
+        return;
+    }
+    let shims_dir = dirs::shims();
+    let Some(index) = read_index(&shims_dir) else {
+        return;
+    };
+    let Some(global) = index.config else {
+        return;
+    };
+    if index.shims.is_empty() || global.place != GlobalConfig::place() {
+        return;
+    }
+    let mut projects = Vec::new();
+    let mut dirs = BTreeSet::new();
+    match target {
+        Some(path) => {
+            let Ok(path) = std::path::absolute(path) else {
+                return;
+            };
+            if path.is_dir() {
+                dirs.insert(path);
+            } else {
+                trusted_project_files(&project_by_name(&path), Some(&path), &mut projects);
+            }
+        }
+        None => {
+            dirs.extend(dirs::CWD.iter().cloned());
+            dirs.extend(descendants.iter().map(|path| project_by_name(path)));
+        }
+    }
+    for dir in &dirs {
+        trusted_project_files(dir, None, &mut projects);
+    }
+    // A hand edit can add an alias missing from the index. Trust does not rebuild
+    // global targets, so only rely on the saved names while their inputs match.
+    let aliases = global
+        .backend_aliases
+        .filter(|_| GlobalConfig::current(global.included).contents == global.contents);
+    for project in &mut projects {
+        // Resolving a backend alias would require loading global config. Delegate to
+        // mise for this project instead, as for other ambiguous declarations.
+        project.any |= !project.tools.is_empty()
+            && aliases
+                .as_ref()
+                .is_none_or(|names| !names.is_disjoint(&project.commands));
+    }
+    add_miserc_projects_for_dirs(&mut projects, dirs);
+    if projects.is_empty() {
+        return;
+    }
+    if let Err(err) = update_projects(&shims_dir, index.shims, &projects).await {
+        debug!("updating static shims after trust: {err:#}");
+    }
+}
+
+async fn update_projects(
+    shims_dir: &Path,
+    index: BTreeMap<String, StaticShim>,
+    projects: &[ProjectUse],
+) -> Result<()> {
     let add = |index: &mut BTreeMap<String, StaticShim>| -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for (name, shim) in index {
-            for project in &projects {
+            for project in projects {
                 if project.needs_mise(name, shim) && !shim.covers(&project.dir) {
                     shim.projects.insert(project.dir.clone());
                     changed.insert(name.clone());
