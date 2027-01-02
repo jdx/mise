@@ -148,4 +148,12 @@ assert FRAME not in owned(turns), turns
 both = run("--all", "--parallel", "2")
 assert both.count(b"host-end") == 2, both
 assert FRAME in owned(both) and b"2/2 active" in both, both
+
+# ssh can ask again for a health check, but the check itself leaves the display on.
+check = run("one", "--rolling", "--health-check-host", "echo checking; sleep 1.5; test -t 0 || exit 0",
+            "--health-check-timeout", "20s")
+_, running, rest = check.partition(b"running the health check")
+during, passed, _ = rest.partition(b"health check passed (attempt 1")
+assert running and passed and b"Health check" in during and FRAME in during, check
+assert b"mise: connected" not in check, check
 PY

@@ -456,12 +456,20 @@ struct Tails {
 
 impl Tails {
     fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
+        let mut text =
+            String::from_utf8_lossy(&self.stdout.lock().unwrap()).replacen(CONNECTED, "", 1);
         text.push('\n');
         text.push_str(&String::from_utf8_lossy(&self.stderr.lock().unwrap()));
         text
     }
 }
+
+/// What a host writes before its check when `ssh` may ask something first. Its
+/// arrival says that the questions are over. Never part of the check's output.
+const CONNECTED: &str = "mise: connected for the health check\n";
+
+/// Writes `$1` and runs the check in `$2` in place of itself.
+const CONNECTED_SCRIPT: &str = r#"printf %s "$1"; exec sh -c "$2""#;
 
 /// One attempt: `None` when it passed, or how it ended. Its output goes to
 /// `tails`.
@@ -473,7 +481,8 @@ async fn attempt_once(
     tails: &Tails,
 ) -> Result<Option<String>> {
     let local = check.location == CheckLocation::Local;
-    let mut _terminal = None;
+    // lent to `ssh` until the host's first output: the check itself asks nothing
+    let mut terminal = None;
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -489,9 +498,14 @@ async fn attempt_once(
                 prefix: None,
                 batch_mode,
             };
-            _terminal = session.lend_terminal_to_connect();
+            terminal = session.lend_terminal_to_connect();
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
-            let args = session.args(false, &["env", &variable, "sh", "-c", &check.command]);
+            let mut argv = vec!["env", &variable, "sh", "-c"];
+            if terminal.is_some() {
+                argv.extend([CONNECTED_SCRIPT, "sh", CONNECTED]);
+            }
+            argv.push(&check.command);
+            let args = session.args(false, &argv);
             let mut command = tokio::process::Command::new(&session.ssh);
             command.args(args);
             command
@@ -530,8 +544,8 @@ async fn attempt_once(
     // read while the shell runs, so a full pipe never blocks it
     let drain = async {
         tokio::try_join!(
-            output_tail(stdout, &tails.stdout),
-            output_tail(stderr, &tails.stderr)
+            output_tail(stdout, &tails.stdout, || drop(terminal.take())),
+            output_tail(stderr, &tails.stderr, || ())
         )
         .map(|_| ())
     };
@@ -628,10 +642,11 @@ impl Drop for TreeKill {
 }
 
 /// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`] in
-/// `tail`.
+/// `tail`. `on_output` is called each time some of it arrives.
 async fn output_tail(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     tail: &Mutex<Vec<u8>>,
+    mut on_output: impl FnMut(),
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
     let mut buffer = [0; 8192];
@@ -640,6 +655,7 @@ async fn output_tail(
         if read == 0 {
             return Ok(());
         }
+        on_output();
         let mut tail = tail.lock().unwrap();
         tail.extend_from_slice(&buffer[..read]);
         if tail.len() > OUTPUT_BYTES {
@@ -1163,7 +1179,18 @@ mod tests {
     async fn only_the_end_of_the_output_is_kept() {
         let output = vec![b'x'; OUTPUT_BYTES * 3];
         let tail = Mutex::default();
-        output_tail(&output[..], &tail).await.unwrap();
+        output_tail(&output[..], &tail, || ()).await.unwrap();
         assert_eq!(tail.into_inner().unwrap().len(), OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn the_connected_line_is_not_part_of_a_checks_output() {
+        let tails = Tails::default();
+        tails
+            .stdout
+            .lock()
+            .unwrap()
+            .extend(format!("motd\n{CONNECTED}not ready\n").bytes());
+        assert_eq!(tails.text(), "motd\nnot ready\n\n");
     }
 }
