@@ -87,10 +87,20 @@ screens. Then review two separate permissions.
 With `--skip-signature-verification`, anyone who can advance the ref can run
 code as root. This requires a separate confirmation on the new machine.
 
-If installation stops, the offering computer tries to remove the deploy key
-it just registered. After a lost connection or manual registration, check
-**Settings → Deploy keys** on GitHub and remove any unused key. A retry uses
-the existing local key. Run `mise bootstrap pull status` to check the service.
+The invitation is valid for ten minutes. Once both sides approve the key
+exchange, you can take your time reviewing the preview. Keep both terminals open.
+If installation explicitly fails or you cancel the offer, mise tries to remove
+the key it just registered. If the final confirmation is lost, the service may
+already be running, so access stays in place. Check `sudo mise bootstrap pull status`
+on the new computer. After a lost connection or manual registration, check
+**Settings → Deploy keys** on GitHub and remove any unused key.
+If you stop before installation, a retry uses
+the existing local key. If you abandon setup, remove that unused local key
+with `sudo mise bootstrap pull uninstall --deploy-key example/workstation`.
+If installation fails after writing the pin, inspect `sudo mise bootstrap pull status`.
+Setup refuses to overwrite a pin or service. To discard this failed installation
+before starting over, use `sudo mise bootstrap pull uninstall --purge`.
+This deletes the whole local pull directory, including other deploy keys.
 
 ### Prepare setup with an agent
 

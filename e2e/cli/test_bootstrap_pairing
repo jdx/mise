@@ -34,6 +34,8 @@ assert "$pull --user ops --interval 5m | jq -r '.pull | [.user, .interval, .ref,
 assert "$pull --branch live --skip-signature-verification | jq -r '.pull.verify_signatures'" false
 assert "$pull --direct | jq -r '.offer | join(\" \")'" 'mise bootstrap offer --direct'
 assert "$pull | jq -r '.setup | join(\" \")'" 'mise bootstrap setup --repo example/workstation --pull'
+assert_fail "mise --no-hooks bootstrap setup --plan --repo example/workstation --pull" "cannot preserve --no-hooks"
+assert_fail "MISE_NO_HOOKS=1 $pull" "cannot preserve --no-hooks"
 assert_fail "$pull --interval 10s" "at least one minute"
 assert_fail "$pull --branch bad..ref" "valid branch"
 assert_fail "$pull --dry-run" "--dry-run"

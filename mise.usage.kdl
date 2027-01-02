@@ -2552,7 +2552,7 @@ Required the first time; installing again keeps the pinned one.
             flag --deploy-key-id help="GitHub deploy key ID to show in status and removal instructions" requires=--deploy-key {
                 arg <DEPLOY_KEY_ID>
             }
-            flag --review help="Verify and preview a new installation, then ask before installing its service" conflicts=--no-service requires=--deploy-key
+            flag --review help="Preview a new installation and ask before enabling the service. Verify signatures unless disabled." conflicts=--no-service requires=--deploy-key
             flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
                 long_help #"""
 The branch to follow, or a full ref such as `refs/tags/live`

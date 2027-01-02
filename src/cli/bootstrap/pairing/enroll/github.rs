@@ -3,8 +3,8 @@
 use jdx_err::{Result, bail, err};
 use std::time::Duration;
 
-pub(in super::super) struct Registration {
-    pub(in super::super) id: u64,
+pub(super) struct Registration {
+    pub(super) id: u64,
     api: String,
     client: reqwest::Client,
 }
@@ -56,7 +56,7 @@ impl Registration {
         Ok(grant)
     }
 
-    pub(in super::super) async fn revoke(&self) -> Result<()> {
+    pub(super) async fn revoke(&self) -> Result<()> {
         let response = self
             .client
             .delete(format!("{}/{}", self.api, self.id))
@@ -69,5 +69,34 @@ impl Registration {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn only_an_explicit_failure_revokes_after_handoff() {
+        for receipt in [None, Some(0), Some(1), Some(2)] {
+            let (mut setup, mut offer) = tokio::io::duplex(128);
+            let mut pending = Some(Registration {
+                id: 23,
+                api: String::new(),
+                client: reqwest::Client::new(),
+            });
+            if let Some(byte) = receipt {
+                setup.write_u8(byte).await.unwrap();
+            }
+            setup.shutdown().await.unwrap();
+            let result = super::super::wait_for_install(&mut offer, Some(23), &mut pending).await;
+            assert_eq!(result.is_ok(), receipt == Some(1));
+            assert_eq!(pending.is_some(), receipt == Some(0));
+            assert_eq!(
+                super::super::read::<Option<u64>>(&mut setup).await.unwrap(),
+                Some(23)
+            );
+        }
     }
 }

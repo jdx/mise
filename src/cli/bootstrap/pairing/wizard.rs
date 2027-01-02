@@ -100,22 +100,6 @@ impl Setup {
                 },
             )
             .section_if(
-                "Revision",
-                |s| !s.local,
-                |s, theme| {
-                    s.branch = Input::new("Branch or tag")
-                        .theme(theme)
-                        .default_value(s.branch.as_deref().unwrap_or_default())
-                        .placeholder("default branch")
-                        .run_parsed(branch)?;
-                    Ok(if manual && s.dry_run {
-                        Navigation::Done
-                    } else {
-                        Navigation::Next
-                    })
-                },
-            )
-            .section_if(
                 "Updates",
                 |s| !s.local && !s.dry_run,
                 |s, theme| {
@@ -127,6 +111,31 @@ impl Setup {
                                 .description("Fetch updates and apply them as root"),
                         )
                         .run()?;
+                    Ok(Navigation::Next)
+                },
+            )
+            .section_if(
+                "Revision",
+                |s| !s.local,
+                |s, theme| {
+                    s.branch = if s.pull {
+                        Input::new("Branch or full ref (use refs/tags/NAME for tags)")
+                            .theme(theme)
+                            .default_value(s.branch.as_deref().unwrap_or("main"))
+                            .run_parsed(|value: &str| -> Result<Option<String>> {
+                                let name = branch(value)?;
+                                crate::system::pull::validate_ref(
+                                    name.as_deref().unwrap_or("main"),
+                                )?;
+                                Ok(name)
+                            })?
+                    } else {
+                        Input::new("Branch or tag")
+                            .theme(theme)
+                            .default_value(s.branch.as_deref().unwrap_or_default())
+                            .placeholder("default branch")
+                            .run_parsed(branch)?
+                    };
                     Ok(if manual && !s.pull {
                         Navigation::Done
                     } else {
@@ -271,6 +280,10 @@ impl Setup {
     pub(super) fn validate_pull(&mut self) -> Result<()> {
         if !self.pull {
             return Ok(());
+        }
+        use crate::config::{Settings, SettingsExt};
+        if Settings::no_hooks() {
+            bail!("--pull cannot preserve --no-hooks or MISE_NO_HOOKS for future updates");
         }
         if self.local || self.dry_run {
             bail!(

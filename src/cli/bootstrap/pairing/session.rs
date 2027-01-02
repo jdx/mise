@@ -99,10 +99,24 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
+fn clone_branch(reference: &str) -> &str {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .unwrap_or(reference)
+}
+
+#[test]
+fn clone_accepts_full_pull_refs() {
+    assert_eq!(clone_branch("refs/heads/stable"), "stable");
+    assert_eq!(clone_branch("refs/tags/release/v2"), "release/v2");
+    assert_eq!(clone_branch("release/v2"), "release/v2");
+}
+
 enum Receipt {
     Snapshot(String),
     Clone,
-    Enrolled,
+    Install(Box<(transport::Stream, enroll::Installation)>),
 }
 
 impl Setup {
@@ -137,14 +151,22 @@ impl Setup {
         let checkout = staging.path().join("project");
 
         let received = timeout(WINDOW, self.receive(&network, request, &checkout, git_ref)).await;
-
-        network.close().await;
-        let receipt = received.wrap_err("setup session expired")??;
-        let digest = match receipt {
-            Receipt::Enrolled => return Ok(()),
-            Receipt::Snapshot(digest) => Some(digest),
-            Receipt::Clone => None,
+        let digest = match received {
+            // Pairing has ended. Never time out a sudo process while it is
+            // waiting for approval or running a privileged preview.
+            Ok(Ok(Receipt::Install(pair))) => {
+                let (stream, installation) = *pair;
+                let result = self.install(stream, request, installation).await;
+                network.close().await;
+                return result;
+            }
+            Ok(Ok(Receipt::Snapshot(digest))) => Ok(Some(digest)),
+            Ok(Ok(Receipt::Clone)) => Ok(None),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(err!("setup session expired")),
         };
+        network.close().await;
+        let digest = digest?;
         safe_eprintln!(
             "Received project in {}",
             review::printable(&checkout.display().to_string())
@@ -214,11 +236,8 @@ impl Setup {
     ) -> Result<Receipt> {
         let (connection, mut tls) = transport::pair(network, true, self.anonymous).await?;
         if self.pull {
-            if self.enroll(&mut tls, request, network.deadline).await? {
-                tls.shutdown().await?;
-                let (_, send) = tls.into_inner();
-                let _ = send.stopped().await;
-                return Ok(Receipt::Enrolled);
+            if let Some(installation) = self.enroll(&mut tls, request, network.deadline).await? {
+                return Ok(Receipt::Install(Box::new((tls, installation))));
             }
         } else {
             tls.write_u16(request.len().try_into()?).await?;
@@ -249,7 +268,9 @@ impl Setup {
             {
                 bail!("GitHub access declined");
             }
-            clone_git(tls, request, checkout, git_ref).await?;
+            // clone --branch needs a short name. Keep the full ref for
+            // checkout_unapproved so a tag cannot silently select a branch.
+            clone_git(tls, request, checkout, git_ref.map(clone_branch)).await?;
             // Give the offering peer time to observe the end of the HTTP/2 stream.
             let _ = timeout(Duration::from_secs(3), connection.closed()).await;
 
@@ -267,28 +288,20 @@ impl Offer {
             self.relay.as_deref(),
             self.rendezvous.as_deref(),
         )?;
-        let mut pending = None;
-        let offered = timeout(WINDOW, self.offer(&network, &mut pending)).await;
-        if let Some(grant) = pending {
-            if let Err(error) = grant.revoke().await {
-                safe_eprintln!(
-                    "Could not revoke key #{} ({error}). Remove it in GitHub Settings > Deploy keys.",
-                    grant.id
-                );
-            } else {
-                safe_eprintln!("Revoked deploy key #{} after incomplete setup.", grant.id);
-            }
-        }
-
+        let offered = match timeout(WINDOW, self.offer(&network)).await {
+            Ok(Ok(Some((stream, proposal)))) => proposal.register(stream).await,
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(err!("offer expired")),
+        };
         network.close().await;
-        offered.wrap_err("offer expired")?
+        offered
     }
 
     async fn offer(
         &self,
         network: &transport::Network<'_>,
-        pending: &mut Option<enroll::Registration>,
-    ) -> Result<()> {
+    ) -> Result<Option<(transport::Stream, enroll::Proposal)>> {
         let (connection, mut tls) = transport::pair(network, false, false).await?;
         let size = tls.read_u16().await?;
         if size == 0 {
@@ -308,10 +321,10 @@ impl Offer {
             safe_eprintln!("Snapshot received.");
         } else {
             let repo = if size == enroll::PULL {
-                let Some(repo) = self.enroll(&mut tls, network.deadline, pending).await? else {
-                    return Ok(());
-                };
-                repo
+                match self.enroll(&mut tls, network.deadline).await? {
+                    enroll::Choice::Once(repo) => repo,
+                    enroll::Choice::Ongoing(proposal) => return Ok(Some((tls, proposal))),
+                }
             } else {
                 if size > 200 {
                     bail!("invalid repository");
@@ -336,6 +349,6 @@ impl Offer {
             serve_git(tls, &repo).await?;
         }
 
-        Ok(())
+        Ok(None)
     }
 }

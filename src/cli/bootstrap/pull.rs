@@ -132,7 +132,7 @@ struct BootstrapPullInstall {
     #[usage(long, requires = "deploy_key")]
     deploy_key_id: Option<u64>,
 
-    /// Verify and preview a new installation, then ask before installing its service
+    /// Preview a new installation and ask before enabling the service. Verify signatures unless disabled.
     #[usage(long, requires = "deploy_key", conflicts = "no_service")]
     review: bool,
 
@@ -660,7 +660,14 @@ impl BootstrapPullInstall {
             );
             return Ok(());
         }
-        install_service(&pin, &paths)?;
+        if let Err(error) = install_service(&pin, &paths) {
+            if self.review {
+                return Err(error).wrap_err(
+                    "the new pin was written but service installation failed. Inspect mise bootstrap pull status. To discard this installation before retrying setup, use sudo mise bootstrap pull uninstall --purge (deletes all local pull state)"
+                );
+            }
+            return Err(error);
+        }
         miseprintln!("Check on it with `mise bootstrap pull status`");
         Ok(())
     }
@@ -931,9 +938,6 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     .collect()
 }
 
-/// An interval in its largest whole unit, as `--interval` takes it.
-/// The self-update interval a pin checks on, which is the default when it
-/// records none, for `pin_changes`.
 // A preview can execute arbitrary project code. Fetch and verify in a
 // disposable checkout before loading anything. The service independently
 // verifies the current tip at its first run, including if the ref advanced.
@@ -985,6 +989,7 @@ fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()>
     let mut command = Command::new(&pin.mise_bin);
     command.args(["bootstrap", "--dry-run"]);
     bootstrap_environment(&mut command, pin, &preview)?;
+    limit_config_search(&mut command, &preview)?;
     if !command.status()?.success() {
         bail!("preview failed; no service installed");
     }
@@ -999,6 +1004,8 @@ fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// The self-update interval a pin checks on, which is the default when it
+/// records none, for `pin_changes`.
 fn self_update_interval(pin: &Pin) -> String {
     if !pin.self_update {
         return "(none)".to_string();
@@ -1009,6 +1016,7 @@ fn self_update_interval(pin: &Pin) -> String {
     )
 }
 
+/// An interval in its largest whole unit, as `--interval` takes it.
 fn format_interval(secs: u64) -> String {
     if secs > 0 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
@@ -2258,6 +2266,21 @@ fn in_checkout(command: &mut Command, pin: &Pin, checkout: &Path) {
     };
 }
 
+fn limit_config_search(command: &mut Command, paths: &Paths) -> Result<()> {
+    // config search walks up from the canonical checkout, so the ceiling must
+    // be canonical too: macOS's /var is a link to /private/var
+    let ceiling = dunce::canonicalize(&paths.dir)?;
+    if command.get_current_dir().is_none() {
+        command.current_dir(&ceiling);
+    }
+    command
+        .env("MISE_CEILING_PATHS", &ceiling)
+        .env_remove("MISE_CD")
+        .env_remove("MISE_PROFILE")
+        .env_remove("MISE_ENVIRONMENT");
+    Ok(())
+}
+
 /// Runs a mise command for the run with nobody to answer a prompt: stdin is
 /// closed, the output goes to the log, and config search stops at the pull
 /// directory. The run's timeout stops it like the bootstrap. `spawned` is set
@@ -2269,25 +2292,12 @@ fn run_logged(
     what: &str,
     spawned: &mut bool,
 ) -> Result<()> {
-    // config search walks up from the canonical checkout, so the ceiling must
-    // be canonical too: macOS's /var is a link to /private/var
-    let ceiling = dunce::canonicalize(&paths.dir)?;
-    if command.get_current_dir().is_none() {
-        command.current_dir(&ceiling);
-    }
+    limit_config_search(&mut command, paths)?;
     command
         .stdin(Stdio::null())
         .stdout(log.file.try_clone()?)
         .stderr(log.file.try_clone()?)
-        // config search stops at the pull directory: a mise.toml above it is
-        // not part of what was verified
-        .env("MISE_CEILING_PATHS", &ceiling)
-        .env("MISE_YES", "1")
-        // a MISE_CD from the service's environment would move the command
-        // out of the verified checkout
-        .env_remove("MISE_CD")
-        .env_remove("MISE_PROFILE")
-        .env_remove("MISE_ENVIRONMENT");
+        .env("MISE_YES", "1");
     let mut child = command
         .spawn()
         .wrap_err_with(|| format!("running {what}"))?;
@@ -2495,6 +2505,34 @@ mod tests {
         assert!(!finished.status.success());
         assert!(finished.output.contains("first"));
         assert!(finished.output.contains("second"));
+    }
+
+    #[test]
+    fn preview_and_service_stay_in_the_verified_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_owned());
+        std::fs::create_dir(paths.checkout())?;
+        let mut command = Command::new("mise");
+        let mut pin = pinned();
+        pin.user = None;
+        bootstrap_environment(&mut command, &pin, &paths)?;
+        limit_config_search(&mut command, &paths)?;
+        let env = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        use std::ffi::OsStr;
+        assert_eq!(
+            command.get_current_dir(),
+            Some(dunce::canonicalize(paths.checkout())?.as_path())
+        );
+        assert_eq!(
+            env[OsStr::new("MISE_CEILING_PATHS")],
+            Some(dunce::canonicalize(dir.path())?.as_os_str())
+        );
+        for name in ["MISE_CD", "MISE_PROFILE", "MISE_ENVIRONMENT"] {
+            assert_eq!(env[OsStr::new(name)], None);
+        }
+        Ok(())
     }
 
     fn pinned() -> Pin {

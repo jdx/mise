@@ -7,7 +7,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-pub(super) use github::Registration;
+use github::Registration;
 use jdx_err::{Result, WrapErr, bail};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::Command, time::Instant};
@@ -121,19 +121,18 @@ impl Offer {
         &self,
         stream: &mut transport::Stream,
         deadline: Instant,
-        pending: &mut Option<Registration>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Choice> {
         let request: Request = read(stream).await?;
         let repo = wizard::repo_name(&request.repo)?;
         safe_eprintln!("This computer can add a read-only deploy key to {repo} on GitHub.");
         safe_eprintln!(
-            "The other computer keeps the private key and can read the entire repository, including future changes, even while you are offline."
+            "The other computer keeps the private key in its root-owned pull directory. It can read this entire repository and future changes until you revoke access, even while you are offline."
         );
         safe_eprintln!("It cannot push with this key. Your GitHub token stays here.");
         safe_eprintln!("Revoke access at https://github.com/{repo}/settings/keys");
         if !wizard::ongoing(deadline).await? {
             send(stream, &Access::Once).await?;
-            return Ok(Some(repo));
+            return Ok(Choice::Once(repo));
         }
         let signer = if request.unsigned {
             safe_eprintln!("The other computer requested updates without signature verification.");
@@ -150,11 +149,37 @@ impl Offer {
         if !key.starts_with("ssh-ed25519 ") {
             bail!("expected an Ed25519 deploy key");
         }
+        Ok(Choice::Ongoing(Proposal { repo, key, fp }))
+    }
+}
+
+pub(super) enum Choice {
+    Once(String),
+    Ongoing(Proposal),
+}
+
+pub(super) struct Proposal {
+    repo: String,
+    key: String,
+    fp: String,
+}
+
+impl Proposal {
+    // The pairing timeout must not drop a successful POST before its
+    // response has supplied the ID needed for revocation. The API client
+    // bounds each request independently. A second interrupt forces exit.
+    pub(super) async fn register(self, mut stream: transport::Stream) -> Result<()> {
+        let Self { repo, key, fp } = self;
         safe_eprintln!("Deploy key    {fp}");
+        safe_eprintln!(
+            "If interrupted, check https://github.com/{repo}/settings/keys for this fingerprint."
+        );
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        let mut pending = None;
         let id = match Registration::create(&repo, &key, &fp).await {
             Ok(grant) => {
                 let id = grant.id;
-                *pending = Some(grant);
+                pending = Some(grant);
                 safe_eprintln!(
                     "Added read-only deploy key #{id} to {repo}. Waiting for installation."
                 );
@@ -168,18 +193,66 @@ impl Offer {
                     "An administrator can add this key manually with write access disabled:\n{key}"
                 );
                 safe_eprintln!("Remove a manually added key yourself if setup stops.");
-                confirm("Has an administrator added this read-only key?", deadline).await?;
+                if crate::ui::ctrlc::is_cancelled() {
+                    bail!("registration interrupted");
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => bail!("registration interrupted"),
+                    answer = confirm("Has an administrator added this read-only key?", Instant::now() + super::WINDOW) => answer?,
+                }
                 None
             }
         };
-        send(stream, &id).await?;
-        if stream.read_u8().await? != 1 {
-            bail!("setup cancelled");
+        let result = if crate::ui::ctrlc::is_cancelled() {
+            Err(jdx_err::err!("registration interrupted"))
+        } else {
+            tokio::select! {
+                biased;
+                result = wait_for_install(&mut stream, id, &mut pending) => result,
+                _ = tokio::signal::ctrl_c() => Err(jdx_err::err!("installation interrupted")),
+            }
+        };
+        if let Some(grant) = pending {
+            if let Err(error) = grant.revoke().await {
+                safe_eprintln!(
+                    "Could not revoke key #{} ({error}). Remove {fp} at https://github.com/{repo}/settings/keys.",
+                    grant.id
+                );
+            } else {
+                safe_eprintln!("Revoked deploy key #{} after incomplete setup.", grant.id);
+            }
         }
-        *pending = None;
-        safe_eprintln!("The other computer installed automatic updates.");
-        Ok(None)
+        result
     }
+}
+
+// A lost receipt can mean the service already started. Only an explicit
+// failure (or an interrupt by the offering operator) rolls back a grant
+// once setup has permission to install.
+async fn wait_for_install(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    id: Option<u64>,
+    pending: &mut Option<Registration>,
+) -> Result<()> {
+    send(stream, &id).await?;
+    match stream.read_u8().await {
+        Ok(1) => {
+            *pending = None;
+            safe_eprintln!("The other computer installed automatic updates.");
+            Ok(())
+        }
+        Ok(0) => bail!("the other computer cancelled setup or could not install automatic updates"),
+        _ => {
+            *pending = None;
+            bail!(
+                "installation outcome unknown. Access was left in place. Check sudo mise bootstrap pull status on the other computer and remove the key in GitHub Settings > Deploy keys if unused"
+            )
+        }
+    }
+}
+
+pub(super) struct Installation {
+    allowed: Option<tempfile::NamedTempFile>,
 }
 
 impl Setup {
@@ -199,13 +272,13 @@ impl Setup {
         Ok(cmd)
     }
 
-    /// Returns false only when both operators chose one-time setup instead.
+    /// Returns None only when both operators chose one-time setup instead.
     pub(super) async fn enroll(
         &self,
         stream: &mut transport::Stream,
         repo: &str,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> Result<Option<Installation>> {
         stream.write_u16(PULL).await?;
         send(
             stream,
@@ -224,7 +297,7 @@ impl Setup {
                 deadline,
             )
             .await?;
-            return Ok(false);
+            return Ok(None);
         };
         let allowed = match (self.skip_signature_verification, signer) {
             (false, Some(key)) => {
@@ -264,8 +337,38 @@ impl Setup {
         }
         let (key, fp) = public_key(std::str::from_utf8(&output.stdout)?)?;
         safe_eprintln!("Deploy key    {fp}");
+        safe_eprintln!(
+            "If you stop here, remove the unused local key with sudo mise bootstrap pull uninstall --deploy-key {repo}"
+        );
         send(stream, &key).await?;
-        let id: Option<u64> = read(stream).await?;
+        Ok(Some(Installation { allowed }))
+    }
+
+    pub(super) async fn install(
+        &self,
+        mut stream: transport::Stream,
+        repo: &str,
+        Installation { allowed }: Installation,
+    ) -> Result<()> {
+        let id: Option<u64> = tokio::time::timeout(super::WINDOW, read(&mut stream))
+            .await
+            .wrap_err("timed out waiting for deploy key registration")??;
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        let installed = self.run_install(repo, id, allowed).await;
+        stream.write_u8(u8::from(installed.is_ok())).await
+            .wrap_err("could not report installation result. Check sudo mise bootstrap pull status and GitHub Settings > Deploy keys")?;
+        stream.shutdown().await?;
+        let (_, send) = stream.into_inner();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped()).await;
+        installed
+    }
+
+    async fn run_install(
+        &self,
+        repo: &str,
+        id: Option<u64>,
+        allowed: Option<tempfile::NamedTempFile>,
+    ) -> Result<()> {
         let mut cmd = Self::privileged()?;
         cmd.args([
             "install",
@@ -292,16 +395,11 @@ impl Setup {
         for env in crate::env::MISE_ENV.iter() {
             cmd.args(["--env", env]);
         }
-        let status = tokio::process::Command::from(cmd)
-            .kill_on_drop(true)
-            .status()
-            .await?;
+        let status = tokio::process::Command::from(cmd).status().await?;
         if !status.success() {
             bail!("automatic update installation cancelled or failed");
         }
-        stream.write_u8(1).await?;
-        stream.flush().await?;
-        Ok(true)
+        Ok(())
     }
 }
 #[cfg(test)]
