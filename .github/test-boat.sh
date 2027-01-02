@@ -126,6 +126,7 @@ budget '' "$plan" 0 ''
 budget '' 'invalid'
 budget '' "$plan$plan"
 for change in '.teamId="team"' '.canStart=false' '.pastDue=true' '.sandboxPlanKey="trial"' \
+	'del(.sandboxPlanKey)' '.sandboxPlanKey=null' '.sandboxPlanKey=""' '.sandboxPlanKey=" "' \
 	'.sandboxPlanDollars=20' '.machineTypes[0].available=false' '.activeSandboxes=2' \
 	'.planIncluded.vmHoursRemaining=27' '.planIncluded.vmHoursRemaining="100"' \
 	'.planIncluded.periodEnd="2020-01-01T00:00:00Z"' 'del(.overagePrices)' 'del(.planIncluded)'; do

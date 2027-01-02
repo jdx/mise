@@ -119,7 +119,8 @@ jobs:
             jq -es '
               length == 1 and (.[0] |
                 .ok == true and .teamId == null and .pastDue == false and
-                .canStart == true and .sandboxPlanKey != "trial" and
+                .canStart == true and
+                (.sandboxPlanKey | type == "string" and test("^[^[:space:]]+$") and . != "trial") and
                 (.sandboxPlanDollars | type == "number" and . >= 100) and
                 (.activeSandboxes | type == "number" and . >= 0) and
                 (.maxActiveSandboxes | type == "number") and
