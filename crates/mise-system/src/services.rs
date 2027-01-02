@@ -186,12 +186,49 @@ pub fn select_pending(
         .collect()
 }
 
-pub(crate) fn user_unit_name(name: &str, service: &ServiceTomlConfig) -> String {
+fn user_unit_name(name: &str, service: &ServiceTomlConfig) -> String {
     if service.adopts_existing_unit() {
         effective_unit(name).into_owned()
     } else {
         format!("dev.mise.{name}.service")
     }
+}
+
+/// A systemd-only command should validate conflicts only for declarations
+/// affecting its units. A managed user service owns its sibling timer too.
+pub(crate) fn prerequisite_sources(
+    declarations: &[Declaration],
+    units: &[crate::systemd::SystemdRequest],
+) -> indexmap::IndexSet<String> {
+    let mut targets = units
+        .iter()
+        .filter(|unit| !unit.is_absent())
+        .flat_map(|unit| std::iter::once(unit.unit.clone()).chain(unit.activation_targets()))
+        .collect::<std::collections::HashSet<_>>();
+    for (name, (service, _)) in declarations {
+        if defines_user_service(service) {
+            let unit = user_unit_name(name, service);
+            let timer = format!("dev.mise.{name}.timer");
+            if targets.contains(&unit) || targets.contains(&timer) {
+                targets.insert(unit);
+                targets.insert(timer);
+            }
+        }
+    }
+    declarations
+        .iter()
+        .filter(|(name, (service, _))| {
+            service.scope() == ServiceScope::User
+                && targets.contains(&user_unit_name(name, service))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn defines_user_service(service: &ServiceTomlConfig) -> bool {
+    service.scope() == ServiceScope::User
+        && !service.adopts_existing_unit()
+        && service.state != ServiceState::Absent
 }
 
 /// A second declaration for the same unit must not start it before the
@@ -210,13 +247,8 @@ pub(crate) fn share_required_paths(
     }
     let defined = declarations
         .iter()
-        .filter_map(|(name, (service, _))| {
-            (service.scope() == ServiceScope::User
-                && !service.adopts_existing_unit()
-                && service.state != ServiceState::Absent)
-                .then_some(name.clone())
-        })
-        .collect::<std::collections::HashSet<_>>();
+        .filter(|(_, (service, _))| defines_user_service(service))
+        .map(|(name, _)| name.as_str());
     let key = |name: &str, service: &ServiceTomlConfig| {
         let user = service.scope() == ServiceScope::User;
         let unit = if user {
@@ -224,16 +256,6 @@ pub(crate) fn share_required_paths(
         } else {
             effective_unit(name).into_owned()
         };
-        // A managed user service also owns its sibling timer, which can
-        // activate the service without an explicit start.
-        if user
-            && let Some(owner) = unit
-                .strip_prefix("dev.mise.")
-                .and_then(|s| s.strip_suffix(".timer"))
-            && defined.contains(owner)
-        {
-            return (user, format!("dev.mise.{owner}.service"));
-        }
         (user, unit)
     };
 
@@ -253,7 +275,7 @@ pub(crate) fn share_required_paths(
                 .extend(service.requires_paths.iter().cloned());
         }
     }
-    crate::systemd::inherit_required_paths(&mut user_paths, units);
+    crate::systemd::inherit_required_paths(&mut user_paths, units, defined);
     for (name, (service, _)) in declarations {
         let (user, unit) = key(name, service);
         let paths = if user { &user_paths } else { &system_paths };

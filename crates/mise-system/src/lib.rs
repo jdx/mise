@@ -2512,17 +2512,8 @@ pub fn systemd_from_config(config: &Config) -> Result<Vec<SystemdRequest>> {
     #[cfg(target_os = "linux")]
     if !units.is_empty() {
         let mut units = units;
-        // Systemd-only commands need only services which could supply
-        // prerequisites to these units, not conflicts in unrelated roots.
-        let targets = units
-            .iter()
-            .filter(|unit| !unit.is_absent())
-            .flat_map(|unit| std::iter::once(unit.unit.clone()).chain(unit.activation_targets()))
-            .collect::<std::collections::HashSet<_>>();
-        let mut services = services_common::raw_declarations(config, |name, service| {
-            service.scope() == services_common::ServiceScope::User
-                && !service.requires_paths.is_empty()
-                && targets.contains(&services::user_unit_name(name, service))
+        let mut services = services_common::raw_declarations(config, |all| {
+            Some(services::prerequisite_sources(all, &units))
         })?;
         services::share_required_paths(&mut services, &mut units);
         return Ok(units);

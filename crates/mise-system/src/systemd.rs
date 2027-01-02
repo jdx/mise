@@ -524,11 +524,21 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
 /// (After/Before) must not defer an unrelated service. Do this before status
 /// filtering, while the target of an already-installed timer is still known.
 #[cfg(target_os = "linux")]
-pub(crate) fn inherit_required_paths(
+pub(crate) fn inherit_required_paths<'a>(
     paths: &mut IndexMap<String, IndexSet<String>>,
     units: &mut [SystemdRequest],
+    defined: impl Iterator<Item = &'a str>,
 ) {
     let mut dependents: IndexMap<String, Vec<String>> = IndexMap::new();
+    for name in defined {
+        let service = format!("dev.mise.{name}.service");
+        let timer = format!("dev.mise.{name}.timer");
+        dependents
+            .entry(service.clone())
+            .or_default()
+            .push(timer.clone());
+        dependents.entry(timer).or_default().push(service);
+    }
     for req in units.iter().filter(|req| !req.is_absent()) {
         if !req.requires_paths.is_empty() {
             paths

@@ -203,7 +203,7 @@ pub fn user_service_names(config: &Config) -> Result<Vec<String>> {
 pub(crate) fn compose_declarations(
     config: &Config,
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
-    let declarations = raw_declarations(config, |_, _| true)?;
+    let declarations = raw_declarations(config, |_| None)?;
     #[cfg(target_os = "linux")]
     {
         let mut declarations = declarations;
@@ -222,28 +222,40 @@ pub(crate) fn compose_declarations(
     Ok(declarations)
 }
 
+pub(crate) type Declaration = (String, (ServiceTomlConfig, ResourceOrigin));
+
 pub(crate) fn raw_declarations(
     config: &Config,
-    include: impl Fn(&str, &ServiceTomlConfig) -> bool,
+    select: impl FnOnce(&[Declaration]) -> Option<IndexSet<String>>,
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
     let mut composed: IndexMap<String, (ServiceTomlConfig, ResourceOrigin)> = IndexMap::new();
-    for config_files in config.bootstrap_config_maps() {
-        for (name, declaration) in services_from_config_files(&config_files) {
-            if declaration.0.skip || !include(&name, &declaration.0) {
+    let declarations = config
+        .bootstrap_config_maps()
+        .into_iter()
+        .flat_map(|files| services_from_config_files(&files))
+        .filter(|(_, (service, _))| !service.skip)
+        .collect::<Vec<_>>();
+    // Select names first. A conflicting declaration of a selected name
+    // must still be checked even if it has a different scope or no paths.
+    let selected = select(&declarations);
+    for (name, declaration) in declarations {
+        if selected
+            .as_ref()
+            .is_some_and(|names| !names.contains(&name))
+        {
+            continue;
+        }
+        if let Some(existing) = composed.get(&name) {
+            if existing.0 == declaration.0 {
                 continue;
             }
-            if let Some(existing) = composed.get(&name) {
-                if existing.0 == declaration.0 {
-                    continue;
-                }
-                bail!(
-                    "conflicting bootstrap service declarations for {name}\n\n  first:\n    {}\n\n  second:\n    {}",
-                    existing.1.conflict_description(),
-                    declaration.1.conflict_description(),
-                );
-            }
-            composed.insert(name, declaration);
+            bail!(
+                "conflicting bootstrap service declarations for {name}\n\n  first:\n    {}\n\n  second:\n    {}",
+                existing.1.conflict_description(),
+                declaration.1.conflict_description(),
+            );
         }
+        composed.insert(name, declaration);
     }
     Ok(composed)
 }
