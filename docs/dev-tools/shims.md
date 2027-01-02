@@ -621,7 +621,14 @@ declaration; run `mise reshim` after editing one by hand.
 The shims directory serves every project, so `mise reshim` in one project keeps
 the bootstrap shims of lazy tools that other projects declare. The next
 `mise reshim` removes them once the config that declares the tool drops it or is
-deleted. If mise cannot tell which lazy tools another project's config declares,
+deleted, or once nothing can use it there because of
+[`disable_tools`](/configuration/settings.html#disable_tools),
+[`enable_tools`](/configuration/settings.html#enable_tools),
+[`disable_backends`](/configuration/settings.html#disable_backends) or
+[`enable_backends`](/configuration/settings.html#enable_backends). Reshim goes by
+the config files of each project, so a project that sets `disable_tools = []`
+keeps the shim of a tool that global config disables. It ignores these settings
+in variables such as `MISE_DISABLE_TOOLS`, which narrow one command. If mise cannot tell which lazy tools another project's config declares,
 for example because the file is not valid TOML, reshim keeps every existing shim
 until it can.
 

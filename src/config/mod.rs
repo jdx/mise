@@ -83,6 +83,7 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+pub(crate) use filenames::TOML_CONFIG_FILENAMES;
 #[cfg(nix_store)]
 pub(crate) use filenames::all_config_files;
 pub(crate) use filenames::enabled_version_filenames;
@@ -90,7 +91,7 @@ pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     environment_file_above, has_own_config_filename, trust_config_filenames,
 };
-use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
+use filenames::{discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
     GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, TASK_ENV_GLOBAL_CONFIG_FILES,
     TASK_ENV_SYSTEM_CONFIG_FILES, global_folder_fragment,

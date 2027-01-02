@@ -109,6 +109,7 @@ mod which;
 pub(crate) use self::cli_version::{
     parse_cli_version_output, semver_version_from_toolsets_or_path,
 };
+pub(crate) use self::enablement::is_backend_name_allowed_by;
 pub use self::enablement::{
     denied_backends_hint, ensure_backend_enabled, is_backend_name_allowed,
     is_disabled_backend_type, removed_backend_error,

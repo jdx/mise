@@ -37,6 +37,15 @@ pub fn is_backend_name_allowed(backend: &str) -> bool {
     backend_name_denial(backend).is_none()
 }
 
+/// [`is_backend_name_allowed`] for other settings than those of this process.
+pub(crate) fn is_backend_name_allowed_by(
+    backend: &str,
+    disabled: &[String],
+    enabled: &[String],
+) -> bool {
+    backend_list_denial(backend, disabled, enabled).is_none()
+}
+
 fn backend_type_denial(backend_type: &BackendType) -> Option<BackendDenial> {
     backend_type.disable_key().and_then(backend_name_denial)
 }
