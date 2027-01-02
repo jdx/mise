@@ -76,6 +76,22 @@ gh_api --paginate "repos/${GITHUB_REPOSITORY:-jdx/mise}/releases?per_page=100" |
 		.[] | [.tag_name, (.published_at | fromdateiso8601)] | @tsv
 	' >"$release_index"
 awk -v tag="$TAG" '$1 == tag { found = 1 } END { exit !found }' "$release_index"
+# Index generation can wait for an API reset. Recheck under publish-version's
+# shared concurrency group immediately before changing any live keys.
+latest=$(gh_api "repos/${GITHUB_REPOSITORY:-jdx/mise}/releases/latest" --jq '.tag_name')
+if [[ $latest != "$TAG" ]]; then
+	echo "Refusing to promote $TAG (latest stable release is $latest)" >&2
+	exit 1
+fi
+
+# Older tags staged directly to live paths. New stages write this marker
+# *first*, so an interrupted stage cannot be mistaken for a legacy release.
+marker="$TAG/promotion.json"
+keys=$(aws s3api list-objects-v2 --bucket mise --prefix "$marker" --query 'Contents[].Key' --output text | tr '\t' '\n')
+if grep -qxF "$marker" <<<"$keys"; then
+	python3 "$(dirname "${BASH_SOURCE[0]}")/release-bucket.py" promote "$TAG"
+fi
+
 aws s3 cp "$release_index" s3://mise/releases.tsv \
 	--cache-control "max-age=300,s-maxage=300,public" \
 	--no-progress --content-type "text/plain"
