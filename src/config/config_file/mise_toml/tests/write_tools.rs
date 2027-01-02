@@ -12,11 +12,11 @@ fn write_config(body: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Runs `f` with `p`, the random path from [`write_config`], replaced in its snapshots. It can be
-/// shortened to start with `~`, and debug output doubles the backslashes of a Windows path.
+/// shortened to start with `~`, and debug output escapes it, such as the backslashes on Windows.
 fn with_stable_config_path(p: &Path, f: impl FnOnce()) {
     let paths = [p.to_string_lossy().into_owned(), file::display_path(p)]
         .into_iter()
-        .flat_map(|path| [path.replace('\\', r"\\"), path])
+        .flat_map(|path| [format!("{path:?}").trim_matches('"').to_string(), path])
         .map(|path| regex::escape(&path))
         .collect::<Vec<_>>();
     let filters = paths
