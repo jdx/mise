@@ -91,6 +91,8 @@ path = "src/main.rs"
 
 [profile.release]
 # debug = 0 # note that higher levels greatly increase the binary size for linux
+# Keep unwinding here, unlike `serious`: with `panic = "abort"`, a Lua error in a
+# vfox plugin ends mise on Windows (see scripts/build-tarball.ps1).
 
 [profile.serious]
 inherits = "release"

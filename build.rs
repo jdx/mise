@@ -35,6 +35,7 @@ fn main() -> Result<()> {
     }
     built::write_built_file()?;
     link_without_pie();
+    link_for_macos_12();
     embed_utf8_manifest();
     build_enclave_helper()?;
 
@@ -168,22 +169,70 @@ fn embed_utf8_manifest() {
     }
 }
 
-/// Release builds for Linux GNU set `MISE_NO_PIE=1` (see scripts/build-tarball.sh)
-/// to link the `mise` executable at a fixed address. As a position-independent
-/// executable, mise makes the dynamic loader patch about 300k pointers on every
-/// launch, which copies roughly 2k pages and dominates the startup of short
-/// commands such as `hook-env`. Linked non-PIE, those pointers are final in the
-/// file. Dependencies are still compiled position-independent; the flag reaches
-/// only bin targets, so no shared library is linked with it. musl is left out on
-/// purpose: its static-PIE start code crashes when linked with `-no-pie`, and
-/// the alternative, `-C relocation-model=static`, is not something a build
-/// script can set.
+/// Cargo's `PROFILE` is `release` for every profile that inherits from it, such
+/// as `serious`, and `debug` for the development and test ones.
+fn is_release_profile() -> bool {
+    env::var("PROFILE").as_deref() == Ok("release")
+}
+
+/// Links the `mise` executable at a fixed address in release builds for Linux
+/// GNU. As a position-independent executable, mise makes the dynamic loader
+/// patch about 300k pointers on every launch, which copies roughly 2k pages and
+/// dominates the startup of short commands such as `hook-env`. Linked non-PIE,
+/// those pointers are final in the file. Dependencies are still compiled
+/// position-independent; the flag reaches only bin targets, so no shared library
+/// is linked with it.
+///
+/// `MISE_NO_PIE=0` keeps the position-independent executable, for a packager who
+/// wants address randomization for mise's own code. `MISE_NO_PIE=1` links
+/// without it in any profile. Without either, only the architectures of the
+/// official binaries change, and not when `RUSTFLAGS` already chooses a
+/// relocation model.
+///
+/// Static executables are left out on purpose (musl, and GNU with
+/// `+crt-static`): their static-PIE start code crashes when linked with
+/// `-no-pie`, and the alternative, `-C relocation-model=static`, is not something
+/// a build script can set.
 fn link_without_pie() {
     println!("cargo:rerun-if-env-changed=MISE_NO_PIE");
     let linux_gnu = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu");
-    if linux_gnu && env::var("MISE_NO_PIE").as_deref() == Ok("1") {
+    let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+        .is_ok_and(|features| features.split(',').any(|f| f == "crt-static"));
+    if !linux_gnu || crt_static {
+        return;
+    }
+    let no_pie = match env::var("MISE_NO_PIE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => {
+            let released_arch = matches!(
+                env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+                Ok("x86_64" | "aarch64" | "arm")
+            );
+            let model_chosen = env::var("CARGO_ENCODED_RUSTFLAGS")
+                .is_ok_and(|flags| flags.contains("relocation-model"));
+            is_release_profile() && released_arch && !model_chosen
+        }
+    };
+    if no_pie {
         println!("cargo:rustc-link-arg-bins=-no-pie");
+    }
+}
+
+/// Links the `mise` executable for macOS 12 or newer in release builds, where
+/// rustc's own default is macOS 11. From macOS 12 on, the linker emits chained
+/// fixups (`LC_DYLD_CHAINED_FIXUPS`), which dyld applies lazily per page instead
+/// of interpreting about 170k rebase and bind opcodes on every launch. An
+/// explicit `MACOSX_DEPLOYMENT_TARGET`, which scripts/build-tarball.sh sets too,
+/// wins.
+fn link_for_macos_12() {
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && is_release_profile()
+        && env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none()
+    {
+        println!("cargo:rustc-link-arg-bins=-mmacosx-version-min=12.0");
     }
 }
 
