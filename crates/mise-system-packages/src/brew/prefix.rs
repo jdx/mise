@@ -597,7 +597,7 @@ mod tests {
         let ruby = dir.join("ruby");
         mise_util::file::write(&ruby, "")?;
         // whatever the umask gave them
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
         std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755))?;
         assert!(may_run(&ruby));

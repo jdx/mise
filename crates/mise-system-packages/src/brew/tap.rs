@@ -1362,7 +1362,7 @@ mod tests {
             mise_util::file::create_dir_all(dir)?;
             mode(dir, 0o755)?;
         }
-        mode(&root, 0o755)?;
+        mode(&root, 0o700)?;
         let ruby = safe.join("ruby");
         mise_util::file::write(&ruby, "#!/bin/sh\n")?;
         mode(&ruby, 0o755)?;
@@ -3544,6 +3544,7 @@ end
         use std::os::unix::fs::PermissionsExt;
         let prefix = tempfile::tempdir()?;
         let prefix = prefix.path();
+        std::fs::set_permissions(prefix, std::fs::Permissions::from_mode(0o700))?;
         // exits 0 for the version check when `compatible`
         let ruby = |path: &str, compatible: bool| -> Result<PathBuf> {
             let path = prefix.join(path);
@@ -3551,7 +3552,7 @@ end
             let status = if compatible { 0 } else { 1 };
             mise_util::file::write(&path, format!("#!/bin/sh\nexit {status}\n"))?;
             // a umask such as 002 would let a group replace it
-            for path in path.ancestors().take_while(|dir| dir.starts_with(prefix)) {
+            for path in path.ancestors().take_while(|dir| *dir != prefix) {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
             }
             Ok(path)
