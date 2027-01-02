@@ -2695,6 +2695,9 @@ stays on the host either way.
             flag --dir help="Directory pull mode uses (see `install --dir`)" {
                 arg <DIR>
             }
+            flag --deploy-key help="Remove only an unused local deploy key, leaving the service alone" conflicts=--purge {
+                arg "<OWNER/REPO>"
+            }
             flag --purge help="Also delete the pull directory: the pin, state, log and checkout"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "sudo mise bootstrap pull uninstall" help="Stop and remove the pull service while keeping the pull directory"

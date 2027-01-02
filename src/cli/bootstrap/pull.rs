@@ -326,6 +326,10 @@ struct BootstrapPullUninstall {
     #[usage(long, value_name = "DIR")]
     dir: Option<PathBuf>,
 
+    /// Remove only an unused local deploy key, leaving the service alone
+    #[usage(long, value_name = "OWNER/REPO", conflicts = "purge")]
+    deploy_key: Option<String>,
+
     /// Also delete the pull directory: the pin, state, log and checkout
     #[usage(long)]
     purge: bool,
@@ -1216,6 +1220,17 @@ fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
 impl BootstrapPullUninstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
+        if let Some(name) = &self.deploy_key {
+            let url = pull::deploy::github_url(name)?;
+            if !paths.dir.is_dir() {
+                bail!("no pull directory in {}", paths.dir.display());
+            }
+            pull::create_dir(&paths)?;
+            let _lock = wait_for_runs(&paths, Some(UNINSTALL_WAIT))?;
+            let notice = pull::deploy::DeployKey::remove_unused(&paths, &url)?;
+            miseprintln!("Removed the local deploy key. {notice}");
+            return Ok(());
+        }
         // --purge deletes a whole directory, so it must be one that install
         // wrote, not a mistyped --dir
         if self.purge && paths.dir.exists() && !paths.pin().is_file() {

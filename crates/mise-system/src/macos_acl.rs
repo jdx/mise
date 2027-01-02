@@ -54,6 +54,16 @@ impl Drop for Owned {
 /// creates in the directory would get them. An ACL that cannot be read is an
 /// error, so callers fail closed.
 pub fn others_can_change(path: &Path) -> Result<Option<String>> {
+    other_grant(path, CHANGES)
+}
+
+/// ACL_READ_DATA on a file, ACL_LIST_DIRECTORY on a directory. Includes
+/// grants inherited by files created inside a private directory.
+pub fn others_can_read(path: &Path) -> Result<Option<String>> {
+    other_grant(path, 1 << 1)
+}
+
+fn other_grant(path: &Path, permissions: u64) -> Result<Option<String>> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| err!("{} contains a NUL byte", path.display()))?;
     // SAFETY: `c_path` is a NUL-terminated string that outlives the call
@@ -97,13 +107,13 @@ pub fn others_can_change(path: &Path) -> Result<Option<String>> {
                 Errno::last()
             );
         }
-        if tag != ACL_EXTENDED_ALLOW || mask & CHANGES == 0 {
+        if tag != ACL_EXTENDED_ALLOW || mask & permissions == 0 {
             continue;
         }
         if !names_root(entry)? {
             return Ok(Some(format!(
                 "an access control list entry grants another user or group {}",
-                describe(mask & CHANGES)
+                describe(mask & permissions)
             )));
         }
     }
@@ -128,6 +138,7 @@ fn names_root(entry: AclEntry) -> Result<bool> {
 /// Names the permissions in `mask` the way `ls -le` does.
 fn describe(mask: u64) -> String {
     [
+        (1 << 1, "read/list"),
         (1 << 2, "write/add_file"),
         (1 << 4, "delete"),
         (1 << 5, "append/add_subdirectory"),
@@ -190,6 +201,7 @@ mod tests {
         }
         assert!(chmod_acl(&["+a", "everyone allow read,readattr"], &file));
         assert_eq!(others_can_change(&file).unwrap(), None);
+        assert!(others_can_read(&file).unwrap().is_some());
         assert!(chmod_acl(&["+a", "everyone allow append"], &file));
         let found = others_can_change(&file).unwrap().unwrap();
         assert!(found.contains("append"), "{found}");

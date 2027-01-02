@@ -32,7 +32,7 @@ See <https://mise.jdx.dev/bootstrap/pull.html>.
 - [`mise bootstrap pull key <--repo <OWNER/REPO>> [--dir <DIR>]`](/cli/bootstrap/pull/key.html)
 - [`mise bootstrap pull run [--dir <DIR>] [--force]`](/cli/bootstrap/pull/run.html)
 - [`mise bootstrap pull status [--dir <DIR>] [-J --json]`](/cli/bootstrap/pull/status.html)
-- [`mise bootstrap pull uninstall [--dir <DIR>] [--purge]`](/cli/bootstrap/pull/uninstall.html)
+- [`mise bootstrap pull uninstall [FLAGS]`](/cli/bootstrap/pull/uninstall.html)
 
 <!-- generated reference navigation -->
 

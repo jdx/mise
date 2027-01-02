@@ -1464,6 +1464,16 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
         windows::trust_repository(&mut command, &source)?;
     }
     if let Some(key) = &pin.deploy_key {
+        // Resolve insteadOf rules without contacting a remote. A rewrite
+        // could bypass SSH or fetch a different repository using this key.
+        let mut resolve = git(&paths.checkout())?;
+        resolve.args(["ls-remote", "--get-url", "--", &pin.repository]);
+        let resolved = resolve.output().wrap_err("resolving deploy key URL")?;
+        if !resolved.status.success()
+            || resolved.stdout != format!("{}\n", pin.repository).as_bytes()
+        {
+            bail!("Git must not rewrite the pinned deploy key URL");
+        }
         key.configure(paths, &pin.repository, &mut command)?;
     }
     command.args([

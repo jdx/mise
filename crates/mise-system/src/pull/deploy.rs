@@ -39,9 +39,30 @@ pub fn github_name(url: &str) -> Result<&str> {
 
 fn directory(paths: &Paths, url: &str) -> Result<PathBuf> {
     github_name(url)?;
-    Ok(paths
+    let dir = paths
         .dir
-        .join(format!("deploy-{}", super::signers_digest(url))))
+        .join(format!("deploy-{}", super::signers_digest(url)));
+    // OpenSSH expands tokens and splits whitespace in -o options.
+    let path = dir
+        .to_str()
+        .ok_or_else(|| err!("expected a UTF-8 key directory"))?;
+    if path.contains(['%', '$', '\\', '"', '\'', '\n', '\r']) {
+        bail!("unsupported SSH expansion in pull directory");
+    }
+    Ok(dir)
+}
+
+// On macOS the staging directory can pass a read grant to new files
+// even when its mode is 0700. Check before creating any key material.
+#[cfg(target_os = "macos")]
+fn check_read_acl(path: &Path) -> Result<()> {
+    if let Some(reason) = crate::macos_acl::others_can_read(path)? {
+        bail!(
+            "unsafe deploy key permissions at {}: {reason}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn check_file(path: &Path) -> Result<()> {
@@ -74,6 +95,8 @@ impl DeployKey {
         if !dir.try_exists()? {
             let staging = tempfile::tempdir_in(&paths.dir)?;
             super::set_mode(staging.path(), 0o700)?;
+            #[cfg(target_os = "macos")]
+            check_read_acl(staging.path())?;
             let status = Command::new(&tools()?.ssh_keygen)
                 .args([
                     "-q",
@@ -97,10 +120,45 @@ impl DeployKey {
         Self::load(paths, url)
     }
 
+    /// Remove only a generated identity. Never remove the containing pull
+    /// directory, the service, or an identity referenced by the current pin.
+    /// The caller holds the pull lock.
+    pub fn remove_unused(paths: &Paths, url: &str) -> Result<String> {
+        if paths.pin().try_exists()? {
+            super::check_root_owned(paths)?;
+            let pin = super::Pin::load(paths)?;
+            if pin.repository == url && pin.deploy_key.is_some() {
+                bail!("this key is still pinned; uninstall --purge to remove the installation");
+            }
+        }
+        let dir = directory(paths, url)?;
+        if !std::fs::symlink_metadata(&dir)?.is_dir() {
+            bail!("expected a deploy key directory");
+        }
+        let notice = Self::load(paths, url)?.notice(url)?;
+        let files = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        for entry in &files {
+            if !matches!(
+                entry.file_name().to_str(),
+                Some("identity" | "identity.pub" | "known_hosts")
+            ) || !entry.file_type()?.is_file()
+            {
+                bail!("unexpected file in {}; nothing was removed", dir.display());
+            }
+        }
+        for entry in files {
+            std::fs::remove_file(entry.path())?;
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(notice)
+    }
+
     pub fn load(paths: &Paths, url: &str) -> Result<Self> {
         let dir = directory(paths, url)?;
         let private = dir.join("identity");
         check_file(&private)?;
+        #[cfg(target_os = "macos")]
+        check_read_acl(&private)?;
         let hosts = dir.join("known_hosts");
         check_file(&hosts)?;
         if std::fs::read_to_string(hosts)? != HOST {
@@ -141,14 +199,8 @@ impl DeployKey {
             bail!("the deploy key does not match the pinned public key");
         }
         let dir = directory(paths, url)?;
-        // OpenSSH expands tokens and splits whitespace in -o options.
-        let path = dir
-            .to_str()
-            .ok_or_else(|| err!("expected a UTF-8 key directory"))?;
-        if path.contains(['%', '$', '\\', '"', '\'', '\n', '\r']) {
-            bail!("unsupported SSH expansion in pull directory");
-        }
-        cmd.env("MISE_PULL_IDENTITY",dir.join("identity"))
+        cmd.env("GIT_ALLOW_PROTOCOL", "ssh")
+            .env("MISE_PULL_IDENTITY",dir.join("identity"))
             .env("MISE_PULL_HOSTS",dir.join("known_hosts"))
             .env("GIT_SSH_VARIANT","ssh")
             .env("GIT_SSH_COMMAND",r#"ssh -F /dev/null -i "$MISE_PULL_IDENTITY" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=\"$MISE_PULL_HOSTS\"""#);

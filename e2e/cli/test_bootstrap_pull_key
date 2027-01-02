@@ -9,9 +9,21 @@ create="mise bootstrap pull key --dir '$dir'"
 assert_fail "$create --repo ../other" "OWNER/REPO"
 assert_fail "mise bootstrap --dry-run pull key --dir '$dir' --repo a/b" "--dry-run"
 assert "test ! -e '$dir'"
+assert_fail "mise bootstrap pull key --dir '$dir%test' --repo example/workstation" "unsupported SSH expansion"
+if [[ $(uname) == Darwin ]]; then
+  mkdir acl
+  if chmod +a "everyone allow read,file_inherit,directory_inherit,only_inherit" acl; then
+    assert_fail "mise bootstrap pull key --dir '$PWD/acl' --repo example/workstation" "unsafe deploy key permissions"
+    chmod -RN acl
+  fi
+fi
 public=$(mise bootstrap pull key --repo example/workstation --dir "$dir")
 assert_contains "echo '$public'" "ssh-ed25519 "
 assert "$create --repo Example/Workstation" "$public"
+remove="mise bootstrap pull uninstall --dir '$dir' --deploy-key"
+assert "$create --repo example/cancelled >/dev/null"
+assert_contains "$remove example/cancelled" "Removed the local deploy key"
+assert "$create --repo example/workstation" "$public"
 other=$(mise bootstrap pull key --repo example/other --dir "$dir")
 assert "test '$public' != '$other'"
 echo "operator $other" >signers
@@ -22,9 +34,28 @@ assert "$install --interval 5m >/dev/null"
 assert_contains "mise bootstrap pull status --dir '$dir'" "Revoke deploy key #123"
 assert_contains "mise bootstrap pull status --dir '$dir'" "$public"
 assert_fail "grep -q 'PRIVATE KEY' '$dir/pull.toml'"
+assert_fail "$remove example/workstation" "still pinned"
+# Check Git's SSH invocation without connecting to the network.
+mkdir shim
+cat >shim/ssh <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$SSH_ARGS"
+exit 1
+SH
+chmod +x shim/ssh
+export SSH_ARGS="$PWD/ssh-args"
+assert_fail "PATH='$PWD/shim':\$PATH mise bootstrap pull run --dir '$dir'" "could not fetch"
+assert "grep -Fx 'IdentityAgent=none' '$SSH_ARGS'" "IdentityAgent=none"
+assert "grep -Fx 'StrictHostKeyChecking=yes' '$SSH_ARGS'" "StrictHostKeyChecking=yes"
+assert "grep -Fx 'git@github.com' '$SSH_ARGS'" "git@github.com"
+git -C "$dir/checkout" config url.https://example.invalid/.insteadOf git@github.com:
+assert_fail "PATH='$PWD/shim':\$PATH mise bootstrap pull run --dir '$dir'" "must not rewrite"
+git -C "$dir/checkout" config --unset url.https://example.invalid/.insteadOf
 # A missing or substituted identity must fail before SSH can try another key.
 key=$(grep -lF "$public" "$dir"/deploy-*/identity.pub)
 other_key=$(grep -lF "$other" "$dir"/deploy-*/identity.pub)
+assert "grep -Fx '${key%.pub}' '$SSH_ARGS'" "${key%.pub}"
+assert "grep -Fx 'UserKnownHostsFile=\"${key%/*}/known_hosts\"' '$SSH_ARGS'" "UserKnownHostsFile=\"${key%/*}/known_hosts\""
 cp "${other_key%.pub}" "${key%.pub}"
 assert_fail "mise bootstrap pull run --dir '$dir'" "does not match"
 rm "${key%.pub}"

@@ -125,6 +125,10 @@ files does **not** revoke access on GitHub. Delete the matching entry in
 **Settings → Deploy keys** when retiring a host or switching repositories.
 `pull status` shows the public key and the settings link.
 
+If you stop before installation, remove just that unused local key with
+`sudo mise bootstrap pull uninstall --deploy-key example/fleet`.
+This leaves the service and other keys alone. It refuses to remove a pinned key.
+
 ### Windows {#windows}
 
 Open PowerShell as Administrator. Use a machine-wide copy of mise and put
