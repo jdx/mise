@@ -23,8 +23,7 @@ ssh-keygen -q -t ed25519 -N '' -C ops -f "$keys/ops"
 echo "ops@example.com namespaces=\"git\" $(cat "$keys/ops.pub")" >"$keys/allowed_signers"
 
 # the pinned mise: reports its version, "updates" itself to the version in
-# ~/next-version, and runs every other command with the real mise, without
-# --self-update
+# ~/next-version, and runs every other command with the real mise
 cat <<EOF >"$bin"
 #!/usr/bin/env bash
 version=1.0.0
@@ -33,6 +32,8 @@ case "\$1" in
     # a version that cannot be read, for ~/probe-fail-<version>
     [[ ! -e "\$HOME/probe-fail-\$version" ]] || exit 1
     echo "\$version test (fake)"
+    # an executable that answers once and then cannot start
+    [[ ! -e "\$HOME/vanish-\$version" ]] || rm "\$0"
     ;;
   self-update)
     echo self-update >>"\$HOME/self-update-calls"
@@ -64,14 +65,19 @@ case "\$1" in
     fi
     ;;
   *)
+    if [[ "\$*" == "bootstrap pull run "* ]]; then
+      echo "\$*" >>"\$HOME/pull-run-calls"
+      # a newer mise keeps something in the state that an older one drops
+      if "$(command -v mise)" "\$@"; then
+        perl -pi -e 's/^\{\$/{\n  "from_newer_mise": "'"\$version"'",/' "$dir/state.json"
+        exit 0
+      fi
+      exit 1
+    fi
     echo "\$*" >>"\$HOME/mise-calls"
     # what the run had saved when the bootstrap started
     cp "$dir/state.json" "\$HOME/state-during-bootstrap" 2>/dev/null || true
-    args=()
-    for arg in "\$@"; do
-      [[ \$arg == --self-update ]] || args+=("\$arg")
-    done
-    exec "$(command -v mise)" "\${args[@]}"
+    exec "$(command -v mise)" "\$@"
     ;;
 esac
 EOF
@@ -113,16 +119,18 @@ chmod +x "$old"
 assert_fail "${install/"$bin"/"$old"} --self-update-interval 12h" "too old to read a self-update interval"
 assert_not_contains "cat '$dir/pull.toml'" "old-mise"
 
-# a new commit applies with `mise bootstrap --self-update`, which counts as a
-# check
+# a new commit updates mise before it applies, plugins included, which counts
+# as a check. With no new release, the run stays with the mise it has
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
-assert_contains "tail -1 ~/mise-calls" "bootstrap --yes --self-update"
+assert "cat ~/self-update-args" "self-update --yes"
+assert "cat ~/mise-calls" "bootstrap --yes"
+assert_fail "test -e ~/pull-run-calls"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "1.0.0"'
 assert_contains "mise bootstrap pull status --dir '$dir'" "last checked at"
 
 # so the next run, with nothing new, does not check again
-rm ~/pull-out
+rm ~/pull-out ~/self-update-calls
 assert_succeed "$pull_run"
 assert_fail "test -e ~/self-update-calls"
 assert_fail "test -e ~/pull-out"
@@ -156,6 +164,24 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    applied"
 assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 2.0.0 (self-updated from 1.0.0)"
 # the new mise does not update again
 assert "tail -1 ~/mise-calls" "bootstrap --yes"
+# it ran the rest of the pull itself and wrote the state last, so what only
+# it knows how to record is kept
+assert "cat ~/pull-run-calls" "bootstrap pull run --dir $dir"
+assert_contains "cat '$dir/state.json'" '"from_newer_mise": "2.0.0"'
+assert_contains "cat '$dir/pull.log'" "handing this run over to mise 2.0.0"
+
+# a new commit that arrives with a new release is applied and recorded by the
+# new mise too, after one update and one handover
+echo 2.5.0 >~/next-version
+rm ~/pull-run-calls ~/self-update-calls
+git -C "$repo" -c user.signingkey="$keys/ops" commit -qS --allow-empty -m v2
+assert_succeed "$pull_run"
+assert "cat ~/pull-run-calls" "bootstrap pull run --dir $dir"
+assert "cat ~/self-update-calls" "self-update"
+assert_contains "cat '$dir/state.json'" '"from_newer_mise": "2.5.0"'
+assert_contains "cat '$dir/last-applied.json'" "$(git -C "$repo" rev-parse HEAD)"
+assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 2.5.0 (self-updated from 2.0.0)"
+assert_not_contains "cat '$dir/state.json'" "reapply_"
 
 # an apply with the new mise that fails is retried with the backoff, though
 # the next check would find no newer release
@@ -177,7 +203,7 @@ assert "cat ~/pull-out" "v1"
 assert "cat ~/self-update-calls" "self-update"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "3.0.0"'
 # a retried apply still says which mise the update replaced
-assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 3.0.0 (self-updated from 2.0.0)"
+assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 3.0.0 (self-updated from 2.5.0)"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 
@@ -271,6 +297,25 @@ perl -pi -e 's/"retry_after": \d+/"retry_after": 1/' "$dir/state.json"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "6.0.0"'
+
+# a new mise that cannot start fails the run, which keeps the commit to apply
+# for when it can
+echo 7.0.0 >~/next-version
+touch ~/vanish-7.0.0
+cp "$bin" ~/mise-6
+check_due
+rm ~/pull-out
+assert_fail "$pull_run" "starting the updated mise at $bin"
+assert_fail "test -e ~/pull-out"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
+assert_contains "cat '$dir/state.json'" "reapply_pending"
+rm ~/vanish-7.0.0
+sed "s/^version=.*/version=7.0.0/" ~/mise-6 >"$bin"
+chmod +x "$bin"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 7.0.0 (self-updated from 6.0.0)"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 
 # a failed update fails the run, is retried on the next one, then backs off
 touch ~/self-update-fail
