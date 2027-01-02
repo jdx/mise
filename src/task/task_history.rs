@@ -70,7 +70,7 @@ pub struct TaskRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clx_run_id: Option<String>,
     /// The label of the task's activity in that recording. `None` if it had none, such as a
-    /// quiet task.
+    /// quiet or raw task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clx_label: Option<String>,
     pub task: String,

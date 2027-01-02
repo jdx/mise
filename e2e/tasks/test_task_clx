@@ -171,7 +171,7 @@ assert "mise tasks explain steps --json | jq '.recording | [.elapsed_ms > 0, .ba
 CLX_HISTORY=1 MISE_CLX=agent mise run steps a ::: steps b >out
 assert_contains "mise tasks explain steps 2>&1" "can't tell its steps from others"
 CLX_HISTORY=1 MISE_CLX=agent mise run muted >out
-assert_contains "mise tasks explain muted 2>&1" "because it is quiet"
+assert_contains "mise tasks explain muted 2>&1" "its steps weren't recorded"
 CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
 mkdir -p elsewhere
 assert_contains "cd elsewhere && mise tasks explain steps 2>&1" "its recording isn't here"

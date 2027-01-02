@@ -136,7 +136,7 @@ fn recorded(earlier: &[TaskRun], run: &TaskRun) -> std::result::Result<Value, &'
     let label = run
         .clx_label
         .as_deref()
-        .ok_or("it has no steps in its recording, because it is quiet")?;
+        .ok_or("its steps weren't recorded, as for a quiet, raw or interactive task")?;
     let all = snapshot_of(run).ok_or(
         "its recording isn't here: it was started in another directory, or newer recordings replaced it",
     )?;
@@ -170,7 +170,8 @@ fn snapshot_of(run: &TaskRun) -> Option<Value> {
 
 /// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to the one recorded
 /// as `label` and the steps inside it. The task comes first. `None` if anything else has the
-/// same label, such as a second run of the task: nothing says which of them is which.
+/// same label, such as a second run of the task or a step inside it: a CLX 4.4 recording
+/// doesn't keep the ID that would say which of them is the task.
 #[cfg(unix)]
 fn only_task(all: &Value, label: &str) -> Option<Value> {
     let activities = all["activities"].as_array()?;
