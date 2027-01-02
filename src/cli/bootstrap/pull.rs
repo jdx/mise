@@ -17,7 +17,10 @@ use crate::system::pull::{
     RunRecord, SelfUpdateCheck, State,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+mod destination;
+#[cfg(any(unix, windows))]
+#[cfg_attr(windows, path = "pull/executable_windows.rs")]
 pub(super) mod executable;
 #[cfg(windows)]
 mod windows;
@@ -94,9 +97,10 @@ impl BootstrapPullKey {
 ///
 /// The service runs the mise executable that first ran `install`, or
 /// `--mise-bin`. It must be owned by root and writable only by root, as must every
-/// directory above it. On Linux and macOS, `install` says how to
-/// get such a copy when it does not qualify, as in a home directory. On Windows use an administrator-protected copy in
-/// Program Files and omit `--user`.
+/// directory above it. On Windows, only administrators and SYSTEM
+/// may be able to change them. When an executable does not qualify, as in a
+/// home directory, `install` prints the commands that install a copy that does.
+/// On Windows, omit `--user`.
 ///
 /// Installing again changes only what it is given and keeps the rest of the
 /// pin, including its signers, so `sudo mise bootstrap pull install
@@ -516,15 +520,11 @@ impl BootstrapPullInstall {
         // The service runs this executable as root, so another user who could
         // replace it could run anything as root.
         if privileged || !self.no_service {
-            #[cfg(unix)]
             let dir = (self.dir.is_some() || std::env::var_os(pull::DIR_ENV).is_some())
                 .then_some(paths.dir.as_path());
-            #[cfg(unix)]
             executable::check(&pin.mise_bin, dir, |bin| {
                 executable::install_command(&crate::env::ARGS.read().unwrap(), bin, &paths)
             })?;
-            #[cfg(windows)]
-            check_executable_is_root_owned(&pin.mise_bin)?;
         }
         if pin.self_update_interval_secs.is_some() {
             check_install_flag(
@@ -1166,7 +1166,7 @@ const UNINSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 #[cfg(windows)]
 fn check_executable_is_root_owned(bin: &Path) -> Result<()> {
     pull::windows::check_executable(bin).wrap_err_with(|| {
-        format!("the pull task runs {} as SYSTEM; pass --mise-bin with an administrator-protected copy under Program Files", bin.display())
+        format!("the pull task runs {} as SYSTEM; run `mise bootstrap pull install` in an administrator terminal to get the commands for a protected copy", bin.display())
     })
 }
 

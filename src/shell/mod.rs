@@ -17,7 +17,7 @@ mod xonsh;
 mod zsh;
 
 pub use fish::escape as fish_escape;
-pub(crate) use pwsh::escape_sq as pwsh_escape_sq;
+pub use pwsh::escape_sq as pwsh_escape_sq;
 
 /// Keep the same executable for the shell wrapper and completion callbacks.
 /// On Linux current_exe resolves symlinks, losing the path an upgrade updates.

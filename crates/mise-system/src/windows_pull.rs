@@ -46,6 +46,29 @@ pub fn schtasks() -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf16(&buf[..len])?).join("schtasks.exe"))
 }
 
+/// The Program Files directory. `%ProgramFiles%` can name another one.
+pub fn program_files() -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: a null token stands for the current user, and raw receives a
+    // string that ends in a null, which CoTaskMemFree takes back either way.
+    let (result, path) = unsafe {
+        let result =
+            SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut raw);
+        let path = (result >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len))
+        });
+        CoTaskMemFree(raw.cast());
+        (result, path)
+    };
+    path.map(PathBuf::from)
+        .ok_or_else(|| jdx_err::err!("cannot locate Program Files ({result:#x})"))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     Input,
