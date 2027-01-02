@@ -177,7 +177,7 @@ function PLUGIN:PackageOutdated(ctx)
             end
         end
     end
-    local installed = "\n" .. cmd.exec("code --list-extensions --show-versions", { timeout = 20 }):lower()
+    local installed = "\n" .. cmd.exec("code --list-extensions --show-versions", { timeout = 20 }):lower() .. "\n"
     local results = {}
     for _, pkg in ipairs(ctx.packages) do
         local version = available[pkg.name:lower()]
