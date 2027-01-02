@@ -202,21 +202,24 @@ pub(super) fn only_relists_dependencies(path: &Path, before: &str, after: &str) 
 
 /// Whether two versions of the lockfile at `path` hold the same versions, each in
 /// as many places. [`changes`] alone does not see one of several copies, or one
-/// dependent, move to a version that the lockfile had already.
+/// dependent, move to a version that the lockfile had already. Only versions and
+/// Git commits count: uv also writes the time of its release cutoff.
 pub(super) fn moves_nothing(path: &Path, before: &str, after: &str) -> bool {
-    let places = |contents: &str| {
-        contents
-            .split(|c: char| !(c.is_ascii_alphanumeric() || "._+-".contains(c)))
-            .filter(|word| word.contains('.'))
-            .filter(|word| {
-                word.trim_start_matches('v')
-                    .starts_with(|c: char| c.is_ascii_digit())
-            })
-            .map(str::to_string)
-            .counts()
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || "._+-".contains(c)))
+            .filter(|word| !word.is_empty())
+    }
+    let same = || -> Result<bool> {
+        if !changes(path, before, after)?.is_empty() {
+            return Ok(false);
+        }
+        // Both hold these, as nothing was added or removed.
+        let locked = all_packages(path, before)?;
+        let locked: BTreeSet<&str> = locked.iter().flat_map(|(_, v)| words(v)).collect();
+        let places = |text| words(text).filter(|word| locked.contains(word)).counts();
+        Ok(places(before) == places(after))
     };
-    changes(path, before, after).is_ok_and(|changes| changes.is_empty())
-        && places(before) == places(after)
+    same().unwrap_or(false)
 }
 
 /// `version` of a package that came from Git at `commit`: it can move to
@@ -638,6 +641,55 @@ mod tests {
         assert!(!moves_nothing(path, &before, &moved));
         assert!(!moves_nothing(path, &before, &lock("1.0.2", "{}")));
         assert!(!moves_nothing(path, &before, "not a lockfile"));
+    }
+
+    #[test]
+    fn a_copy_that_joins_another_commit_moves() {
+        let path = Path::new("package-lock.json");
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let lock = |nested: &str| {
+            let foo = |commit: &str| {
+                format!(
+                    r#"{{"version": "1.0.0", "resolved": "git+ssh://git@github.com/acme/foo.git#{commit}"}}"#
+                )
+            };
+            format!(
+                r#"{{"name": "app", "lockfileVersion": 3, "packages": {{
+                    "": {{"dependencies": {{"a": "1", "b": "1", "foo": "github:acme/foo"}}}},
+                    "node_modules/foo": {},
+                    "node_modules/a": {{"version": "3.0.0", "dependencies": {{"foo": "github:acme/foo"}}}},
+                    "node_modules/a/node_modules/foo": {},
+                    "node_modules/b": {{"version": "3.0.0", "dependencies": {{"foo": "github:acme/foo"}}}},
+                    "node_modules/b/node_modules/foo": {}
+                }}}}"#,
+                foo(&new),
+                foo(&old),
+                foo(nested)
+            )
+        };
+        let (before, moved) = (lock(&old), lock(&new));
+        assert!(changes(path, &before, &moved).unwrap().is_empty());
+        assert!(moves_nothing(path, &before, &before));
+        assert!(!moves_nothing(path, &before, &moved));
+    }
+
+    #[test]
+    fn a_later_uv_cutoff_moves_nothing() {
+        let path = Path::new("uv.lock");
+        let lock = |seconds: &str, version: &str| {
+            format!(
+                "version = 1\n\n[options]\nexclude-newer = \"2026-12-26T11:28:{seconds}Z\"\n\n\
+                 [[package]]\nname = \"demo\"\nversion = \"{version}\"\n\
+                 source = {{ registry = \"https://pypi.org/simple\" }}\n"
+            )
+        };
+        let before = lock("57.882943704", "1.0.0");
+        assert!(moves_nothing(path, &before, &lock("58.123456789", "1.0.0")));
+        assert!(!moves_nothing(
+            path,
+            &before,
+            &lock("58.123456789", "1.0.1")
+        ));
     }
 
     #[test]
