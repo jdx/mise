@@ -259,7 +259,7 @@ impl Outdated {
                 },
             )
             .await;
-        checked.unchecked.extend(unchecked);
+        checked.unchecked.extend(unchecked.unchecked);
         let bump_available =
             if !self.json && !self.bump && outdated.is_empty() && task_updates.is_empty() {
                 let mut bumps = ts
@@ -296,7 +296,7 @@ impl Outdated {
                         },
                     )
                     .await;
-                checked.unchecked.extend(unchecked);
+                checked.unchecked.extend(unchecked.unchecked);
                 let flags = if task_bumps.iter().any(|update| update.info.bump.is_some()) {
                     "--bump --include-task-tools"
                 } else {

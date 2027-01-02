@@ -13,7 +13,8 @@ use crate::config::Config;
 use crate::task::declared_tools::TaskTool;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::{
-    OutdatedSelection, ResolveOptions, ToolRequest, ToolSource, ToolVersion, Toolset,
+    OutdatedSelection, OutdatedVersions, ResolveOptions, ToolRequest, ToolSource, ToolVersion,
+    Toolset,
 };
 
 /// A newer version of one tool of one task.
@@ -87,13 +88,14 @@ impl TaskCheck {
         &self,
         config: &Arc<Config>,
         lookup: TaskLookup<'_>,
-    ) -> (Vec<TaskUpdate>, Vec<String>) {
+    ) -> (Vec<TaskUpdate>, OutdatedVersions) {
         let mut found = vec![];
-        let mut unchecked = vec![];
+        let mut unchecked = OutdatedVersions::default();
         for layer in &self.layers {
             for (ba, tvl) in &layer.versions {
                 if tvl.versions.is_empty() && tvl.os_supported_requests().next().is_some() {
-                    unchecked.push(ba.short.clone());
+                    unchecked.unchecked.push(ba.short.clone());
+                    unchecked.unchecked_tools.insert(ba.short.clone());
                 }
             }
             let named = (!lookup.named.is_empty()).then_some(lookup.named);
@@ -111,7 +113,8 @@ impl TaskCheck {
                     },
                 )
                 .await;
-            unchecked.extend(checked.unchecked);
+            unchecked.unchecked.extend(checked.unchecked);
+            unchecked.unchecked_tools.extend(checked.unchecked_tools);
             found.push(checked.outdated);
         }
         let mut updates = vec![];

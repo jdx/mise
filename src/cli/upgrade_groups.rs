@@ -55,6 +55,7 @@ use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
 use super::lock::{LostPlatforms, LostTaskPlatforms};
+use super::upgrade::{UncheckedTaskTools, UncheckedTools};
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use super::upgrade_pr::{Comment, Outcome};
 use crate::args::ToolArg;
@@ -1275,6 +1276,9 @@ struct Context<'a> {
     found: RefCell<Vulnerable>,
     /// The `bump_when` that is false, by group.
     bump_waits: &'a BTreeMap<String, String>,
+    /// Why the group that runs now leaves some tools or packages out, whose
+    /// updates could not be looked up. It fails, with the others updated.
+    unchecked: RefCell<Vec<String>>,
 }
 
 /// The packages with an advisory that the groups of a run found, by provider and
@@ -1722,6 +1726,7 @@ async fn run_groups(
         security: false,
         only_security: &only_security,
         found: Default::default(),
+        unchecked: Default::default(),
         bump_waits: &bump_waits,
     };
     let (claims, security_claims) = if here
@@ -1869,7 +1874,8 @@ async fn run_groups(
                 watch.then_some(&mut status),
             )
         };
-        status.failed = result.is_err();
+        let unchecked = ctx.unchecked.take();
+        status.failed = result.is_err() || !unchecked.is_empty();
         // The dashboard keeps what the last regular run found.
         if !fixes_only {
             statuses.insert(name.clone(), status);
@@ -1886,6 +1892,12 @@ async fn run_groups(
             Ok(planned) => reports.extend(planned),
             Err(err) => {
                 error!("upgrade group {name}: {err:#}");
+                failed.push(name.clone());
+            }
+        }
+        if !unchecked.is_empty() {
+            error!("upgrade group {name}: {}", unchecked.join("; "));
+            if !failed.contains(name) {
                 failed.push(name.clone());
             }
         }
@@ -2257,9 +2269,23 @@ async fn run_group(
         false => regular.clone(),
     };
     let mut asked = vec![];
-    let Planned { jobs, resolved } =
-        plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
+    let Planned {
+        jobs,
+        resolved,
+        unverified,
+    } = plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
     *checks = asked;
+    let mut is_kept = false;
+    if !unverified.is_empty() {
+        // What a group takes from several places can belong together.
+        let is_mixed =
+            claims.providers.len() > 1 || !claims.tools.is_empty() || !claims.task_tools.is_empty();
+        if is_mixed {
+            bail!("{}", unverified.join("; "));
+        }
+        is_kept = !ctx.args.dry_run && has_open_pull(ctx, &branch).await?;
+        ctx.unchecked.borrow_mut().extend(unverified);
+    }
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
@@ -2310,6 +2336,7 @@ async fn run_group(
     // splits can have taken over: they go first.
     let is_unplanned = |job: &Job| ctx.security && job.packages.is_empty();
     let jobs = jobs.into_iter().filter(|job| ctx.wants(&job.branch));
+    let jobs = jobs.filter(|job| !is_kept || job.branch != branch);
     for job in jobs.sorted_by_key(is_unplanned) {
         let job_branch = job.branch.clone();
         let unplanned = is_unplanned(&job);
@@ -2343,7 +2370,8 @@ async fn run_group(
     // does not have. Its pull request closes unless someone else pushed to it,
     // but before it lands, only once the pull requests that now take its
     // update are up to date.
-    let retire = failed.is_empty() && !left_alone;
+    // One whose update could not be looked up stays as well.
+    let retire = failed.is_empty() && !left_alone && ctx.unchecked.borrow().is_empty();
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
         if live.contains(&stale)
@@ -2396,6 +2424,14 @@ struct Planned {
     jobs: Vec<Job>,
     /// For advisories, whether nothing the group takes has one any more.
     resolved: bool,
+    /// Why some packages could not be looked up.
+    unverified: Vec<String>,
+}
+
+/// Whether the group's pull request on `branch` is open. It can have an update
+/// that this run could not look up, so a run without that one leaves it alone.
+async fn has_open_pull(ctx: &Context<'_>, branch: &str) -> Result<bool> {
+    super::upgrade_pr::is_open(ctx.args.base.as_deref(), branch).await
 }
 
 /// `plan` without the updates that one of the group's open regular pull requests
@@ -2538,6 +2574,7 @@ async fn plan_group(
     // Without a provider that looked, nothing is known.
     let mut is_checked = false;
     let mut has_rest = false;
+    let mut unverified = vec![];
     for (provider, selection) in &claims.providers {
         // Only a bump can take some of this provider's packages, so while that
         // waits, they stay as they are.
@@ -2555,6 +2592,8 @@ async fn plan_group(
         let mut plan = deps_upgrade::group::plan(&req)
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
+        // The plans below are for the packages that this one found.
+        unverified.append(&mut plan.unverified);
         if let Some(found) = &plan.security {
             ctx.found.borrow_mut().add(provider, found);
             is_checked = true;
@@ -2635,6 +2674,7 @@ async fn plan_group(
         return Ok(Planned {
             jobs: with_splits(main, splits, name),
             resolved,
+            unverified,
         });
     }
     let no_tools = main.tools.is_empty() && main.task_tools.is_empty();
@@ -2649,6 +2689,7 @@ async fn plan_group(
     Ok(Planned {
         jobs: with_splits(main, splits, name),
         resolved,
+        unverified,
     })
 }
 
@@ -2844,6 +2885,23 @@ fn losing_platforms(err: &jdx_err::Report, tools: &[String]) -> Result<Vec<HeldT
     Ok(held)
 }
 
+/// `tools`, by the names the config gives them, as the ones that `unchecked` has
+/// and the others.
+fn split_unchecked(
+    unchecked: &UncheckedTools,
+    tools: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut held, mut rest) = (vec![], vec![]);
+    for name in tools {
+        let tool = name.parse::<ToolArg>()?;
+        match unchecked.tools.contains(&tool.ba.short) {
+            true => held.push(name.clone()),
+            false => rest.push(name.clone()),
+        }
+    }
+    Ok((held, rest))
+}
+
 /// A tool a group leaves at its locked version, because the version it would
 /// move to has no build for a platform the lockfile has.
 #[derive(Debug, PartialEq, Eq)]
@@ -2865,6 +2923,8 @@ async fn publish_job(
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty() || !job.task_tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
+    let is_mixed = !job.packages.is_empty();
+    let branch = job.branch.clone();
     let rebase = ctx
         .rebase
         .filter(|rebase| rebase.branch == job.branch)
@@ -2984,6 +3044,23 @@ async fn publish_job(
             Ok(outcome) => return Ok(outcome),
             Err(err) => err,
         };
+        let in_tasks = || err.downcast_ref().map(|UncheckedTaskTools(tools)| tools);
+        if let Some(unchecked) = err.downcast_ref::<UncheckedTools>().or_else(in_tasks) {
+            let (from, other) = match err.is::<UncheckedTaskTools>() {
+                true => (&mut take_from_tasks, &take),
+                false => (&mut take, &take_from_tasks),
+            };
+            let (held, rest) = split_unchecked(unchecked, from)?;
+            let is_alone = rest.is_empty() && other.is_empty() && !job.skills;
+            // What a group takes from several places can belong together.
+            if held.is_empty() || is_alone || is_mixed || has_open_pull(ctx, &branch).await? {
+                return Err(err);
+            }
+            ctx.unchecked.borrow_mut().push(format!("{err:#}"));
+            *from = rest;
+            forget_upgrade().await?;
+            continue;
+        }
         // A release can come out before all of its builds. Its tool waits for
         // them at the version it has, and the group updates the others.
         // The same tool in the other place can move to another version.

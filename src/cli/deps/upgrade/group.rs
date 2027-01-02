@@ -112,6 +112,8 @@ pub(in crate::cli) struct ProviderPlan {
     pub upgrades: Upgrades,
     /// For an update for advisories, what it found.
     pub security: Option<Security>,
+    /// Why some packages could not be looked up, which the update leaves as they are.
+    pub unverified: Vec<String>,
 }
 
 /// The packages with an advisory, for an update that takes only those.
@@ -834,7 +836,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 });
             }
         }
-        let (changes, edits) = planner::plan_group(planner, &opts).await?;
+        let (changes, edits, unverified) = planner::plan_group(planner, &opts).await?;
         let packages = planned(changes);
         if let Some(found) = &mut security {
             found.keep_planned(&packages)?;
@@ -851,6 +853,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             packages,
             upgrades,
             security,
+            unverified,
         });
     }
     let limits = Limits::new(provider, &req.exclude_packages, &req.allowed_versions)?;
@@ -882,7 +885,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             return Ok(ProviderPlan {
                 packages: vec![whole(provider)],
                 upgrades,
-                security: None,
+                ..Default::default()
             });
         }
         // The pull request applies this selection, and plans it again then.
@@ -919,7 +922,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         return Ok(ProviderPlan {
             packages,
             upgrades,
-            security: None,
+            ..Default::default()
         });
     }
     let mut lock = upgrades.locks.remove(0);
@@ -981,7 +984,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             locks: vec![lock],
             ..Default::default()
         },
-        security: None,
+        ..Default::default()
     })
 }
 
@@ -1168,6 +1171,7 @@ async fn plan_security(
             ..Default::default()
         },
         security: Some(security),
+        ..Default::default()
     };
     // uv and Bundler look for releases themselves and take the newest, not the one
     // with the fix. What needs a new requirement waits for the group's regular run.
@@ -1386,7 +1390,7 @@ async fn plan_bump(
     Ok(ProviderPlan {
         packages,
         upgrades,
-        security: None,
+        ..Default::default()
     })
 }
 

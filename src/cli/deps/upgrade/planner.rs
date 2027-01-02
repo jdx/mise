@@ -106,6 +106,8 @@ pub(super) trait Planner: Sync {
     /// group match. One that can read them from the files does so here.
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
         let plan = self.plan(root, opts).await?;
+        // The names of the others are not known.
+        plan.ensure_verified()?;
         Ok(plan.changes.into_iter().map(|change| change.name).collect())
     }
 }
@@ -173,6 +175,9 @@ pub(super) struct Plan {
     /// The commits to record for submodules, for a plan at the root of the
     /// repository.
     pub gitlinks: Gitlinks,
+    /// Why some packages stay as they are: their releases could not be read, so
+    /// nothing says whether they are up to date.
+    pub unverified: Vec<String>,
 }
 
 impl Plan {
@@ -187,6 +192,14 @@ impl Plan {
     /// lead to `target` when the plan is applied.
     pub(super) fn link(&mut self, root: &Path, path: &Path, target: &Path) {
         self.links.insert(root.join(path), root.join(target));
+    }
+
+    /// Fails unless every package could be looked up.
+    fn ensure_verified(&self) -> Result<()> {
+        if self.unverified.is_empty() {
+            return Ok(());
+        }
+        bail!("{}", self.unverified.join("; "))
     }
 
     fn into_planned(self, planner: &'static str) -> super::Planned {
@@ -307,17 +320,19 @@ pub(super) async fn names(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<B
 }
 
 /// Plans the update without printing or writing it, for a pull request
-/// group: each change with whether it is breaking, and the edits to write.
+/// group: each change with whether it is breaking, the edits to write, and why
+/// some packages could not be looked up.
 pub(super) async fn plan_group(
     planner: &dyn Planner,
     opts: &DepsUpgrade,
-) -> Result<(Vec<(PlannedChange, bool)>, super::Planned)> {
-    let plan = plan(planner, opts).await?;
+) -> Result<(Vec<(PlannedChange, bool)>, super::Planned, Vec<String>)> {
+    let mut plan = plan(planner, opts).await?;
+    let unverified = std::mem::take(&mut plan.unverified);
     let breaking = plan.changes.iter().filter(|change| !change.deferred);
     let breaking = breaking.map(|change| change.breaking).collect_vec();
     let planned = plan.into_planned(planner.name());
     let changes = planned.changes.iter().cloned().zip(breaking).collect();
-    Ok((changes, planned))
+    Ok((changes, planned, unverified))
 }
 
 /// Plans and prints the update. With `--pr`, or as one of several providers, it
@@ -330,6 +345,7 @@ pub(super) async fn run(
         bail!("--json requires --dry-run")
     }
     let plan = plan(planner, opts).await?;
+    plan.ensure_verified()?;
     if opts.json {
         miseprintln!("{}", serde_json::to_string(&plan.changes)?);
         return Ok(None);
