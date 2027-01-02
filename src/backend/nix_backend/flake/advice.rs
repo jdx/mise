@@ -47,9 +47,51 @@ pub(super) fn clone(path: &str, output: &str) -> Option<String> {
 const UNAPPROVED: &str = "evaluation requires the generated input ";
 
 /// The error for `request`, a generated input as `/nix/store/...drv^output` that nobody approved.
-#[cfg(target_os = "linux")]
 pub(super) fn unapproved(request: &str) -> String {
     format!("{UNAPPROVED}'{request}'")
+}
+
+/// The error for `request`, as [unapproved] has it, that no option allows. It is kept outside of
+/// the text of jdix's error, where a flake can write anything with `throw`.
+#[derive(Clone, Debug)]
+pub(super) struct Refused {
+    request: String,
+    /// It goes on after "but", and ends with what the user can do.
+    why: String,
+}
+
+impl Refused {
+    pub(super) fn new(request: &str, why: impl Into<String>) -> Self {
+        Self {
+            request: request.to_owned(),
+            why: why.into(),
+        }
+    }
+
+    /// What the user sees. `dir` is the flake's.
+    pub(super) fn message(&self, dir: &Path) -> String {
+        format!(
+            "the flake in {} needs {} while mise evaluates it, but {}",
+            crate::file::display_path(dir),
+            import_name(&self.request),
+            self.why
+        )
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { request, why } = self;
+        write!(f, "evaluation can't get the output '{request}', but {why}")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The name of the derivation of a `/nix/store/...drv^output`.
+fn import_name(request: &str) -> &str {
+    let drv = request.split_once(".drv^").map_or(request, |(drv, _)| drv);
+    drv.split_once('-').map_or(drv, |(_, name)| name)
 }
 
 /// The `request` of [unapproved], if `text` has that error.
@@ -68,8 +110,7 @@ pub(super) fn import(
     target: Target,
     output: &str,
 ) -> String {
-    let drv = request.split_once(".drv^").map_or(request, |(drv, _)| drv);
-    let name = drv.split_once('-').map_or(drv, |(_, name)| name);
+    let name = import_name(request);
     let needs = format!(
         "the flake in {} needs {name} to be built while mise evaluates it, and mise does that only \
          if you allow it.",
@@ -350,5 +391,16 @@ mod tests {
         assert_eq!(unapproved_import(&error), Some(request));
         let other = format!("{UNAPPROVED}'/nix/store/x.drv^dev'");
         assert_eq!(unapproved_import(&other), None);
+    }
+
+    #[test]
+    fn an_input_that_nothing_allows_says_why() {
+        let request = "/nix/store/00000000000000000000000000000000-rust-1.2.toml.drv^out";
+        let refused = Refused::new(request, "it can't. Do this");
+        assert_eq!(
+            refused.message(Path::new("/project")),
+            "the flake in /project needs rust-1.2.toml while mise evaluates it, but it can't. Do this"
+        );
+        assert_eq!(unapproved_import(&refused.to_string()), None);
     }
 }
