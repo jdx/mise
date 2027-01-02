@@ -42,6 +42,21 @@ The build needs Rust at or above the `rust-version` in `Cargo.toml`, a C
 compiler, and, with `native-tls` on Linux, `pkg-config` and the OpenSSL
 headers. See [build dependencies](/contributing.html#build-dependencies).
 
+### Position-independent executable and macOS version {#pie}
+
+Release builds link for a fast start by default. Set these environment variables
+at build time to change that:
+
+- **Linux (glibc, x64, arm64 and armv7):** the executable is not
+  position-independent, which makes short commands such as `mise hook-env` start
+  several milliseconds faster. Address space layout randomization then does not
+  cover mise's own code and data; the heap, the stack and shared libraries stay
+  randomized. If your distribution requires position-independent executables,
+  build with `MISE_NO_PIE=0`. Setting `-C relocation-model` in `RUSTFLAGS` also
+  turns this default off.
+- **macOS:** the executable needs macOS 12 or newer, which lets macOS load it
+  faster. To support macOS 11, build with `MACOSX_DEPLOYMENT_TARGET=11.0`.
+
 ## Disable self-update at build time {#disable-at-build-time}
 
 Build without the `self_update` feature. This example keeps native TLS and the

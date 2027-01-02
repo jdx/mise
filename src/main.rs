@@ -431,7 +431,7 @@ fn install_panic_hook() {
         .issues_url("https://github.com/jdx/mise/issues")
         .color(color_choice())
         .on_panic(|| {
-            // Serious release builds abort after this hook returns, so destructors
+            // Release builds abort after this hook returns, so destructors
             // and catch_unwind cleanup will not run. Terminate registered child
             // process trees synchronously while we still can.
             #[cfg(panic = "abort")]
