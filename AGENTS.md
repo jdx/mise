@@ -79,9 +79,10 @@ Labels, comments and PR descriptions have no effect.
 A push to `main` that is the squash merge of one pull request reuses its results
 if `test-ci` passed on the final head, tested on a `main` at most 24 hours older
 (`reuse-pr-ci` in `classify-changes`, `test-impl.yml`). `build-ubuntu`,
-`unit-linux` and `lint` still run if dependencies or only docs changed. Everything
-else runs the full suite: releases, stacked pull requests, direct pushes, pull
-requests and any lookup that fails. `windows-cache.yml` runs it twice a day.
+`unit-linux` and `lint` still run if dependencies or only docs changed. Every other
+push runs the full suite: merges of releases and stacked pull requests, direct
+pushes, and when the lookup fails. `windows-cache.yml` runs it twice a day. Pull
+requests never reuse results.
 
 So a green `test-ci` on `main` doesn't prove that this exact commit was tested. To
 test it, use "Re-run all jobs" on its run. Set the repository variable
