@@ -215,6 +215,9 @@ TOML
   part="__MISE_BOOTSTRAP_ACCOUNT_REPORT=1 __MISE_BOOTSTRAP_AS_USER='$(id -un)' mise bootstrap __as-user --part services --run held <'$PWD/config.tar'"
   assert_succeed "$part >account.json"
   assert "jq '.pending | length' account.json" "1"
+  # Without a pull to report to, the account's part says so itself: root has
+  # no held restart of its own to say it for.
+  assert_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' ${part/__MISE_BOOTSTRAP_ACCOUNT_REPORT=1 /} 2>&1" "pull mode on this host does not retry"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
   touch "$IDLE"
   assert_succeed "$run"
