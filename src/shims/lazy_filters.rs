@@ -11,6 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mise_config::tools::unalias_backend;
+
 use super::{
     fill_aliases, is_system_config, other_project_tools, static_shims::is_global, written_aliases,
 };
@@ -25,6 +27,7 @@ use crate::config::{
     load_config_paths_from,
 };
 use crate::file;
+use crate::registry::REGISTRY;
 
 /// Whether a tool can be used somewhere its config applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,9 +94,10 @@ impl ToolFilters {
         fill(&mut self.disable_backends, &lower.disable_backends);
     }
 
-    /// Whether they leave `tool` in, where `aliases` apply. The scope of that project has to be
-    /// current.
-    fn allow(&self, tool: &BackendArg, aliases: &AliasMap) -> bool {
+    /// Whether they leave the tool `short` in, where `aliases` apply. The scope of that project
+    /// has to be current: it decides what the name stands for.
+    fn allow(&self, short: &str, aliases: &AliasMap) -> bool {
+        let tool = &BackendArg::from(short);
         // As in `tool_enabled_for_backend`, a name can be an alias of the tool's backend.
         let names = |names: &BTreeSet<String>| {
             names.iter().any(|name| {
@@ -116,7 +120,7 @@ impl ToolFilters {
         let enabled = self.enable_backends.as_deref().unwrap_or_default();
         tool_allowed
             && (disabled.is_empty() && enabled.is_empty()
-                || tool.has_backend_allowed_by(|name| {
+                || has_backend_allowed_by(tool, aliases, |name| {
                     backend::is_backend_name_allowed_by(name, disabled, enabled)
                 }))
     }
@@ -385,36 +389,40 @@ impl LazyFilters {
             filters.fill(own);
             fill_aliases(&mut aliases, layer.aliases.clone());
         }
-        other_project_tools(path, aliases.clone()).scope(|| filters.allow(tool, &aliases))
+        other_project_tools(path, aliases.clone()).scope(|| filters.allow(&tool.short, &aliases))
     }
 }
 
-impl BackendArg {
-    /// Whether `allowed` accepts a backend this tool can be installed with. A registry tool falls
-    /// back to the next one of its entry.
-    fn has_backend_allowed_by(&self, allowed: impl Fn(&str) -> bool) -> bool {
-        let alias = self.tool_alias().filter(|alias| {
-            split_bracketed_opts(alias)
-                .map_or(alias.as_str(), |(name, _)| name)
-                .contains(':')
-        });
-        let registry = match alias {
-            Some(_) => None,
-            None => self.registry_tool(),
-        };
-        // `MISE_BACKENDS_<TOOL>` is for one command, as the other variables are.
-        let current = match &alias {
-            _ if !self.has_env_backend_override() => self.backend_type(),
-            Some(alias) => BackendArg::from(alias).backend_type(),
-            None => BackendType::Unknown,
-        };
-        match (current.disable_key(), registry) {
-            (Some(key), _) if allowed(key) => true,
-            (_, Some(tool)) => tool.has_backend_allowed_by(allowed),
-            (Some(_), None) => false,
-            // It may be a plugin that is not known here.
-            (None, None) => true,
-        }
+/// Whether `allowed` accepts a backend that `tool` can be installed with where `aliases` apply.
+fn has_backend_allowed_by(
+    tool: &BackendArg,
+    aliases: &AliasMap,
+    allowed: impl Fn(&str) -> bool,
+) -> bool {
+    let alias = aliases
+        .get(&tool.short)
+        .and_then(|alias| alias.backend.as_deref())
+        .map(|alias| split_bracketed_opts(alias).map_or(alias, |(name, _)| name));
+    let name = alias.unwrap_or(&tool.short);
+    // A name with its backend in it has no other, whatever `MISE_BACKENDS_<TOOL>` says: as the
+    // other variables, that one is for one command.
+    if name.contains(':') {
+        let backend = BackendArg::from(name).backend_type();
+        return backend.disable_key().is_none_or(allowed);
+    }
+    let current = if tool.has_env_backend_override() {
+        BackendType::Unknown
+    } else {
+        tool.backend_type()
+    };
+    let registry = REGISTRY.get(unalias_backend(name).as_ref());
+    match (current.disable_key(), registry) {
+        (Some(key), _) if allowed(key) => true,
+        // It falls back to the next backend of its entry.
+        (_, Some(tool)) => tool.has_backend_allowed_by(allowed),
+        (Some(_), None) => false,
+        // It may be a plugin that is not known here.
+        (None, None) => true,
     }
 }
 
@@ -609,6 +617,40 @@ mod tests {
         let chained = format!("{only_mine}[tool_alias]\nmine = 'node'\nnode = 'github:jdx/node'\n");
         let projects = Projects::new(&[(parent.0, &chained)], &[]);
         assert_eq!(projects.usable("node", parent.0), Usable::Yes);
+    }
+
+    #[test]
+    fn a_project_below_can_give_a_tool_another_backend() {
+        let parent = (
+            "a/.test.mise.toml",
+            "[settings]\ndisable_backends = ['github']\n[tool_alias]\nmine = 'github:jdx/mine'\n",
+        );
+        let child = (
+            "a/b/.test.mise.toml",
+            "[tool_alias]\nmine = 'aqua:jdx/mine'\n",
+        );
+        let projects = Projects::new(&[parent], &[]);
+        assert_eq!(projects.usable("mine", parent.0), Usable::No);
+        let projects = Projects::new(&[parent, child], &[]);
+        assert_eq!(projects.usable("mine", parent.0), Usable::Yes);
+        // The declaring project resolves the tool, which must not decide for the other.
+        let bound = Arc::new(crate::args::ProjectTools::new(
+            projects.dir.path().join(parent.0),
+            HashMap::from([(
+                "mine".to_string(),
+                crate::config::Alias {
+                    backend: Some("github:jdx/mine".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+            Arc::new(|_, _| None),
+        ));
+        let tool = BackendArg::from("mine").in_project(&bound, "1");
+        let loaded = projects.loaded.iter().map(|(path, cf)| (path, cf));
+        let filters = LazyFilters::new(loaded, projects.unread.iter());
+        let path = projects.dir.path().join(parent.0);
+        assert_eq!(filters.usable(&tool, &path), Usable::Yes);
     }
 
     #[test]

@@ -1341,7 +1341,7 @@ impl BackendArg {
     }
 
     /// The backend a `[tool_alias]` gives this tool.
-    pub(crate) fn tool_alias(&self) -> Option<String> {
+    fn tool_alias(&self) -> Option<String> {
         let short = unalias_backend(&self.short);
         if let Some(project) = self.effective_project() {
             return project.alias(&short).map(str::to_string);

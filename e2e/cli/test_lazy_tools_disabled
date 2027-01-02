@@ -48,6 +48,8 @@ assert_shim
 for setting in 'disable_backends = ["asdf"]' 'enable_backends = ["core"]'; do
   printf '[tools]\n%s\n[settings]\n%s\n' "$explicit" "$setting" >"$global"
   assert_no_shim
+  (cd "$elsewhere" && MISE_BACKENDS_ASDF_DUMMY=github:jdx/dummy mise reshim)
+  assert_fail "test -e '$shims/dummy'"
   mise x -- true
   assert_fail "test -e '$shims/dummy'"
 done
