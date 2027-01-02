@@ -31,7 +31,6 @@ impl ProjectLock {
                     days(cutoff).to_string(),
                 );
             }
-            "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
             "npm" => {
                 // The tool upgrade and workspace probes may have taken a
                 // while. Convert the original deadline only when launching

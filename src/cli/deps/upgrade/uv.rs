@@ -947,7 +947,6 @@ impl ProjectLock {
         let upgrades = relaxed.iter();
         cmd.args
             .extend(upgrades.map(|name| format!("--upgrade-package={name}")));
-        self.configure_age(&mut cmd);
         debug!(
             "looking for newer releases of {}",
             relaxed.iter().join(", ")
@@ -964,6 +963,14 @@ impl ProjectLock {
             }
             Ok(())
         };
+        let relock = |args: &[&str]| {
+            let args = [&["lock"], args].concat();
+            let output = super::probe(&cmd, env, remove, root, &args)?;
+            if !output.status.success() {
+                bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+            }
+            Ok(())
+        };
         let copy = ProjectLock {
             manifest: dir.join("pyproject.toml"),
             lockfile: dir.join("uv.lock"),
@@ -971,7 +978,9 @@ impl ProjectLock {
             limits: self.limits.ignoring(&project.left_out).into(),
             ..self.clone()
         };
-        let Err(err) = copy.update_uv(&cmd, &execute).await else {
+        // Only the versions in this lockfile matter, not the cutoffs it records.
+        let (_, ages) = copy.uv_ages(relock)?;
+        let Err(err) = copy.update_uv(&cmd, &ages, &execute).await else {
             return Ok(std::fs::read_to_string(&copy.lockfile)?);
         };
         if self.limits.is_empty() {
@@ -986,7 +995,7 @@ impl ProjectLock {
             ..copy
         };
         std::fs::write(&copy.lockfile, lockfile)?;
-        copy.update_uv(&cmd, &execute).await?;
+        copy.update_uv(&cmd, &ages, &execute).await?;
         Ok(std::fs::read_to_string(&copy.lockfile)?)
     }
 }

@@ -123,6 +123,8 @@ touch pyproject.toml
 cat >bin/uv <<'SH'
 #!/bin/sh
 [ "$*" != "workspace dir" ] || exec pwd
+# The lockfile fits the project, whatever it has.
+[ "$*" != lock ] && [ "$*" != "lock --exclude-newer=2099-01-01T00:00:00Z" ] || exit 0
 echo "$*" >>uv.calls
 flags="$PWD"
 cd "${UV_PROJECT:-.}"

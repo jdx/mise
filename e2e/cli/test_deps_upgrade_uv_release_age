@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+
+# A release age for `mise deps upgrade uv` holds releases back, and leaves no trace
+# in uv.lock: uv refuses a lockfile with another cutoff than the project's own. With
+# the real uv and an index of our own.
+export MISE_EXPERIMENTAL=1
+python3 - >index.json <<'PY'
+import datetime
+import json
+
+today = datetime.datetime.now(datetime.timezone.utc).date()
+ago = lambda days: {"time": str(today - datetime.timedelta(days=days))}
+demo = {"1.0": {}, "1.1": ago(30), "1.2": ago(10), "1.3": ago(4), "1.4": ago(2)}
+# The last release of `parent` is the first one that needs `child`.
+parent = {"1.0": {}, "1.1": {**ago(10), "requires": ["child"]}}
+child = {"1.0": {}, "1.1": ago(2)}
+print(json.dumps({"public": {"demo": demo, "parent": parent, "child": child}}))
+PY
+start_http_server --handler "$TEST_ROOT/helpers/scripts/python_index.py" "$PWD/index.json" "$PWD/log"
+URL="http://127.0.0.1:$HTTP_PORT"
+export UV_CACHE_DIR="$PWD/uv-cache"
+unset UV_EXCLUDE_NEWER
+
+mkdir app
+cd app || exit 1
+# Writes a project with the settings $1 for uv, and locks the first release of demo.
+project() {
+  cat >pyproject.toml <<TOML
+[project]
+name = "app"
+version = "1.0"
+requires-python = ">=3.10"
+dependencies = ["demo==1.0"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+[tool.uv]
+$1
+TOML
+  rm -f uv.lock
+  mise x -- uv lock
+  sed -i.bak 's/demo==1.0/demo<2/' pyproject.toml
+  mise x -- uv lock
+  assert "locked demo" "1.0"
+}
+locked() {
+  awk -v name="name = \"$1\"" '$0 == name { getline; gsub(/version = |"/, ""); print }' uv.lock | sort | xargs
+}
+export -f locked
+# What a check in CI runs.
+assert_accepted() {
+  assert_succeed "mise x -- uv lock --check"
+  assert_succeed "mise x -- uv sync --locked --dry-run"
+}
+# Upgrades with the release age $1, which takes the version $2 of demo.
+upgrade() {
+  assert_succeed "mise deps upgrade uv --minimum-release-age '$1'"
+  assert "locked demo" "$2"
+  assert_accepted
+  # When there is nothing newer, the file stays as it is.
+  cp uv.lock ../before.lock
+  assert_succeed "mise deps upgrade uv --minimum-release-age '$1'"
+  assert "cmp uv.lock ../before.lock"
+}
+
+mise use uv@0.14.0
+# The stricter of the two release ages holds.
+project 'exclude-newer = "7 days"'
+upgrade "7 days" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer-span = "P7D"'
+project 'exclude-newer = "3 days"'
+upgrade "7 days" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer-span = "P3D"'
+project 'exclude-newer = "20 days"'
+upgrade "7 days" "1.1"
+assert_contains "cat uv.lock" 'exclude-newer-span = "P20D"'
+project 'exclude-newer = "2024-01-01T00:00:00Z"'
+upgrade "7 days" "1.0"
+project 'exclude-newer = "2098-01-01T00:00:00Z"'
+upgrade "7 days" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer = "2098-01-01T00:00:00Z"'
+project ''
+upgrade "7 days" "1.2"
+assert_not_contains "cat uv.lock" "exclude-newer"
+# An age of zero holds nothing back, and leaves the project's.
+project ''
+upgrade "0s" "1.4"
+assert_not_contains "cat uv.lock" "exclude-newer"
+project 'exclude-newer = "7 days"'
+upgrade "0s" "1.2"
+
+# A cutoff that the project has for one package stays, also for one that only the
+# update brings.
+project 'exclude-newer = "20 days"
+exclude-newer-package = { demo = "3 days" }'
+upgrade "7 days" "1.3"
+project 'exclude-newer-package = { demo = false }'
+upgrade "7 days" "1.4"
+assert_contains "cat uv.lock" "demo = false"
+project 'exclude-newer-package = { child = false }'
+sed -i.bak 's/"demo<2"/&, "parent==1.0"/' pyproject.toml
+mise x -- uv lock
+sed -i.bak 's/parent==1.0/parent/' pyproject.toml
+mise x -- uv lock
+assert "locked parent" "1.0"
+upgrade "7 days" "1.2"
+assert "locked child" "1.1"
+assert_contains "cat uv.lock" "child = false"
+
+# A lockfile that an earlier update left with a cutoff of its own is put right.
+project 'exclude-newer = "3 days"'
+mise x -- uv lock --exclude-newer 2021-01-01T00:00:00Z
+assert_fail "mise x -- uv lock --check"
+upgrade "7 days" "1.2"
+# Also one that uv accepts, as it is earlier than the project's.
+project 'exclude-newer = "2098-01-01T00:00:00Z"'
+mise x -- uv lock --exclude-newer 2021-01-01T00:00:00Z
+assert_succeed "mise x -- uv lock --check"
+upgrade "7 days" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer = "2098-01-01T00:00:00Z"'
+
+# uv.toml, and a requirement that the update raises.
+project ''
+echo 'exclude-newer = "3 days"' >uv.toml
+echo "index-url = \"$URL/public/simple\"" >>uv.toml
+mise x -- uv lock
+sed -i.bak 's/demo<2/demo==1.0/' pyproject.toml
+mise x -- uv lock
+assert_succeed "mise deps upgrade uv --bump --minimum-release-age 7d"
+assert_contains "cat pyproject.toml" "demo==1.2"
+assert "locked demo" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer-span = "P3D"'
+assert_accepted
+rm uv.toml
+
+# A workspace has one lockfile.
+project 'exclude-newer = "3 days"
+[tool.uv.workspace]
+members = ["member"]'
+mkdir member
+printf '[project]\nname = "member"\nversion = "1.0"\nrequires-python = ">=3.10"\ndependencies = ["parent"]\n' >member/pyproject.toml
+mise x -- uv lock
+upgrade "7 days" "1.2"
+assert "locked child" "1.0"
+rm -r member
+
+# This version writes another date next to the duration each time.
+mise use uv@0.11.0
+project ''
+upgrade "7 days" "1.2"
+assert_not_contains "cat uv.lock" "exclude-newer"
+project 'exclude-newer = "3 days"'
+upgrade "7 days" "1.2"
+assert_contains "cat uv.lock" 'exclude-newer-span = "P3D"'

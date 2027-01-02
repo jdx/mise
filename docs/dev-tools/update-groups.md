@@ -623,6 +623,10 @@ Some package managers have constraints on release-age filtering:
   release with a warning. With an explicit `minimum_release_age` (including in
   custom groups), older Cargo reports an error; set
   `minimum_release_age = "0s"` on Cargo groups instead.
+- `uv` also goes by the project's own `exclude-newer`, and the stricter of the two
+  counts. `minimum_release_age = "0s"` leaves only the project's.
+  [`uv.lock` records the project's settings](/dev-tools/deps.html#limit-release-age),
+  not the group's age.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
 - `poetry` requires Poetry 2.4 or newer, and rounds up to whole days.
@@ -669,6 +673,10 @@ This covers:
 uv and Bundler cannot name a single release, so mise checks the lockfile they
 write. If they can only take the fix together with another release that is too
 young, the fix waits and mise warns.
+
+A fix can also be too young for the project's own `exclude-newer`. `uv sync --locked`
+accepts it, but uv moves it back when it resolves again, such as for `uv add`, until
+the fix is old enough. To prevent that, add the package to `exclude-newer-package`.
 
 mise first gives uv all fixes together. If that does not work, it adds them one at
 a time, in the order of the package names and starting with a package's newest fix,
