@@ -136,7 +136,11 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 dir=/usr/local/libexec
 [ -d "$dir" ] || install -d -o root -g 0 -m 755 "$dir"
 # the installer runs the copy that is there, so stop if anyone but root can change it
-unsafe=$(find / /usr /usr/local "$dir" "$dir/mise" -prune \( ! -user 0 -o -perm -020 -o -perm -002 \) 2>/dev/null || true)
+set -- / /usr /usr/local "$dir" "$dir/mise"
+unsafe=$(find "$@" -prune \( -type l -o ! -user 0 -o -perm -020 -o -perm -002 \) 2>/dev/null || true)
+if [ "$(uname)" = Darwin ]; then # access control lists
+  unsafe=$unsafe$(ls -lde "$@" 2>/dev/null | grep ' allow ' || true)
+fi
 [ -z "$unsafe" ] || { echo "not only root can change: $unsafe" >&2; exit 1; }
 script=$(curl -fsSL https://mise.run)
 printf '%s\n' "$script" | env MISE_INSTALL_PATH="$dir/mise" MISE_INSTALL_HELP=0 sh

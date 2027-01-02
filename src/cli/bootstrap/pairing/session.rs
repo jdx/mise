@@ -99,46 +99,46 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
-/// The arguments before `setup` in a setup that runs again. `child_args` drops
-/// the directory, and the environments can come from a `MISE_ENV` that was set
-/// for the first command alone.
-fn globals(args: &[String], cwd: Option<&std::path::Path>, envs: &[String]) -> Vec<String> {
+/// The command before `setup` in a setup that runs again with `bin`.
+/// `child_args` drops the directory mise moved to. `selected` is the value of
+/// `MISE_ENV`, which may have been set for the first command alone. It is
+/// repeated as it was: an empty one selects nothing, names can stand for sets,
+/// and `-E` still takes precedence.
+fn command(
+    bin: &std::path::Path,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    selected: Option<String>,
+) -> Vec<String> {
     let mut words = vec![];
+    if let Some(selected) = selected {
+        words.extend(["env".to_string(), format!("MISE_ENV={selected}")]);
+    }
+    words.push(bin.to_string_lossy().into_owned());
     if let Some(cwd) = cwd {
         words.extend(["--cd".to_string(), cwd.to_string_lossy().into_owned()]);
     }
-    let forwarded = child_args(args);
-    if !forwarded
-        .iter()
-        .any(|arg| arg.starts_with("-E") || *arg == "--env" || arg.starts_with("--env="))
-    {
-        for env in envs {
-            words.extend(["--env".to_string(), env.clone()]);
-        }
-    }
-    words.extend(forwarded.into_iter().map(String::from));
+    words.extend(child_args(args).into_iter().map(String::from));
     words
 }
 
 #[test]
 fn continue_setup_keeps_the_directory_and_environments() {
+    let bin = std::path::Path::new("/opt/mise");
     let cwd = Some(std::path::Path::new("/srv/a b"));
-    let envs = ["work".to_string(), "ci".to_string()];
-    let args = ["mise", "-C", "a b", "bootstrap", "setup", "--pull"].map(String::from);
+    let args = ["mise", "-C", "a b", "-P", "x", "bootstrap", "setup"].map(String::from);
     assert_eq!(
-        globals(&args, cwd, &envs),
-        [
-            "--cd",
-            "/srv/a b",
-            "--env",
-            "work",
-            "--env",
-            "ci",
-            "bootstrap"
-        ]
+        shell_words::join(command(bin, &args, cwd, Some("team,ci".into()))),
+        "env 'MISE_ENV=team,ci' /opt/mise --cd '/srv/a b' -P x bootstrap"
     );
-    let args = ["mise", "-E", "work", "bootstrap", "setup"].map(String::from);
-    assert_eq!(globals(&args, None, &envs), ["-E", "work", "bootstrap"]);
+    assert_eq!(
+        command(bin, &args, None, Some(String::new()))[..3],
+        ["env", "MISE_ENV=", "/opt/mise"]
+    );
+    assert_eq!(
+        command(bin, &args, None, None),
+        ["/opt/mise", "-P", "x", "bootstrap"]
+    );
 }
 
 #[test]
@@ -176,8 +176,10 @@ impl Setup {
     pub(super) fn continue_command(&self, bin: &std::path::Path) -> String {
         let args = crate::env::ARGS.read().unwrap();
         let cwd = crate::cli::bootstrap::pull::executable::moved_to();
-        let mut words = vec![bin.to_string_lossy().into_owned()];
-        words.extend(globals(&args, cwd.as_deref(), &crate::env::MISE_ENV));
+        let selected = ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok());
+        let mut words = command(bin, &args, cwd.as_deref(), selected);
         words.extend(self.pull_args());
         shell_words::join(words)
     }
