@@ -399,3 +399,44 @@ printf '[project]\nname = "member"\nversion = "1.4"\nrequires-python = ">=3.12"\
 mise x -- uv lock
 mise deps upgrade uv --bump
 assert "locked member-plugin" "1.0"
+
+# Before 0.9.23, uv refuses to upgrade when UV_LOCKED or UV_FROZEN has any value, also
+# false. The ones of the shell and of [env] do not count for an upgrade.
+mkdir "$HOME/old-uv"
+cd "$HOME/old-uv" || exit 1
+mise use uv@0.9.22
+cat >pyproject.toml <<TOML
+[project]
+name = "old-uv"
+version = "1.0"
+requires-python = ">=3.12"
+dependencies = ["django==4.2", "helper==1.0"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+mise x -- uv lock
+sed -i.bak 's/django==4.2/django<5/; s/helper==1.0/helper<2/' pyproject.toml
+mise x -- uv lock
+cp pyproject.toml start.toml
+cp uv.lock start.lock
+upgrades() {
+  cp start.toml pyproject.toml
+  cp start.lock uv.lock
+  assert "locked django" "4.2"
+  assert_succeed "$1 mise deps upgrade uv --minimum-release-age 7d"
+  assert "locked django" "4.2.9"
+  cp start.lock uv.lock
+  assert_succeed "$1 mise deps upgrade uv"
+  assert "locked django" "4.2.9"
+  assert "locked helper" "1.1"
+  assert_succeed "$1 mise deps upgrade uv --bump --package helper"
+  assert "locked helper" "2.0"
+}
+upgrades ""
+upgrades "UV_LOCKED=1"
+upgrades "UV_FROZEN=1"
+for var in UV_LOCKED UV_FROZEN; do
+  printf '[env]\n%s = "1"\n[tools]\nuv = "0.9.22"\n' "$var" >mise.toml
+  upgrades ""
+done

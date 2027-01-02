@@ -252,6 +252,7 @@ mod tests {
             program: "sh".to_string(),
             args: vec!["-c".to_string(), "bundle install".to_string()],
             env,
+            env_remove: Default::default(),
             cwd: Some(cwd.to_path_buf()),
             description: "bundle install".to_string(),
         }

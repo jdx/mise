@@ -532,6 +532,7 @@ impl Run<'_> {
             program: program.into(),
             args: vec![],
             env: env.collect(),
+            env_remove: Default::default(),
             cwd: None,
             description: String::new(),
             inline: false,

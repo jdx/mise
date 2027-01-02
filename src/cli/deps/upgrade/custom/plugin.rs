@@ -31,6 +31,7 @@ pub(super) fn command(name: &str, phase: &str, root: &Path) -> Result<DepsComman
             .map_err(|_| jdx_err::err!("mise executable path is not UTF-8"))?,
         args: vec![ARG.into(), name.into(), phase.into()],
         env: Default::default(),
+        env_remove: Default::default(),
         cwd: Some(root.to_owned()),
         description: format!("plugin {name} upgrade {phase}"),
     })

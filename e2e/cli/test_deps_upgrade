@@ -11,7 +11,7 @@ for manager in cargo aube uv; do
   cat >"bin/$manager" <<'SH'
 #!/bin/sh
 if [ "${0##*/}" = uv ]; then
-  [ "$UV_WORKING_DIR:$UV_PROJECT:$UV_FROZEN:$UV_LOCKED" = ".:.:false:false" ] || exit 1
+  [ "$UV_WORKING_DIR:$UV_PROJECT:${UV_FROZEN-unset}:${UV_LOCKED-unset}" = ".:.:unset:unset" ] || exit 1
 fi
 case "$*" in
   "--version") echo "cargo 1.97.0"; exit ;;

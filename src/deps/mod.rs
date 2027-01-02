@@ -128,6 +128,8 @@ pub struct DepsCommand {
     pub args: Vec<String>,
     /// Environment variables to set
     pub env: BTreeMap<String, String>,
+    /// Environment variables to leave out, also when mise's environment sets them
+    pub env_remove: BTreeSet<String>,
     /// Working directory (defaults to project root)
     pub cwd: Option<PathBuf>,
     /// Human-readable description of what this command does
@@ -166,6 +168,7 @@ impl DepsCommand {
             program: program.to_string(),
             args,
             env: config.env.clone(),
+            env_remove: Default::default(),
             cwd: config
                 .dir
                 .as_ref()
@@ -674,6 +677,7 @@ mod tests {
             program: "sh".to_string(),
             args: vec!["-c".to_string(), "echo first".to_string()],
             env: BTreeMap::from([("MODE".to_string(), "debug".to_string())]),
+            env_remove: Default::default(),
             cwd: Some(PathBuf::from("project")),
             description: "first description".to_string(),
         }
