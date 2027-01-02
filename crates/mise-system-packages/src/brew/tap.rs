@@ -2485,6 +2485,51 @@ end
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_reads_comparisons_with_and_without_a_space() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  [">=:sonoma", ">= :sonoma", "<=:sonoma", "<= :sonoma", ">14", "> 14", "<14", "< 14"].each do |comparison|
+    artifact macos_requirement(comparison, "==").to_a.flatten.join(" "), target: "x"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let read = metadata["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["artifact"][0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                ">= 14", ">= 14", "<= 14", "<= 14", "> 14", "> 14", "< 14", "< 14"
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn cask_metadata_records_symlink_steps_and_their_path_guards() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());

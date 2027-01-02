@@ -186,6 +186,43 @@ fn cask_dependency_closure_collects_formulae_and_transitive_casks() {
 }
 
 #[test]
+fn prune_skips_what_a_held_cask_may_depend_on() {
+    let plan = || CaskPrunePlan {
+        remove: vec![CaskPruneCandidate {
+            token: "helper".to_string(),
+            version: "1.0.0".to_string(),
+            forced: None,
+            zap: None,
+            version_dir: PathBuf::from("helper/1.0.0"),
+            receipt: toml::from_str("version = \"1.0.0\"").unwrap(),
+        }],
+        skipped: vec![],
+    };
+    let mut kept = plan();
+    skip_possible_dependencies(&mut kept, &BTreeSet::from(["app".to_string()]));
+    assert!(kept.is_empty());
+    assert_eq!(kept.skipped[0].token, "helper");
+    assert!(kept.skipped[0].forceable);
+    assert_eq!(
+        kept.skipped[0].reason,
+        "the installed version of app may depend on it"
+    );
+
+    let mut unchanged = plan();
+    skip_possible_dependencies(&mut unchanged, &BTreeSet::new());
+    assert_eq!(unchanged.remove.len(), 1);
+}
+
+#[test]
+fn declining_ruby_also_holds_during_the_install() {
+    let manager = BrewCaskManager::new();
+    let opts = InstallOpts::default();
+    assert!(manager.may_provision_ruby(&opts));
+    manager.ruby_declined.store(true, Ordering::Relaxed);
+    assert!(!manager.may_provision_ruby(&opts));
+}
+
+#[test]
 fn cask_dependency_closure_keeps_duplicate_names_from_each_tap() {
     let tap_urls = [
         "https://github.com/acme/homebrew-tools.git",

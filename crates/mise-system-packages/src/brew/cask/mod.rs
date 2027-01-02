@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +59,7 @@ use prestage::*;
 use requirements::*;
 use running::*;
 use state::*;
-pub use state::{apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
+pub use state::{CaskFormulae, apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
 use zap::*;
 pub use zap::{CaskZapPlan, plan_cask_zap};
 
@@ -82,6 +83,9 @@ const MAX_NESTED_CASK_ARCHIVES: usize = 16;
 /// manager configured differently, as with `flatpak` and `flatpak-user`.
 pub struct BrewCaskManager {
     manager: CaskManager,
+    /// The user was asked to install Ruby for tap definitions and said no, which
+    /// also holds for the dependencies that are resolved during the install.
+    ruby_declined: AtomicBool,
 }
 
 struct InstallAncestry<'a> {
@@ -651,6 +655,10 @@ pub struct CaskPrunePlan {
 struct CaskDependencyClosure {
     casks: BTreeMap<(String, Option<String>), String>,
     formulae: BTreeMap<(String, Option<String>), PackageRequest>,
+    /// Casks that stay at an older version because the current one cannot run
+    /// here. The closure has the dependencies of the current version, and the
+    /// older one may have others, which no receipt records.
+    held: BTreeSet<String>,
 }
 
 impl CaskPrunePlan {
@@ -669,13 +677,20 @@ impl BrewCaskManager {
     pub fn new() -> Self {
         Self {
             manager: CaskManager::BrewCask,
+            ruby_declined: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn new_macos_app() -> Self {
         Self {
             manager: CaskManager::MacosApp,
+            ruby_declined: AtomicBool::new(false),
         }
+    }
+
+    /// Whether resolving a cask may install Ruby to evaluate its tap definition.
+    fn may_provision_ruby(&self, opts: &InstallOpts) -> bool {
+        !opts.dry_run && !self.ruby_declined.load(Ordering::Relaxed)
     }
 
     /// Processes current-version cask requests in the selected install mode.
@@ -766,7 +781,7 @@ impl BrewCaskManager {
             self.manager,
             req,
             manager_options,
-            !opts.dry_run,
+            self.may_provision_ruby(opts),
             ancestry.inherited_appdir,
         )
         .await?;
@@ -791,7 +806,7 @@ impl BrewCaskManager {
             validate_platform_support(&cask, artifacts)?;
         }
         // Before anything is downloaded, installed as a dependency or replaced.
-        if let Some(reason) = blocked_reason(&cask, !opts.dry_run).await {
+        if let Some(reason) = blocked_reason(&cask, self.may_provision_ruby(opts)).await {
             return keep_installed(&cask, &reason, mode);
         }
         let mut artifacts = artifacts?;
@@ -1466,6 +1481,7 @@ impl SystemPackageManager for BrewCaskManager {
                 needs_ruby.join(", ")
             );
             if !mise_ui::prompt::confirm(msg)?.is_yes() {
+                self.ruby_declined.store(true, Ordering::Relaxed);
                 return Ok(());
             }
         }

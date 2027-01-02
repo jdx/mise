@@ -1366,17 +1366,43 @@ pub(super) fn read_receipt(caskroom: &Path) -> Result<Option<CaskReceipt>> {
 pub async fn cask_prune_plan(configured: &[PackageRequest], force: bool) -> Result<CaskPrunePlan> {
     let closure = resolve_cask_dependency_closure(configured).await?;
     let keep = closure.casks.into_values().collect();
-    cask_prune_plan_from_tokens(&keep, &mise_util::dirs::STATE, force)
+    let mut plan = cask_prune_plan_from_tokens(&keep, &mise_util::dirs::STATE, force)?;
+    if !force {
+        skip_possible_dependencies(&mut plan, &closure.held);
+    }
+    Ok(plan)
 }
 
-pub async fn cask_formula_dependencies(
-    configured: &[PackageRequest],
-) -> Result<Vec<PackageRequest>> {
-    Ok(resolve_cask_dependency_closure(configured)
-        .await?
-        .formulae
-        .into_values()
-        .collect())
+/// Leaves every cask in place that one of the `held` casks may depend on. Which
+/// ones it does is not known, so that is all of them.
+pub(super) fn skip_possible_dependencies(plan: &mut CaskPrunePlan, held: &BTreeSet<String>) {
+    if held.is_empty() {
+        return;
+    }
+    let held = held.iter().cloned().collect::<Vec<_>>().join(", ");
+    plan.skipped
+        .extend(plan.remove.drain(..).map(|candidate| CaskPruneSkip {
+            token: candidate.token,
+            reason: format!("the installed version of {held} may depend on it"),
+            forceable: true,
+        }));
+    plan.skipped.sort_by(|a, b| a.token.cmp(&b.token));
+}
+
+/// The formulae that the configured casks depend on.
+#[derive(Debug, Default)]
+pub struct CaskFormulae {
+    pub formulae: Vec<PackageRequest>,
+    /// Casks that stay at an older version, whose formulae are not known.
+    pub held: Vec<String>,
+}
+
+pub async fn cask_formula_dependencies(configured: &[PackageRequest]) -> Result<CaskFormulae> {
+    let closure = resolve_cask_dependency_closure(configured).await?;
+    Ok(CaskFormulae {
+        formulae: closure.formulae.into_values().collect(),
+        held: closure.held.into_iter().collect(),
+    })
 }
 
 pub(super) async fn resolve_cask_dependency_closure(
@@ -1389,9 +1415,22 @@ pub(super) async fn resolve_cask_dependency_closure(
             continue;
         }
         let cask = fetch_cask(&request, false).await?;
+        if is_held(&cask).await {
+            closure.held.insert(cask.token.clone());
+        }
         extend_cask_dependency_closure(&mut closure, &mut pending, &request, cask);
     }
     Ok(closure)
+}
+
+/// Whether mise keeps an older version of this cask because the current one
+/// cannot run here.
+async fn is_held(cask: &Cask) -> bool {
+    let older = match mise_installed_cask_version(cask) {
+        Ok(installed) => installed.is_some_and(|installed| installed != cask.version),
+        Err(_) => true,
+    };
+    older && blocked_reason(cask, false).await.is_some()
 }
 
 pub(super) fn cask_request_token(name: &str) -> &str {

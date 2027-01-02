@@ -327,6 +327,11 @@ uninstall steps; casks whose files changed or are shared with another cask;
 interrupted installs; and casks installed by a mise version that did not record
 prune information, until an upgrade refreshes them. Casks cannot be imported.
 
+While mise keeps an older version of a cask because the current one
+[cannot run on this Mac](#requirements), prune skips every cask it would
+otherwise remove: the older version may depend on one that the current version no
+longer names. `--force` removes them anyway. Pruning `brew` formulae only warns.
+
 To remove a cask that prune skipped only because mise cannot prove it is
 unchanged, such as a self-updating app or a cask with install steps, pass
 `--force`:
