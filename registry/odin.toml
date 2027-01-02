@@ -1,4 +1,5 @@
 description = "Odin Programming Language"
+idiomatic_files = [".odin-version"]
 version_order = "source"
 # test = { cmd = "odin version", expected = "version {{version}}" }
 

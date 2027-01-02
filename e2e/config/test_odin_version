@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+echo "dev-2025-01" >.odin-version
+assert_not_contains "mise ls --current odin" "dev-2025-01"
+
+cat >mise.toml <<TOML
+[settings]
+idiomatic_version_file_enable_tools = ["odin"]
+TOML
+assert_contains "mise ls --current odin" "dev-2025-01"
