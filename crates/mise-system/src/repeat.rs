@@ -384,7 +384,9 @@ fn render_table(
                 render_table(packages, Scope::Packages, tera, ctx, config_path)?;
             }
             (Scope::Packages, name, toml::Value::Table(options))
-                if name.starts_with("macos-app:") =>
+                if name
+                    .split_once(':')
+                    .is_none_or(|(manager, _)| crate::is_same_manager(manager, "macos-app")) =>
             {
                 render_table(options, Scope::MacosApp, tera, ctx, config_path)?;
             }
@@ -576,22 +578,23 @@ mod tests {
         let out = expand_ok(
             r#"
             [repeat.apps]
-            for_each = ["notes"]
-            [repeat.apps.packages."macos-app:{{ repeat.item }}"]
+            for_each = ["macos-app:notes", "macos_app:mail", "calendar"]
+            [repeat.apps.packages."{{ repeat.item }}"]
             version = "1.0"
-            url = "https://example.org/{{ repeat.item }}/{{version}}.zip"
+            url = "https://example.org/{{ repeat.name }}/{{version}}.zip"
         "#,
             &ctx(None),
         );
-        let mise_config::packages::PackageTomlConfig::Options(options) =
-            &out.packages["macos-app:notes"]
-        else {
-            panic!("expected package options");
-        };
-        assert_eq!(
-            options.url.as_deref(),
-            Some("https://example.org/notes/{{version}}.zip")
-        );
+        for key in ["macos-app:notes", "macos_app:mail", "calendar"] {
+            let mise_config::packages::PackageTomlConfig::Options(options) = &out.packages[key]
+            else {
+                panic!("expected package options");
+            };
+            assert_eq!(
+                options.url.as_deref(),
+                Some("https://example.org/apps/{{version}}.zip")
+            );
+        }
     }
 
     #[test]
