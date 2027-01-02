@@ -69,19 +69,11 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
         set.or_else(|| std::env::var_os(name))
     })?);
     let project = write_flake(package)?;
-    let options = Evaluation {
-        // Nobody was asked to trust it.
-        profile: ClosureProfile::Standard,
-        build_import: Vec::new(),
-        local_builds: true,
-        sandboxed: false,
-        grants: None,
-    };
     let permit = admit();
     evaluate_project(
         (&project, ""),
         Target::Package,
-        options,
+        evaluation(),
         |_| Ok(()),
         |selection, _, project, flake, (fetched, cache), ()| {
             // The build does not count as an evaluation.
@@ -118,6 +110,18 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
             })
         },
     )
+}
+
+fn evaluation() -> Evaluation {
+    Evaluation {
+        // Nobody was asked to trust it.
+        profile: ClosureProfile::Standard,
+        trusted: false,
+        build_import: Vec::new(),
+        local_builds: true,
+        sandboxed: false,
+        grants: None,
+    }
 }
 
 /// The flake of one package, in a folder of its own that stays: finished builds are recorded
@@ -208,6 +212,13 @@ mod tests {
             drv_path: String::new(),
             store_path: String::new(),
         }
+    }
+
+    /// Nobody trusts the code of nixpkgs, so it may not even name a pinned file to download.
+    #[test]
+    fn a_tool_uses_no_output_during_evaluation() {
+        let refusal = evaluation().refusal();
+        assert!(refusal.unwrap().contains("for a `nix:` tool"));
     }
 
     #[test]

@@ -31,6 +31,31 @@ show as [`skipped`](/bootstrap/packages/#choose-platforms).
 Use the package name, such as `openssl-devel`, not a capability or file path.
 mise checks installed state with `rpm -q`, which looks up package names.
 
+## Install an RPM from a URL
+
+When a vendor publishes an RPM without a repository, use the package name
+from the RPM header as the key. Supply an HTTPS URL and replace the example
+SHA-256 digest with the one you trust for that release.
+
+```toml
+[bootstrap.packages]
+"dnf:session-manager-plugin" = { url = "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/linux_64bit/session-manager-plugin.rpm", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+```
+
+Status and apply check the installed name with `rpm -q`. Apply downloads the
+file only if the package is missing. mise checks the digest, then uses
+`rpm -qp` to check the package name before passing the local file to DNF.
+An installed package with that name satisfies apply regardless of its source.
+
+To upgrade, update the digest and URL as needed, then run
+`mise bootstrap packages upgrade dnf:session-manager-plugin`. This checks
+the download again and lets DNF decide whether it is newer. A moving URL
+such as `/latest/` fails verification when the file changes until you update
+the digest. Dry runs skip the download.
+
+Use an explicit `dnf:` key without a version pin. Direct RPM downloads do
+not support groups or rpm-ostree layering.
+
 ## Package groups
 
 A name starting with `@`, such as `"dnf:@development-tools"`, is a dnf package

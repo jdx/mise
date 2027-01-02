@@ -115,3 +115,46 @@ MISE_SILENT=1 MISE_CLX=ci MISE_CLX_EVENTS=after mise run -v plain >out 2>err
 # Refuse to truncate an existing event log.
 assert_fail "MISE_CLX=ci MISE_CLX_EVENTS=events mise run check"
 assert_contains "cat events" '"label":"Tests"'
+
+# Multiple command entries are a single task. The same private recording
+# can be located via the CLX ID in the existing task history.
+cat >>mise.toml <<'TOML'
+[tasks.twice]
+run = ["echo first", "echo second"]
+
+[tasks.skip]
+skip_if = "true"
+run = "echo unexpected"
+TOML
+export CLX_HISTORY_DIR="$PWD/history"
+CLX_HISTORY=1 MISE_CLX=agent mise run twice >out
+assert "cat out" $'first\nsecond'
+run_id=$(mise tasks history twice --json | jq -er '.[0].clx_run_id')
+assert "tail -1 history/*/$run_id.jsonl | jq -r '.activities | map(.label) | join(\",\")'" "twice"
+assert_not_contains "cat history/*/$run_id.jsonl" "echo first"
+CLX_HISTORY=1 MISE_CLX=agent mise run skip >out
+run_id=$(mise tasks history skip --json | jq -er '.[0].clx_run_id')
+assert "tail -1 history/*/$run_id.jsonl | jq -r '.activities[0].result'" "skipped"
+
+# A run entry creates a new scheduler job. Both its first dependency and
+# the task it unblocks must retain the activity of the injecting task.
+cat >>mise.toml <<'TOML'
+[tasks.parent]
+run = [{ task = "child" }]
+[tasks.child]
+depends = ["prepare"]
+run = "echo child"
+[tasks.prepare]
+run = "echo prepare"
+[tasks.aggregate]
+depends = ["parent"]
+TOML
+MISE_CLX=agent MISE_CLX_EVENTS=scheduled mise run aggregate >out
+python3 - <<'CHECK'
+import json
+with open("scheduled") as f:
+    starts = {e["label"]: e for e in map(json.loads, f) if e["event"] == "start"}
+assert "aggregate" not in starts, starts
+for task in ("prepare", "child"):
+    assert starts[task]["parent"] == starts["parent"]["id"], starts
+CHECK

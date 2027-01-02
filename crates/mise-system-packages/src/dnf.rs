@@ -13,6 +13,63 @@ use mise_settings::Settings;
 use mise_settings::SystemPackagesOstree;
 use mise_ui::sudo;
 
+#[derive(Debug, Clone)]
+pub struct RpmDownload {
+    url: url::Url,
+    sha256: String,
+}
+
+impl RpmDownload {
+    pub fn new(name: &str, url: &str, sha256: &str) -> Result<Self> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        {
+            bail!("dnf:{name}: an RPM download requires a package name");
+        }
+        let parsed =
+            url::Url::parse(url).wrap_err_with(|| format!("dnf:{name}: invalid RPM URL"))?;
+        if !url.starts_with("https://") || parsed.scheme() != "https" || !parsed.has_host() {
+            bail!("dnf:{name}: RPM downloads require HTTPS");
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("dnf:{name}: sha256 must be a 64-character hex digest");
+        }
+        Ok(Self {
+            url: parsed,
+            sha256: sha256.to_ascii_lowercase(),
+        })
+    }
+
+    async fn verify(&self, name: &str, path: &Path, rpm: &str) -> Result<()> {
+        mise_util::hash::ensure_checksum(path, &self.sha256, None, "sha256")?;
+        let actual = updates::query_stdout(
+            rpm,
+            &[
+                "-qp",
+                "--qf",
+                "%{NAME}",
+                path.to_str()
+                    .ok_or_else(|| jdx_err::err!("invalid RPM path"))?,
+            ],
+        )
+        .await?;
+        if actual != name {
+            bail!("dnf:{name}: downloaded RPM declares package {actual:?}");
+        }
+        Ok(())
+    }
+}
+
+fn rpm_for<'a>(options: &'a ManagerPackageOptions, name: &str) -> Option<&'a RpmDownload> {
+    match options {
+        ManagerPackageOptions::Dnf { rpms, .. } => rpms.get(name),
+        _ => None,
+    }
+}
+
 /// RedHat-family (Fedora, RHEL, CentOS, Rocky, Alma) via dnf
 #[derive(Default)]
 pub struct DnfManager {}
@@ -509,7 +566,7 @@ impl SystemPackageManager for DnfManager {
         manager_options: &ManagerPackageOptions,
         opts: &InstallOpts,
     ) -> Result<()> {
-        let ManagerPackageOptions::Dnf { repos } = manager_options else {
+        let ManagerPackageOptions::Dnf { repos, .. } = manager_options else {
             return Ok(());
         };
         // an ostree host that does not layer packages refuses to install
@@ -621,19 +678,30 @@ impl SystemPackageManager for DnfManager {
     async fn updates(
         &self,
         installed: &[PackageStatus],
-        _manager_options: &ManagerPackageOptions,
+        manager_options: &ManagerPackageOptions,
     ) -> Result<Vec<PackageUpdate>> {
         if ostree_booted() {
             let reason = "rpm-ostree updates packages together with the system image";
             return Ok(vec![PackageUpdate::unknown(reason); installed.len()]);
         }
+        // Repository candidates say nothing about the declared artifact.
+        let direct = |s: &PackageStatus| rpm_for(manager_options, &s.request.name).is_some();
+        let parse = |upgrades: &str, offered: &str, unlocked: &str, pinned: &str| {
+            let mut results = parse_dnf_updates(upgrades, offered, unlocked, pinned, installed);
+            for (status, result) in installed.iter().zip(&mut results) {
+                if direct(status) {
+                    *result = PackageUpdate::unknown("direct RPM downloads are checked on upgrade");
+                }
+            }
+            results
+        };
         let names = installed
             .iter()
-            .filter(|status| group_id(&status.request).is_none())
+            .filter(|status| group_id(&status.request).is_none() && !direct(status))
             .map(|status| status.request.name.as_str())
             .collect::<Vec<_>>();
         if names.is_empty() {
-            return Ok(parse_dnf_updates("", "", "", "", installed));
+            return Ok(parse("", "", "", ""));
         }
         // As a normal user, dnf keeps metadata in a cache of that user's own.
         // dnf 5 prints `\t` as it is, so the columns are separated by a space.
@@ -694,7 +762,7 @@ impl SystemPackageManager for DnfManager {
         let pinned = installed
             .iter()
             .filter(|status| status.request.version.is_some())
-            .filter(|status| group_id(&status.request).is_none())
+            .filter(|status| group_id(&status.request).is_none() && !direct(status))
             .map(|status| pkg_operand(&status.request))
             .collect::<Vec<_>>();
         let pinned = if pinned.is_empty() {
@@ -703,9 +771,25 @@ impl SystemPackageManager for DnfManager {
             let pinned = pinned.iter().map(String::as_str).collect::<Vec<_>>();
             updates::query_stdout("dnf", &[&latest[..], &pinned].concat()).await?
         };
-        Ok(parse_dnf_updates(
-            &upgrades, &offered, &unlocked, &pinned, installed,
-        ))
+        Ok(parse(&upgrades, &offered, &unlocked, &pinned))
+    }
+
+    async fn install_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        options: &ManagerPackageOptions,
+    ) -> Result<()> {
+        self.transaction(pkgs, opts, options, false).await
+    }
+
+    async fn upgrade_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        options: &ManagerPackageOptions,
+    ) -> Result<()> {
+        self.transaction(pkgs, opts, options, true).await
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -718,6 +802,53 @@ impl SystemPackageManager for DnfManager {
 }
 
 impl DnfManager {
+    // Keep the original names for status, removal and post-upgrade checks.
+    // Only the transaction sees local paths. Verify the whole batch before sudo.
+    async fn transaction(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        options: &ManagerPackageOptions,
+        upgrade: bool,
+    ) -> Result<()> {
+        let ostree = ostree_booted();
+        let mut operands = pkgs.to_vec();
+        let mut staging: Option<tempfile::TempDir> = None;
+        for (index, pkg) in operands.iter_mut().enumerate() {
+            let Some(download) = rpm_for(options, &pkg.name) else {
+                continue;
+            };
+            if ostree {
+                bail!("rpm-ostree cannot layer a direct RPM download");
+            }
+            if opts.dry_run {
+                miseprintln!(
+                    "dnf:{}: download from {} and verify SHA-256 {} and RPM name",
+                    pkg.name,
+                    download.url.origin().ascii_serialization(),
+                    download.sha256
+                );
+                pkg.name = format!("<verified-{}.rpm>", pkg.name);
+                continue;
+            }
+            let dir = match &staging {
+                Some(dir) => dir,
+                None => staging.insert(tempfile::tempdir()?),
+            };
+            let path = dir.path().canonicalize()?.join(format!("{index}.rpm"));
+            mise_util::http::HTTP
+                .download_file(download.url.clone(), &path, None)
+                .await?;
+            download.verify(&pkg.name, &path, "rpm").await?;
+            pkg.name = path.display().to_string();
+        }
+        if upgrade {
+            self.upgrade_on(ostree, &operands, opts)
+        } else {
+            self.install_on(ostree, &operands, opts)
+        }
+    }
+
     fn install_on(&self, ostree: bool, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         if ostree {
             return Self::layer(pkgs, opts);
@@ -788,6 +919,57 @@ impl DnfManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_download_requires_https_checksum_and_name() {
+        let digest = "ab".repeat(32);
+        let url = "https://example.org/tool.rpm";
+        for name in ["@tools", "-y", "/tmp/tool.rpm", "tool*"] {
+            assert!(RpmDownload::new(name, url, &digest).is_err());
+        }
+        assert!(RpmDownload::new("tool", "http://example.org/tool.rpm", &digest).is_err());
+        for bad in ["no_check", &"x".repeat(64)] {
+            assert!(RpmDownload::new("tool", url, bad).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpm_download_checks_digest_before_querying_name() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.rpm");
+        let rpm = dir.path().join("rpm");
+        let rpm = rpm.to_str().unwrap();
+        std::fs::write(
+            rpm,
+            r#"#!/bin/sh
+[ "$1 $2 $3" = "-qp --qf %{NAME}" ] && cat "$4"
+"#,
+        )?;
+        std::fs::set_permissions(rpm, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(&path, "tool")?;
+        let digest = mise_util::hash::file_hash_sha256(&path, None)?;
+        let spec = RpmDownload::new("tool", "https://example.org/tool.rpm", &digest)?;
+        spec.verify("tool", &path, rpm).await?;
+        assert!(
+            spec.verify("other", &path, rpm)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("declares package")
+        );
+        std::fs::write(&path, "changed")?;
+        assert!(
+            spec.verify("tool", &path, "nonexistent-rpm")
+                .await
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("checksum")
+        );
+        Ok(())
+    }
 
     fn req(name: &str, version: Option<&str>) -> PackageRequest {
         PackageRequest {

@@ -928,33 +928,25 @@ impl TaskExecutor {
             (!raw && output == TaskOutput::Interleave && mise_ui::terminal_host::enabled())
                 .then(mise_ui::terminal_host::direct_output);
         #[cfg(unix)]
-        let activity = {
+        {
             use clx::execution::protocol;
-            // A task may only check the protocol version before writing to
-            // the descriptor. Never hand it a stale fd or a partial context.
-            let fd = protocol::descriptor().filter(|_| {
-                !terminal_owner
-                    && protocol::attached()
-                    && self.output_handler.show_progress(task, output)
-            });
-            if let Some(fd) = fd {
-                let activity = mise_ui::activity::Activity::start(&task.name, None);
-                let parent = activity
-                    .as_ref()
-                    .map_or_else(protocol::parent, |a| a.id().to_owned());
-                cmd = cmd
-                    .env("CLX_PROGRESS_FD", fd.to_string())
-                    .env("CLX_PROTOCOL_VERSION", protocol::VERSION)
-                    .env("CLX_PARENT_ID", parent);
-                activity
+            if !terminal_owner
+                && protocol::attached()
+                && self.output_handler.show_progress(task, output)
+                && let Some(vars) = protocol::child_env(
+                    &mise_ui::activity::current_id().unwrap_or_else(protocol::parent),
+                )
+            {
+                for (k, v) in vars {
+                    cmd = cmd.env(k, v);
+                }
             } else {
                 cmd = cmd
                     .env_remove("CLX_PROGRESS_FD")
                     .env_remove("CLX_PROTOCOL_VERSION")
                     .env_remove("CLX_PARENT_ID");
-                None
             }
-        };
+        }
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
@@ -964,10 +956,6 @@ impl TaskExecutor {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
             })
             .await;
-        #[cfg(unix)]
-        if let Some(activity) = activity {
-            activity.finish(result.is_ok());
-        }
         if let Some(audit) = audit {
             audit.report(task).await;
         }

@@ -215,6 +215,9 @@ Apply the firewall config for this platform
 \fBbootstrap firewall status\fR
 Show the state of the firewall that the config declares for this platform
 .TP
+\fBbootstrap health\fR
+Run the machine checks declared in `[bootstrap.health]`
+.TP
 \fBbootstrap linux\fR
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
 .TP
@@ -2388,6 +2391,28 @@ Exit with status 1 if the firewall differs from the config
 .PP
 .RS 4
 mise bootstrap firewall status \-\-missing
+.RE
+.SH "MISE BOOTSTRAP HEALTH"
+Run the machine checks declared in `[bootstrap.health]`
+
+Checks run only on request. Each has 15 seconds. Custom programs run without a shell and their output is discarded. Exit 0 means healthy, 1 means warning and 2 means failure. Other exits count as failures. The command exits with the highest severity after printing every result.
+.PP
+\fBUsage:\fR mise bootstrap health [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Print a JSON array with name, state and text for each check
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Report each check as JSON
+.PP
+.RS 4
+mise bootstrap health \-\-json
 .RE
 .SH "MISE BOOTSTRAP LINUX"
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -4828,6 +4853,18 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-repo\fR \fI<OWNER/REPO>\fR
+Fetch this GitHub repository, skipping the source questions
+.TP
+\fB\-\-branch\fR \fI<REF>\fR
+Fetch this branch or tag instead of the default branch
+.TP
+\fB\-\-local\fR
+Receive a local snapshot, skipping the source questions
+.TP
+\fB\-\-plan\fR
+Print both computers' commands as JSON without pairing. Use with \-\-repo or \-\-local.
 .TP
 \fB\-\-internet\fR
 Use iroh's public relays to connect across networks with a pasted invitation
@@ -9973,7 +10010,7 @@ version, or set MISE_NIX_AUTO_GC=0.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-output\fR \fI<NAME>\fR
 Select one output instead of the package’s default output
@@ -10096,7 +10133,7 @@ If you cannot identify it, leave it in place.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-no\-build\fR
 Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses
@@ -10185,7 +10222,7 @@ Neither flake.lock nor mise.lock is written.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-dev\-shell\fR
 Select a development shell using the nix develop search order
@@ -10302,7 +10339,7 @@ A sandbox error stops the command without retrying it on the host.
 Has no effect. mise always evaluates a trusted flake with the limits that this option used to set.
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
-Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+On Linux, approve one generated input during evaluation. Review the generator first. On a cache miss, mise can fetch a pinned source or run a builder in Bubblewrap. Repeat each /nix/store/...drv^output approval for offline reuse. Trusted flakes on Linux and macOS can download supported hash\-pinned single files and reuse them offline without this flag. Unlike direct pinned sources, these derivation outputs require local builds even when cached. Both \-\-no\-build and nix.local_builds = false block them.
 .TP
 \fB\-\-no\-build\fR
 Never build: use the signed cache, and fail, naming what is missing. Like nix.local_builds = false. To evaluate the flake, mise still downloads pinned sources if it can check their contents, from hosts that the flake's code chooses

@@ -1,0 +1,150 @@
+name: Build Linux test artifact
+on:
+  workflow_call:
+    inputs:
+      trusted:
+        type: boolean
+        required: true
+      namespace-scheduling:
+        type: string
+        required: true
+      boat:
+        type: boolean
+        default: false
+      bamboo:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+  MISE_EXPERIMENTAL: 1
+  MISE_LOCKFILE: 1
+  RUST_BACKTRACE: 1
+  GITHUB_TOKEN: ${{ github.token }}
+  MISE_GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  local-build:
+    # A partial rerun may reuse a classification made before a drain.
+    if: inputs.trusted && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
+    runs-on: jdx-linux-trusted-v1
+    timeout-minutes: 60
+    env:
+      # Keep the binary at target/debug/mise, where the steps below copy it from,
+      # with either backend.
+      MBX_TARGET_VIEWS: "0"
+      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+      # evict objects the next run needs.
+      MBX_GC_MAX_SIZE: 20GiB
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps:
+      - id: capacity
+        run: |
+          until=$(cat /capacity/until 2>/dev/null || true)
+          if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
+            echo "admitted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No fresh capacity permit. Using Namespace."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+        if: steps.capacity.outputs.admitted == 'true'
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          backend: local
+          cache-generation: build-ubuntu-v2
+          empty-volume-fallback: false
+      # mise is not installed yet, so call mbx directly: a plain `cargo` here
+      # would bypass it.
+      - if: steps.capacity.outputs.admitted == 'true'
+        run: |
+          mbx build --all-features --ignore-rust-version
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - run: mise -v
+        if: steps.capacity.outputs.admitted == 'true'
+      # Downstream jobs only execute this binary. Compile with line tables
+      # (CARGO_PROFILE_DEV_DEBUG) and strip the uploaded copy further.
+      - name: Prepare mise artifact
+        if: steps.capacity.outputs.admitted == 'true'
+        run: |
+          install -Dm755 target/debug/mise target/ci-artifacts/mise
+          strip --strip-debug target/ci-artifacts/mise
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.capacity.outputs.admitted == 'true'
+        with:
+          name: mise-ubuntu-latest
+          path: target/ci-artifacts/mise
+
+  hosted:
+    needs: local-build
+    if: ${{ !cancelled() && (needs.local-build.result == 'skipped' || (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || (inputs.boat && github.run_attempt == 1 && vars.BOAT_WINDOW != '' && 'boat-large') || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
+    timeout-minutes: 60
+    env:
+      # Keep the binary at target/debug/mise, where the steps below copy it from,
+      # with either backend.
+      MBX_TARGET_VIEWS: "0"
+      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+      # evict objects the next run needs.
+      MBX_GC_MAX_SIZE: 20GiB
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # A release is tested as the commit that gets published, not merged with main.
+          ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
+      # Boat builds cold with local mbx. Other trusted runs keep the store
+      # and Cargo downloads on a Namespace volume. Only main pushes save it.
+      # Other runs read the copy main saved.
+      - name: Cache mbx objects and Cargo downloads on Namespace
+        if: inputs.trusted && !(inputs.boat && github.run_attempt == 1 && vars.BOAT_WINDOW != '')
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          path: |
+            ~/.cache/mbx
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.global-cache
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      # Trusted runs reuse the objects on the volume and upload nothing to
+      # GitHub's cache, which this repository already fills. That is why the
+      # empty-volume fallback is off: with it, a push to main that starts on an
+      # empty volume would save its objects there. Untrusted runs get the
+      # github backend, which has nothing to restore unless an untrusted push
+      # to main saved an entry, so they usually build cold.
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: build-ubuntu-v2
+          empty-volume-fallback: false
+      # mise is not installed yet, so call mbx directly: a plain `cargo` here
+      # would bypass it.
+      - run: |
+          mbx build --all-features --ignore-rust-version
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - run: mise -v
+      # Downstream jobs only execute this binary. Compile with line tables
+      # (CARGO_PROFILE_DEV_DEBUG) and strip the uploaded copy further.
+      - name: Prepare mise artifact
+        run: |
+          install -Dm755 target/debug/mise target/ci-artifacts/mise
+          strip --strip-debug target/ci-artifacts/mise
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mise-ubuntu-latest
+          path: target/ci-artifacts/mise

@@ -64,6 +64,16 @@ The same rule applies to `crates/vfox/embedded-plugins/`: those plugins are vend
 - `mise --cd crates/vfox run lint-fix` - Run linting and fix issues for the vfox crate
 - `mise task ls` - List all available tasks
 
+### Requesting extra CI coverage
+
+On a same-repository PR from jdx or mise-en-dev, a trusted push can request
+extra coverage with a Git trailer on the head commit. Leave a blank line before
+the trailer and put `CI: windows`, `CI: macos` or `CI: full` on its own line.
+For example, use `CI: windows` when a documentation example needs checking
+on Windows. All three currently select the full suite, including on docs-only
+changes. They never remove required jobs. Each new head needs its own request.
+Labels, comments and PR descriptions have no effect.
+
 ### Clippy Exclusions
 
 - Do not add `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, Cargo lint levels set to `allow`, or `-A clippy::...` command-line flags.

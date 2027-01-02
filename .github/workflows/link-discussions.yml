@@ -17,65 +17,10 @@ concurrency:
 permissions: {}
 
 jobs:
-  find-pull-requests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      numbers: ${{ steps.find.outputs.numbers }}
-    steps:
-      - id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COMMITS: ${{ join(github.event.commits.*.id, ' ') }}
-        # Merging a stack pushes one commit for each of its pull requests, and
-        # all but the lowest keep the branch below them as their base. So look up
-        # every pushed commit, whatever the base. GitHub can take a moment to
-        # associate a new commit with its pull request, so look again for the
-        # commits without one. Those pushed without a pull request are left out.
-        run: |
-          read -ra commits <<<"$COMMITS"
-          declare -A found
-          for attempt in 1 2 3 4 5; do
-            for sha in "${commits[@]}"; do
-              [[ -z "${found[$sha]:-}" ]] || continue
-              number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
-                --jq "map(select(.merged_at and .merge_commit_sha == \"$sha\")) | .[0].number // empty")
-              if [[ -n "$number" ]]; then
-                found[$sha]=$number
-              fi
-            done
-            if [[ ${#found[@]} == "${#commits[@]}" || "$attempt" == 5 ]]; then
-              break
-            fi
-            sleep 10
-          done
-          # In the order of the push, oldest first, whenever each was found.
-          numbers=()
-          for sha in "${commits[@]}"; do
-            if [[ -n "${found[$sha]:-}" ]]; then
-              numbers+=("${found[$sha]}")
-            fi
-          done
-          echo "Pull requests: ${numbers[*]:-none}"
-          echo "Commits without one: $((${#commits[@]} - ${#numbers[@]}))"
-          echo "numbers=$(jq -cn '$ARGS.positional | map(tonumber)' --args "${numbers[@]}")" >>"$GITHUB_OUTPUT"
-
   link-discussions:
-    needs: find-pull-requests
-    if: needs.find-pull-requests.outputs.numbers != '[]'
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        number: ${{ fromJSON(needs.find-pull-requests.outputs.numbers) }}
     permissions:
       contents: read
       issues: read
       pull-requests: read
       discussions: write
-    uses: jdx/workflows/.github/workflows/link-discussions.yml@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
-    with:
-      pr_number: ${{ matrix.number }}
+    uses: jdx/workflows/.github/workflows/link-discussions.yml@v1

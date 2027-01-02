@@ -552,6 +552,7 @@ impl TaskExecutor {
         {
             let sub_deps_clone = sub_deps.clone();
             let sched_tx = sched_tx.clone();
+            let activity_parent = mise_ui::activity::current_id();
             // forward initial leaves synchronously
             {
                 let mut rx = sub_deps_clone.lock().await.subscribe();
@@ -567,6 +568,7 @@ impl TaskExecutor {
                                 sub_deps_clone.clone(),
                                 allow_during_interruption,
                                 covered,
+                                activity_parent.clone(),
                             ));
                         }
                         Ok(None) => {
@@ -602,6 +604,7 @@ impl TaskExecutor {
                                 sub_deps_clone.clone(),
                                 allow_during_interruption,
                                 covered,
+                                activity_parent.clone(),
                             ));
                         }
                         None => {
