@@ -412,7 +412,8 @@ impl ProjectUse {
             // The same as `version_file` says of it before it is loaded.
             if is_version_file {
                 project.any |= is_path_version(&request.version());
-                project.version_file_tools.insert(ba.short.clone());
+                // A plugin can read a file that the registry does not list for it.
+                project.add_version_file_reader(&ba.short);
             }
             match request.lazy_bins() {
                 Ok(bins) => project.commands.extend(bins.into_iter().flatten()),
@@ -493,9 +494,6 @@ impl ProjectUse {
             // The commands of such a version are not in an installs directory.
             || file::read_config_to_string(path).map_or(true, |text| text.contains("path:"));
         project
-            .version_file_tools
-            .extend(tools.iter().map(|tool| tool.to_string()));
-        project
     }
 
     /// Add the registry tools that can read the version file at `path`, enabled or not: a
@@ -504,12 +502,18 @@ impl ProjectUse {
         let tools = config_file::registry_tools_reading(path);
         for tool in &tools {
             self.add_tool(&BackendArg::from(*tool));
+            self.add_version_file_reader(tool);
         }
-        if tools.contains("node") {
+        tools
+    }
+
+    /// Add what only counts for `tool` when a version file is for it, besides [`Self::add_tool`].
+    fn add_version_file_reader(&mut self, tool: &str) {
+        self.version_file_tools.insert(tool.to_string());
+        if tool == "node" {
             self.commands
                 .extend(COREPACK_BINS.iter().map(|bin| bin.to_string()));
         }
-        tools
     }
 
     /// Add those of `names` that an install of one of its tools has now. A package manager can
@@ -1629,6 +1633,25 @@ mod tests {
         assert!(ProjectUse::version_file(&path, Some(&version_settings(&["node"]))).any);
         file::write(&path, "20\n").unwrap();
         assert!(ProjectUse::version_file(&path, None).any);
+    }
+
+    #[test]
+    fn a_loaded_version_file_says_the_same_with_no_version_in_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package.json");
+        file::write(&path, "{}").unwrap();
+        let unread = ProjectUse::version_file(&path, Some(&version_settings(&["node"])));
+        let cf = config_file::idiomatic_version::IdiomaticVersionFile::init(path);
+        let loaded = ProjectUse::new(&cf, std::iter::empty(), &[]);
+        assert!(!unread.any && !loaded.any);
+        assert_eq!(loaded.commands, unread.commands);
+        assert_eq!(loaded.tools, unread.tools);
+        assert_eq!(loaded.version_file_tools, unread.version_file_tools);
+        assert!(loaded.version_file_tools.contains("bun"));
+        // A plugin for Node.js can read a file of another name.
+        let mut plugin = ProjectUse::default();
+        plugin.add_version_file_reader("node");
+        assert!(plugin.commands.contains("pnpm"));
     }
 
     #[test]
