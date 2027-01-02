@@ -2263,9 +2263,9 @@ dependencies = [
 
 [[package]]
 name = "clx"
-version = "4.2.0"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8fae4189c38c9a7354668782c55d4012571e068880b5ff7ced794306540df5e"
+checksum = "d7275499ad3423ab28a042d53e84aa97110d8a5ea5ede88114d11d36bfe637bb"
 dependencies = [
  "clx-protocol",
  "console",
@@ -2281,13 +2281,14 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
  "unicode-width 0.2.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "clx-protocol"
-version = "4.2.0"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+checksum = "7ce53ec6e58be090e47ecf9f554dce9fd9bde8156f3b72ff99867b774d3304cf"
 dependencies = [
  "libc",
  "serde",
@@ -7782,7 +7783,7 @@ dependencies = [
  "bytesize",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "clx 4.2.0",
+ "clx 4.3.0",
  "color-print",
  "comfy-table",
  "confique",
@@ -8330,7 +8331,7 @@ dependencies = [
 name = "mise-ui"
 version = "2026.9.0"
 dependencies = [
- "clx 4.2.0",
+ "clx 4.3.0",
  "comfy-table",
  "console",
  "demand",
