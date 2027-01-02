@@ -43,6 +43,12 @@ cat >tool/share/toolprobe.zsh <<'EOF'
 _toolprobe() { _toolprobe_neighbor; }
 compdef _toolprobe toolprobe
 EOF
+# Links to scripts elsewhere in the installation. The neighbors are beside the links.
+mkdir tool/scripts
+for shell in bash zsh fish powershell; do
+  mv "tool/share/toolprobe.$shell" tool/scripts/
+  ln -s "../scripts/toolprobe.$shell" "tool/share/toolprobe.$shell"
+done
 printf '#!/bin/sh\nexit 1\n' >tool/bin/toolprobe
 chmod +x tool/bin/toolprobe
 mise link http:tool@1 "$PWD/tool"

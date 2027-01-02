@@ -47,6 +47,13 @@ impl From<String> for Script {
 }
 
 impl Script {
+    /// The script as the file at `path`.
+    fn at(mut self, path: &Path) -> Self {
+        // without the `\\?\` that canonicalize adds on Windows, which shells do not read
+        self.file = Some(dunce::simplified(path).to_path_buf());
+        self
+    }
+
     /// What a loader evaluates. For a file that is a line that loads it from where it is, so
     /// that a script which reads files next to itself can ask the shell for its own location
     /// (`funcsourcetrace`, `BASH_SOURCE`, `status filename`, `$PSScriptRoot`).
@@ -482,16 +489,14 @@ async fn read_script(
     {
         return Err(missing().into());
     }
-    let path = executable
-        .parent()
-        .ok_or_else(missing)?
-        .join(relative)
-        .canonicalize()
-        .map_err(read_error)?;
+    let declared = executable.parent().ok_or_else(missing)?.join(relative);
+    let path = declared.canonicalize().map_err(read_error)?;
     if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
-    read_script_file(&path, command, missing)
+    let script = read_script_file(&path, command, missing)?;
+    // A script that is a symlink has its neighbors beside the link, not beside its target.
+    Ok(script.at(&declared))
 }
 
 fn read_script_file(
@@ -513,11 +518,7 @@ fn read_script_file(
     if text.trim().is_empty() {
         return Err(missing().into());
     }
-    Ok(Script {
-        text,
-        // without the `\\?\` that canonicalize adds on Windows, which shells do not read
-        file: Some(dunce::simplified(path).to_path_buf()),
-    })
+    Ok(Script { text, file: None }.at(path))
 }
 
 /// mise has no completion script to give for the active version of a tool, and asking
