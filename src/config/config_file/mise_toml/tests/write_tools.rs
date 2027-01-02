@@ -11,12 +11,19 @@ fn write_config(body: &str) -> (tempfile::TempDir, PathBuf) {
     (dir, p)
 }
 
-/// Runs `f` with the random directory of [`write_config`] left out of its snapshots. A Windows
-/// path has its backslashes doubled in debug output.
-fn with_stable_config_path(f: impl FnOnce()) {
-    insta::with_settings!({filters => vec![
-        (r#"[^"(\n]*[/\\]\.mise\.toml"#, "[DIR]/.mise.toml"),
-    ]}, { f() });
+/// Runs `f` with `p`, the random path from [`write_config`], replaced in its snapshots. It can be
+/// shortened to start with `~`, and debug output doubles the backslashes of a Windows path.
+fn with_stable_config_path(p: &Path, f: impl FnOnce()) {
+    let paths = [p.to_string_lossy().into_owned(), file::display_path(p)]
+        .into_iter()
+        .flat_map(|path| [path.replace('\\', r"\\"), path])
+        .map(|path| regex::escape(&path))
+        .collect::<Vec<_>>();
+    let filters = paths
+        .iter()
+        .map(|path| (path.as_str(), "[DIR]/.mise.toml"))
+        .collect::<Vec<_>>();
+    insta::with_settings!({filters => filters}, { f() });
 }
 
 #[tokio::test]
@@ -37,7 +44,7 @@ async fn test_replace_versions() {
     )
     .unwrap();
 
-    with_stable_config_path(|| {
+    with_stable_config_path(&p, || {
         assert_debug_snapshot!(cf.to_toolset().unwrap());
         let cf: Box<dyn ConfigFile> = Box::new(cf);
         assert_snapshot!(cf.dump().unwrap());
@@ -538,7 +545,7 @@ async fn test_remove_plugin() {
     let cf = MiseToml::from_file(&p).unwrap();
     cf.remove_tool(&"node".into()).unwrap();
 
-    with_stable_config_path(|| {
+    with_stable_config_path(&p, || {
         assert_debug_snapshot!(cf.to_toolset().unwrap());
         let cf: Box<dyn ConfigFile> = Box::new(cf);
         assert_snapshot!(cf.dump().unwrap());
