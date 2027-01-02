@@ -404,17 +404,23 @@ fn has_backend_allowed_by(
         .and_then(|alias| alias.backend.as_deref())
         .map(|alias| split_bracketed_opts(alias).map_or(alias, |(name, _)| name));
     let name = alias.unwrap_or(&tool.short);
-    // A name with its backend in it has no other, whatever `MISE_BACKENDS_<TOOL>` says: as the
-    // other variables, that one is for one command.
-    if name.contains(':') {
-        let backend = BackendArg::from(name).backend_type();
+    // `MISE_BACKENDS_<TOOL>` is for one command, as the other variables, so it does not count.
+    let configured = |tool: &BackendArg| {
+        if tool.has_env_backend_override() {
+            BackendType::Unknown
+        } else {
+            tool.backend_type()
+        }
+    };
+    // A name with its backend in it has no other. `BackendArg` drops the `core:` of a name, so
+    // that the variable for `node` would decide for `core:node`.
+    if let Some((prefix, _)) = name.split_once(':') {
+        let backend = prefix
+            .parse()
+            .unwrap_or_else(|_| configured(&BackendArg::from(name)));
         return backend.disable_key().is_none_or(allowed);
     }
-    let current = if tool.has_env_backend_override() {
-        BackendType::Unknown
-    } else {
-        tool.backend_type()
-    };
+    let current = configured(tool);
     let registry = REGISTRY.get(unalias_backend(name).as_ref());
     match (current.disable_key(), registry) {
         (Some(key), _) if allowed(key) => true,
@@ -597,6 +603,22 @@ mod tests {
         ] {
             assert!(!layer(first).precedes(&layer(second)), "{first} {second}");
         }
+    }
+
+    #[test]
+    fn a_backend_override_for_one_command_does_not_count() {
+        let text = "[settings]\ndisable_backends = ['github']\n[tool_alias]\n\
+                    mine = 'core:erlang'\nother = 'not-a-backend:other'\n";
+        let projects = Projects::new(&[(".test.mise.toml", text)], &[]);
+        let variables = ["MISE_BACKENDS_ERLANG", "MISE_BACKENDS_NOT_A_BACKEND_OTHER"];
+        for variable in variables {
+            crate::env::set_var(variable, "github:jdx/other");
+        }
+        let usable = ["mine", "other"].map(|tool| projects.usable(tool, ".test.mise.toml"));
+        for variable in variables {
+            crate::env::remove_var(variable);
+        }
+        assert!(usable == [Usable::Yes, Usable::Yes]);
     }
 
     #[test]
