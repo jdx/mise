@@ -2366,6 +2366,11 @@ impl Run {
             Some(status) => Err(crate::request_exit(status)),
             None => results_display.display_results(num_tasks, timer),
         };
+        // The live display prints this once it has stopped, below `Finished in`.
+        #[cfg(unix)]
+        if result.is_ok() && this.timings() && mise_ui::terminal_host::enabled() {
+            this.explain_when_done();
+        }
         if this.task_cache_stats {
             this.display_task_cache_stats();
         }
@@ -3103,6 +3108,35 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    /// Have the summary of this run say where its time went, and which tasks were
+    /// slower than usual.
+    #[cfg(unix)]
+    fn explain_when_done(&self) {
+        use mise_ui::run_summary;
+        let slow = self
+            .task_history
+            .as_ref()
+            .map(|history| history.take_slow());
+        run_summary::request(
+            slow.unwrap_or_default()
+                .into_iter()
+                .take(3)
+                .map(|run| {
+                    let ms = |ms| mise_util::time::format_duration(Duration::from_millis(ms));
+                    run_summary::line(
+                        "slower",
+                        &format!(
+                            "{}  {}, usually {}",
+                            run.task,
+                            ms(run.duration_ms),
+                            ms(run.usual_ms)
+                        ),
+                    )
+                })
+                .collect(),
+        );
     }
 
     fn timings(&self) -> bool {

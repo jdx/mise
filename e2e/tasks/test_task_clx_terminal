@@ -16,6 +16,9 @@ run = "python3 child.py"
 interactive = true
 run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && read -r answer && echo "got:$answer"'
 
+[tasks.long]
+run = "python3 long.py"
+
 [tasks.quiet]
 quiet = true
 run = 'test -t 0 && test -t 1 && test -t 2 && test -z "$CLX_PROGRESS_FD" && echo quiet-ok'
@@ -43,6 +46,21 @@ send(event="advance")
 time.sleep(.6)
 send(event="finish", outcome="success")
 print("child finished")
+PY
+
+cat >long.py <<'PY'
+import json, os, time
+def send(**event):
+    os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(event) + "\n").encode())
+parent = os.environ["CLX_PARENT_ID"]
+send(event="start", id="a", parent=parent, label="compile")
+send(event="message", id="a", message="", metrics=dict(hits=3, misses=1, saved_ms=9000))
+send(event="start", id="b", parent=parent, label="verify")
+send(event="waiting", id="b", on="a")
+time.sleep(5.1)
+send(event="finish", id="a", outcome="success")
+send(event="resume", id="b")
+send(event="finish", id="b", outcome="success")
 PY
 
 python3 - <<'PY'
@@ -108,6 +126,13 @@ assert b"plain-ok" in run("plain", MISE_CLX="off")
 assert b"plain-ok" in run("plain", TERM="dumb")
 assert b"plain-ok" in run("plain", CI="true")
 assert b"plain-ok" in run("plain", AI_AGENT="1")
+# A run long enough to wonder about says where its time went, after the last line.
+# No CLX recording is needed for that.
+_, _, summary = run("long").partition(b"Finished in")
+assert b"slowest  long" in summary and b"compile  5." in summary, summary
+assert b"waited   verify  5." in summary and b"for compile" in summary, summary
+assert b"3 hits, 1 misses" in summary and b"9.00s of compiling saved" in summary, summary
+assert b"slowest" not in live, live
 assert b"\x1b]" not in run("build", MISE_TERMINAL_PROGRESS="0")
 with open("mise.toml", "a") as config:
     config.write('\n[env]\nCLX_TEST_SECRET = { value = "private-key", redact = true }\n')

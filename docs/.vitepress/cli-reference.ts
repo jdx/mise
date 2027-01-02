@@ -262,6 +262,10 @@ const guides: Record<string, [string, string]> = {
     "/tasks/architecture.html",
   ],
   "tasks edit": ["File tasks", "/tasks/file-tasks.html"],
+  "tasks explain": [
+    "Find out why a run was slow",
+    "/tasks/running-tasks.html#explain-a-run",
+  ],
   "tasks graph": ["Workspace project graph", "/tasks/workspace-graph.html"],
   "tasks run": ["Running tasks", "/tasks/running-tasks.html"],
   "test-tool": [

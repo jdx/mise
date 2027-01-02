@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use comfy_table::Cell;
 use jdx_err::Result;
 
@@ -48,15 +50,8 @@ pub(super) struct TasksHistory {
 impl TasksHistory {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        // Runs are recorded under the task's full name, so an alias or the `:task` shorthand
-        // finds them; a task that no longer exists still shows its old runs.
         let task = match &self.task {
-            Some(name) => Some(match super::info::find_task(&config, name).await? {
-                Some(task) => task.name,
-                // A removed monorepo task was recorded as `//app:build`; `:build` still
-                // expands to it.
-                None => crate::task::expand_colon_task_syntax(name, &config)?,
-            }),
+            Some(name) => Some(task_name(&config, name).await?),
             None => None,
         };
         let history = TaskHistory::for_config(&config);
@@ -77,6 +72,17 @@ impl TasksHistory {
         }
         Ok(())
     }
+}
+
+/// Runs are recorded under the task's full name, so an alias or the `:task` shorthand
+/// finds them; a task that no longer exists still shows its old runs.
+pub(super) async fn task_name(config: &Arc<Config>, name: &str) -> Result<String> {
+    Ok(match super::info::find_task(config, name).await? {
+        Some(task) => task.name,
+        // A removed monorepo task was recorded as `//app:build`; `:build` still
+        // expands to it.
+        None => crate::task::expand_colon_task_syntax(name, config)?,
+    })
 }
 
 fn print_runs(runs: &[TaskRun]) -> Result<()> {
@@ -113,7 +119,7 @@ fn print_summaries(summaries: &[TaskSummary]) -> Result<()> {
 
 /// Recorded text with its control characters escaped, so an argument holding an escape
 /// sequence cannot drive the terminal the table prints to.
-fn escape_control(text: &str) -> String {
+pub(super) fn escape_control(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() {
@@ -125,18 +131,18 @@ fn escape_control(text: &str) -> String {
         .collect()
 }
 
-fn status(status: &str, exit_code: Option<i32>) -> String {
+pub(super) fn status(status: &str, exit_code: Option<i32>) -> String {
     match exit_code {
         Some(code) if code != 0 => format!("{status} ({code})"),
         _ => status.to_string(),
     }
 }
 
-fn format_ms(ms: u64) -> String {
+pub(super) fn format_ms(ms: u64) -> String {
     crate::ui::time::format_duration(std::time::Duration::from_millis(ms))
 }
 
-fn local_time(started_at: &str) -> String {
+pub(super) fn local_time(started_at: &str) -> String {
     started_at
         .parse::<jiff::Timestamp>()
         .map(|ts| {

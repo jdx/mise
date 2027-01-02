@@ -6,6 +6,7 @@ use crate::config::Config;
 mod add;
 mod deps;
 mod edit;
+mod explain;
 mod graph;
 mod history;
 mod info;
@@ -50,6 +51,7 @@ enum Commands {
     Add(Box<add::TasksAdd>),
     Deps(deps::TasksDeps),
     Edit(edit::TasksEdit),
+    Explain(explain::TasksExplain),
     Graph(graph::TasksGraph),
     History(history::TasksHistory),
     Info(info::TasksInfo),
@@ -73,6 +75,7 @@ impl Commands {
             Self::Add(cmd) => (*cmd).run().await,
             Self::Deps(cmd) => cmd.run().await,
             Self::Edit(cmd) => cmd.run().await,
+            Self::Explain(cmd) => cmd.run().await,
             Self::Graph(cmd) => cmd.run().await,
             Self::History(cmd) => cmd.run().await,
             Self::Info(cmd) => cmd.run().await,

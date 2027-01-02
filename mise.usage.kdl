@@ -9657,6 +9657,24 @@ Opens the file that defines the task in `$VISUAL` or `$EDITOR`: the script for a
         example "mise tasks edit build" help="Edit the build task"
         example "mise tasks edit --path build" help="Print the build task's file path"
     }
+    cmd explain help="Explain where a task's last run spent its time" effect=read {
+        long_help #"""
+Explain where a task's last run spent its time
+
+Compares the run with how long the task usually takes, from the history that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`, this shows the slow steps inside it, what they waited for, and what changed since the last successful recording of the same work.
+
+Recordings belong to the directory that `mise run` was started in, so explain a run from there. They are made on Linux and macOS only.
+"""#
+        flag "-J --json" help="Output in JSON format"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[TASK]" help="Task to explain; defaults to the one that ran last" required=#false
+        example "mise tasks explain" help="Explain the last task that ran in this project"
+        example #"""
+CLX_HISTORY=1 mise run build
+mise tasks explain build
+"""# help="Record a run, then see which of its steps were slow"
+        example "mise tasks explain build --json" help="Get the same for scripts and agents"
+    }
     cmd graph help="Show the monorepo project graph" effect=read {
         long_help #"""
 Show the monorepo project graph

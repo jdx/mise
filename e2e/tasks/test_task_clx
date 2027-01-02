@@ -136,6 +136,36 @@ CLX_HISTORY=1 MISE_CLX=agent mise run skip >out
 run_id=$(mise tasks history skip --json | jq -er '.[0].clx_run_id')
 assert "tail -1 history/*/$run_id.jsonl | jq -r '.activities[0].result'" "skipped"
 
+# `tasks explain` reads the recording by its ID, and the task history without one.
+cat >>mise.toml <<'TOML'
+[tasks.steps]
+run = "python3 steps.py"
+TOML
+cat >steps.py <<'PY'
+import json, os, time
+def send(**event):
+    os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(event) + "\n").encode())
+parent = os.environ["CLX_PARENT_ID"]
+send(event="start", id="compile", parent=parent, label="compile")
+send(event="start", id="verify", parent=parent, label="verify")
+send(event="waiting", id="verify", on="compile")
+time.sleep(.3)
+send(event="finish", id="compile", outcome="success")
+send(event="resume", id="verify")
+send(event="finish", id="verify", outcome="success")
+PY
+assert_fail "mise tasks explain steps" "no recorded runs of steps"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
+assert_contains "mise tasks explain steps" "steps → compile"
+assert "mise tasks explain --json | jq -r '.run.task, .recording.critical_path.activities[0].path'" $'steps\nsteps → compile'
+CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
+assert "mise tasks explain steps --json | jq '.recording.baseline_id != null'" "true"
+mkdir -p elsewhere
+assert_contains "cd elsewhere && mise tasks explain steps 2>&1" "its recording isn't here"
+MISE_CLX=agent mise run steps >out
+assert "mise tasks explain steps --json | jq .recording" "null"
+assert_contains "mise tasks explain steps 2>&1" "CLX_HISTORY=1 mise run steps"
+
 # A run entry creates a new scheduler job. Both its first dependency and
 # the task it unblocks must retain the activity of the injecting task.
 cat >>mise.toml <<'TOML'
