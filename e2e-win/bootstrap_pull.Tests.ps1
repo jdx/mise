@@ -100,11 +100,13 @@ static class StandIn {
         }
     }
 
-    # Windows\Temp passes the check of the directories above the executable,
-    # so this runs the real check without touching Program Files.
+    # These directories pass the check of what is above the executable, so this
+    # runs the real check without touching Program Files. On the hosted image
+    # users can change Windows\Temp.
     Context 'with a mise that others can change' -Skip:(-not $isAdministrator) {
         BeforeAll {
-            $script:root = Join-Path $env:SystemRoot "Temp\mise pull $([guid]::NewGuid())"
+            $parent = if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') { $env:ProgramData } else { Join-Path $env:SystemRoot 'Temp' }
+            $script:root = Join-Path $parent "mise pull $([guid]::NewGuid())"
             New-Item -ItemType Directory -Path $root | Out-Null
             icacls $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
             $LASTEXITCODE | Should -Be 0
@@ -127,6 +129,8 @@ static class StandIn {
             # the printed commands, which are indented, with another directory
             # in place of Program Files
             function Get-Commands([string] $Message, [string] $Directory) {
+                # a backtrace can follow the message
+                $Message = ($Message -split 'Your own mise stays as it is')[0]
                 $lines = $Message -split "`r?`n" | Where-Object { $_ -match '^  \S' } | ForEach-Object { $_.Trim() }
                 ($lines -join "`r`n").Replace($programFiles, $Directory)
             }
