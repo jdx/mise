@@ -234,7 +234,7 @@ $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OI
 $tmp = "$dir\tmp-$([guid]::NewGuid())"
 [void][IO.Directory]::CreateDirectory($tmp, $acl)
 $env:TEMP = $env:TMP = $tmp
-$env:MISE_VERSION = 'v2026.10.4'
+$env:MISE_VERSION = 'v2027.1.1'
 $env:MISE_INSTALL_PATH = 'C:\Program Files\mise\mise.exe'
 $env:MISE_INSTALL_MODIFY_PATH = '0'
 $env:MISE_INSTALL_HELP = '0'
@@ -316,8 +316,10 @@ foreach ($path in $dir, "$dir\mise.exe") {
       $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights.value__ -band -bnot $read) -and
       ($trusted + 'S-1-3-0', 'S-1-3-4') -notcontains $_.IdentityReference.Value
     })
-  if ($others -or $trusted -notcontains $found.GetOwner($sid).Value -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw "not installing mise: others can change $path, or it is a link"
+  # new files in a directory that inherits its access list may not be protected
+  $inherits = $path -eq $dir -and -not $found.AreAccessRulesProtected
+  if ($others -or $inherits -or $trusted -notcontains $found.GetOwner($sid).Value -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "not installing mise: others can change $path or new files in it, or it is a link"
   }
 }
 

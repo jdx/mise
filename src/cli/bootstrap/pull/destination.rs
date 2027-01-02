@@ -10,6 +10,8 @@ use jdx_err::{Result, WrapErr, bail};
 pub(super) struct Checks<'a> {
     /// Whether others can change a path.
     pub(super) protected: &'a dyn Fn(&Path) -> Result<()>,
+    /// Whether others can change a directory or what is created in it.
+    pub(super) protects_new: &'a dyn Fn(&Path) -> Result<()>,
     /// The version of a mise the service can use, or why it cannot.
     pub(super) identify: &'a dyn Fn(&Path) -> Result<String>,
 }
@@ -68,7 +70,11 @@ fn missing_directories(bin: &Path, checks: &Checks) -> Result<Vec<PathBuf>> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(dir.into()),
             Err(err) => return Err(err).wrap_err_with(|| format!("checking {}", dir.display())),
             Ok(_) => {
-                (checks.protected)(dir)?;
+                if missing.is_empty() {
+                    (checks.protects_new)(dir)?;
+                } else {
+                    (checks.protected)(dir)?;
+                }
                 if !dir.is_dir() {
                     bail!("{} is not a directory", dir.display());
                 }

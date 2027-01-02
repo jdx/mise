@@ -30,6 +30,8 @@ pub(in crate::cli::bootstrap) fn check(
         let host = Host {
             checks: Checks {
                 protected: &pull::check_root_only_path,
+                // root owns what it creates
+                protects_new: &pull::check_root_only_path,
                 identify: &identify,
             },
             // `sudo mise` runs as root from the shell of someone who is not
@@ -206,6 +208,7 @@ mod tests {
         Host {
             checks: Checks {
                 protected: &check_mode,
+                protects_new: &check_mode,
                 identify,
             },
             sudo: true,

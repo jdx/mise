@@ -121,6 +121,13 @@ fn check_path(path: &Path, mode: Check) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file created in this directory is protected as well. One that
+/// inherits its access list, as in Program Files, can give the account that
+/// creates a file full control of it.
+pub fn check_install_dir(path: &Path) -> Result<()> {
+    check_path(path, Check::PullDir)
+}
+
 /// Check the existing prefix before install reads the previous pin.
 pub fn check_existing(paths: &super::Paths) -> Result<()> {
     check_path(&paths.dir, Check::Existing)?;

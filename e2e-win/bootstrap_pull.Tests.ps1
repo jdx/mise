@@ -243,6 +243,14 @@ static class StandIn {
             $ran = Invoke-Commands $script
             $LASTEXITCODE | Should -Not -Be 0
             $ran | Should -Match 'others can change'
+
+            # a directory that someone made there without an access list of its own
+            Remove-Item -LiteralPath (Split-Path $exe) -Recurse -Force
+            New-Item -ItemType Directory -Path (Split-Path $exe) | Out-Null
+            icacls (Split-Path $exe) /setowner '*S-1-5-32-544' | Out-Null
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Not -Be 0
+            $ran | Should -Match 'new files in it'
             # and it left nothing behind
             Get-ChildItem (Split-Path $exe) -Directory | ForEach-Object Name | Should -BeNullOrEmpty
         }

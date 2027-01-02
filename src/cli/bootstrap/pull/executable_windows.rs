@@ -49,6 +49,7 @@ pub(super) fn check(
     };
     let checks = Checks {
         protected: &protected,
+        protects_new: &pull::windows::check_install_dir,
         identify: &destination::version_with_pull_mode,
     };
     bail!(
@@ -263,6 +264,12 @@ mod tests {
     fn checks<'a>(identify: &'a dyn Fn(&Path) -> Result<String>) -> Checks<'a> {
         Checks {
             protected: &check_name,
+            protects_new: &|path| {
+                if path.ends_with("inherits") {
+                    bail!("new files are not protected")
+                }
+                check_name(path)
+            },
             identify,
         }
     }
@@ -326,8 +333,21 @@ mod tests {
         let writable_parent = base.join(r"writable\mise\mise.exe");
         let directory = base.join("directory.exe");
         std::fs::create_dir(&directory).unwrap();
+        // the access list of Program Files does for a new directory in it, but
+        // not for an executable
+        std::fs::create_dir(base.join("inherits")).unwrap();
+        let inherits = base.join(r"inherits\mise.exe");
+        let below = base.join(r"inherits\mise\mise.exe");
+        let (destination, _) = choose(std::slice::from_ref(&below), &checks(&no_mise));
+        assert!(matches!(destination, Some(Destination::Install { .. })));
         let free = base.join(r"free\mise.exe");
-        let taken = [unrelated, writable_file, writable_parent, directory];
+        let taken = [
+            unrelated,
+            writable_file,
+            writable_parent,
+            directory,
+            inherits,
+        ];
 
         let candidates: Vec<_> = taken.iter().cloned().chain([free.clone()]).collect();
         let (destination, skipped) = choose(&candidates, &checks(&no_mise));
