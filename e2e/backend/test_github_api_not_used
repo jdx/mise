@@ -38,6 +38,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode()
         elif self.path == "/api/github/repos/BurntSushi/ripgrep/releases?page=1":
             body = b'{"releases": [], "next_page": null}'
+        elif self.path.startswith("/api/github/repos/BurntSushi/ripgrep/attestations/sha256:"):
+            body = b'{"attestations":[]}'
+        elif self.path == "/data/github/apache/ant/tags.json":
+            body = b'{"source":"tags","tags":[{"tag":"rel/1.10.15","sha":"abc","date":"2024-01-01T00:00:00Z"}],"truncated":false}'
         elif self.path == "/rg":
             body = b"#!/bin/sh\necho ripgrep 14.1.1\n"
         elif "/github/example/outage/" in self.path or "/repos/example/outage/" in self.path:
@@ -59,16 +63,23 @@ cat >mise.toml <<EOF
 "https://mise-versions.jdx.dev" = "$server"
 "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/rg" = "$server/rg"
 [tools]
-"github:BurntSushi/ripgrep" = { version = "14.1.1", asset_pattern = "rg", bin = "rg", github_attestations = false }
+"github:BurntSushi/ripgrep" = { version = "14.1.1", asset_pattern = "rg", bin = "rg" }
 EOF
 
-# A missing v-prefixed guess should lead straight to the real tag.
+# The guessed tag and release page miss. The real tag, asset and
+# attestation lookup for the script above should stay on the fixture.
 assert "mise install"
 assert "mise x -- rg --version" "ripgrep 14.1.1"
 assert "cat requests" "/api/github/repos/BurntSushi/ripgrep/releases/v14.1.1
 /api/github/repos/BurntSushi/ripgrep/releases?page=1
 /api/github/repos/BurntSushi/ripgrep/releases/14.1.1
-/rg"
+/rg
+/api/github/repos/BurntSushi/ripgrep/attestations/sha256:9d17bb20fe3dea25afe38370d453822aa6a8311b87ce110490db671765102df9"
+
+: >requests
+# Ant lists git tags. The date avoids a separate commit lookup.
+assert "mise latest aqua:apache/ant" "1.10.15"
+assert "cat requests" "/data/github/apache/ant/tags.json"
 
 # Without a token, a missing repository is also authoritative.
 : >requests
