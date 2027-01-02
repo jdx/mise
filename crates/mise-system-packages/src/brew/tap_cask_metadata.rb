@@ -517,7 +517,7 @@ class CaskMetadata
     return {} if first == :any
     return { "==" => values.map { |release| macos_release(release) } } if values.size > 1
     return { comparator => [macos_release(first)] } if first.is_a?(Symbol)
-    if (match = first.to_s.match(/\A\s*(<|>|[=<>]=)\s*:?(\S+)\s*\z/))
+    if (match = first.to_s.match(/\A\s*([=<>]=|<|>)\s*:?(\S+)\s*\z/))
       return { match[1] => [macos_release(match[2])] }
     end
     { "==" => [macos_release(first)] }

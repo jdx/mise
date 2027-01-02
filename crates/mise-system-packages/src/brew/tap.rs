@@ -2407,7 +2407,7 @@ cask "widget" do
   url "https://example.com/café/widget-#{version}.zip"
   depends_on formula: "libfoo"
   depends_on macos: :sonoma, arch: :arm64
-  depends_on maximum_macos: :tahoe
+  depends_on maximum_macos: "<=:tahoe"
   depends_on macos: :any, arch: [:x86_64]
   on_sonoma do
     url "https://example.com/wrong-platform.zip"

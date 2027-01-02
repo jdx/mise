@@ -1443,11 +1443,16 @@ impl SystemPackageManager for BrewCaskManager {
         }
         let mut needs_ruby = vec![];
         for req in pkgs {
-            if let Err(err) = self
+            // A dependency counts as well: whether the cask can be installed
+            // here is decided in the query that follows.
+            let needed = match self
                 .resolve_cask(req, &ManagerPackageOptions::None, false)
                 .await
-                && super::tap::RubyRequired::caused(&err)
             {
+                Ok(cask) => requirements::needs_ruby(&cask).await,
+                Err(err) => super::tap::RubyRequired::caused(&err),
+            };
+            if needed {
                 needs_ruby.push(req.to_string());
             }
         }

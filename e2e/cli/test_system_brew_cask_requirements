@@ -4,6 +4,11 @@ if [[ "$(uname)" != "Darwin" && "$(uname)" != "Linux" ]]; then
   exit 0
 fi
 
+# An Intel mise under Rosetta accepts both processors, so none is the wrong one.
+if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" == "1" ]]; then
+  exit 0
+fi
+
 # A cask for another processor is not installed, and an installed version stays
 # when the current one cannot run here. The other packages still get their turn.
 case "$(uname -m)" in

@@ -44,7 +44,7 @@ macOS.
 ### Casks that need another macOS or processor {#requirements}
 
 A cask can name the macOS releases and the processors it runs on. mise checks
-both before it downloads or changes anything, against the version of the cask
+both before it downloads, installs or replaces the cask, against the version of the cask
 that Homebrew publishes for your macOS release:
 
 - **Not installed yet:** `apply` warns that the cask needs, for example, macOS 27
@@ -58,7 +58,8 @@ that Homebrew publishes for your macOS release:
 With `--json`, the explanation is in the `reason` field. A cask that depends on
 another cask that cannot be installed here is treated the same way.
 
-mise never installs an older version of the cask that would still run. If a cask
+Homebrew publishes an older version of some casks for older macOS releases, and
+mise installs that one. It does not look for any other older version. If a cask
 states a requirement in a form that mise does not understand, or mise cannot find
 out your macOS version, it treats the requirement as not met.
 

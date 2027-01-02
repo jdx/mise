@@ -58,6 +58,24 @@ pub(super) fn unmet_requirement(cask: &Cask) -> Option<String> {
 /// on can't be. A dependency that is installed already is no obstacle, and one
 /// whose metadata cannot be read is left for the install to report.
 pub(super) async fn blocked_reason(cask: &Cask, provision_ruby: bool) -> Option<String> {
+    check(cask, provision_ruby, &mut Vec::new()).await
+}
+
+/// Whether [`blocked_reason`] has no answer yet because a dependency's tap
+/// definition needs a Ruby this machine does not have.
+pub(super) async fn needs_ruby(cask: &Cask) -> bool {
+    let mut unread = Vec::new();
+    check(cask, false, &mut unread).await.is_none()
+        && unread.iter().any(super::super::tap::RubyRequired::caused)
+}
+
+/// Does the work of [`blocked_reason`], and adds the errors of dependencies
+/// that could not be read to `unread`.
+async fn check(
+    cask: &Cask,
+    provision_ruby: bool,
+    unread: &mut Vec<jdx_err::Report>,
+) -> Option<String> {
     if let Some(reason) = unmet_requirement(cask) {
         return Some(reason);
     }
@@ -74,6 +92,7 @@ pub(super) async fn blocked_reason(cask: &Cask, provision_ruby: bool) -> Option<
             Ok(dependency) => dependency,
             Err(err) => {
                 debug!("brew-cask:{}: {err:#}", request.name);
+                unread.push(err);
                 continue;
             }
         };
