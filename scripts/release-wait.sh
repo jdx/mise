@@ -51,7 +51,9 @@ checks)
 			case "$state" in
 			success) ;;
 			pending) waiting+=("$check") ;;
-			*) fail "$check failed for $commit. Repeat it and then this job, or merge a fix and run start-release.yml again" ;;
+			# The build of a tag reports its check on the same commit, so repeating
+			# a check can start a second build too.
+			*) fail "$check failed for $commit. Don't repeat anything yet: first look for a newer run of it at https://github.com/$repo/commit/$commit/checks and for a newer release that replaced this one. If a newer run is going, wait for it and then repeat only this job. If there is none, repeat the check and then this job, or merge a fix and run start-release.yml again" ;;
 			esac
 		done
 		((${#waiting[@]})) || break
@@ -71,10 +73,19 @@ published)
 			break
 		fi
 		runs="$(retry gh api "repos/$repo/actions/workflows/release.yml/runs?branch=$tag&per_page=20")" || fail "can't read the runs of release.yml"
-		# The newest run counts. There is none yet right after the tag was pushed.
-		state="$(jq -r '.workflow_runs | max_by(.created_at) // {}
-			| if .status == "completed" and .conclusion != "success" then "failed \(.html_url)" else "waiting" end' <<<"$runs")"
-		[[ $state != failed* ]] || fail "$tag isn't published, because release.yml failed: ${state#failed }. Repeat its failed jobs and then this one"
+		# Any run that is still going can publish it, also an older one that was
+		# started again. Otherwise the newest run counts. There is none yet right
+		# after the tag was pushed.
+		state="$(jq -r '.workflow_runs
+			| if any(.status != "completed") then "waiting"
+				else max_by(.created_at) // {}
+					| if .status == "completed" and .conclusion != "success" then "\(.conclusion) \(.html_url)" else "waiting" end
+				end' <<<"$runs")"
+		# A replacement can start after this job has stopped, so the message can't
+		# know whether there is one.
+		if [[ $state != waiting ]]; then
+			fail "$tag isn't published. The newest run of release.yml ended as ${state%% *}: ${state#* }. Don't repeat it yet: first look for a newer run for $tag at https://github.com/$repo/actions/workflows/release.yml?query=branch%3A$tag. If one is going, wait for it. Only if there is none and $tag still isn't published, repeat the failed jobs of that run. Once $tag is published, repeat only this job, if the release isn't merged back yet"
+		fi
 		echo "$(date -u +%H:%M) waiting for release.yml to publish $tag"
 		sleep "$pause"
 	done
