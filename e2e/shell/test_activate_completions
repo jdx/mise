@@ -117,5 +117,7 @@ PS
   done
   assert_contains "AI_AGENT=test pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "complete="
   assert_not_contains "AI_AGENT=test pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "=activate"
-  assert_contains "pwsh -NoProfile -Command './activate.ps1 --completions; mise deactivate; ./check.ps1'" "complete="
+  # with a dot, so that `mise` is the function that activation defines
+  assert_contains "pwsh -NoProfile -Command '. ./activate.ps1 --completions; mise deactivate; ./check.ps1'" "complete="
+  assert_not_contains "pwsh -NoProfile -Command '. ./activate.ps1 --completions; mise deactivate; ./check.ps1'" "=activate"
 fi

@@ -845,7 +845,7 @@ impl Doctor {
         }
         if let Some(source) = crate::tool_completions::declared_in(config, shell) {
             self.warnings.push(format!(
-                "activation did not register the [completions] in {}. Use `mise activate --completions` or `mise settings activate_completions=true`, then restart the shell. Completions installed with `mise completion --install` work without it",
+                "activation did not register the [completions] in {}. It does so only in an interactive shell, with `mise activate --completions` or `mise settings activate_completions=true`; restart the shell after turning them on. Completions installed with `mise completion --install` work without it",
                 display_path(&source)
             ));
         }
