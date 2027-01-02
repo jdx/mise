@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::path::Path;
 
@@ -288,13 +289,21 @@ fn empty_project(root: &Path) -> Result<Vec<(&'static str, String)>> {
     Ok(files)
 }
 
-/// `lock` with the release age that `own` records. uv writes both, so the text of
-/// its options can be copied, which leaves no difference in how they are written.
+/// `lock` with the release age that `own` records, and its other options as they are.
+/// uv writes both, so the text can be copied, which leaves no difference in how they
+/// are written.
 fn with_ages_of(lock: &str, own: &str) -> Result<String> {
-    let options = own[options(own)].replace("\r\n", "\n");
-    let range = self::options(lock);
+    let range = options(lock);
+    let kept = Options::new(&lock[range.clone()]);
+    let own = Options::new(&own[options(own)]);
+    let options = Options {
+        others: kept.others,
+        ages: own.ages,
+        tables: kept.tables,
+        packages: own.packages,
+    };
     let mut restored = lock.to_string();
-    restored.replace_range(range, &options);
+    restored.replace_range(range, &options.to_string());
 
     let others = |text: &str| -> Result<(toml::Table, toml::Table)> {
         let mut lock: toml::Table = toml::from_str(text)?;
@@ -306,9 +315,59 @@ fn with_ages_of(lock: &str, own: &str) -> Result<String> {
         Ok((lock, options))
     };
     if others(lock)? != others(&restored)? {
-        return Err(err!("its other options differ from those of the project"));
+        return Err(err!(
+            "mise cannot tell its release age from its other options"
+        ));
     }
     Ok(restored)
+}
+
+/// The lines of the options in uv.lock, in the order uv writes them.
+#[derive(Default)]
+struct Options<'a> {
+    others: Vec<&'a str>,
+    ages: Vec<&'a str>,
+    /// Those with a table of their own, with its header.
+    tables: Vec<&'a str>,
+    /// The table with the release ages of packages.
+    packages: Vec<&'a str>,
+}
+
+impl<'a> Options<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut options = Self::default();
+        let mut table = "[options]";
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            if line.starts_with('[') {
+                table = line.trim_end();
+            }
+            match table {
+                "[options]" if line.starts_with('[') => {}
+                "[options]" if line.starts_with("exclude-newer") => options.ages.push(line),
+                "[options]" => options.others.push(line),
+                "[options.exclude-newer-package]" => options.packages.push(line),
+                _ => options.tables.push(line),
+            }
+        }
+        options
+    }
+}
+
+impl Display for Options<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let lines = [&self.others, &self.ages, &self.tables, &self.packages];
+        if lines.iter().all(|lines| lines.is_empty()) {
+            return Ok(());
+        }
+        writeln!(f, "[options]")?;
+        for line in lines.into_iter().flatten() {
+            if line.starts_with('[') {
+                writeln!(f)?;
+            }
+            writeln!(f, "{line}")?;
+        }
+        writeln!(f)
+    }
 }
 
 /// Whether `lock` records the release age that `own` does. A date next to a duration
@@ -453,14 +512,26 @@ mod tests {
             with_ages_of(&lock(absolute, "2"), &windows).unwrap(),
             lock(SPAN, "2")
         );
-        // What else uv records is about how it resolved.
-        let other = SPAN.replace("[options]\n", "[options]\nresolution-mode = \"lowest\"\n");
-        assert!(with_ages_of(&lock(absolute, "2"), &lock(&other, "1")).is_err());
-        let same = absolute.replace("[options]\n", "[options]\nresolution-mode = \"lowest\"\n");
-        assert_eq!(
-            with_ages_of(&lock(&same, "2"), &lock(&other, "1")).unwrap(),
-            lock(&other, "2")
-        );
+        // What else uv records is about how it resolved, and stays.
+        let mode = "[options]\nresolution-mode = \"lowest\"\n";
+        let tables = "[options.prerelease-package]\nother = \"allow\"\n\n";
+        let with_mode = |ages: &str| match ages.split_once("[options]\n") {
+            Some((_, ages)) => match ages.split_once("[options.") {
+                Some((ages, packages)) => format!("{mode}{ages}{tables}[options.{packages}"),
+                None => format!("{mode}{ages}{tables}"),
+            },
+            None => format!("{mode}\n{tables}"),
+        };
+        for own in ["", SPAN, absolute] {
+            for update in ["", SPAN, absolute] {
+                let update = lock(&with_mode(update), "2");
+                let expected = lock(&with_mode(own), "2");
+                for own in [own, &with_mode(own)] {
+                    let restored = with_ages_of(&update, &lock(own, "1")).unwrap();
+                    assert_eq!(restored, expected);
+                }
+            }
+        }
     }
 
     #[test]

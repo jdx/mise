@@ -123,6 +123,18 @@ assert_succeed "mise x -- uv lock --check"
 upgrade "7 days" "1.2"
 assert_contains "cat uv.lock" 'exclude-newer = "2098-01-01T00:00:00Z"'
 
+# The other options that uv records stay, also next to a cutoff of an earlier update.
+project 'exclude-newer = "3 days"
+prerelease = "allow"
+resolution = "lowest-direct"'
+sed -i.bak 's/demo<2/demo>=1.1/' pyproject.toml
+mise x -- uv lock --exclude-newer "$(date -u -d '5 days ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-5d +%Y-%m-%dT%H:%M:%SZ)"
+assert_fail "mise x -- uv lock --check"
+upgrade "7 days" "1.1"
+assert_contains "cat uv.lock" 'prerelease-mode = "allow"'
+assert_contains "cat uv.lock" 'resolution-mode = "lowest-direct"'
+assert_contains "cat uv.lock" 'exclude-newer-span = "P3D"'
+
 # uv.toml, and a requirement that the update raises.
 project ''
 echo 'exclude-newer = "3 days"' >uv.toml
