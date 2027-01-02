@@ -118,17 +118,20 @@ async fn prepare_clone(
                 bail!("could not initialize paired checkout");
             }
         }
-        // HEAD may name the requested branch even though the repository
-        // is still empty. No files are checked out until source review.
+        // The later checkout sets up tracking from the remote-tracking
+        // branch. Keep tags and other exact refs under their original names.
+        let destination = reference
+            .strip_prefix("refs/heads/")
+            .map(|branch| format!("refs/remotes/origin/{branch}"))
+            .unwrap_or_else(|| reference.to_owned());
         git.current_dir(checkout).args([
             "fetch",
             "--depth=1",
             "--no-tags",
             "--no-recurse-submodules",
-            "--update-head-ok",
             "--",
             "origin",
-            &format!("{reference}:{reference}"),
+            &format!("{reference}:{destination}"),
         ]);
     } else {
         git.args([
@@ -210,6 +213,30 @@ mod tests {
                     .await?
                     .success()
             );
+            if expected == "branch" {
+                assert!(
+                    isolated_git(&checkout)
+                        .args([
+                            "checkout",
+                            "-B",
+                            "live",
+                            "--track",
+                            "refs/remotes/origin/live"
+                        ])
+                        .status()
+                        .await?
+                        .success()
+                );
+                let upstream = isolated_git(&checkout)
+                    .args(["rev-parse", "--symbolic-full-name", "@{upstream}"])
+                    .stdout(Stdio::piped())
+                    .output()
+                    .await?;
+                assert_eq!(
+                    String::from_utf8(upstream.stdout)?.trim(),
+                    "refs/remotes/origin/live"
+                );
+            }
             let output = isolated_git(&checkout)
                 .args(["log", "-1", "--format=%s", reference])
                 .stdout(Stdio::piped())

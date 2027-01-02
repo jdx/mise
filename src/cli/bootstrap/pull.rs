@@ -1007,7 +1007,7 @@ fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()>
     pull::check_out(&preview, &commit)?;
     let mut command = Command::new(&pin.mise_bin);
     command.args(["bootstrap", "--dry-run"]);
-    bootstrap_environment(&mut command, pin, &preview)?;
+    bootstrap_environment(&mut command, pin, &preview, pull::SERVICE_PATH.as_ref())?;
     limit_config_search(&mut command, &preview)?;
     if !command.status()?.success() {
         bail!("preview failed; no service installed");
@@ -2231,7 +2231,8 @@ fn run_bootstrap(
     if self_update {
         command.arg("--self-update");
     }
-    bootstrap_environment(&mut command, pin, paths)?;
+    let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
+    bootstrap_environment(&mut command, pin, paths, &path)?;
     if let Some(name) = &pin.user {
         let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
         log.line(&format!("acting for {name} (uid {})", user.uid));
@@ -2248,9 +2249,16 @@ fn run_bootstrap(
     super::restart_report::Report::read(result.path())
 }
 
-fn bootstrap_environment(command: &mut Command, pin: &Pin, paths: &Paths) -> Result<()> {
+fn bootstrap_environment(
+    command: &mut Command,
+    pin: &Pin,
+    paths: &Paths,
+    path: &std::ffi::OsStr,
+) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
-    command.env(crate::config::conf_d::PULL, "1");
+    command
+        .env(crate::config::conf_d::PULL, "1")
+        .env("PATH", path);
     // whatever the service's environment says, root acts for the pinned
     // account or for itself
     for key in [
@@ -2267,8 +2275,7 @@ fn bootstrap_environment(command: &mut Command, pin: &Pin, paths: &Paths) -> Res
         let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
         command.envs(user.sudo_env());
         let bin = pull::write_sudo_shim(paths)?;
-        let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
-        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(path)))?;
         command.env("PATH", path);
     }
     in_checkout(command, pin, &checkout);
@@ -2537,12 +2544,16 @@ mod tests {
         let mut command = Command::new("mise");
         let mut pin = pinned();
         pin.user = None;
-        bootstrap_environment(&mut command, &pin, &paths)?;
+        bootstrap_environment(&mut command, &pin, &paths, pull::SERVICE_PATH.as_ref())?;
         limit_config_search(&mut command, &paths)?;
         let env = command
             .get_envs()
             .collect::<std::collections::HashMap<_, _>>();
         use std::ffi::OsStr;
+        assert_eq!(
+            env[OsStr::new("PATH")],
+            Some(OsStr::new(pull::SERVICE_PATH))
+        );
         assert_eq!(
             command.get_current_dir(),
             Some(dunce::canonicalize(paths.checkout())?.as_path())

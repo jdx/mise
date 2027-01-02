@@ -171,7 +171,8 @@ impl Setup {
             }
         } else {
             let url = format!("https://github.com/{request}.git");
-            source::checkout_unapproved(&url, git_ref, &checkout)?;
+            let checkout_ref = git_ref.map(|name| name.strip_prefix("refs/heads/").unwrap_or(name));
+            source::checkout_unapproved(&url, checkout_ref, &checkout)?;
             let head = source::git_stdout(&checkout, ["rev-parse", "HEAD"])
                 .ok_or_else(|| err!("missing HEAD"))?;
             role = Some(
