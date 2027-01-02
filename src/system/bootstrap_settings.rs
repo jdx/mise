@@ -2,7 +2,7 @@
 //! reads and writes, such as a desktop's appearance settings.
 //!
 //! mise owns the comparison. It asks the plugin's `SettingsRead` hook for the current value of
-//! every declared key, and calls `SettingsWrite` only with the keys that differ, so a dry run or a
+//! each selected key, and calls `SettingsWrite` only with the keys that differ, so a dry run or a
 //! status check never runs plugin code that can change anything.
 //!
 //! `[bootstrap.settings.git]` is built in rather than a plugin: the same comparison runs over the
@@ -29,9 +29,53 @@ use crate::plugins::vfox_plugin::VfoxPlugin;
 pub struct SettingsSection {
     pub plugin: String,
     pub values: IndexMap<String, Json>,
+    /// The complete section for Lua when the user selected a subset of keys.
+    declared: Option<IndexMap<String, Json>>,
+    /// A local hostname template may leave the hostname alone. The key still
+    /// matches a selector, but must stay out of status and writes.
+    unchanged_hostname: bool,
 }
 
 impl SettingsSection {
+    /// Select exact dotted keys and descendants of prefixes ending in `.*`.
+    /// Keep declaration order even when selectors overlap or are repeated.
+    pub fn select_keys(&mut self, selectors: &[String]) -> Result<()> {
+        if selectors.is_empty() {
+            return Ok(());
+        }
+        let declared = self.declared.as_ref().unwrap_or(&self.values);
+        let mut selected = std::collections::HashSet::new();
+        for selector in selectors {
+            let mut found = self.unchanged_hostname && selector == "hostname";
+            for key in declared.keys() {
+                let matches = match selector.strip_suffix(".*") {
+                    Some(prefix) if !prefix.is_empty() => key
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1),
+                    _ => key == selector,
+                };
+                if matches {
+                    selected.insert(key);
+                    found = true;
+                }
+            }
+            if !found {
+                bail!(
+                    "--key {selector:?} matched no setting in [bootstrap.settings.{}]",
+                    self.plugin
+                );
+            }
+        }
+        let values = declared
+            .iter()
+            .filter(|(key, _)| selected.contains(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let previous = std::mem::replace(&mut self.values, values);
+        self.declared.get_or_insert(previous);
+        Ok(())
+    }
+
     /// Whether applying this section needs `experimental = true`: a plugin's section does, the
     /// built-in Git and host ones do not.
     pub fn is_experimental(&self) -> bool {
@@ -55,6 +99,7 @@ type KeyedValues = IndexMap<String, (String, Json)>;
 /// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
 /// spells it.
 pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<SettingsSection>> {
+    let mut hostname_declared = false;
     let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
@@ -66,6 +111,7 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
                 if plugin == host_settings::NAME {
+                    hostname_declared |= table.contains_key("hostname");
                     continue;
                 }
                 if plugin == git_settings::NAME {
@@ -123,6 +169,8 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
         .filter(|(_, values)| !values.is_empty())
         .map(|(plugin, values)| SettingsSection {
             plugin,
+            declared: None,
+            unchanged_hostname: false,
             values: values.into_values().collect(),
         })
         .collect();
@@ -134,6 +182,8 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
     if !host.is_empty() || host_settings::is_declared(config) {
         sections.push(SettingsSection {
             plugin: host_settings::NAME.to_string(),
+            declared: None,
+            unchanged_hostname: hostname_declared && host.hostname.is_none(),
             values: host
                 .entries()
                 .into_iter()
@@ -263,7 +313,9 @@ fn fits_in_lua(value: &Json) -> bool {
 /// hook never sees a wrong one.
 fn declared_for_lua(section: &SettingsSection) -> IndexMap<String, Json> {
     section
-        .values
+        .declared
+        .as_ref()
+        .unwrap_or(&section.values)
         .iter()
         .filter(|(_, value)| fits_in_lua(value))
         .map(|(key, value)| (key.clone(), value.clone()))

@@ -23,8 +23,8 @@ See <https://mise.jdx.dev/bootstrap/settings-plugins.html>
 
 ## Subcommands
 
-- [`mise bootstrap settings apply [-n --dry-run] [PLUGIN]…`](/cli/bootstrap/settings/apply.html)
-- [`mise bootstrap settings status [--missing] [-J --json] [PLUGIN]…`](/cli/bootstrap/settings/status.html)
+- [`mise bootstrap settings apply [--key <PATTERN>] [-n --dry-run] [PLUGIN]…`](/cli/bootstrap/settings/apply.html)
+- [`mise bootstrap settings status [FLAGS] [PLUGIN]…`](/cli/bootstrap/settings/status.html)
 
 <!-- generated reference navigation -->
 

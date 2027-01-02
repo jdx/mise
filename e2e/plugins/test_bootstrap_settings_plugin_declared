@@ -24,6 +24,7 @@ function PLUGIN:SettingsRead(ctx)
     table.insert(seen, key)
   end
   table.sort(seen)
+  table.sort(ctx.keys)
   local log = io.open(home .. "/shelf.read", "w")
   log:write("keys: " .. table.concat(ctx.keys, " ") .. "\n")
   log:write("declared: " .. table.concat(seen, " ") .. "\n")
@@ -116,3 +117,18 @@ color = "green"
 TOML
 assert_fail_contains "mise bootstrap settings apply" "an integer Lua cannot hold exactly"
 assert "cat $HOME/local-Lamp" "blue"
+
+# Overlapping selectors read each key once, while even a partial write sees
+# the name and prefix it needs. The unrepresentable serial stays out of scope.
+assert_fail_contains "mise bootstrap settings status --key prefix" "exactly one plugin"
+assert_fail_contains "mise bootstrap settings apply shelf --key item.lamp.color --key 'item.lam.*'" "matched no setting"
+assert "cat $HOME/local-Lamp" "blue"
+assert_fail "mise bootstrap settings status shelf --missing --key 'item.lamp.*' --key item.lamp.color"
+assert "cat $HOME/shelf.read" "keys: item.lamp.color item.lamp.name
+declared: item.book.color item.book.name item.lamp.color item.lamp.name prefix"
+assert_not_contains "mise bootstrap settings status shelf --key item.lamp.color --json" "item.book"
+assert_succeed "mise bootstrap settings apply shelf --key item.lamp.color"
+assert "cat $HOME/local-Lamp" "green"
+assert "cat $HOME/shelf.read" "keys: item.lamp.color
+declared: item.book.color item.book.name item.lamp.color item.lamp.name prefix"
+assert_succeed "mise bootstrap settings status shelf --missing --key item.lamp.color"

@@ -49,6 +49,9 @@ assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \
 # the section is still configured, with nothing to change
 assert 'mise bootstrap settings status host --json' '[]'
 assert_succeed 'mise bootstrap settings apply host --dry-run'
+assert 'mise bootstrap settings status host --key hostname --json' '[]'
+assert_succeed 'mise bootstrap settings apply host --key hostname --dry-run'
+assert_fail_contains 'mise bootstrap settings status host --key timezone' 'matched no setting'
 # and it still overrides a hostname from a global config
 mkdir -p "$MISE_CONFIG_DIR"
 cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
@@ -57,6 +60,8 @@ hostname = "mise-e2e-global"
 EOF
 assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
 rm "$MISE_CONFIG_DIR/config.toml"
+echo 'timezone = "UTC"' >>mise.toml
+assert 'mise bootstrap settings status host --key hostname --key timezone --json | jq -c "map(.key)"' '["timezone"]'
 # a template that renders another name is managed
 cat >mise.toml <<'EOF'
 [bootstrap.settings.host]

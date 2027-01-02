@@ -3285,6 +3285,9 @@ Write the settings that differ from `[bootstrap.settings]`
 
 It does not ask for confirmation.
 """#
+            flag --key help="Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)" var=#true {
+                arg <PATTERN>
+            }
             flag "-n --dry-run" help="Show which settings would change without changing them"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PLUGIN]…" help="Plugins whose sections to apply; all of them by default" required=#false var=#true
@@ -3292,6 +3295,9 @@ It does not ask for confirmation.
             example "mise bootstrap settings apply git" help="Apply only the [bootstrap.settings.git] section"
         }
         cmd status help="Show each setting in `[bootstrap.settings]` and its current value" effect=read {
+            flag --key help="Select an exact key or a prefix such as 'appearance.*' (repeatable, requires one plugin)" var=#true {
+                arg <PATTERN>
+            }
             flag --missing help="Exit with status 1 if a setting differs from the config or its plugin cannot run"
             flag "-J --json" help="Output in JSON format"
             flag "-h --help" help="Print help" action=help builtin=#true
