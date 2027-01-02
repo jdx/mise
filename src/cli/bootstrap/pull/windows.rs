@@ -44,7 +44,7 @@ pub(super) fn install(pin: &Pin, paths: &Paths) -> Result<()> {
         "/TN",
         &name,
         "/XML",
-        &file.path().to_string_lossy(),
+        &file.to_string_lossy(),
         "/F",
     ])?;
     schtasks(&["/Run", "/TN", &name])?;

@@ -174,16 +174,35 @@ pub(super) fn git_ssh_keygen(git: &Path) -> Result<Option<PathBuf>> {
 
 /// Keep the definition inside the protected directory until schtasks
 /// has read it.
-pub fn definition(dir: &Path, xml: &str) -> Result<tempfile::NamedTempFile> {
+pub fn definition(dir: &Path, xml: &str) -> Result<tempfile::TempPath> {
     use std::io::Write;
     let mut file = tempfile::Builder::new().suffix(".xml").tempfile_in(dir)?;
     file.write_all(&crate::scheduled_tasks::encode_xml(xml))?;
-    Ok(file)
+    // schtasks opens the XML exclusively. Keep the cleanup guard, but
+    // close our handle before it starts.
+    Ok(file.into_temp_path())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schtasks_can_open_the_definition_exclusively() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let xml = definition(root.path(), "<Task/>").unwrap();
+        let path = xml.to_path_buf();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        drop(file);
+        drop(xml);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn only_a_missing_bundled_verifier_allows_fallback() {
