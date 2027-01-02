@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +54,30 @@ use super::lock::{LostPlatform, LostPlatforms};
 mod task_tools;
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
+
+/// Why a group's upgrade stopped: some tools could not be checked for updates.
+/// Without these, the others can be upgraded.
+#[derive(Debug, thiserror::Error)]
+#[error("could not check {} for updates", .versions.iter().unique().join(", "))]
+pub(super) struct UncheckedTools {
+    versions: Vec<String>,
+    /// Their short names.
+    pub tools: BTreeSet<String>,
+}
+
+impl UncheckedTools {
+    fn of(checked: &OutdatedVersions) -> Option<Self> {
+        (!checked.unchecked.is_empty()).then(|| Self {
+            versions: checked.unchecked.clone(),
+            tools: checked.unchecked_tools.clone(),
+        })
+    }
+}
+
+/// [`UncheckedTools`] of tasks, which leave those of `[tools]` alone.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(super) struct UncheckedTaskTools(pub UncheckedTools);
 
 #[derive(Debug, Clone)]
 struct ExplicitConfigBump {
@@ -776,6 +800,14 @@ impl Upgrade {
         }
     }
 
+    /// For a group, an error that names the tools whose check failed.
+    fn fail_on_unchecked(&self, checked: &OutdatedVersions) -> Result<()> {
+        match UncheckedTools::of(checked) {
+            Some(unchecked) if self.fail_unchecked => Err(unchecked.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// The first flag given of those `[upgrade_prs]` groups set for themselves.
     fn group_flag(&self) -> Option<&'static str> {
         let set = [
@@ -1303,8 +1335,12 @@ impl Upgrade {
                         .any(ToolRequest::is_os_supported)
                 {
                     checked.unchecked.push(ba.short.clone());
+                    checked.unchecked_tools.insert(ba.short.clone());
                 }
             }
+            // Before anything is installed: the group runs again without these,
+            // or reports the error.
+            self.fail_on_unchecked(&checked)?;
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
         // `--prune` still takes these, since it removes them right away.
@@ -1580,6 +1616,7 @@ impl Upgrade {
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
+                checked.unchecked_tools.extend(bumps.unchecked_tools);
                 if self.inactive && self.prune_mode()? != PruneMode::Immediate {
                     drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
                 }
@@ -1666,12 +1703,7 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
-        if self.fail_unchecked && !checked.unchecked.is_empty() {
-            jdx_err::bail!(
-                "could not check {} for updates",
-                checked.unchecked.iter().unique().join(", ")
-            );
-        }
+        self.fail_on_unchecked(&checked)?;
         if !skills.failed.is_empty() {
             jdx_err::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }

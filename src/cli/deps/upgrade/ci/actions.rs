@@ -411,23 +411,20 @@ fn can_skip_relock(mut arbitre: Command) -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-relock"))
 }
 
-/// Runs `update`, arbitre, which edits the workflows of its directory. It fails
-/// on an action whose releases arbitre could not verify.
-fn run(tool: &str, mut update: Command) -> Result<()> {
+/// Runs `update`, arbitre, which edits the workflows of its directory. Returns
+/// what it says about the actions whose releases it could not verify, which it
+/// leaves as they are.
+fn run(tool: &str, mut update: Command) -> Result<Vec<String>> {
     let output = update
         .output()
         .wrap_err_with(|| format!("running {tool} update"))?;
     if !output.status.success() {
         bail!("{tool} update failed with {}", output.status);
     }
-    for finding in
-        serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
-    {
-        if finding.kind == "update-unverified" {
-            bail!("{}", finding.message);
-        }
-    }
-    Ok(())
+    let findings = serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?;
+    let unverified = findings.unwrap_or_default().into_iter();
+    let unverified = unverified.filter(|finding| finding.kind == "update-unverified");
+    Ok(unverified.map(|finding| finding.message).unique().collect())
 }
 
 /// `current` with the lines of `updated` that `takes` accepts, given the change
@@ -723,8 +720,9 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         ));
     }
     // An update for advisories takes only what the runs below find.
+    let mut plan = Plan::default();
     if !opts.security {
-        run(tool, update)?;
+        plan.unverified = run(tool, update)?;
     }
     let takes = |change: &Change| {
         (opts.package.is_empty() || opts.package.contains(&change.name))
@@ -775,7 +773,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                     tags => format!("--include-tag={{{}}}", tags.join(",")),
                 },
             ]);
-            if let Err(err) = run(tool, update) {
+            let result = run(tool, update).and_then(|unverified| match unverified.is_empty() {
+                true => Ok(()),
+                false => bail!("{}", unverified.join("; ")),
+            });
+            if let Err(err) = result {
                 warn!(
                     "{repo} {fix} fixes an advisory, but {tool} could not take it before the release age: {err:#}"
                 );
@@ -799,7 +801,6 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             }
         }
     }
-    let mut plan = Plan::default();
     // The policy chose these pins: stop if it changes before they are written.
     for (path, text) in &configs {
         plan.edit(root, path, text.clone(), text.clone());

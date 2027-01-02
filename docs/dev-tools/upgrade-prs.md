@@ -662,6 +662,18 @@ afterwards, and leaves replaced tool versions installed. The working tree must
 have no uncommitted changes to tracked files and no untracked config files or
 lockfiles.
 
+### When an update cannot be looked up {#failed-lookups}
+
+If mise cannot check some of a group's tools or GitHub Actions for updates, such
+as an action whose pinned commit has no release tag, it leaves those as they are
+and opens the pull request with the others. The run still fails and names what it
+left out.
+
+If the group's pull request is already open, mise leaves it alone until everything
+can be checked again, since it may contain an update that is missing now. A group
+that takes its updates from several places, such as tools and Cargo crates, opens
+nothing in this case, as those may have to move together.
+
 ### Descriptions and links
 
 Each pull request description lists the files changed and, where mise knows

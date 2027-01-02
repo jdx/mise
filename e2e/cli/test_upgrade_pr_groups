@@ -1419,3 +1419,163 @@ mise.lock
 mise.toml"
 assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/single" "dummy: 1.0.0, 1.1.0 -> 2.0.0"
 assert_empty "git status --porcelain"
+
+# What mise cannot look up does not hold back the rest of its group: that gets its pull
+# request, and the run still fails.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[tools]
+dummy = "1.0.0"
+sameage = "1.0.0"
+
+[upgrade_prs]
+branch_prefix = "partial/"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+bump = true
+TOML
+mkdir -p bin .github/workflows
+cat >bin/arbitre <<'SH2'
+#!/bin/sh
+set -eu
+sed "s/checkout@v5\$/checkout@${CHECKOUT:-v6}/" .github/workflows/partial.yml >tmp
+mv tmp .github/workflows/partial.yml
+if [ -n "${UNVERIFIED:-}" ]; then
+  echo '[{"kind":"update-unverified","message":"owner/test: no release tag"}]'
+else
+  echo '[]'
+fi
+SH2
+chmod +x bin/arbitre
+cat >.github/workflows/partial.yml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+rm -f mise.lock
+mise lock
+request_tools() { # <dummy> <sameage>
+  sed "s/^dummy = .*/dummy = \"$1\"/; s/^sameage = .*/sameage = \"$2\"/" mise.toml >mise.toml.new
+  mv mise.toml.new mise.toml
+  git add -A
+  git commit -qm "ask for dummy $1 and sameage $2"
+  git push -q -f "$REMOTE" HEAD:main
+}
+request_tools prefix:99 1.0.0
+partial="UNVERIFIED=1 mise upgrade --pr 2>&1"
+out=$(eval "$partial" || echo "exit $?")
+assert_contains_text "$out" "could not check dummy for updates"
+assert_contains_text "$out" "upgrade group actions: owner/test: no release tag"
+assert_contains_text "$out" "2 of 2 upgrade groups failed: tools, actions"
+assert_contains_text "$out" "exit 1"
+assert "git -C \"$REMOTE\" log -1 --format=%s partial/tools" "chore(deps): upgrade sameage to 2.0.0"
+assert "git -C \"$REMOTE\" diff main partial/tools -- mise.lock | grep '^[-+]version'" '-version = "1.0.0"
++version = "2.0.0"'
+assert_contains "git -C \"$REMOTE\" show partial/actions:.github/workflows/partial.yml" "actions/checkout@v6"
+assert_contains "git -C \"$REMOTE\" show partial/actions:.github/workflows/partial.yml" "owner/test@v1.2"
+assert_empty "git status --porcelain"
+# An open pull request can have the update that is missing now, so it stays as it is.
+request_tools prefix:99 1.1.0
+tips="git -C \"$REMOTE\" rev-parse partial/tools partial/actions"
+before=$(eval "$tips")
+assert_fail_contains "CHECKOUT=v7 $partial" "2 of 2 upgrade groups failed: tools, actions"
+assert "$tips" "$before"
+# Once everything can be looked up, it gets the rest.
+request_tools 1.0.0 1.1.0
+assert_succeed "CHECKOUT=v7 mise upgrade --pr"
+assert "git -C \"$REMOTE\" log -1 --format=%s partial/tools" "chore(deps): upgrade 2 tools (dummy, sameage)"
+assert_contains "git -C \"$REMOTE\" show partial/actions:.github/workflows/partial.yml" "actions/checkout@v7"
+assert_empty "git status --porcelain"
+
+# The same goes for the pull request with the group's breaking updates, also when someone
+# rewrote its description.
+cat >>mise.toml <<'TOML'
+breaking = "grouped"
+TOML
+sed -i.bak 's|"partial/"|"partial-breaking/"|' mise.toml
+rm mise.toml.bak
+git commit -qam "breaking updates on their own"
+git push -q -f "$REMOTE" HEAD:main
+partial="UNVERIFIED=1 mise upgrade --pr --group actions 2>&1"
+out=$(eval "$partial" || echo "exit $?")
+assert_contains_text "$out" "1 of 1 upgrade groups failed: actions"
+breaking_pull=$(grep -o 'pull/[0-9]*' <<<"$out" | head -1)
+tip="git -C \"$REMOTE\" rev-parse partial-breaking/actions--breaking"
+assert_contains "git -C \"$REMOTE\" show partial-breaking/actions--breaking:.github/workflows/partial.yml" "actions/checkout@v6"
+before=$(eval "$tip")
+set_body "${breaking_pull##*/}" ../hand_body
+assert_fail_contains "CHECKOUT=v7 $partial" "upgrade group actions: owner/test: no release tag"
+assert "$tip" "$before"
+
+# So it is for the tools of tasks, which leave the same tool of [tools] alone.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[tasks.one]
+run = "dummy"
+tools.dummy = "1.0.0"
+tools.sameage = "1.0.0"
+
+[task_config]
+includes = ["none"]
+
+[upgrade_prs]
+branch_prefix = "partial-tasks/"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+include_task_tools = true
+TOML
+rm -f mise.lock
+mise lock
+sed -i.bak 's/^tools.sameage = .*/tools.sameage = "prefix:99"/' mise.toml
+rm mise.toml.bak
+git add -A
+git commit -qm "a tool of a task that has no such version"
+git push -q -f "$REMOTE" HEAD:main
+assert_fail_contains "mise upgrade --pr 2>&1" "could not check sameage for updates"
+assert_contains "git -C \"$REMOTE\" show partial-tasks/tools:mise.toml" 'tools.dummy = "2.0.0"'
+assert_contains "git -C \"$REMOTE\" show partial-tasks/tools:mise.toml" 'tools.sameage = "prefix:99"'
+assert_empty "git status --porcelain"
+
+# A group that takes packages too opens nothing, also while none of those has an update.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[tools]
+dummy = "prefix:99"
+sameage = "1.0.0"
+
+[upgrade_prs]
+branch_prefix = "partial-mixed/"
+
+[upgrade_prs.groups.both]
+tools = ["*"]
+github-actions = ["*"]
+bump = true
+TOML
+git add -A
+git commit -qm "tools and packages in one group"
+git push -q -f "$REMOTE" HEAD:main
+assert_fail_contains "CHECKOUT=v5 mise upgrade --pr 2>&1" "could not check dummy for updates"
+assert_empty "git -C \"$REMOTE\" branch --list 'partial-mixed/*'"
+assert_empty "git status --porcelain"
+# Without the one that cannot be checked, it opens its pull request.
+sed -i.bak 's/prefix:99/1.0.0/' mise.toml
+rm mise.toml.bak
+git commit -qam "a version that exists"
+git push -q -f "$REMOTE" HEAD:main
+assert_succeed "CHECKOUT=v5 mise upgrade --pr"
+assert_contains "git -C \"$REMOTE\" show partial-mixed/both:mise.toml" 'sameage = "2.0.0"'

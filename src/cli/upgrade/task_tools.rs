@@ -26,7 +26,8 @@ struct Plan {
     check: TaskCheck,
     updates: Vec<TaskUpdate>,
     rewrites: Vec<Rewrite>,
-    unchecked: Vec<String>,
+    /// Only what could not be checked.
+    unchecked: OutdatedVersions,
     /// Updates that could not be made as the version is not one mise can change.
     kept: usize,
 }
@@ -76,6 +77,13 @@ impl Upgrade {
         self.tool = named.tasks;
         let plan = Box::pin(self.plan_task_tools(&config, tools, before_date)).await?;
         let task_names = std::mem::replace(&mut self.tool, named.config);
+        if self.fail_unchecked
+            && let Some(unchecked) = UncheckedTools::of(&plan.unchecked)
+        {
+            // Before anything is installed: the group runs again without these, or
+            // reports the error.
+            return Err(UncheckedTaskTools(unchecked).into());
+        }
 
         let mut results = vec![];
         if only_tasks {
@@ -90,7 +98,7 @@ impl Upgrade {
         }
         self.tool = task_names;
         if plan.updates.is_empty() && plan.rewrites.is_empty() {
-            if self.up_to_date.get() && plan.unchecked.is_empty() && plan.kept == 0 {
+            if self.up_to_date.get() && plan.unchecked.unchecked.is_empty() && plan.kept == 0 {
                 info!("All tools are up to date");
             }
         } else {
@@ -99,17 +107,7 @@ impl Upgrade {
         if !self.bump && plan.updates.is_empty() {
             self.note_task_tools_out_of_range(&plan).await?;
         }
-        OutdatedVersions {
-            outdated: vec![],
-            unchecked: plan.unchecked.clone(),
-        }
-        .warn_unchecked();
-        if self.fail_unchecked && !plan.unchecked.is_empty() {
-            results.push(Err(err!(
-                "could not check {} for updates",
-                plan.unchecked.iter().unique().join(", ")
-            )));
-        }
+        plan.unchecked.warn_unchecked();
         both_results(results)
     }
 

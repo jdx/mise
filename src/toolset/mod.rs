@@ -179,12 +179,15 @@ pub struct OutdatedVersions {
     /// A check that failed found nothing, so an empty `outdated` does not mean
     /// these are up to date.
     pub unchecked: Vec<String>,
+    /// The tools of `unchecked`, by their short names.
+    pub unchecked_tools: BTreeSet<String>,
 }
 
 impl OutdatedVersions {
     pub fn extend(&mut self, other: OutdatedVersions) {
         self.outdated.extend(other.outdated);
         self.unchecked.extend(other.unchecked);
+        self.unchecked_tools.extend(other.unchecked_tools);
     }
 
     /// A warning naming the unchecked tool versions, if there are any. A tool
@@ -866,7 +869,8 @@ impl Toolset {
                 if let Some(reporter) = reporter {
                     reporter.complete(error.as_deref());
                 }
-                result.map(|outdated| (outdated, error.map(|_| tv.to_string())))
+                let failed = error.map(|_| (tv.to_string(), tv.ba().short.clone()));
+                result.map(|outdated| (outdated, failed))
             },
         )
         .await
@@ -880,7 +884,10 @@ impl Toolset {
         let mut versions = OutdatedVersions::default();
         for (outdated, unchecked) in outdated {
             versions.outdated.extend(outdated);
-            versions.unchecked.extend(unchecked);
+            if let Some((version, tool)) = unchecked {
+                versions.unchecked.push(version);
+                versions.unchecked_tools.insert(tool);
+            }
         }
         versions
     }

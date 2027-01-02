@@ -1009,6 +1009,13 @@ pub(super) async fn conflicting(
     Ok(branches)
 }
 
+/// Whether a pull request from `branch` to `base`, or without one to the current
+/// branch, is open, also if someone rewrote the description mise gave it.
+pub(super) async fn is_open(base: Option<&str>, branch: &str) -> Result<bool> {
+    let (_, repo, base) = remote_repo(base, "--pr")?;
+    Ok(repo.open_pull(branch, &base).await?.is_some())
+}
+
 /// Open pull requests of mise, to read files as they have them.
 pub(super) struct OpenPulls {
     git: GitRepo,
