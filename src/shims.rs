@@ -1095,11 +1095,18 @@ fn resolved_symlink_target(path: &Path) -> Result<Option<PathBuf>> {
 fn symlink_target_names_mise(path: &Path) -> Result<bool> {
     Ok(resolved_symlink_target(path)?.is_some_and(|target| {
         // After an install-script pin change the previous binary may already be gone.
-        // Only recognize versioned targets in mise's own bootstrap directory, never
+        // Only recognize pins in the default, localized and legacy cache locations, never
         // arbitrary links to commands such as mise-wrapper.sh in a shared bin dir.
         #[cfg(target_os = "linux")]
-        if target.parent() == Some(dirs::DATA.join("bootstrap").as_path())
-            && is_bootstrap_binary(&target)
+        if is_bootstrap_binary(&target)
+            && let Some(parent) = target.parent()
+            && [
+                dirs::DATA.join("bootstrap"),
+                dirs::DATA.to_path_buf(),
+                env::XDG_CACHE_HOME.join("mise"),
+            ]
+            .iter()
+            .any(|dir| file::same_file(parent, dir))
         {
             return true;
         }
@@ -1582,11 +1589,15 @@ async fn sync_command_wrapper_shims(
         desired.extend(platform_shim_names(mise_bin, name));
     }
     let actual = list_shims_in(wrappers_dir)?;
-    let to_publish: BTreeSet<&String> = if force {
-        desired.iter().collect()
-    } else {
-        desired.difference(&actual).collect()
-    };
+    let mut to_publish = BTreeSet::new();
+    for name in &desired {
+        if force
+            || !actual.contains(name)
+            || !is_current_owned_mise_shim(&wrappers_dir.join(name), mise_bin)?
+        {
+            to_publish.insert(name);
+        }
+    }
     if !to_publish.is_empty() {
         let staging = tempfile::Builder::new()
             .prefix(WRAPPER_STAGING_PREFIX)
@@ -1839,13 +1850,26 @@ fn is_install_script(path: &Path, exe: &Path) -> std::io::Result<bool> {
         .rsplit(|&c| c == b'\n')
         .next()
         .unwrap_or_default();
+    if last == br#"exec -a "$0" "$MISE_INSTALL_PATH" "$@""# {
+        return Ok(true);
+    }
     // Vendored wrappers may spell out the cached executable directly.
-    Ok(last
-        .strip_prefix(br#"exec -a "$0" "#)
-        .and_then(|line| line.strip_suffix(br#" "$@""#))
-        .is_some_and(|bin| {
-            bin == br#""$MISE_INSTALL_PATH""# || bin == exe.as_os_str().as_encoded_bytes()
-        }))
+    let Some(words) = std::str::from_utf8(last)
+        .ok()
+        .and_then(|line| shell_words::split(line).ok())
+    else {
+        return Ok(false);
+    };
+    let [exec, flag, argv0, bin, args] = words.as_slice() else {
+        return Ok(false);
+    };
+    let bin = Path::new(bin);
+    Ok(exec == "exec"
+        && flag == "-a"
+        && argv0 == "$0"
+        && args == "$@"
+        && bin.is_absolute()
+        && file::same_file(bin, exe))
 }
 
 fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {

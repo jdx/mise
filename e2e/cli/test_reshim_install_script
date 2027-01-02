@@ -41,18 +41,34 @@ assert "wrapped-tool --version" "tool --version"
 
 # A shim can itself trigger a rebuild by installing a missing tool.
 mise install dummy@1.0.0
-echo 'dummy = "2.0.0"' >>mise.toml
+cat >>mise.toml <<'TOML'
+dummy = "2.0.0"
+
+[wrappers.uname]
+command = "echo"
+args = ["wrapped uname"]
+TOML
 assert_contains "dummy 2>/dev/null" "This is Dummy 2.0.0!"
 assert "wrapped-tool --version" "tool --version"
 
 # A normal reshim must repair even a dangling link after a pin change.
-mv "$payload" "$MISE_DATA_DIR/bootstrap/mise-2027.1.1"
-payload="$MISE_DATA_DIR/bootstrap/mise-2027.1.1"
-sed 's/mise-2026.12.23/mise-2027.1.1/' bin/mise >bin/updated
-chmod +x bin/updated
-mv bin/updated bin/mise
+wrapper="$MISE_DATA_DIR/command-wrappers/bin/uname"
 mise reshim
-assert "wrapped-tool --version" "tool --version"
+assert_contains "$wrapper" "wrapped uname"
+export XDG_CACHE_HOME="$PWD/cache"
+mkdir -p "$XDG_CACHE_HOME/mise"
+# Exercise the default, localized and legacy cache layouts, including a quoted literal.
+for next in "$MISE_DATA_DIR/mise-2027.1.1" "$XDG_CACHE_HOME/mise/mise-2027.1.2" "$MISE_DATA_DIR/bootstrap/mise-2027.1.3"; do
+  mv "$payload" "$next"
+  payload="$next"
+  cat >bin/mise <<SH
+#!/usr/bin/env bash
+exec -a "\$0" "$payload" "\$@"
+SH
+  mise reshim
+  assert "wrapped-tool --version" "tool --version"
+  assert_contains "$wrapper" "wrapped uname"
+done
 
 # A stable symlink to the versioned binary should survive upgrades.
 ln -sf "$payload" bin/mise
