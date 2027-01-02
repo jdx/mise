@@ -129,7 +129,9 @@ end
 local http = require("http")
 local json = require("json")
 
--- `code --install-extension` does not install pre-releases by default
+-- `code --install-extension` does not install pre-releases by default. It also
+-- skips releases that need a newer VS Code, which this short example does not
+-- check: a real plugin should compare Microsoft.VisualStudio.Code.Engine.
 local function is_prerelease(version)
     for _, property in ipairs(version.properties or {}) do
         if property.key == "Microsoft.VisualStudio.Code.PreRelease" then

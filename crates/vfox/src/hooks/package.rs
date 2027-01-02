@@ -173,8 +173,9 @@ impl FromLua for PackageOutdatedResponse {
                 message: Some("Expected table".to_string()),
             });
         };
-        let packages = table
-            .get::<mlua::Table>("packages")?
+        let list = table.get::<mlua::Table>("packages")?;
+        let entries = list.pairs::<Value, Value>().count();
+        let packages = list
             .sequence_values::<mlua::Table>()
             .map(|item| {
                 let item = item?;
@@ -184,6 +185,12 @@ impl FromLua for PackageOutdatedResponse {
                 })
             })
             .collect::<mlua::Result<Vec<_>>>()?;
+        // One entry without the list around it would otherwise pass for no answer.
+        if packages.len() != entries {
+            return Err(LuaError::runtime(
+                "PackageOutdated must return packages as a list of tables",
+            ));
+        }
         Ok(Self { packages })
     }
 }
@@ -328,6 +335,14 @@ mod tests {
         );
         assert_eq!(response.packages[1].available_version, None);
         assert!(parse("return {}").is_err());
+        assert!(
+            parse("return { packages = {} }")
+                .unwrap()
+                .packages
+                .is_empty()
+        );
+        let entry = r#"return { packages = { name = "diff", available_version = "2" } }"#;
+        assert!(parse(entry).is_err());
         assert!(parse("return nil").is_err());
     }
 
