@@ -295,6 +295,7 @@ dev tools to use.
 - `tools.<packslip:…>.identity` (`string`): exact keyless signer certificate identity.
 - `tools.<packslip:…>.identity_prefix` (`string`): keyless signer certificate identity prefix.
 - `tools.<packslip:…>.workflow` (`string | string[]`): repository workflow file, or a list of them, that signs releases on a tag (or on the ref a name ends with, as in release.yml@refs/heads/main); github.com projects only, not valid with pubkey, identity, identity_prefix, or issuer.
+- `tools.<packslip:…>.environment` (`string`): deployment environment the signing job must have run in, such as the GitHub environment that holds a release for approval; not valid with pubkey.
 - `tools.<packslip:…>.list_identity_prefix` (`string`): separate identity prefix for the vendor release list; needs an issuer, not valid with pubkey.
 - `tools.<packslip:…>.issuer` (`string`): oidc issuer for the keyless signer.
 - `tools.<packslip:…>.allow_unlogged` (`boolean | string | integer`): accept key-signed bundles without transparency-log evidence. Choices: `0`, `1`.

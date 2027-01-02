@@ -469,6 +469,8 @@ pub struct ToolPackslipOptions {
     pub identity_prefix: Option<String>,
     /// repository workflow file, or a list of them, that signs releases on a tag (or on the ref a name ends with, as in release.yml@refs/heads/main); github.com projects only, not valid with pubkey, identity, identity_prefix, or issuer
     pub workflow: Option<WorkflowRefs>,
+    /// deployment environment the signing job must have run in, such as the GitHub environment that holds a release for approval; not valid with pubkey
+    pub environment: Option<String>,
     /// separate identity prefix for the vendor release list; needs an issuer, not valid with pubkey
     pub list_identity_prefix: Option<String>,
     /// oidc issuer for the keyless signer

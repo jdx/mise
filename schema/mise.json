@@ -6814,6 +6814,10 @@
             }
           ]
         },
+        "environment": {
+          "type": "string",
+          "description": "deployment environment the signing job must have run in, such as the GitHub environment that holds a release for approval; not valid with pubkey"
+        },
         "list_identity_prefix": {
           "type": "string",
           "description": "separate identity prefix for the vendor release list; needs an issuer, not valid with pubkey"

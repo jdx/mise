@@ -35,6 +35,7 @@ use mise_sigstore::{ArtifactRef, AttestationClient, AttestationSource, FetchPara
 
 pub use mise_sigstore::{
     Attestation, AttestationError, CosignIdentity, SlsaArtifact, SlsaSignerIdentity,
+    bundle_deployment_environment,
 };
 
 /// Result alias that matches `mise_sigstore`'s internal convention.

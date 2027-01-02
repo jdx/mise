@@ -237,6 +237,7 @@ The `packslip.exec`, `packslip.stampers`, and `skills.*` settings go under
 | [`pubkey`](#pubkey)                                                         | Unset                           | Pin a minisign-format public key or public-key file.         |
 | [`identity`, `identity_prefix`, `issuer`](#identity-identity-prefix-issuer) | Derived from a recognized forge | Set the expected keyless signer and OIDC issuer.             |
 | [`workflow`](#workflow)                                                     | Any workflow of the repository  | Pin the repository workflow that signs releases on a tag.    |
+| [`environment`](#environment)                                               | Any environment, or none        | Require the deployment environment a release was signed in.  |
 | [`list_identity_prefix`](#list-identity-prefix)                             | Release signer policy           | Pin a different workflow for the vendor release list.        |
 | [`prerelease`](#prerelease)                                                 | `false`                         | Include prerelease versions.                                 |
 | [`trust`](#trust)                                                           | Apply configured stampers       | Use `"vendor"` to exempt this tool from stamp requirements.  |
@@ -348,6 +349,32 @@ namespace. A branch is easier to move than a tag, so protect it.
 The same prefix also applies to the project's signed release list. If the
 vendor signs that list from another workflow or ref, pin it with
 [`list_identity_prefix`](/dev-tools/backends/packslip.html#list-identity-prefix).
+
+### `environment`
+
+`workflow` says which file signs releases, not which job in it. Name the
+deployment environment the signing job runs in to accept only releases signed
+there:
+
+```toml
+[tools]
+"packslip:github.com/example/tool" = { version = "latest", workflow = "release.yml@refs/heads/main", environment = "release" }
+```
+
+A project can protect a GitHub environment with rules, such as a required
+reviewer or a limit on which branches may use it. Sigstore records the
+environment in the signing certificate, so with this option a release signed by a
+job that skipped those rules is refused. The name must match exactly.
+
+Releases signed before the project moved the job into the environment name none
+and are refused too. Set the option only when every version you install was
+signed there. The [registry](/contributing/registry.html) sets it per version
+range for projects it knows.
+
+A release list isn't held to the environment. The option cannot be combined with
+`pubkey`, because a key-signed bundle has no certificate. When the registry
+supplies an `environment` and you set your own signer, such as `workflow` or
+`identity`, the registry's environment no longer applies.
 
 ### `list_identity_prefix` {#list-identity-prefix}
 

@@ -132,6 +132,23 @@ impl<'a> PackslipOptions<'a> {
         }
     }
 
+    /// The deployment environment the job that signs releases must have run
+    /// in. A key-signed bundle has no certificate to name one.
+    fn environment(&self, project: &str) -> Result<Option<String>> {
+        let Some(value) = self.raw.opts.get("environment") else {
+            return Ok(None);
+        };
+        let Some(name) = value.as_str().filter(|name| !name.trim().is_empty()) else {
+            bail!("packslip:{project}: `environment` must be the name of a deployment environment");
+        };
+        if self.pubkey().is_some() {
+            bail!(
+                "packslip:{project}: `environment` needs a keyless signer and can't be combined with `pubkey`"
+            );
+        }
+        Ok(Some(name.to_string()))
+    }
+
     /// Accept a key-signed bundle with no transparency log entry.
     fn allow_unlogged(&self) -> bool {
         matches!(self.raw.get("allow_unlogged"), Some("true"))
@@ -186,6 +203,7 @@ impl<'a> PackslipOptions<'a> {
         Ok(BundleChecks {
             require_log: !self.allow_unlogged(),
             trusted_root: self.trusted_root_text()?,
+            environment: self.environment(project)?,
         })
     }
 
@@ -206,6 +224,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "list_identity_prefix",
         "issuer",
         "workflow",
+        "environment",
         "allow_unlogged",
         "trusted_root",
         "ignore_requirements",
@@ -1195,14 +1214,18 @@ struct TargetRelease {
 }
 
 /// How a vendor's bundles are checked beyond the signer pin: whether a
-/// transparency log entry is required, and the Sigstore trust root the
-/// certificate and the log entry are checked against.
+/// transparency log entry is required, the Sigstore trust root the
+/// certificate and the log entry are checked against, and the deployment
+/// environment the signing job must have run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BundleChecks {
     pub(crate) require_log: bool,
     /// The text of the `trusted_root.json` the `trusted_root` option names;
     /// none for the root built into packslip, Sigstore's public one.
     pub(crate) trusted_root: Option<String>,
+    /// What the `environment` option names. Only releases are held to it: a
+    /// release list is signed by a job of its own.
+    pub(crate) environment: Option<String>,
 }
 
 impl BundleChecks {
@@ -1211,17 +1234,38 @@ impl BundleChecks {
         Self {
             require_log: true,
             trusted_root: None,
+            environment: None,
         }
     }
 
-    /// What these checks add to a cache key: the log requirement and a
-    /// digest of the trust root.
+    /// What these checks add to a release list's cache key: the log
+    /// requirement and a digest of the trust root. A list isn't held to the
+    /// environment.
     fn cache_key(&self) -> String {
         format!(
             "{}\0{}",
             self.require_log,
             trusted_root_digest(self.trusted_root.as_deref())
         )
+    }
+
+    /// Hold a bundle whose signature has been verified to the deployment
+    /// environment these checks name, if any.
+    fn check_environment(&self, bundle: &str) -> Result<()> {
+        let Some(expected) = &self.environment else {
+            return Ok(());
+        };
+        let signed_in = crate::github::sigstore::bundle_deployment_environment(bundle)
+            .map_err(|e| err!("reading the environment the packslip was signed in: {e}"))?;
+        match signed_in {
+            Some(name) if name == *expected => Ok(()),
+            Some(name) => bail!(
+                "the packslip was signed in the deployment environment {name:?}, not {expected:?} as `environment` requires"
+            ),
+            None => bail!(
+                "the packslip was signed by a job that ran in no deployment environment, and `environment` requires {expected:?}"
+            ),
+        }
     }
 }
 
@@ -1253,6 +1297,7 @@ fn verify_bundle(
             && !matches!(pin, Pin::Workflows(_))
         {
             let verified = forge.verify(bundle, options, artifacts)?;
+            checks.check_environment(bundle)?;
             return Ok(Accepted {
                 verified: verified.verified,
                 check: Some(verified.check),
@@ -1262,6 +1307,7 @@ fn verify_bundle(
         let verified = pin.verify_any(|trust| {
             packslip::verify(bundle, trust, options, artifacts).map_err(|e| err!("{e}"))
         })?;
+        checks.check_environment(bundle)?;
         // A workflow pin, verified under its own policies, is held to the
         // repository ID as one verified under the forge's is.
         let check = match forge {
@@ -1641,6 +1687,7 @@ fn resolution_verification_key(
         "identity_prefix",
         "issuer",
         "workflow",
+        "environment",
         "allow_unlogged",
         "trusted_root",
     ] {
@@ -3252,6 +3299,7 @@ impl Backend for PackslipBackend {
             "list_identity_prefix",
             "issuer",
             "workflow",
+            "environment",
             "allow_unlogged",
             "trusted_root",
             "trust",
@@ -4715,6 +4763,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 &Vendor::NoList,
             ),
             key(&opts(&[("allow_unlogged", "true")]), &Vendor::NoList),
+            key(&opts(&[("environment", "release")]), &Vendor::NoList),
             key(&opts(&[]), &Vendor::Unlisted),
             key(&opts(&[]), &listed("aaaa")),
         ] {
@@ -4776,6 +4825,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 &BundleChecks {
                     require_log: true,
                     trusted_root: Some(root.into()),
+                    environment: None,
                 },
                 None,
                 &Vendor::NoList,
@@ -5312,6 +5362,68 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             format!("{err:#}").contains("must be an absolute path"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_environment_option_holds_a_release_to_its_signing_environment() {
+        // jdx/communique's v1.19.0 packslip, signed by a job in its `release`
+        // environment, and jdx/hk's v2.3.0, signed by a job in none.
+        const COMMUNIQUE: &str =
+            include_str!("../../test/fixtures/packslip-forge/communique-v1.19.0.sigstore.json");
+        const HK: &str = include_str!("../../test/fixtures/packslip-forge/hk-v2.3.0.sigstore.json");
+        let verify = async |project: &str, bundle: &str, options: &str| {
+            let raw: ToolVersionOptions = toml::from_str(options).unwrap();
+            let opts = PackslipOptions::new(&raw);
+            let pin = pin(project, &opts).unwrap();
+            let forge = pin.forge(project, [], bundle).await.unwrap();
+            let checks = opts.checks(project).await.unwrap();
+            verify_bundle(bundle, &pin, forge.as_ref(), &checks, &[])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let communique = "github.com/jdx/communique";
+        // Both ways a bundle is verified: by the repository's ID alone, and
+        // under the pinned workflow's own policy.
+        for workflow in ["", r#"workflow = "release.yml@refs/heads/main""#] {
+            let options = |environment: &str| format!("{workflow}\nenvironment = {environment:?}");
+            assert_eq!(
+                verify(communique, COMMUNIQUE, &options("release")).await,
+                Ok(())
+            );
+            for other in ["production", "Release", "rel"] {
+                let err = verify(communique, COMMUNIQUE, &options(other))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.contains(r#"deployment environment "release", not"#),
+                    "{err}"
+                );
+            }
+        }
+        let err = verify("github.com/jdx/hk", HK, r#"environment = "release""#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ran in no deployment environment"), "{err}");
+
+        for (options, expected) in [
+            (r#"environment = """#, "must be the name"),
+            ("environment = true", "must be the name"),
+            (
+                r#"environment = ["release", "production"]"#,
+                "must be the name",
+            ),
+            (
+                "environment = \"release\"\npubkey = \"key.pub\"",
+                "can't be combined with `pubkey`",
+            ),
+        ] {
+            let raw: ToolVersionOptions = toml::from_str(options).unwrap();
+            let err = PackslipOptions::new(&raw)
+                .checks(communique)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{options}: {err}");
+        }
     }
 
     #[tokio::test]
