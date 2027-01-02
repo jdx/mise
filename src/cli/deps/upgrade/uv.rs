@@ -947,7 +947,6 @@ impl ProjectLock {
         let upgrades = relaxed.iter();
         cmd.args
             .extend(upgrades.map(|name| format!("--upgrade-package={name}")));
-        self.configure_age(&mut cmd);
         debug!(
             "looking for newer releases of {}",
             relaxed.iter().join(", ")
@@ -971,7 +970,11 @@ impl ProjectLock {
             limits: self.limits.ignoring(&project.left_out).into(),
             ..self.clone()
         };
-        let Err(err) = copy.update_uv(&cmd, &execute).await else {
+        // Only the versions in this lockfile matter, not the cutoffs it records.
+        let (_, ages) = self.uv_ages(|dir, args| {
+            super::uv_ages::uv_lock(&self.command, env, remove, root, dir, args)
+        })?;
+        let Err(err) = copy.update_uv(&cmd, &ages, &execute).await else {
             return Ok(std::fs::read_to_string(&copy.lockfile)?);
         };
         if self.limits.is_empty() {
@@ -986,7 +989,7 @@ impl ProjectLock {
             ..copy
         };
         std::fs::write(&copy.lockfile, lockfile)?;
-        copy.update_uv(&cmd, &execute).await?;
+        copy.update_uv(&cmd, &ages, &execute).await?;
         Ok(std::fs::read_to_string(&copy.lockfile)?)
     }
 }

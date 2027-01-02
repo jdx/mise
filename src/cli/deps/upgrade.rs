@@ -32,6 +32,7 @@ pub(in crate::cli) mod submodules;
 mod terraform;
 mod tools;
 mod uv;
+mod uv_ages;
 mod xml;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1682,7 +1683,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
     let cutoff = crate::install_before::resolve_cli_minimum_release_age(age)?;
     // Only an explicit zero disables validation. An absolute deadline
     // can pass while a combined upgrade installs tools. Embedded aube
-    // and uv still need the override to disable their own defaults.
+    // still needs the override to disable its own default.
     let enforced = cutoff.filter(|_| {
         !age.is_some_and(|value| crate::duration::parse_duration(value).is_ok_and(|d| d.is_zero()))
     });
@@ -2104,7 +2105,10 @@ pub(in crate::cli) async fn run_updates(
         } else if lock.provider == "npm" && (lock.security.is_some() || !lock.limits.is_empty()) {
             lock.update_npm(cmd, &env, &remove, execute).await?;
         } else if lock.provider == "uv" {
-            lock.update_uv(&cmd, execute).await?;
+            let root = lock.manifest.parent().expect("absolute manifest path");
+            let uv_lock =
+                |dir: &Path, args: &[&str]| uv_ages::uv_lock(&cmd, &env, &remove, root, dir, args);
+            lock.update_uv_project(&cmd, execute, uv_lock).await?;
         } else if lock.provider == "poetry" && !lock.limits.is_empty() {
             lock.update_within_limits(|| execute(&cmd))?;
         } else {

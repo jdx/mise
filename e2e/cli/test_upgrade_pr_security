@@ -232,7 +232,12 @@ rm -f "$BUNDLE_LOCKFILE.new"
 SH
 cat >bin/uv <<'SH'
 #!/bin/sh
-[ "$*" != "workspace dir" ] || exec pwd
+# The project has no release age of its own, and its lockfile always fits it.
+case "$*" in
+  "workspace dir") exec pwd ;;
+  lock) echo "version = 1" >"$UV_PROJECT/uv.lock" && exit ;;
+  "lock --check") exit ;;
+esac
 echo "$*" >>"$CALLS"
 sed "s/1\.0\.0/${UV_TAKES:-1.0.1}/" uv.lock >uv.new && mv uv.new uv.lock
 [ -z "$UV_REWRITES" ] || echo "# rewritten" >>uv.lock

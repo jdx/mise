@@ -14,6 +14,7 @@ use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
+use super::uv_ages::Ages;
 use super::{DepsCommand, ProjectLock, bump};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::links::Source;
@@ -65,13 +66,15 @@ impl ProjectLock {
     pub(super) async fn update_uv(
         &self,
         cmd: &DepsCommand,
+        ages: &Ages,
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
-        let Some(cutoff) = self.cutoff else {
+        let cmd = &ages.apply(cmd);
+        if !ages.has_limit() {
             return self.update_within_limits(|| execute(cmd));
-        };
+        }
         let before = std::fs::read_to_string(&self.lockfile)?;
-        let mut held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
+        let mut held = self.locked_after(&before, ages).unwrap_or_else(|err| {
             // uv says itself what is wrong with it.
             debug!("could not read {}: {err:#}", self.lockfile.display());
             Default::default()
@@ -81,7 +84,7 @@ impl ProjectLock {
         let mut raised = BTreeSet::new();
         if let Some(lookup) = &self.raised {
             // uv cannot do without these, as the project now requires them.
-            for (name, mut fix) in self.locked_after(&lookup.after, cutoff)? {
+            for (name, mut fix) in self.locked_after(&lookup.after, ages)? {
                 let package = (name, fix.version.clone());
                 let Some(release) = self.release(&fix.version) else {
                     continue;
@@ -104,6 +107,9 @@ impl ProjectLock {
             if raised.contains(name) || !upgrades(cmd, name) || !self.is_affected(&public, name) {
                 continue;
             }
+            let Some(cutoff) = ages.cutoff(name) else {
+                continue;
+            };
             for fix in releases {
                 let can_pin = self.can_pin(&locked, name, fix);
                 let version = fix.to_string();
@@ -126,7 +132,7 @@ impl ProjectLock {
                 }
             }
         }
-        self.run_uv(cmd, &before, cutoff, held, fixes, execute)
+        self.run_uv(cmd, &before, ages, held, fixes, execute)
     }
 
     /// What the update after `plan` needs of the lookup that went from `before` to
@@ -186,7 +192,7 @@ impl ProjectLock {
         &self,
         cmd: &DepsCommand,
         before: &str,
-        cutoff: Timestamp,
+        ages: &Ages,
         held: Exemptions,
         fixes: BTreeMap<String, Vec<Exemption>>,
         execute: impl Fn(&DepsCommand) -> Result<()>,
@@ -210,7 +216,7 @@ impl ProjectLock {
                 if let Err(err) = result.and_then(|()| is_allowed()) {
                     return Ok(Err(err));
                 }
-                let young = self.too_young(before, &contents, cutoff)?;
+                let young = self.too_young(before, &contents, ages)?;
                 let mut has_new_pin = false;
                 for (name, ..) in &young {
                     if let Some(exemption) = exemptions.get_mut(name)
@@ -307,14 +313,14 @@ impl ProjectLock {
         finish(result?)
     }
 
-    /// The versions that uv.lock holds although they were published after
-    /// `cutoff`. Not one with an advisory that an older one may not have, which may
+    /// The versions that uv.lock holds although they are too young for `ages`. Not one with an advisory that an older one may not have, which may
     /// move back.
-    fn locked_after(&self, contents: &str, cutoff: Timestamp) -> Result<Exemptions> {
+    fn locked_after(&self, contents: &str, ages: &Ages) -> Result<Exemptions> {
         let mut exemptions = Exemptions::new();
         for package in uv_packages(contents)? {
             let (name, version) = (package.name, package.version);
-            let Some((first, published)) = package.dates else {
+            let (Some((first, published)), Some(cutoff)) = (package.dates, ages.cutoff(&name))
+            else {
                 continue;
             };
             if first <= cutoff || self.fixes.is_worse(&name, &version) {
@@ -339,12 +345,7 @@ impl ProjectLock {
     /// The versions in uv.lock that are neither old enough, nor a fix, nor were there
     /// `before`. An advisory is about the release on PyPI, so one from another index is
     /// not known to have the fix. One without a date is not known to be old enough.
-    fn too_young(
-        &self,
-        before: &str,
-        after: &str,
-        cutoff: Timestamp,
-    ) -> Result<BTreeSet<LockedRelease>> {
+    fn too_young(&self, before: &str, after: &str, ages: &Ages) -> Result<BTreeSet<LockedRelease>> {
         let before = uv_packages(before)?;
         // The same version from another index is another release.
         let before: BTreeSet<_> = before.iter().map(UvPackage::id).collect();
@@ -352,9 +353,10 @@ impl ProjectLock {
             package.registry.as_deref() == Some("https://pypi.org/simple")
                 && self.is_fix(&package.name, &package.version)
         };
-        let is_young = |package: &UvPackage| match package.dates {
-            Some((first, _)) => first > cutoff,
-            None => package.registry.is_some(),
+        let is_young = |package: &UvPackage| match (ages.cutoff(&package.name), package.dates) {
+            (None, _) => false,
+            (Some(cutoff), Some((first, _))) => first > cutoff,
+            (Some(_), None) => package.registry.is_some(),
         };
         let young = uv_packages(after)?.into_iter().filter(is_young);
         let young = young.filter(|package| !before.contains(&package.id()) && !is_fix(package));
@@ -1046,6 +1048,11 @@ mod tests {
     /// A package from an index that gives no dates, so it may be too young.
     const UNDATED: &str = "[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
 
+    /// The cutoffs of a project that has none of its own.
+    fn ages(lock: &ProjectLock) -> Ages {
+        Ages::of_mise(lock.cutoff.unwrap(), Timestamp::now())
+    }
+
     fn read(lock: &ProjectLock) -> String {
         std::fs::read_to_string(&lock.lockfile).unwrap()
     }
@@ -1070,8 +1077,7 @@ mod tests {
             runs.borrow_mut().push(args.clone());
             Ok(std::fs::write(&lock.lockfile, resolve(&args)?)?)
         };
-        let cutoff = lock.cutoff.unwrap();
-        lock.run_uv(&lock.command, before, cutoff, held, fixes, execute)
+        lock.run_uv(&lock.command, before, &ages(lock), held, fixes, execute)
             .unwrap();
         runs.into_inner()
     }
@@ -1185,11 +1191,15 @@ mod tests {
             runs.borrow_mut().push(cmd.args[2..].join(" "));
             Ok(std::fs::write(&lock.lockfile, &after)?)
         };
-        lock.update_uv(&lock.command, execute).await.unwrap();
+        lock.update_uv(&lock.command, &ages(&lock), execute)
+            .await
+            .unwrap();
         // Only the one that the lookup moved, in every run.
         assert_eq!(
             runs.into_inner(),
-            ["--exclude-newer-package=a=2026-01-12T00:00:01Z"]
+            [format!(
+                "--exclude-newer={CUTOFF} --exclude-newer-package=a=2026-01-12T00:00:01Z"
+            )]
         );
         assert_eq!(read(&lock), after);
     }
@@ -1217,14 +1227,13 @@ mod tests {
         let mut fixes = Fixes::default();
         fixes.worse.insert(("c".into(), "3.0.0".into()));
         lock.fixes = fixes.into();
-        let cutoff = lock.cutoff.unwrap();
         // The advisory lets `c` move back to an older version.
         let locked = Exemption {
             is_locked: true,
             ..exemption("1.0.1", "2026-01-12")
         };
         assert_eq!(
-            lock.locked_after(&contents, cutoff).unwrap(),
+            lock.locked_after(&contents, &ages(&lock)).unwrap(),
             Exemptions::from([("a".into(), locked)])
         );
     }
@@ -1234,7 +1243,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = lock(dir.path(), &[("a", "1.0.1")]);
         let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.1", "2026-01-11")]);
-        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let held = lock.locked_after(&before, &ages(&lock)).unwrap();
         let fixes = || fixes(&[("a", "1.0.1", "2026-01-12")]);
         let fix = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
         let kept = "--exclude-newer-package=b=2026-01-11T00:00:01Z";
@@ -1255,7 +1264,7 @@ mod tests {
         // back does not come in any case.
         let lock = self::lock(dir.path(), &[("a", "1.0.2")]);
         let before = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
-        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let held = lock.locked_after(&before, &ages(&lock)).unwrap();
         let fixes = self::fixes(&[("a", "1.0.2", "2026-01-12")]);
         run(&lock, &before, held, fixes, |args| {
             Ok(match args {
@@ -1338,7 +1347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = lock(dir.path(), &[]);
         let before = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
-        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let held = lock.locked_after(&before, &ages(&lock)).unwrap();
         let after = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
         let runs = run(
             &lock,
@@ -1357,7 +1366,7 @@ mod tests {
         // comes in any case, so the fix for b is taken with it.
         let lock = self::lock(dir.path(), &[("b", "1.0.1")]);
         let before = uv_lock(&[("a", "1.0.1", "2026-01-11"), ("b", "1.0.0", "2025-01-01")]);
-        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let held = lock.locked_after(&before, &ages(&lock)).unwrap();
         let update = |a, b| format!("{}{UNDATED}", uv_lock(&[a, b]));
         let (old_a, old_b) = (("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01"));
         let (other_a, new_b) = (("a", "1.0.2", "2026-01-11"), ("b", "1.0.1", "2026-01-12"));
@@ -1382,10 +1391,7 @@ mod tests {
         let lock = lock(dir.path(), &[]);
         let after = uv_lock(&[("a", "1.0.0", "2026-01-12")]);
         let before = after.replace("https://pypi.org/simple", "https://example.com/simple");
-        let young = |before: &str| {
-            lock.too_young(before, &after, lock.cutoff.unwrap())
-                .unwrap()
-        };
+        let young = |before: &str| lock.too_young(before, &after, &ages(&lock)).unwrap();
         assert!(young(&after).is_empty());
         let pypi = Some("https://pypi.org/simple".to_string());
         let release = ("a".to_string(), "1.0.0".to_string(), pypi);
@@ -1393,10 +1399,27 @@ mod tests {
         // One for each platform: only the one from PyPI is known to have the fix.
         let lock = self::lock(dir.path(), &[("a", "1.0.0")]);
         let both = format!("{after}{before}");
-        let young = lock.too_young("", &both, lock.cutoff.unwrap()).unwrap();
+        let young = lock.too_young("", &both, &ages(&lock)).unwrap();
         let other = Some("https://example.com/simple".to_string());
         let release = ("a".to_string(), "1.0.0".to_string(), other);
         assert_eq!(young, BTreeSet::from([release]));
+    }
+
+    #[test]
+    fn a_fix_can_bring_a_package_that_the_project_exempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[("a", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
+        let after = uv_lock(&[
+            ("a", "1.0.1", "2026-01-12"),
+            ("child", "1.0.0", "2026-01-12"),
+        ]);
+        // What uv records for the settings, although uv.lock has no `child` yet.
+        let own = "[options]\n\n[options.exclude-newer-package]\nchild = false\n";
+        let ages = |own| Ages::new(own, lock.cutoff.unwrap(), Timestamp::now()).unwrap();
+        let young = |own| lock.too_young(&before, &after, &ages(own)).unwrap();
+        assert!(young(own).is_empty());
+        assert_eq!(young("").len(), 1);
     }
 
     #[test]
@@ -1649,7 +1672,7 @@ mod tests {
             ("a", "2.0.0", "2026-01-13"),
             ("b", "1.0.0", "2025-01-01"),
         ]);
-        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let held = lock.locked_after(&before, &ages(&lock)).unwrap();
         let mut fixes = fixes(&[("a", "1.0.1", "2026-01-13")]);
         fixes.get_mut("a").unwrap()[0].can_pin = false;
         let until = "--exclude-newer-package=a=2026-01-13T00:00:01Z";

@@ -76,8 +76,10 @@ assert_fail "mise deps upgrade npm --package foo"
 assert_fail "mise deps upgrade cargo --bump --json"
 mise deps upgrade uv --minimum-release-age 2020-06-01
 assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2020-06-01"
+# An age of zero leaves uv its own.
+: >calls
 UV_EXCLUDE_NEWER=2018-01-01 mise deps upgrade uv --minimum-release-age 0s
-assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2099-01-01"
+assert "tail -1 calls" "uv lock --upgrade"
 echo 'package=[]' >Cargo.lock
 assert_fail "mise deps upgrade cargo --minimum-release-age 7d"
 assert "cat Cargo.lock" "package=[]"

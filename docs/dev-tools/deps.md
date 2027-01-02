@@ -1099,10 +1099,14 @@ lookup fails, mise warns and every release waits. See
 [security fixes do not wait](/dev-tools/update-groups.html#security-fixes) for how
 each provider does it.
 
-- uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
-  minimum release age in minutes, rounded up. Package manager exclusions
-  still apply. uv keeps a locked release that is younger than the cutoff, unless
-  it has an advisory. aube may choose an older release than a locked one that is
+- uv receives an absolute `--exclude-newer` date, unless the project's own
+  [`exclude-newer`](https://docs.astral.sh/uv/reference/settings/#exclude-newer)
+  is stricter. Its `exclude-newer-package` still applies. `uv.lock` keeps
+  recording the project's own settings and not mise's date, so `uv lock --check`
+  and `uv sync --locked` accept it. uv keeps a locked release that is younger than
+  the cutoff, unless it has an advisory.
+- Embedded aube uses strict minimum release age in minutes, rounded up. Its own
+  exclusions still apply. It may choose an older release than a locked one that is
   too young, except for a package with an advisory for another version.
 - Poetry 2.4 or newer receives the age in days, rounded up, as
   `solver.min-release-age`. Its own exclusions still apply, and it takes a release

@@ -123,6 +123,11 @@ touch pyproject.toml
 cat >bin/uv <<'SH'
 #!/bin/sh
 [ "$*" != "workspace dir" ] || exec pwd
+# The project has no release age of its own, and its lockfile always fits it.
+case "$*" in
+  lock) echo "version = 1" >"$UV_PROJECT/uv.lock" && exit ;;
+  "lock --check") exit ;;
+esac
 echo "$*" >>uv.calls
 flags="$PWD"
 cd "${UV_PROJECT:-.}"
