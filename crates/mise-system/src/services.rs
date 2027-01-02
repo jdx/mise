@@ -731,7 +731,11 @@ pub fn apply_with_notifications(
         let waiting = request.waiting_for()?;
         let request = if let Some(path) = waiting {
             // Keep pending file notifications for the first apply after registration.
-            miseprintln!("services: {} waits for {path}", request.unit);
+            crate::restart_gate::wait_for_path(
+                format!("services: {}", request.unit),
+                path,
+                dry_run,
+            )?;
             let Some(pending_stop) = request.stop_while_waiting() else {
                 continue;
             };
@@ -901,7 +905,7 @@ impl crate::service_apply::Action for ServiceAction {
             && let Some(path) =
                 crate::systemd::missing_path_for_manager(&self.requires_paths, !self.user)?
         {
-            miseprintln!("services: {} waits for {path}", self.unit);
+            crate::restart_gate::wait_for_path(format!("services: {}", self.unit), path, false)?;
             self.stop_only = self.state == ServiceState::Stopped;
             return Ok(self.stop_only);
         }
@@ -1702,6 +1706,26 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         let stop = request.stop_while_waiting().unwrap();
         assert!(!stop.enabled);
         assert_eq!(stop.plan().action, ResourceAction::Update);
+    }
+
+    #[test]
+    fn registration_lost_during_confirmation_defers_a_notified_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registered");
+        std::fs::write(&path, "").unwrap();
+        let mut request = running_example(
+            "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nNeedDaemonReload=no\n",
+        );
+        request.requires_paths = vec![path.display().to_string()];
+        let change = notifications("/etc/example.conf").change_for(&request);
+        let action = request.action(change).unwrap().unwrap();
+        assert!(action.notified);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            crate::service_apply::ready_actions(vec![action])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

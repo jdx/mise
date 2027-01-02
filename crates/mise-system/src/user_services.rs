@@ -862,7 +862,7 @@ pub async fn apply(
     for (request, mut restart) in targets {
         if request.state != ServiceState::Absent
             && !request.requires_paths.is_empty()
-            && request.systemd_request()?.stage_if_waiting(dry_run)?
+            && request.systemd_request()?.stage_if_waiting(dry_run, true)?
         {
             waiting.push(request.name.clone());
             if request.start() || !is_running(&request).await? {
@@ -887,7 +887,7 @@ pub async fn apply(
             if restart != Restart::StopOnly
                 && request.state != ServiceState::Absent
                 && !request.requires_paths.is_empty()
-                && request.systemd_request()?.stage_if_waiting(dry_run)?
+                && request.systemd_request()?.stage_if_waiting(dry_run, true)?
             {
                 waiting.push(request.name.clone());
                 if !request.start() {

@@ -69,6 +69,18 @@ pub(crate) struct Changes<A> {
     pub(crate) configured: Vec<String>,
 }
 
+/// A prerequisite can disappear while the operator reads the prompt.
+/// Filter before dispatch so a held notification is never marked applied.
+pub(crate) fn ready_actions<A: Action>(actions: Vec<A>) -> Result<Vec<A>> {
+    let mut ready = Vec::with_capacity(actions.len());
+    for mut action in actions {
+        if action.ready()? {
+            ready.push(action);
+        }
+    }
+    Ok(ready)
+}
+
 /// Make `changes` with `apply_now`. `notifications` are those of this run.
 pub(crate) fn run<A: Action>(
     changes: Changes<A>,
@@ -132,6 +144,7 @@ pub(crate) fn run<A: Action>(
     let (gated, actions): (Vec<_>, Vec<_>) = actions
         .into_iter()
         .partition(|action| gates.contains_key(&key(action)));
+    let actions = ready_actions(actions)?;
     let gated = gated
         .into_iter()
         .map(|action| crate::restart_gate::Gated {

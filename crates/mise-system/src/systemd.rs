@@ -176,7 +176,7 @@ impl SystemdRequest {
             .chain(timer)
     }
 
-    pub(crate) fn stage_if_waiting(&self, dry_run: bool) -> Result<bool> {
+    pub(crate) fn stage_if_waiting(&self, dry_run: bool, user_service: bool) -> Result<bool> {
         if self.is_absent() || (!self.start && self.wanted_by.is_empty()) {
             return Ok(false);
         }
@@ -193,7 +193,12 @@ impl SystemdRequest {
                     std::fs::File::create_new(file)?.write_all(render_unit(self).as_bytes())?;
                 }
             }
-            miseprintln!("systemd: {} waits for {path}", self.unit);
+            let identity = if user_service {
+                format!("user services: {}", self.name)
+            } else {
+                format!("systemd: {self}")
+            };
+            crate::restart_gate::wait_for_path(identity, path, dry_run)?;
             return Ok(true);
         }
         Ok(false)
@@ -592,7 +597,7 @@ pub async fn apply(
     let mut now = vec![];
     let mut gated = vec![];
     for req in requests {
-        if req.stage_if_waiting(dry_run)? {
+        if req.stage_if_waiting(dry_run, false)? {
             waiting.push(req.to_string());
             if !req.start && is_active(&req.unit).await? {
                 // An explicit stop must preserve both the installed definition
@@ -637,7 +642,7 @@ pub async fn apply(
         crate::restart_gate::apply_when_ready("systemd", gated, dry_run, async |(req, stop)| {
             if stop {
                 stop_only(&req.unit, dry_run).await
-            } else if req.stage_if_waiting(dry_run)? {
+            } else if req.stage_if_waiting(dry_run, false)? {
                 waiting.push(req.to_string());
                 if !req.start {
                     stop_only(&req.unit, dry_run).await?;
