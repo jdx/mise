@@ -27,13 +27,12 @@ impl Shell for Pwsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
-        // PowerShell has no variable that says whether it is interactive, but it calls the prompt
-        // only in a session that stays open. So the first prompt turns completions on, and a script
-        // or command that runs and exits never gets there. Every activation sets both variables,
-        // because the prompt and the command-not-found handler of an earlier one stay.
+        // Completions are registered when the first one is asked for, so a script or a command never
+        // pays for them. Every activation sets both variables, because the functions of an earlier
+        // one stay.
         out.push_str(&formatdoc! {r#"
             $Global:__mise_completions = @()
-            $Global:__mise_prompt_completions = @({})
+            $Global:__mise_tab_completions = @({})
             "#,
             if opts.completions { "'--completions'" } else { "" }
         });
@@ -253,11 +252,6 @@ impl Shell for Pwsh {
                             if (Test-Path variable:global:__mise_pwsh_chpwd_handled) {{
                                 $Global:__mise_pwsh_chpwd_handled = $null
                             }}
-                            # The first prompt registers the completions that activation left out.
-                            if ($Global:__mise_completions.Count -ne $Global:__mise_prompt_completions.Count) {{
-                                $Global:__mise_completions = $Global:__mise_prompt_completions
-                                $handled = $null
-                            }}
                             if (
                                 $null -eq $handled -or
                                 $handled.Path -ne $PWD.Path -or
@@ -279,6 +273,45 @@ impl Shell for Pwsh {
             Remove-Item -ErrorAction SilentlyContinue -Path Function:/__enable_mise_prompt
 
             _mise_hook
+            "#});
+        }
+        if opts.completions && !opts.no_hook_env {
+            // PowerShell and PSReadLine call this function for every completion, and nothing else
+            // does, so this needs neither a guess at whether the session is interactive nor the
+            // prompt, which tools such as Starship replace.
+            out.push_str(indoc::indoc! {r#"
+                if ((Test-Path Function:\TabExpansion2) -and -not (Test-Path variable:global:__mise_pwsh_previous_tab_expansion)) {
+                    $Global:__mise_pwsh_previous_tab_expansion = $function:TabExpansion2
+                    # The parameters are those of the function it wraps.
+                    function Global:TabExpansion2 {
+                        [CmdletBinding(DefaultParameterSetName = 'ScriptInputSet')]
+                        [OutputType([System.Management.Automation.CommandCompletion])]
+                        param(
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Mandatory = $true, Position = 0)]
+                            [AllowEmptyString()]
+                            [string] $inputScript,
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Position = 1)]
+                            [int] $cursorColumn,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 0)]
+                            [System.Management.Automation.Language.Ast] $ast,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 1)]
+                            [System.Management.Automation.Language.Token[]] $tokens,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 2)]
+                            [System.Management.Automation.Language.IScriptPosition] $positionOfCursor,
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Position = 2)]
+                            [Parameter(ParameterSetName = 'AstInputSet', Position = 3)]
+                            [Hashtable] $options = $null
+                        )
+                        if ($Global:__mise_tab_completions.Count -ne $Global:__mise_completions.Count) {
+                            $Global:__mise_completions = $Global:__mise_tab_completions
+                            if (Test-Path -Path Function:\_mise_hook) {
+                                # What it prints must not end up among the completions.
+                                _mise_hook --force | Out-Null
+                            }
+                        }
+                        & $Global:__mise_pwsh_previous_tab_expansion @PSBoundParameters
+                    }
+                }
             "#});
         }
         if Settings::get().not_found_auto_install {

@@ -837,7 +837,7 @@ impl Doctor {
             Some(ShellType::Bash) => "bash",
             Some(ShellType::Zsh) => "zsh",
             Some(ShellType::Fish) => "fish",
-            Some(ShellType::Pwsh) => "powershell",
+            // PowerShell registers them on the first Tab, so before that they only look missing.
             _ => return,
         };
         if !env::is_activated() || *env::AI_AGENT || crate::hook_env::PREV_SESSION.completions {

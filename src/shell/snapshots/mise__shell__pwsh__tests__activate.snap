@@ -3,7 +3,7 @@ source: src/shell/pwsh.rs
 expression: pwsh.activate(opts)
 ---
 $Global:__mise_completions = @()
-$Global:__mise_prompt_completions = @()
+$Global:__mise_tab_completions = @()
 $env:MISE_SHELL = 'pwsh'
 if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {
     $env:__MISE_ORIG_PATH = $env:PATH
@@ -214,11 +214,6 @@ function __enable_mise_prompt {
                 }
                 if (Test-Path variable:global:__mise_pwsh_chpwd_handled) {
                     $Global:__mise_pwsh_chpwd_handled = $null
-                }
-                # The first prompt registers the completions that activation left out.
-                if ($Global:__mise_completions.Count -ne $Global:__mise_prompt_completions.Count) {
-                    $Global:__mise_completions = $Global:__mise_prompt_completions
-                    $handled = $null
                 }
                 if (
                     $null -eq $handled -or

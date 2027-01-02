@@ -74,6 +74,7 @@ mise settings activate_completions=true
 
 mise registers completions only in an interactive shell. Scripts, and commands
 that an AI agent runs, never get them, even when they load the same startup file.
+In PowerShell, mise registers them the first time you press Tab.
 
 A tool's completions are then available whenever the tool is active in your
 project:

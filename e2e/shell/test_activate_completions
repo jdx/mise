@@ -96,29 +96,26 @@ if command -v pwsh >/dev/null; then
   cat >activate.ps1 <<'PS'
 & (Get-Command mise -CommandType Application)[0].Source activate pwsh @args | Out-String | Invoke-Expression
 PS
+  # the second way is how PSReadLine asks when someone presses Tab
   cat >check.ps1 <<'PS'
+"registered=$($Global:__mise_completions.Count)"
 "complete=$((TabExpansion2 'mise activ' 10).CompletionMatches.CompletionText)"
+$shell = [powershell]::Create('CurrentRunspace')
+"api=$([System.Management.Automation.CommandCompletion]::CompleteInput('mise activ', 10, $null, $shell).CompletionMatches.CompletionText)"
+"registered=$($Global:__mise_completions.Count)"
 PS
-  printf './activate.ps1 --completions\n./check.ps1\n' >script.ps1
 
-  # PowerShell shows a prompt before it reads each of these lines
-  printf './check.ps1\n' >typed
-  assert_contains "pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete=activate"
-  assert_contains "pwsh -NoProfile -NoExit -Command './activate.ps1 --completions; cd /' <<<'$PWD/check.ps1'" "complete=activate"
-  assert_contains "MISE_ACTIVATE_COMPLETIONS=1 pwsh -NoProfile -NoExit -File activate.ps1 <typed" "complete=activate"
-  assert_contains "pwsh -NoProfile -NoExit -Command './activate.ps1; ./activate.ps1 --completions' <typed" "complete=activate"
-  for args in \
-    "-NoExit -File activate.ps1" \
-    "-NoExit -Command './activate.ps1 --completions; ./activate.ps1 --no-completions'"; do
-    assert_contains "pwsh -NoProfile $args <typed" "complete="
-    assert_not_contains "pwsh -NoProfile $args <typed" "complete=activate"
+  # nothing is registered until a completion is asked for
+  on=$'registered=0\ncomplete=activate\napi=activate\nregistered=1'
+  assert "pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "$on"
+  assert "MISE_ACTIVATE_COMPLETIONS=1 pwsh -NoProfile -Command './activate.ps1; ./check.ps1'" "$on"
+  assert "pwsh -NoProfile -Command './activate.ps1; ./activate.ps1 --completions; ./check.ps1'" "$on"
+  assert "MISE_HOOK_ENV_CACHE_TTL=1h pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "$on"
+  for commands in "./activate.ps1" "./activate.ps1 --completions; ./activate.ps1 --no-completions"; do
+    assert_contains "pwsh -NoProfile -Command '$commands; ./check.ps1'" "complete="
+    assert_not_contains "pwsh -NoProfile -Command '$commands; ./check.ps1'" "=activate"
   done
-  assert_contains "AI_AGENT=test pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete="
-  assert_not_contains "AI_AGENT=test pwsh -NoProfile -NoExit -File activate.ps1 --completions <typed" "complete=activate"
-
-  # a script or a command never shows a prompt
-  for args in "-File script.ps1" "script.ps1" "-Command ./script.ps1"; do
-    assert_contains "pwsh -NoProfile $args </dev/null" "complete="
-    assert_not_contains "pwsh -NoProfile $args </dev/null" "complete=activate"
-  done
+  assert_contains "AI_AGENT=test pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "complete="
+  assert_not_contains "AI_AGENT=test pwsh -NoProfile -Command './activate.ps1 --completions; ./check.ps1'" "=activate"
+  assert_contains "pwsh -NoProfile -Command './activate.ps1 --completions; mise deactivate; ./check.ps1'" "complete="
 fi

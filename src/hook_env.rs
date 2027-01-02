@@ -734,17 +734,6 @@ impl HookEnvSession {
     }
 
     fn completions_changed(&self) -> bool {
-        // PowerShell asks for completions at its first prompt, after activation ran without them.
-        let requested = || {
-            env::ARGS
-                .read()
-                .unwrap()
-                .iter()
-                .any(|a| a == "--completions")
-        };
-        if !self.completions && requested() {
-            return true;
-        }
         self.completion_files
             .iter()
             .any(|(path, present)| *present != (!config_is_on_share(path) && path.is_file()))
