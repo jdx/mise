@@ -50,6 +50,7 @@ pub(super) async fn capture_steps(
             windows_environment: !skip.contains(&BootstrapPart::WindowsEnvironment),
             compose: !skip.contains(&BootstrapPart::Compose),
             on_change: false,
+            plugin_services: !skip.contains(&BootstrapPart::Services),
         },
         system::managed_files::PlannedPrincipals::CheckedByFilesStep,
     )

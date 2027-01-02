@@ -112,8 +112,8 @@ pub use packages::options::{
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod first_run_grant;
-#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) mod pending_reloads;
+pub mod plugin_services;
 pub mod pull;
 pub mod remote;
 pub mod remote_exec;
@@ -131,7 +131,6 @@ pub mod resources;
 pub mod restart_gate;
 pub(crate) mod scheduled_tasks;
 pub mod secrets;
-#[cfg(any(target_os = "linux", windows))]
 mod service_apply;
 pub mod service_exec;
 #[cfg_attr(windows, path = "services_windows.rs")]

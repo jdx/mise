@@ -856,6 +856,35 @@ impl BootstrapFilesApply {
             || directories
                 .iter()
                 .any(|directory| !directory.notify.is_empty());
+        let plugin_services = if notifies {
+            let services = system::plugin_services::requests_from_config(&config)?;
+            let notified = |service: &system::plugin_services::PluginServiceRequest| {
+                let name = &service.name;
+                files.iter().any(|file| file.notify.contains(name))
+                    || directories
+                        .iter()
+                        .any(|directory| directory.notify.contains(name))
+            };
+            if services.iter().any(notified) {
+                system::plugin_services::ensure_enabled(&services)?;
+            }
+            services
+        } else if system::plugin_services::pending_reload_services().is_empty() {
+            vec![]
+        } else {
+            // as for the machine's services below
+            system::plugin_services::requests_from_config(&config)
+                .and_then(|services| {
+                    system::plugin_services::ensure_enabled(&services)?;
+                    Ok(services)
+                })
+                .unwrap_or_else(|err| {
+                    warn!(
+                        "services: not making the pending restarts of plugins' services: {err:#}"
+                    );
+                    vec![]
+                })
+        };
         let mut services = if notifies {
             let services = system::services::prepare_requests_from_config(&config)?;
             let user_services = system::services_common::user_service_names(&config)?;
@@ -863,6 +892,7 @@ impl BootstrapFilesApply {
                 &files,
                 &directories,
                 &services,
+                &plugin_services,
                 &user_services,
             )?;
             Some(services)
@@ -908,17 +938,33 @@ impl BootstrapFilesApply {
             &pending_on_change,
         )
         .await?;
+        let mut applied = Ok(());
+        let mut gated = system::services::GatedServices::default();
         if let Some(services) = &mut services {
             system::services::inspect_requests(services);
-            system::services::apply_with_notifications(
+            match system::services::apply_with_notifications(
                 services,
                 &report.notified_services,
                 self.dry_run,
                 self.yes,
-            )?
-            .wait()?;
+            ) {
+                Ok(host) => gated = host,
+                Err(err) => applied = Err(err),
+            }
         }
-        Ok(())
+        // only those that a file notifies, now or in an earlier run: the rest are
+        // `services apply`'s, and asking for their state can take a while
+        let mut plugin_services =
+            system::plugin_services::select_notified(plugin_services, &report.notified_services);
+        system::plugin_services::inspect_requests(&mut plugin_services).await;
+        apply_plugin_services(
+            &plugin_services,
+            &report.notified_services,
+            self.dry_run,
+            self.yes,
+            gated,
+            applied,
+        )
     }
 }
 
@@ -1012,6 +1058,15 @@ impl BootstrapServicesRemove {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
+        if system::plugin_services::requests_from_config(&config)
+            .is_ok_and(|requests| requests.iter().any(|request| request.name == self.name))
+        {
+            bail!(
+                "'{}' is a service of a plugin, which mise can start and stop but not remove; \
+                 set `state = \"stopped\"` or delete its entry",
+                self.name
+            );
+        }
         // best effort: a broken declaration must not block removal, which is
         // the recovery path for exactly that state
         let declared = system::user_services::requests_from_config(&config)
@@ -1044,16 +1099,19 @@ impl BootstrapServicesApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let (requests, user_requests) = if self.names.is_empty() {
+        let (requests, mut plugin_requests, user_requests) = if self.names.is_empty() {
             (
                 system::services::requests_from_config(&config)?,
+                system::plugin_services::requests_from_config(&config)?,
                 system::user_services::requests_from_config(&config)?,
             )
         } else {
             self.named_requests(&config)?
         };
-        let gated = if requests.is_empty() && !self.names.is_empty() {
-            // nothing named is a system service: "already converged" would
+        system::plugin_services::ensure_enabled(&plugin_requests)?;
+        let only_others = !self.names.is_empty() || !plugin_requests.is_empty();
+        let gated = if requests.is_empty() && only_others {
+            // nothing applied is a system service: "already converged" would
             // speak for the ones left out
             system::services::GatedServices::default()
         } else {
@@ -1062,7 +1120,15 @@ impl BootstrapServicesApply {
         // System services that wait for `restart_when` are applied after the
         // user services, so that a busy one holds none of them up.
         let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
-        gated.wait_after(user)
+        system::plugin_services::inspect_requests(&mut plugin_requests).await;
+        apply_plugin_services(
+            &plugin_requests,
+            &system::services::ServiceNotifications::default(),
+            self.dry_run,
+            self.yes,
+            gated,
+            user,
+        )
     }
 
     /// The declared services `self.names` selects. Only those are inspected,
@@ -1073,18 +1139,22 @@ impl BootstrapServicesApply {
         config: &Config,
     ) -> Result<(
         Vec<system::services::ServiceRequest>,
+        Vec<system::plugin_services::PluginServiceRequest>,
         Vec<system::user_services::UserServiceRequest>,
     )> {
         let requests = system::services::declared_requests_from_config(config)?;
+        let mut plugin_requests = system::plugin_services::requests_from_config(config)?;
         let mut user_requests = system::user_services::requests_from_config(config)?;
         let declared = requests
             .iter()
             .map(|request| request.name.as_str())
+            .chain(plugin_requests.iter().map(|request| request.name.as_str()))
             .chain(user_requests.iter().map(|request| request.name.as_str()));
         check_declared_services(&self.names, declared)?;
         let requests = system::services::select_requests(requests, &self.names, &user_requests)?;
+        plugin_requests.retain(|request| self.names.contains(&request.name));
         user_requests.retain(|request| self.names.contains(&request.name));
-        Ok((requests, user_requests))
+        Ok((requests, plugin_requests, user_requests))
     }
 }
 
@@ -1126,6 +1196,59 @@ fn check_declared_services<'a>(
         unknown.join(", "),
         if unknown.len() == 1 { "is" } else { "are" },
     )
+}
+
+/// Apply the inspected services of plugins, then wait for those of them and of `gated`, the
+/// machine's own, that wait for `restart_when`. `before` is the result of what was applied
+/// earlier, whose error comes first.
+fn apply_plugin_services(
+    requests: &[system::plugin_services::PluginServiceRequest],
+    notifications: &system::services::ServiceNotifications,
+    dry_run: bool,
+    yes: bool,
+    gated: system::services::GatedServices,
+    before: Result<()>,
+) -> Result<()> {
+    if !requests.is_empty() {
+        info!("bootstrap: services of plugins");
+    }
+    match system::plugin_services::apply(requests, notifications, dry_run, yes) {
+        Ok(plugins) => gated.and(plugins).wait_after(before),
+        Err(err) => gated.wait_after(match before {
+            Err(before) => Err(jdx_err::err!("{before:#}\n{err:#}")),
+            Ok(()) => Err(err),
+        }),
+    }
+}
+
+impl super::Bootstrap {
+    /// The step of `mise bootstrap` for the services of plugins.
+    pub(super) async fn apply_plugin_services(
+        &self,
+        config: &Config,
+        notifications: &system::services::ServiceNotifications,
+    ) -> Result<()> {
+        let mut requests = system::plugin_services::requests_from_config(config)?;
+        if requests.is_empty() {
+            return Ok(());
+        }
+        // a dotfile that this run wrote can have declared the first one
+        system::plugin_services::ensure_enabled(&requests)?;
+        let activity = mise_ui::activity::Activity::start("Services of plugins", None);
+        system::plugin_services::inspect_requests(&mut requests).await;
+        let result = apply_plugin_services(
+            &requests,
+            notifications,
+            self.dry_run,
+            self.yes,
+            system::services::GatedServices::default(),
+            Ok(()),
+        );
+        if let Some(activity) = activity {
+            activity.finish(result.is_ok());
+        }
+        result
+    }
 }
 
 /// Converge user-scope services, reporting an unavailable service manager as
@@ -1171,6 +1294,12 @@ impl BootstrapServicesStatus {
             &requests,
             &system::services::ServiceNotifications::default(),
         );
+        let mut plugin_requests = system::plugin_services::requests_from_config(&config)?;
+        system::plugin_services::inspect_requests(&mut plugin_requests).await;
+        resources.extend(system::plugin_services::plans_with_notifications(
+            &plugin_requests,
+            &system::services::ServiceNotifications::default(),
+        ));
         let user_requests = system::user_services::requests_from_config(&config)?;
         resources.extend(
             system::user_services::status(&user_requests)

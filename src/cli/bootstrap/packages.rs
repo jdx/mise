@@ -196,6 +196,7 @@ impl BootstrapPluginsStatus {
                 Some(
                     crate::plugins::PluginType::Package
                         | crate::plugins::PluginType::BootstrapSettings
+                        | crate::plugins::PluginType::Service
                 )
             );
             let state = match (present, drift.contains_key(&name)) {
@@ -387,13 +388,14 @@ async fn converge_bootstrap_plugin(
         return Ok((pin, release));
     };
     info!("reinstalling plugin {name}, which {reason}");
-    // The package and settings loaders each take only their own type, so a
+    // The package, settings and service loaders each take only their own type, so a
     // replacement of another type would leave the old one's entries unserved.
     let kind = match PluginType::from_plugin_path(&plugin_path) {
         Some(PluginType::Package) => Some((PluginType::Package, "package manager")),
         Some(PluginType::BootstrapSettings) => {
             Some((PluginType::BootstrapSettings, "bootstrap settings"))
         }
+        Some(PluginType::Service) => Some((PluginType::Service, "service")),
         _ => None,
     };
     // The installer refuses in safe mode; don't move the plugin just for that.

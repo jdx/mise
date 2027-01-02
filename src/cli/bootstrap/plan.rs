@@ -175,6 +175,7 @@ impl BootstrapPlan {
                 windows_environment: true,
                 compose: true,
                 on_change: bootstrap_hooks_enabled(),
+                plugin_services: true,
             },
             system::managed_files::PlannedPrincipals::MustExist,
         )

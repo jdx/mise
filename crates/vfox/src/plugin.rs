@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mlua::chunk::AsChunk;
 use mlua::{FromLuaMulti, IntoLua, Lua, Table, Value};
@@ -179,6 +180,12 @@ impl Plugin {
         self.lua
             .set_named_registry_value("mise_terminal_lock", func)?;
         Ok(())
+    }
+
+    /// Stop the commands of this plugin's hooks once `limit` has passed from now.
+    pub(crate) fn set_cmd_time_limit(&self, limit: Duration) {
+        self.lua
+            .set_app_data(lua_mod::CmdTimeLimit::from_now(limit));
     }
 
     /// Record what the hooks run on this plugin depend on into `recorder`;

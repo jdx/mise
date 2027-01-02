@@ -28,7 +28,7 @@ use super::{PluginTaskNames, PluginTaskResult, join_plugin_tasks, spawn_plugin_t
 /// URL, or only a URL. With only a URL, the plugin is named after the
 /// repository without an `asdf-`, `mise-`, or `vfox-` prefix. Pass several names
 /// to install several plugins. Prefix a name with `vfox:`, `vfox-backend:`,
-/// `package:`, `bootstrap-settings:`, or `asdf:` to choose the plugin type.
+/// `package:`, `bootstrap-settings:`, `service:`, or `asdf:` to choose the plugin type.
 ///
 /// A Git URL may end in `#ref` to select a plugin commit, tag, or branch. This
 /// selects the plugin code, separately from the tool version `mise use` installs.
@@ -210,7 +210,7 @@ fn get_name_and_url(name: &str, git_url: &Option<String>) -> Result<(String, Opt
         && let Some((kind, short)) = name.split_once(':')
         && matches!(
             kind,
-            "vfox" | "vfox-backend" | "package" | "bootstrap-settings" | "asdf"
+            "vfox" | "vfox-backend" | "package" | "bootstrap-settings" | "service" | "asdf"
         )
         && !short.is_empty()
         && !short.contains(['/', ':'])
@@ -259,6 +259,10 @@ mod tests {
         assert_eq!(
             get_name_and_url("vfox:bfs", &None).unwrap(),
             ("vfox:bfs".to_string(), None)
+        );
+        assert_eq!(
+            get_name_and_url("service:nas", &None).unwrap(),
+            ("service:nas".to_string(), None)
         );
     }
 

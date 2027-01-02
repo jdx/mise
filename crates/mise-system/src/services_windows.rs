@@ -252,12 +252,13 @@ impl ServiceRequest {
             bail!("bootstrap service '{name}': `requires_paths` needs systemd");
         }
         validate_masked(&name, &config)?;
+        let enabled = config.enabled();
         let restart_when =
             RestartWhen::from_toml(&format!("bootstrap service '{name}'"), config.restart_when)?;
         Ok(Self {
             name,
             state: config.state,
-            start_type: match (config.masked, config.enabled) {
+            start_type: match (config.masked, enabled) {
                 (true, _) => StartType::Disabled,
                 (false, true) => StartType::Automatic,
                 (false, false) => StartType::Manual,

@@ -68,6 +68,8 @@ pub struct PlanParts {
     pub compose: bool,
     /// The `on_change` commands that files and directories have due. Off when hooks are disabled.
     pub on_change: bool,
+    /// The services of plugins. Their state takes a hook that can wait for a device.
+    pub plugin_services: bool,
 }
 
 /// Build the resource plan currently supported by the provisioning engine.
@@ -86,6 +88,7 @@ pub async fn plan(
         windows_environment: include_windows_environment,
         compose: inspect_compose,
         on_change: include_on_change,
+        plugin_services: include_plugin_services,
     } = parts;
     let mut plan = BootstrapPlan::default();
     // `[bootstrap.settings.host]` runs first. A value mise cannot read or set plans as unknown.
@@ -213,7 +216,19 @@ pub async fn plan(
     )?;
     let services = super::services::status_requests_from_config(config)?;
     let user_services = super::services_common::user_service_names(config)?;
-    super::services::validate_notifications(&files, &directories, &services, &user_services)?;
+    let mut plugin_services = super::plugin_services::requests_from_config(config)?;
+    super::services::validate_notifications(
+        &files,
+        &directories,
+        &services,
+        &plugin_services,
+        &user_services,
+    )?;
+    if include_plugin_services {
+        super::plugin_services::inspect_requests(&mut plugin_services).await;
+    } else {
+        plugin_services.clear();
+    }
     let notified_services = super::managed_files::pending_notifications(&files, &directories)?;
     let directory_states = directories
         .iter()
@@ -338,7 +353,17 @@ pub async fn plan(
             environment.push(id);
         }
     }
-    for resource in super::services::plans_with_notifications(&services, &notified_services) {
+    let plugin_plans =
+        super::plugin_services::plans_with_notifications(&plugin_services, &notified_services);
+    // the firewall and Compose projects do not wait for these, which are applied last
+    let plugin_service_ids = plugin_plans
+        .iter()
+        .map(|resource| resource.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    for resource in super::services::plans_with_notifications(&services, &notified_services)
+        .into_iter()
+        .chain(plugin_plans)
+    {
         let id = resource.id.clone();
         plan.insert(resource)?;
         for variable in &environment {
@@ -372,7 +397,8 @@ pub async fn plan(
             .ids()
             .filter(|id| match id.kind.as_str() {
                 "package" => builtin_packages.contains(id),
-                "file" | "directory" | "service" => true,
+                "file" | "directory" => true,
+                "service" => !plugin_service_ids.contains(id),
                 _ => false,
             })
             .cloned()
@@ -580,11 +606,17 @@ pub async fn add_repos_and_hooks(
         .filter(|id| builtin_packages.contains(id))
         .cloned()
         .collect::<Vec<_>>();
-    // user services with `requires_tools` run after tools and plugin packages
+    // user services with `requires_tools` and the services of plugins run after tools and plugin
+    // packages
     let late_names = super::user_services::requests_from_config(config)?
         .into_iter()
         .filter(|request| request.requires_tools)
         .map(|request| ResourceId::new("user-service", request.name))
+        .chain(
+            super::plugin_services::requests_from_config(config)?
+                .into_iter()
+                .map(|request| ResourceId::new("service", request.name)),
+        )
         .collect::<std::collections::HashSet<_>>();
     let late = plan
         .ids()

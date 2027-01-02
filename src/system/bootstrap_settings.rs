@@ -9,20 +9,17 @@
 //! global Git configuration (see `git_settings`). So is `[bootstrap.settings.host]`, the machine's
 //! hostname and timezone (see `mise_system::host_settings`), which `mise bootstrap` applies first.
 
-use std::sync::Arc;
-
 use indexmap::IndexMap;
 use jdx_err::{Result, bail};
 use serde_json::Value as Json;
 use vfox::{SettingChange, SettingsReadContext, SettingsWriteContext};
 
+use super::bootstrap_plugin::{BootstrapPlugin, Needs, Unavailable};
 use super::git_settings;
 use super::host_settings;
 use crate::config::Config;
 use crate::plugins::PluginType;
-use crate::plugins::mise_plugin_toml::MisePluginToml;
 use crate::plugins::system_plugins;
-use crate::plugins::vfox_plugin::VfoxPlugin;
 
 /// The merged `[bootstrap.settings.<plugin>]` section of one plugin, flattened to dotted keys.
 #[derive(Debug, Clone, PartialEq)]
@@ -384,30 +381,6 @@ pub struct ApplyReport {
     pub follow_up: Vec<String>,
 }
 
-/// Why a bootstrap settings plugin cannot run here.
-#[derive(Debug)]
-pub struct Unavailable {
-    pub reason: String,
-    /// The plugin is for another OS: one config can hold every platform's sections, so this is
-    /// not drift on this machine.
-    pub other_platform: bool,
-}
-
-impl From<String> for Unavailable {
-    fn from(reason: String) -> Self {
-        Self {
-            reason,
-            other_platform: false,
-        }
-    }
-}
-
-impl std::fmt::Display for Unavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
 /// An installed bootstrap settings plugin that can run on this machine, or the built-in `git`.
 pub struct BootstrapSettingsPlugin {
     name: String,
@@ -415,11 +388,7 @@ pub struct BootstrapSettingsPlugin {
 }
 
 enum Backend {
-    Plugin {
-        plugin: Arc<VfoxPlugin>,
-        /// The environment its hooks run with, including the `PATH` its `requires` were found on.
-        env: IndexMap<String, String>,
-    },
+    Plugin(Box<BootstrapPlugin>),
     Git(git_settings::GitConfig),
     Host,
 }
@@ -445,65 +414,23 @@ impl BootstrapSettingsPlugin {
                 backend: Backend::Git(git),
             });
         }
-        let path = system_plugins::resolve(name, &mise_util::dirs::PLUGINS);
-        match PluginType::from_plugin_path(&path) {
-            Some(PluginType::BootstrapSettings) => {}
-            Some(_) => {
-                return Err(format!("plugin {name} is not a bootstrap settings plugin").into());
-            }
-            None => {
-                return Err(
-                    format!("no bootstrap settings plugin named {name} is installed").into(),
-                );
-            }
-        }
-        let config = MisePluginToml::from_file(&path.join("mise.plugin.toml"))
-            .map_err(|err| format!("{err:#}"))?
-            .bootstrap_settings;
-        let os = crate::config::Settings::get().os().to_string();
-        if let Some(oses) = &config.os
-            && !oses.contains(&os)
-        {
-            return Err(Unavailable {
-                reason: format!("{name} is not available on {os}"),
-                other_platform: true,
-            });
-        }
-        // Look for `requires` on the PATH the hooks will get, which includes global [tools].
-        let env = crate::system::package_plugin::bootstrap_plugin_env()
-            .await
-            .map_err(|err| format!("{err:#}"))?;
-        if let Some(binary) = crate::system::package_plugin::missing_in_env(&config.requires, &env)
-        {
-            return Err(format!(
-                "{name} needs '{binary}', which was not found; add it to [tools] or install it"
-            )
-            .into());
-        }
-        // vfox loads a plugin by the name of its directory, which can differ from `name` in case
-        // style (`foo_bar` in config, `foo-bar` on disk).
-        let dir_name = path
-            .file_name()
-            .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
+        let plugin = BootstrapPlugin::load(
+            name,
+            PluginType::BootstrapSettings,
+            "bootstrap settings",
+            |manifest| {
+                let config = &manifest.bootstrap_settings;
+                Needs {
+                    requires: &config.requires,
+                    os: config.os.as_deref(),
+                }
+            },
+        )
+        .await?;
         Ok(Self {
             name: name.to_string(),
-            backend: Backend::Plugin {
-                plugin: Arc::new(VfoxPlugin::new(dir_name, path)),
-                env,
-            },
+            backend: Backend::Plugin(Box::new(plugin)),
         })
-    }
-
-    fn vfox(plugin: &VfoxPlugin, env: &IndexMap<String, String>) -> vfox::Vfox {
-        let (mut vfox, _) = plugin.vfox();
-        // A system plugin lives outside the user's plugins directory, and vfox finds a plugin by
-        // name inside `plugin_dir`.
-        if let Some(dir) = plugin.plugin_path.parent() {
-            vfox.plugin_dir = dir.to_path_buf();
-        }
-        vfox.set_tool_lookup(crate::system::package_plugin::bootstrap_tool_versions);
-        vfox.cmd_env = Some(env.clone());
-        vfox
     }
 
     /// The current value of each of the `asked` keys of `section` that has one. A plugin also
@@ -515,13 +442,14 @@ impl BootstrapSettingsPlugin {
         section: &SettingsSection,
     ) -> Result<IndexMap<String, Json>> {
         match &self.backend {
-            Backend::Plugin { plugin, env } => {
+            Backend::Plugin(plugin) => {
                 let ctx = SettingsReadContext {
                     keys: asked.keys().cloned().collect(),
                     declared: declared_for_lua(section),
                 };
-                let response = Self::vfox(plugin, env)
-                    .settings_read(&plugin.name, ctx)
+                let response = plugin
+                    .vfox()
+                    .settings_read(&plugin.plugin.name, ctx)
                     .await?;
                 Ok(response.values)
             }
@@ -545,10 +473,11 @@ impl BootstrapSettingsPlugin {
     /// take for them to apply.
     async fn write(&self, changes: &[KeyStatus], section: &SettingsSection) -> Result<Vec<String>> {
         match &self.backend {
-            Backend::Plugin { plugin, env } => {
-                let response = Self::vfox(plugin, env)
+            Backend::Plugin(plugin) => {
+                let response = plugin
+                    .vfox()
                     .settings_write(
-                        &plugin.name,
+                        &plugin.plugin.name,
                         SettingsWriteContext {
                             changes: changes
                                 .iter()
@@ -652,7 +581,7 @@ impl BootstrapSettingsPlugin {
                 status.declared_display()
             );
         }
-        if matches!(self.backend, Backend::Plugin { .. })
+        if matches!(self.backend, Backend::Plugin(_))
             && let Some(status) = changed.iter().find(|status| !fits_in_lua(&status.declared))
         {
             bail!(

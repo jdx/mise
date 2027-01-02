@@ -64,7 +64,9 @@ pub struct BootstrapTomlConfig {
     #[serde(default)]
     pub remote: remote::RemoteTomlConfig,
     /// System services and portable user services managed by mise bootstrap, keyed by service name
+    // `service_entries` labels only the plugins' entries experimental.
     #[serde(default)]
+    #[schemars(schema_with = "service_entries")]
     pub services: IndexMap<String, services::ServiceTomlConfig>,
     /// Docker Compose projects managed with `mise bootstrap compose`, keyed by project name. Text fields support Tera templates.
     #[serde(default)]
@@ -165,6 +167,29 @@ pub struct BootstrapTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "plugin_settings")]
     pub settings: IndexMap<String, toml::Table>,
+}
+
+fn service_entries(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let service = generator.subschema_for::<services::ServiceTomlConfig>();
+    let plugin = crate::experimental::SERVICE_PLUGINS.label(
+        "a service that a service plugin starts and stops, named plugin:service; only state, on_change, restart_when, os and skip apply to it. With scope = \"system\", it is a service of the machine's own service manager with that name",
+    );
+    // the same names as `ServiceTomlConfig::plugin_service`
+    let suffixes = services::SYSTEMD_UNIT_SUFFIXES
+        .join("|")
+        .replace('.', "\\.");
+    let name = format!("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?:(?!.*(?:{suffixes})$).+$");
+    let (plugins, others) = (format!("^{name}"), format!("^(?!{name})"));
+    schemars::json_schema!({
+        "type": "object",
+        // within `allOf`, so that `additionalProperties` still covers these names; tombi refuses a
+        // name that no pattern matches, and a pattern whose schema has no type
+        "allOf": [{"patternProperties": {
+            (plugins): {"type": "object", "description": plugin},
+            (others): {"type": "object"}
+        }}],
+        "additionalProperties": service
+    })
 }
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {

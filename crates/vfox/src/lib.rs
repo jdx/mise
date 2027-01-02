@@ -24,6 +24,10 @@ pub use hooks::package::{
     PackageUninstallContext,
 };
 pub use hooks::pre_install::VerifiedAttestation;
+pub use hooks::service::{
+    ServiceActionContext, ServiceReport, ServiceReportState, ServiceStatusContext,
+    ServiceStatusResponse,
+};
 pub use metadata::{Metadata, SystemDependency};
 pub use plugin::Plugin;
 pub use vfox::BootstrapTool;

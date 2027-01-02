@@ -33,6 +33,11 @@ on_change = "reload_or_restart"
 [bootstrap.services.greetd]
 state = "unchanged"
 enabled = true
+[bootstrap.services."ps5-apps:websrv"]
+state = "running"
+on_change = "restart"
+[bootstrap.services."foo:bar.timer"]
+enabled = true
 TOML
 assert_succeed "$tombi_lint services-valid.toml"
 printf '[bootstrap.services.worker]\nscope = "invalid"\n' >services-invalid.toml
@@ -40,6 +45,8 @@ assert_fail "$tombi_lint services-invalid.toml"
 printf '[bootstrap.services.worker]\nrestart = "invalid"\n' >services-invalid.toml
 assert_fail "$tombi_lint services-invalid.toml"
 printf '[bootstrap.services.worker]\nos = []\n' >services-invalid.toml
+assert_fail "$tombi_lint services-invalid.toml"
+printf '[bootstrap.services."ps5-apps:websrv"]\nstate = "invalid"\n' >services-invalid.toml
 assert_fail "$tombi_lint services-invalid.toml"
 # The `not` constraint between builtin and command is checked with ajv in
 # test_schema_ajv; tombi does not enforce `not`.

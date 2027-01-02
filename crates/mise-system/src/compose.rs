@@ -118,6 +118,7 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
             composed.insert(name, declaration);
         }
     }
+    refuse_plugin_services(config, &composed)?;
     // read only when a project uses them
     let secret_envs: HashMap<String, String> = if composed
         .values()
@@ -141,6 +142,35 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
             Ok(request)
         })
         .collect()
+}
+
+/// A project starts long before the services of plugins, so it cannot depend on one.
+fn refuse_plugin_services(
+    config: &Config,
+    projects: &IndexMap<String, (ComposeTomlConfig, ResourceOrigin)>,
+) -> Result<()> {
+    for (project, (declaration, _)) in projects {
+        for dependency in &declaration.depends_on {
+            // only a plugin's service has another colon in most configs
+            let Some(name) = dependency
+                .strip_prefix("service:")
+                .filter(|name| name.contains(':'))
+            else {
+                continue;
+            };
+            // a mistake in another service is not this project's
+            let only_this = |_: &[_]| Some(IndexSet::from([name.to_string()]));
+            if crate::services_common::raw_declarations(config, only_this)?
+                .get(name)
+                .is_some_and(|(service, _)| service.plugin_service(name).is_some())
+            {
+                bail!(
+                    "bootstrap compose project '{project}' depends on '{dependency}', a service of a plugin, which is applied after Compose projects"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The environment variable of each input in a project's `secrets`.

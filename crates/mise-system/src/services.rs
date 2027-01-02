@@ -262,6 +262,9 @@ pub(crate) fn share_required_paths(
     let mut system_paths = IndexMap::new();
     let mut user_paths = IndexMap::new();
     for (name, (service, _)) in declarations.iter() {
+        if service.plugin_service(name).is_some() {
+            continue;
+        }
         if !service.requires_paths.is_empty() {
             let (user, unit) = key(name, service);
             let paths = if user {
@@ -277,6 +280,9 @@ pub(crate) fn share_required_paths(
     }
     crate::systemd::inherit_required_paths(&mut user_paths, units, defined);
     for (name, (service, _)) in declarations {
+        if service.plugin_service(name).is_some() {
+            continue;
+        }
         let (user, unit) = key(name, service);
         let paths = if user { &user_paths } else { &system_paths };
         if let Some(required) = paths.get(&unit) {
@@ -359,6 +365,7 @@ impl ServiceRequest {
         let unit = normalize_unit_name(&name)?;
         validate_masked(&name, &config)?;
         crate::systemd::validate_required_paths(&name, &config.requires_paths)?;
+        let enabled = config.enabled();
         let restart_when = crate::restart_gate::RestartWhen::from_toml(
             &format!("bootstrap service '{name}'"),
             config.restart_when,
@@ -367,7 +374,7 @@ impl ServiceRequest {
             name,
             unit,
             state: config.state,
-            enabled: config.enabled,
+            enabled,
             masked: config.masked,
             on_change: config.on_change,
             user,
@@ -1468,7 +1475,7 @@ mod tests {
                 "example".to_string(),
                 ServiceTomlConfig {
                     state: ServiceState::Stopped,
-                    enabled: false,
+                    enabled: Some(false),
                     masked: true,
                     ..Default::default()
                 },
@@ -1695,7 +1702,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
             "example".to_string(),
             ServiceTomlConfig {
                 state: ServiceState::Stopped,
-                enabled: false,
+                enabled: Some(false),
                 on_change: ServiceChangeAction::Restart,
                 ..Default::default()
             },
@@ -1875,7 +1882,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
                 "example".to_string(),
                 ServiceTomlConfig {
                     state: ServiceState::Unchanged,
-                    enabled,
+                    enabled: Some(enabled),
                     on_change: ServiceChangeAction::Restart,
                     ..Default::default()
                 },
@@ -1925,7 +1932,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
                 "example".to_string(),
                 ServiceTomlConfig {
                     state: ServiceState::Unchanged,
-                    enabled: false,
+                    enabled: Some(false),
                     masked: true,
                     ..Default::default()
                 },
@@ -1940,7 +1947,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
             "example".to_string(),
             ServiceTomlConfig {
                 state: ServiceState::Stopped,
-                enabled: false,
+                enabled: Some(false),
                 ..Default::default()
             },
         )

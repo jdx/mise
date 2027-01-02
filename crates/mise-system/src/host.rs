@@ -20,6 +20,8 @@ use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;
 use mise_util::env_diff::EnvMap;
 
+use crate::plugin_services::LoadedPlugin;
+
 /// One loaded config file, as far as the system modules can see it.
 pub trait ConfigFileView: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
@@ -174,6 +176,8 @@ pub struct Host {
     pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
     /// What the installed tools of the loaded configuration add to the environment.
     pub installed_tools: fn() -> InstalledTools,
+    /// The service plugins of these names, in their order, or why each cannot be used here.
+    pub service_plugins: fn(Vec<String>) -> LocalBoxFuture<'static, Vec<LoadedPlugin>>,
     /// Whether a program is one of mise's shims or a link to one, whatever directory it is in.
     pub leads_to_shim: fn(&Path) -> bool,
     /// Verify a minisign signature made with mise's release key.
@@ -283,6 +287,10 @@ pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
 
 pub fn installed_tools() -> InstalledTools {
     (host().installed_tools)()
+}
+
+pub async fn service_plugins(names: Vec<String>) -> Vec<LoadedPlugin> {
+    (host().service_plugins)(names).await
 }
 
 pub fn leads_to_shim(path: &Path) -> bool {

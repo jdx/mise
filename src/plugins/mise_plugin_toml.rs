@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use jdx_err::Result;
 use jdx_err::WrapErr;
@@ -27,10 +28,22 @@ pub(crate) struct MisePluginTomlBootstrapSettingsConfig {
     pub os: Option<Vec<String>>,
 }
 
+/// `[service-manager]`: the plugin manages `[bootstrap.services."<name>:<service>"]` entries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MisePluginTomlServiceManagerConfig {
+    pub requires: Vec<String>,
+    pub os: Option<Vec<String>>,
+    /// How long `ServiceStatus` may take.
+    pub status_timeout: Option<Duration>,
+    /// How long `ServiceStart` and `ServiceStop` may each take.
+    pub action_timeout: Option<Duration>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct MisePluginToml {
     pub package_manager: MisePluginTomlPackageManagerConfig,
     pub bootstrap_settings: MisePluginTomlBootstrapSettingsConfig,
+    pub service_manager: MisePluginTomlServiceManagerConfig,
     pub exec_env: MisePluginTomlScriptConfig,
     pub list_aliases: MisePluginTomlScriptConfig,
     pub list_bin_paths: MisePluginTomlScriptConfig,
@@ -69,6 +82,7 @@ impl MisePluginToml {
                 "bootstrap-settings" => {
                     self.bootstrap_settings = self.parse_bootstrap_settings(k, v)?
                 }
+                "service-manager" => self.service_manager = self.parse_service_manager(k, v)?,
                 // These obsolete keys make the file invalid, so stop parsing if we see them.
                 "idiomatic-filenames" | "legacy-filenames" => return Ok(()),
                 _ => Err(err!("unknown key: {}", k))?,
@@ -119,6 +133,47 @@ impl MisePluginToml {
             }
         }
         Ok(config)
+    }
+
+    fn parse_service_manager(
+        &mut self,
+        key: &str,
+        v: &Item,
+    ) -> Result<MisePluginTomlServiceManagerConfig> {
+        let Some(table) = v.as_table_like() else {
+            parse_error!(key, v, "table");
+        };
+        let mut config = MisePluginTomlServiceManagerConfig::default();
+        for (k, v) in table.iter() {
+            let full_key = format!("{key}.{k}");
+            match k {
+                "requires" => config.requires = self.parse_string_array(&full_key, v)?,
+                "os" => config.os = Some(self.parse_string_array(&full_key, v)?),
+                "status_timeout" => {
+                    config.status_timeout = Some(Self::parse_timeout(&full_key, v)?)
+                }
+                "action_timeout" => {
+                    config.action_timeout = Some(Self::parse_timeout(&full_key, v)?)
+                }
+                _ => parse_error!(
+                    full_key,
+                    v,
+                    "one of: requires, os, status_timeout, action_timeout"
+                ),
+            }
+        }
+        Ok(config)
+    }
+
+    fn parse_timeout(key: &str, v: &Item) -> Result<Duration> {
+        const MAX: Duration = Duration::from_secs(60 * 60);
+        let Some(text) = v.as_str() else {
+            parse_error!(key, v, "a duration, such as \"30s\"");
+        };
+        match mise_util::duration::parse_duration(text) {
+            Ok(timeout) if !timeout.is_zero() && timeout <= MAX => Ok(timeout),
+            _ => parse_error!(key, v, "a duration up to 1h, such as \"30s\""),
+        }
     }
 
     fn parse_script_config(&mut self, key: &str, v: &Item) -> Result<MisePluginTomlScriptConfig> {
@@ -235,6 +290,38 @@ mod tests {
                 os: Some(vec!["macos".into(), "linux".into()]),
             }
         );
+    }
+
+    #[test]
+    fn test_service_manager() {
+        let cf = parse(
+            r#"
+            [service-manager]
+            requires = ["curl"]
+            os = ["linux"]
+            status_timeout = "10s"
+            action_timeout = "5m"
+            "#,
+        );
+        assert_eq!(
+            cf.service_manager,
+            MisePluginTomlServiceManagerConfig {
+                requires: vec!["curl".into()],
+                os: Some(vec!["linux".into()]),
+                status_timeout: Some(Duration::from_secs(10)),
+                action_timeout: Some(Duration::from_secs(300)),
+            }
+        );
+        for bad in [
+            "status_timeout = \"0s\"",
+            "status_timeout = \"2h\"",
+            "action_timeout = 5",
+            "action_timeout = \"soon\"",
+            "timeout = \"5s\"",
+        ] {
+            let text = format!("[service-manager]\n{bad}");
+            assert!(MisePluginToml::init().parse(&text).is_err(), "{bad}");
+        }
     }
 
     fn parse(s: &str) -> MisePluginToml {

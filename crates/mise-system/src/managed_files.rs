@@ -2035,7 +2035,6 @@ pub(crate) fn apply_labeled(
     // the record too, since part of the plan may already be applied. The
     // record stays locked until the files are written, so a services apply
     // running meanwhile reloads with the new files, not the old ones.
-    #[cfg(any(target_os = "linux", windows))]
     let _recorded = crate::pending_reloads::record(
         &crate::pending_reloads::default_path(),
         &report.notified_services,

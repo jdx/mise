@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+
+# A service plugin is the service manager behind [bootstrap.services."plugin:service"]:
+# mise reads the state of its services, and starts or stops the ones that differ.
+
+export MISE_EXPERIMENTAL=1
+apps="$HOME/apps"
+mkdir -p plugin/hooks "$apps"
+
+cat >plugin/metadata.lua <<'LUA'
+PLUGIN = { name = "ps5-apps", version = "0.1.0" }
+LUA
+
+cat >plugin/mise.plugin.toml <<'TOML'
+[service-manager]
+status_timeout = "3s"
+action_timeout = "1s"
+TOML
+
+# The state of an app is the text of its file: running, stopped, outdated or unknown.
+cat >plugin/hooks/service_status.lua <<'LUA'
+local cmd = require("cmd")
+local apps = os.getenv("HOME") .. "/apps/"
+
+local function read(name)
+  local f = io.open(apps .. name, "r")
+  if not f then return nil end
+  local text = f:read("*l")
+  f:close()
+  return text
+end
+
+function PLUGIN:ServiceStatus(ctx)
+  if read("status-hangs") then cmd.exec("exec sleep 60") end
+  if read("status-fails") then error("no answer from the console", 0) end
+  local services = {}
+  for _, service in ipairs(ctx.services) do
+    local state = read(service.name)
+    local report = { name = service.name, state = state }
+    if state == "outdated" then
+      report.state = "running"
+      report.needs_restart = true
+      report.reason = "version 2 is installed"
+    elseif state == "unknown" then
+      report.reason = "the app does not answer"
+    end
+    if state then table.insert(services, report) end
+  end
+  return { services = services }
+end
+LUA
+
+for hook in start:Start:running stop:Stop:stopped; do
+  IFS=: read -r file name state <<<"$hook"
+  cat >"plugin/hooks/service_$file.lua" <<LUA
+local cmd = require("cmd")
+
+function PLUGIN:Service$name(ctx)
+  local apps = os.getenv("HOME") .. "/apps/"
+  local name = ctx.service.name
+  local log = io.open(apps .. "log", "a")
+  log:write("$file " .. name .. "\n")
+  log:close()
+  if name == "hangs" then cmd.exec("exec sleep 60") end
+  if name == "fails" then error("the console refused", 0) end
+  local f = io.open(apps .. name, "w")
+  f:write("$state\n")
+  f:close()
+end
+LUA
+done
+
+calls() {
+  touch "$apps/log"
+  tr '\n' ',' <"$apps/log"
+  rm "$apps/log"
+}
+# the assertions run their commands in another shell
+export apps
+export -f calls
+
+mise plugins link ps5-apps "$PWD/plugin"
+# doctor also fails for other problems of the test environment
+assert_contains "mise doctor || true" "ps5-apps"
+
+echo stopped >"$apps/websrv"
+echo running >"$apps/ftp"
+echo outdated >"$apps/shell"
+echo running >"$apps/same"
+cat >mise.toml <<'TOML'
+[bootstrap.services]
+"ps5-apps:websrv" = {}
+"ps5-apps:ftp" = { state = "stopped" }
+"ps5-apps:shell" = {}
+"ps5-apps:same" = { state = "running" }
+TOML
+
+# Status and dry runs call only the status hook.
+assert_contains "mise bootstrap services status" "running; needs a restart: version 2 is installed"
+assert_json_partial_array "mise bootstrap services status --json" "current,action" \
+  '[{"current":"stopped","action":"update"},{"current":"running","action":"update"},{"current":"running; needs a restart: version 2 is installed","action":"update"},{"current":"running","action":"noop"}]'
+assert_fail "mise bootstrap services status --missing"
+assert_contains "mise bootstrap status" "ps5-apps:websrv"
+assert_contains "mise bootstrap plan" "service:ps5-apps:websrv"
+assert_contains "mise bootstrap services apply --dry-run" "would start service ps5-apps:websrv"
+assert_contains "mise bootstrap services apply --dry-run" "would restart service ps5-apps:shell (version 2 is installed)"
+assert_contains "mise bootstrap --dry-run --only services 2>&1" "would stop service ps5-apps:ftp"
+assert_empty "calls"
+
+# Without `experimental`, nothing runs the plugin.
+assert_contains "MISE_EXPERIMENTAL=0 mise bootstrap services status" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise bootstrap services apply --yes" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise bootstrap --yes --only services" "experimental"
+assert_empty "calls"
+
+# A name limits the apply to that service.
+assert_succeed "mise bootstrap services apply --yes ps5-apps:websrv"
+assert "calls" "start websrv,"
+assert_fail_contains "mise bootstrap services apply --yes ps5-apps:typo" "not declared"
+
+# A restart is a stop and a start.
+assert_succeed "mise bootstrap --yes --only services"
+assert "calls" "stop ftp,stop shell,start shell,"
+assert_succeed "mise bootstrap services status --missing"
+assert_contains "mise bootstrap services apply --yes 2>&1" "already converged"
+assert_empty "calls"
+
+# A managed file that changes restarts the service it notifies, also when the restart could not
+# be made at first.
+cat >mise.toml <<TOML
+[bootstrap.files."$HOME/websrv.conf"]
+content = "port = 1"
+notify = ["ps5-apps:websrv"]
+
+[bootstrap.services]
+"ps5-apps:websrv" = {}
+"ps5-apps:same" = {}
+TOML
+assert_succeed "mise bootstrap files apply --yes"
+assert "calls" "stop websrv,start websrv,"
+sed -i.bak 's/port = 1/port = 2/' mise.toml
+touch "$apps/status-fails"
+echo "now" >"$apps/status-fails"
+assert_fail_contains "mise bootstrap --yes --only files,services 2>&1" "no answer from the console"
+assert_empty "calls"
+rm "$apps/status-fails"
+assert_contains "mise bootstrap services apply --dry-run" "would restart service ps5-apps:websrv"
+assert_succeed "mise bootstrap services apply --yes"
+assert "calls" "stop websrv,start websrv,"
+assert_succeed "mise bootstrap services apply --yes"
+assert_empty "calls"
+
+# `restart_when` holds the restart back, and `on_change = "none"` leaves it to the user.
+echo outdated >"$apps/websrv"
+echo outdated >"$apps/same"
+cat >mise.toml <<'TOML'
+[bootstrap.services."ps5-apps:websrv"]
+restart_when = { run = "false", timeout = "1s", interval = "1s", on_timeout = "skip" }
+
+[bootstrap.services."ps5-apps:same"]
+on_change = "none"
+TOML
+assert_contains "mise bootstrap services apply --yes 2>&1" "needs a restart"
+assert_empty "calls"
+assert_succeed "mise bootstrap services apply --yes --force-restart"
+assert "calls" "stop websrv,start websrv,"
+
+# A hook that hangs or fails stops at its time limit, and the other services are still applied.
+for app in fails hangs websrv; do echo stopped >"$apps/$app"; done
+echo unknown >"$apps/odd"
+cat >mise.toml <<'TOML'
+[bootstrap.services]
+"ps5-apps:hangs" = {}
+"ps5-apps:fails" = {}
+"ps5-apps:odd" = {}
+"ps5-apps:unreported" = {}
+"no-such-plugin:app" = {}
+"ps5-apps:websrv" = {}
+
+[bootstrap.hooks.final]
+run = "echo the-rest-ran"
+TOML
+SECONDS=0
+output="$(mise bootstrap --yes --skip packages,tools 2>&1)" && fail "a failed service must fail the run"
+((SECONDS < 40)) || fail "the hanging hook was not stopped: ${SECONDS}s"
+assert "calls" "start hangs,start fails,start websrv,"
+for text in "the app does not answer" "the console refused" "ServiceStart of plugin ps5-apps" \
+  "no service plugin named no-such-plugin is installed; for a service of this machine, set" "did not report it" the-rest-ran; do
+  [[ $output == *"$text"* ]] || fail "missing '$text' in: $output"
+done
+
+# A device that does not answer leaves every one of its services alone.
+echo now >"$apps/status-hangs"
+assert_contains "mise bootstrap services status" "unknown: ServiceStatus of plugin ps5-apps"
+assert_empty "calls"
+rm "$apps/status-hangs"
+
+# `os` leaves an entry out, as for any other service.
+cat >mise.toml <<'TOML'
+[bootstrap.services]
+"ps5-apps:odd" = { os = ["plan9"] }
+TOML
+assert_not_contains "mise bootstrap services status" "ps5-apps:odd"
+assert_succeed "mise bootstrap services apply --yes"
+
+# A plugin for another OS is no drift here.
+cp -R plugin far
+printf '[service-manager]\nos = ["plan9"]\n' >far/mise.plugin.toml
+mise plugins link far-apps "$PWD/far"
+cat >mise.toml <<'TOML'
+[bootstrap.services]
+"far-apps:websrv" = {}
+TOML
+assert_contains "mise bootstrap services status" "far-apps is not available on"
+assert_succeed "mise bootstrap services status --missing"
+assert_succeed "mise bootstrap services apply --yes"
+
+# Keys a plugin cannot honor are refused before anything changes.
+cat >mise.toml <<'TOML'
+[bootstrap.services."ps5-apps:websrv"]
+enabled = true
+TOML
+assert_fail_contains "mise bootstrap --yes" "sets enabled, which a plugin's service does not support"
+assert_fail_contains "mise bootstrap services apply --yes" "sets enabled"
+assert_empty "calls"
+
+# A Compose project starts before the services of plugins, so it cannot wait for one.
+cat >mise.toml <<'TOML'
+[bootstrap.services]
+"ps5-apps:websrv" = {}
+
+[bootstrap.compose.app]
+project_dir = "/tmp"
+depends_on = ["service:ps5-apps:websrv"]
+TOML
+assert_fail_contains "mise bootstrap --yes --skip packages,tools" "a service of a plugin, which is applied after Compose projects"
+assert_fail_contains "mise bootstrap --dry-run --skip packages,tools" "a service of a plugin, which is applied after Compose projects"
+assert_empty "calls"

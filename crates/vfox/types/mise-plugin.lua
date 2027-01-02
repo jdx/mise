@@ -183,6 +183,24 @@ ARCH_TYPE = ""
 ---@class PackageOutdatedResult
 ---@field packages AvailablePackage[] Packages with a known answer, including ones that are up to date
 
+---@class ServiceName
+---@field name string The part of the config key after the first colon
+
+---@class ServiceStatusCtx
+---@field services ServiceName[]
+
+---@class ServiceReport
+---@field name string
+---@field state "running"|"stopped"|"unknown"
+---@field needs_restart? boolean It runs, but has to restart, such as after an upgrade
+---@field reason? string Why it has to restart, or why its state is unknown
+
+---@class ServiceStatusResult
+---@field services ServiceReport[]
+
+---@class ServiceActionCtx
+---@field service ServiceName
+
 ---@class Plugin
 ---@field name string Plugin name
 ---@field Available? fun(self: Plugin, ctx: AvailableCtx): AvailableVersion[]
@@ -202,6 +220,9 @@ ARCH_TYPE = ""
 ---@field PackageUpgrade? fun(self: Plugin, ctx: PackageActionCtx)
 ---@field PackageUninstall? fun(self: Plugin, ctx: PackageUninstallCtx)
 ---@field PackageOutdated? fun(self: Plugin, ctx: PackageOutdatedCtx): PackageOutdatedResult Must only read
+---@field ServiceStatus? fun(self: Plugin, ctx: ServiceStatusCtx): ServiceStatusResult Must only read
+---@field ServiceStart? fun(self: Plugin, ctx: ServiceActionCtx)
+---@field ServiceStop? fun(self: Plugin, ctx: ServiceActionCtx)
 PLUGIN = {}
 
 ------------------------------------------------------------------------

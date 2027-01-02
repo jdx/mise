@@ -115,6 +115,7 @@ impl UserServiceRequest {
         if config.on_change != super::services_common::ServiceChangeAction::default() {
             bail!("user service '{name}': `on_change` only applies to system services");
         }
+        let enabled = config.enabled();
         let mut description = config.description;
         let mut restart = config.restart;
         let mut nice = None;
@@ -195,7 +196,7 @@ impl UserServiceRequest {
             requires_tools: config.requires_tools,
             requires_paths: config.requires_paths,
             state: config.state,
-            enabled: config.enabled,
+            enabled,
             origin,
             os: config.os,
             restart_when,
@@ -1164,7 +1165,7 @@ mod tests {
         // `enabled = false` only keeps it from starting at login
         assert!(stale_history_watcher(&request(ServiceTomlConfig {
             builtin: Some("history-watch".into()),
-            enabled: false,
+            enabled: Some(false),
             ..Default::default()
         })));
         assert!(!stale_history_watcher(&request(user_config("agent"))));
@@ -1315,7 +1316,7 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target\n"));
 
         let mut config = user_config("agent");
-        config.enabled = false;
+        config.enabled = Some(false);
         config.restart = Some(ServiceRestart::Never);
         let unit = systemd::render_unit(&request(config).systemd_request().unwrap());
         assert!(unit.contains("Restart=no\n"));
@@ -1350,7 +1351,7 @@ mod tests {
         // a disabled agent carries no KeepAlive either: launchd would read
         // it as RunAtLoad and start the agent at login
         let mut config = user_config("agent");
-        config.enabled = false;
+        config.enabled = Some(false);
         let agent = request(config).launchd_request().unwrap();
         assert!(!agent.run_at_load);
         assert!(agent.kickstart);
@@ -1364,7 +1365,7 @@ mod tests {
     #[test]
     fn renders_a_scheduled_task() {
         let mut config = user_config("C:\\Tools\\agent.exe --serve");
-        config.enabled = false;
+        config.enabled = Some(false);
         config.restart = Some(ServiceRestart::Never);
         let task = request(config).scheduled_task_request();
         assert_eq!(task.task, "mise\\agent");
@@ -1398,7 +1399,7 @@ mod tests {
     fn desired_state_is_readable() {
         assert_eq!(request(user_config("agent")).desired(), "running");
         let mut config = user_config("agent");
-        config.enabled = false;
+        config.enabled = Some(false);
         assert_eq!(request(config).desired(), "running (not at login)");
         let mut config = user_config("agent");
         config.state = ServiceState::Absent;

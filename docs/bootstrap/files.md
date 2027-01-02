@@ -455,10 +455,12 @@ Each name must be a system service declared in `[bootstrap.services]`; a user
 service or an undeclared name fails validation before anything changes. The
 service's `on_change` setting chooses whether to reload, restart, or do
 nothing, and a service declared `state = "stopped"` is never started by a
-notification.
+notification. A [service of a plugin](/bootstrap/services.html#plugin-services)
+can be notified too, by its full name, such as `"ps5-apps:websrv"`.
 
 Notifications run only after a change succeeds. `mise bootstrap` collects them
-from both file phases and runs them in its services step.
+from both file phases and runs them in its services step, or for a service of a
+plugin after the packages and settings of plugins.
 `mise bootstrap files apply` runs them right after its own changes; it also
 offers any other pending changes to declared system services, behind a separate
 prompt that `--yes` answers. `mise bootstrap services apply` makes no file
@@ -733,7 +735,7 @@ contents, declare it absent with `recursive = true`.
 | `replace`      | both        | `true` replaces a path of another type                                      | `false`                                                   |
 | `phase`        | both        | `"pre-packages"` or `"post-packages"`                                       | `"post-packages"`                                         |
 | `os`           | both        | Selector or list of selectors                                               | Every platform                                            |
-| `notify`       | both        | Names of system services in `[bootstrap.services]`                          | `[]`                                                      |
+| `notify`       | both        | Names of system services, or services of plugins, in `[bootstrap.services]` | `[]`                                                      |
 | `on_change`    | both        | A command, a list of commands, or a table, to run after a change            | `[]`                                                      |
 
 An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A

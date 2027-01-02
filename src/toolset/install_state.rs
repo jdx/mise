@@ -962,7 +962,7 @@ fn plugin_tool_full(short: &str, plugin_type: PluginType) -> Option<String> {
         PluginType::Asdf => Some(format!("asdf:{short}")),
         PluginType::Vfox => Some(format!("vfox:{short}")),
         PluginType::VfoxBackend => Some(short.to_string()),
-        PluginType::Package | PluginType::BootstrapSettings => None,
+        PluginType::Package | PluginType::BootstrapSettings | PluginType::Service => None,
     }
 }
 

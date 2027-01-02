@@ -130,6 +130,41 @@ fn timeout_from_options(options: Option<&Table>) -> LuaResult<Option<Duration>> 
     })
 }
 
+/// When the commands of a hook have to be finished; see `Vfox::cmd_time_limit`.
+pub(crate) struct CmdTimeLimit {
+    limit: Duration,
+    end: Option<Instant>,
+}
+
+impl CmdTimeLimit {
+    pub(crate) fn from_now(limit: Duration) -> Self {
+        Self {
+            limit,
+            // `None` is further away than an `Instant` can be
+            end: Instant::now().checked_add(limit),
+        }
+    }
+}
+
+/// How long the next command may run: its own `timeout`, or what is left of the hook's
+/// time if that is less. Fails once none is left.
+fn limited_timeout(lua: &Lua, timeout: Option<Duration>) -> LuaResult<Option<Duration>> {
+    let Some(limit) = lua.app_data_ref::<CmdTimeLimit>() else {
+        return Ok(timeout);
+    };
+    let Some(end) = limit.end else {
+        return Ok(timeout);
+    };
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "the hook did not finish within {:?}",
+            limit.limit
+        )));
+    }
+    Ok(Some(timeout.map_or(left, |timeout| timeout.min(left))))
+}
+
 /// Read the `shell` option, falling back to [`cmd_shell`] when it is absent.
 ///
 /// Anything but a list of strings naming a program raises: falling back would run
@@ -205,6 +240,15 @@ fn timed_out_error(command: &str, timeout: Duration) -> mlua::Error {
 /// poll and the signal; otherwise it is reported rather than followed by a `wait` that
 /// would block until the still-live child exits, past the deadline.
 fn kill_child(child: &mut Child) -> LuaResult<()> {
+    // `cmd` never becomes the command it runs, so on Windows that is always a process of its own,
+    // which would outlive it.
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     if let Err(kill_err) = child.kill() {
         return match child.try_wait() {
             Ok(Some(_)) => Ok(()),
@@ -222,9 +266,9 @@ fn kill_child(child: &mut Child) -> LuaResult<()> {
 /// Wait for `child` until `deadline`, killing it if that passes first. `Ok(None)` means
 /// it was killed on timeout.
 ///
-/// Only the direct child is killed — the shell mise spawned. A command that forks its
-/// own background processes can leave them running; mise's own timeouts signal the
-/// whole process tree, which needs platform APIs this crate does not depend on.
+/// Except on Windows, only the direct child is killed — the shell mise spawned. A command
+/// that forks its own background processes can leave them running; mise's own timeouts signal
+/// the whole process tree, which needs platform APIs this crate does not depend on.
 fn wait_with_timeout(child: &mut Child, deadline: Instant) -> LuaResult<Option<ExitStatus>> {
     loop {
         match child.try_wait() {
@@ -398,7 +442,8 @@ fn exec(lua: &Lua, args: mlua::MultiValue) -> LuaResult<String> {
     // stdin takes precedence over that default, so `raw` can still connect it.
     cmd.stdin(stdin_for(lua));
 
-    let output = output_with_timeout(&mut cmd, timeout_from_options(options.as_ref())?, &command)?;
+    let timeout = limited_timeout(lua, timeout_from_options(options.as_ref())?)?;
+    let output = output_with_timeout(&mut cmd, timeout, &command)?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -436,13 +481,8 @@ fn stream(lua: &Lua, args: mlua::MultiValue) -> LuaResult<i64> {
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
 
-    run_under_terminal_lock(
-        lua,
-        cmd,
-        true,
-        timeout_from_options(options.as_ref())?,
-        &command,
-    )
+    let timeout = timeout_from_options(options.as_ref())?;
+    run_under_terminal_lock(lua, cmd, true, timeout, &command)
 }
 
 /// Run `cmd` to completion under mise's terminal lock, returning its exit status.
@@ -461,10 +501,12 @@ fn run_under_terminal_lock(
 ) -> LuaResult<i64> {
     let slot = std::sync::Mutex::new(Some(cmd));
     let command = command.to_string();
-    let body = lua.create_function(move |_, ()| {
+    let body = lua.create_function(move |lua, ()| {
         let mut cmd = slot.lock().unwrap().take().ok_or_else(|| {
             mlua::Error::RuntimeError("terminal lock body invoked more than once".to_string())
         })?;
+        // only now: waiting for the lock takes time off the hook's
+        let timeout = limited_timeout(lua, timeout)?;
         let status = status_with_timeout(&mut cmd, timeout, &command)?;
         Ok(status.code().unwrap_or(-1) as i64)
     })?;
@@ -631,6 +673,56 @@ mod tests {
         assert!(is_pwd("PWD".as_ref()));
         assert_eq!(is_pwd("Pwd".as_ref()), cfg!(windows));
         assert!(!is_pwd("OLDPWD".as_ref()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hook_time_limit_stops_its_commands() {
+        let lua = Lua::new();
+        mod_cmd(&lua).unwrap();
+        lua.set_app_data(CmdTimeLimit::from_now(Duration::from_millis(200)));
+        let started = Instant::now();
+        // a `pcall` cannot make the time longer
+        let (own, later, execute): (String, String, String) = lua
+            .load(
+                r#"
+                local cmd = require("cmd")
+                local _, own = pcall(cmd.exec, "exec sleep 20", { timeout = 10 })
+                local _, later = pcall(cmd.exec, "echo hi")
+                local _, execute = pcall(os.execute, "echo hi")
+                return tostring(own), tostring(later), tostring(execute)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(own.contains("timed out"), "{own}");
+        for err in [later, execute] {
+            assert!(err.contains("did not finish within 200ms"), "{err}");
+        }
+
+        // the time can also run out while a command waits for the terminal
+        let lock = lua
+            .create_function(|_, (_, body): (bool, mlua::Function)| {
+                std::thread::sleep(Duration::from_millis(60));
+                body.call::<i64>(())
+            })
+            .unwrap();
+        lua.set_named_registry_value("mise_terminal_lock", lock)
+            .unwrap();
+        for call in [
+            r#"os.execute("echo hi")"#,
+            r#"require("cmd").stream("echo hi")"#,
+        ] {
+            lua.set_app_data(CmdTimeLimit::from_now(Duration::from_millis(50)));
+            let err = lua.load(call).exec().unwrap_err().to_string();
+            assert!(err.contains("did not finish within 50ms"), "{err}");
+        }
+
+        lua.set_app_data(CmdTimeLimit::from_now(Duration::MAX));
+        lua.load(r#"require("cmd").exec("echo hi")"#)
+            .exec()
+            .unwrap();
     }
 
     #[test]
