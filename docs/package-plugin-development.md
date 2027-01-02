@@ -198,7 +198,10 @@ local resolution and the lockfile without installing tools or listing remote
 versions. A resolution error raises a Lua error.
 
 - `requested_version` is the version request, such as `"20"`.
-- `version` is the resolved version, or `nil` when mise cannot confirm one locally.
+- `version` is the resolved version from an installation, a lockfile pin or
+  a request that names a release. For an unresolved request it is `nil`.
+  For example, with `node = "20"` and no matching installation or pin, a
+  cached list of available Node releases does not select a version for the hook.
 - `installed` tells you whether mise considers the version installed.
 - `install_path` is the installation directory. Missing versions and
   `system` requests have no installation directory from mise.
