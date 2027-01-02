@@ -46,7 +46,7 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (github.actor == 'jdx' || github.actor == 'mise-en-dev' || github.actor == github.event.pull_request.user.login) &&
         (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev' || github.triggering_actor == github.event.pull_request.user.login) &&
-        github.event.pull_request.user.login == 'jdx-aube-lock[bot]'
+        github.event.pull_request.user.id == 375777018 && startsWith(github.head_ref, 'mise/upgrade-')
       )
     permissions:
       contents: read

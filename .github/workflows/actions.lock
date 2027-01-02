@@ -18,9 +18,8 @@ workflows:
         - 'jdx/facteur@b3fba6c0438d6b73908147e62312d0504a9e4249'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
     '.github/workflows/dependency-updates.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
-        - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
+        - 'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
     '.github/workflows/docker.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -238,11 +237,24 @@ dependencies:
         commit: 'sha1-186c1e6956aee58542de6e7351b962c1cfdb5f59'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f':
+        ref: 'v5.9.1'
+        commit: 'sha1-bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        owner_id: 216188
+        repo_id: 738284564
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
     'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed':
         ref: 'v1.10.2'
         commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         owner_id: 216188
         repo_id: 1345301886
+    'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e':
+        ref: 'v0.1.1'
+        commit: 'sha1-ff3c001d449283c2187fe657694486b99e0c840e'
+        owner_id: 216188
+        repo_id: 1518667104
     'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041':
         ref: 'v1.12.1'
         commit: 'sha1-9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
