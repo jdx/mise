@@ -142,11 +142,11 @@ assert_not_contains "cat mise.lock" "[[tools.tiny]]"
 assert_not_contains "cat mise.lock" 'version = "latest"'
 cd .. || exit 1
 
-# A tool the upgrade leaves alone gets no minimum_release_age warning; naming it
+# A tool the upgrade leaves alone gets no minimum_release_age message; naming it
 # still shows one. jq has release dates, which the dummy backend lacks.
 cat >"$MISE_SYSTEM_DIR/config.toml" <<'EOF'
 [tools]
 jq = { version = "latest", lazy = true }
 EOF
-assert_not_contains "mise upgrade --minimum-release-age 2019-01-01 --dry-run 2>&1" "ignored by minimum_release_age"
-assert_contains "mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1" "ignored by minimum_release_age"
+assert_not_contains "mise upgrade --minimum-release-age 2019-01-01 --dry-run 2>&1" "held back by minimum_release_age"
+assert_contains "mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1" "held back by minimum_release_age"

@@ -34,7 +34,13 @@ mise alias unset dummy stable
 assert_contains "mise ls-remote jq --minimum-release-age 2019-01-01" "1.6"
 assert_not_contains "mise ls-remote jq --minimum-release-age 2019-01-01" "1.7.1"
 assert_contains "mise ls-remote jq --minimum-release-age 2019-01-01 2>&1" "newer jq release"
-# usage complete scripts set __USAGE; warn must stay quiet during tab completion
+# Leaving out the newer ones is only a warning when nothing is left to list.
+assert_not_contains "mise ls-remote jq --minimum-release-age 2019-01-01 2>&1" "WARN"
+assert_not_contains "mise ls-remote jq --minimum-release-age 2019-01-01" "newer jq release"
+assert_not_contains "mise ls-remote jq --json --minimum-release-age 2019-01-01 2>&1" "newer jq release"
+assert_not_contains "mise --quiet ls-remote jq --minimum-release-age 2019-01-01 2>&1" "newer jq release"
+assert_matches "mise ls-remote jq@1.7 --minimum-release-age 2019-01-01 2>&1" "WARN +[0-9]+ newer jq releases hidden by minimum_release_age"
+# usage complete scripts set __USAGE; the message must stay quiet during tab completion
 assert_not_contains "__USAGE=1 mise ls-remote jq --minimum-release-age 2019-01-01 2>&1" "newer jq release"
 assert_contains "mise ls-remote jq --minimum-release-age 2024-01-01" "1.7.1"
 assert_not_empty "mise ls-remote jq --minimum-release-age 1d"

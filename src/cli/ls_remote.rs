@@ -189,10 +189,10 @@ impl LsRemote {
         if self.json {
             miseprintln!("{}", serde_json::to_string(&versions)?);
         } else {
-            for v in versions {
+            for v in &versions {
                 miseprintln!("{}", v.version);
             }
-            warn_if_versions_hidden_by_minimum_release_age(plugin.id(), hidden_versions);
+            report_hidden_versions(plugin.id(), hidden_versions, versions.len());
         }
         Ok(())
     }
@@ -230,10 +230,10 @@ impl LsRemote {
         if self.json {
             miseprintln!("{}", serde_json::to_string(&versions)?);
         } else {
-            for v in versions {
+            for v in &versions {
                 miseprintln!("{}@{}", v.tool, v.version);
             }
-            warn_if_versions_hidden_by_minimum_release_age("tools", hidden_versions);
+            report_hidden_versions("tools", hidden_versions, versions.len());
         }
         Ok(())
     }
@@ -268,13 +268,22 @@ fn ensure_version_listing_succeeded(ba: &BackendArg, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn warn_if_versions_hidden_by_minimum_release_age(tool: &str, hidden_versions: usize) {
+/// Says how many releases minimum_release_age left out of the list. That is only
+/// a warning when it left nothing to list.
+fn report_hidden_versions(tool: &str, hidden_versions: usize, listed_versions: usize) {
     // usage sets __USAGE when running complete scripts; skip so Tab does not spam stderr
     if hidden_versions == 0 || crate::env::__USAGE.is_some() {
         return;
     }
     let s = if hidden_versions == 1 { "" } else { "s" };
-    warn!("{hidden_versions} newer {tool} release{s} hidden by minimum_release_age");
+    let level = match listed_versions {
+        0 => log::Level::Warn,
+        _ => log::Level::Info,
+    };
+    log::log!(
+        level,
+        "{hidden_versions} newer {tool} release{s} hidden by minimum_release_age"
+    );
 }
 
 fn filter_versions_by_date(

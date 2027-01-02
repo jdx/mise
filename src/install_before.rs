@@ -398,7 +398,7 @@ pub async fn resolve_before_date_for_backend<B: Backend + ?Sized>(
 
 /// Human-readable fragments describing a release hidden by `minimum_release_age`:
 /// when it came out and when it becomes eligible, plus the configured age value.
-/// Shared by `mise upgrade`'s warning and the resolution error raised when the
+/// Shared by `mise upgrade`'s message and the resolution error raised when the
 /// cutoff hides every candidate.
 pub fn format_hidden_release_details(
     created_at: Option<Timestamp>,
