@@ -122,8 +122,15 @@ bump = true
 breaking = "grouped"
 
 [upgrade_prs.groups.github-actions]
-# Held, as the earlier update policy held it.
-exclude_packages = ["taiki-e/install-action"]
+# This list replaces the shared one, so it repeats the workflows that follow `v1`.
+exclude_packages = [
+  "jdx/workflows/.github/workflows/comment-release-fixes.yml",
+  "jdx/workflows/.github/workflows/draft-limit.yml",
+  "jdx/workflows/.github/workflows/link-discussions.yml",
+  "jdx/workflows/.github/workflows/upgrade-fixup.yml",
+  # Held, as the earlier update policy held it.
+  "taiki-e/install-action",
+]
 
 # Fedora stays on its major until the release builders are tested on the next.
 [upgrade_prs.groups.docker-fedora]
