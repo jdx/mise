@@ -47,8 +47,17 @@ mise uninstall jq --all 2>/dev/null || true
 mise install jq@1.6
 output=$(mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1)
 assert_contains_text "$output" "newer jq release"
-# The warning includes the effective minimum_release_age value
-assert_contains_text "$output" "ignored by minimum_release_age (2019-01-01)"
+# The message includes the effective minimum_release_age value
+assert_contains_text "$output" "held back by minimum_release_age (2019-01-01); latest eligible release is 1.6"
+# An older release can be used, so the newer one only has to wait: that is no
+# warning. It goes to stderr, once, and --quiet hides it.
+assert_not_contains_text "$output" "WARN"
+assert "grep -c 'newer jq release' <<<'$output'" "1"
+assert_not_contains "mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>/dev/null" "newer jq release"
+assert_not_contains "mise --quiet upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1" "newer jq release"
+# With no release old enough, the user may have to act.
+output=$(mise upgrade jq --bump --minimum-release-age 2000-01-01 --dry-run 2>&1)
+assert_matches "echo '$output'" 'WARN +newer jq release .* held back by minimum_release_age \(2000-01-01\); no eligible release found'
 
 # Test: upgrade --minimum-release-age should not warn about a hidden release
 # when that release is already installed.

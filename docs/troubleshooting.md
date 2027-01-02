@@ -184,7 +184,7 @@ Three things can hide a release from the last day:
 
 - The [minimum release age](/security/release-age.html#minimum-release-age). For most
   backends, mise does not list a release, or pick it for a prefix or `latest`,
-  until it is 24 hours old. `mise ls-remote` then warns
+  until it is 24 hours old. `mise ls-remote` then says
   `1 newer node release hidden by minimum_release_age`. To install the release
   now, name the exact version, such as `mise use node@24.11.1`. A prefix whose
   matching releases are all hidden, such as `node@24.12` in the day after

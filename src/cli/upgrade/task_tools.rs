@@ -185,15 +185,8 @@ impl Upgrade {
                 .filter(|(_, tv)| self.tool.is_empty() && tv.is_unrun_lazy())
                 .map(|(_, tv)| tv.request)
                 .collect_vec();
-            self.warn_if_newer_versions_hidden_by_minimum_release_age(
-                config,
-                layer,
-                &opts,
-                None,
-                None,
-                &left_alone,
-            )
-            .await;
+            self.report_newer_versions_held_back(config, layer, &opts, None, None, &left_alone)
+                .await;
         }
         plan.check = check;
         plan.updates = updates;

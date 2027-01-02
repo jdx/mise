@@ -1529,7 +1529,7 @@ impl Upgrade {
             }
         }
         if !self.for_auto_update {
-            self.warn_if_newer_versions_hidden_by_minimum_release_age(
+            self.report_newer_versions_held_back(
                 &config,
                 &ts,
                 &opts,
@@ -2866,7 +2866,7 @@ impl Upgrade {
         resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())
     }
 
-    async fn warn_if_newer_versions_hidden_by_minimum_release_age(
+    async fn report_newer_versions_held_back(
         &self,
         config: &Arc<Config>,
         ts: &crate::toolset::Toolset,
@@ -2956,13 +2956,12 @@ impl Upgrade {
                     if current_satisfies_hidden_release(config, &tv, &baseline) {
                         continue;
                     }
-                    let suffix = format!("latest eligible release is {eligible}");
-                    warn_hidden_release_ignored_by_minimum_release_age(
+                    report_held_back_release(
                         config,
                         &tv,
                         &baseline,
                         age.as_deref(),
-                        &suffix,
+                        Some(&eligible),
                     )
                     .await;
                 }
@@ -2970,14 +2969,7 @@ impl Upgrade {
                     if current_satisfies_hidden_release(config, &tv, &baseline) {
                         continue;
                     }
-                    warn_hidden_release_ignored_by_minimum_release_age(
-                        config,
-                        &tv,
-                        &baseline,
-                        age.as_deref(),
-                        "no eligible release found",
-                    )
-                    .await;
+                    report_held_back_release(config, &tv, &baseline, age.as_deref(), None).await;
                 }
                 _ => {}
             }
@@ -3308,32 +3300,48 @@ async fn apply_explicit_config_bumps(bumps: &[ExplicitConfigBump]) -> Result<()>
     Ok(())
 }
 
-async fn warn_hidden_release_ignored_by_minimum_release_age(
+async fn report_held_back_release(
     config: &Arc<Config>,
     tv: &ToolVersion,
     hidden_version: &str,
     age: Option<&str>,
-    suffix: &str,
+    eligible: Option<&str>,
 ) {
     let name = crate::toolset::install_state::state_short(&tv.ba().short);
     super::upgrade_pr::dashboard::note_held(&name, hidden_version);
-    let (released, age) = hidden_release_details(config, tv, hidden_version, age).await;
-    warn!(
-        "newer {name} release {hidden_version}{released} ignored by minimum_release_age{age}; {suffix}"
+    let created_at = hidden_release_date(config, tv, hidden_version).await;
+    let (released, age) =
+        format_hidden_release_details(created_at, age, jiff::tz::TimeZone::system());
+    let outcome = match eligible {
+        Some(eligible) => format!("latest eligible release is {eligible}"),
+        None => "no eligible release found".to_string(),
+    };
+    log::log!(
+        held_back_release_level(eligible.is_some(), created_at.is_some()),
+        "newer {name} release {hidden_version}{released} held back by minimum_release_age{age}; {outcome}"
     );
 }
 
-/// Fragments for the minimum_release_age warning: when the hidden release came
-/// out and when it becomes eligible, plus the configured age value. The remote
-/// version list is already cached in memory by the resolution that found the
-/// hidden release, so this does not trigger another fetch.
-async fn hidden_release_details(
+/// A release that only has to wait while an older one can be used is the cutoff
+/// doing its job. With nothing to use, or no date to tell when the wait ends,
+/// the user may have to act.
+fn held_back_release_level(has_eligible: bool, has_date: bool) -> log::Level {
+    if has_eligible && has_date {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    }
+}
+
+/// When the release that minimum_release_age hides came out, if known. The
+/// remote version list is already cached in memory by the resolution that found
+/// the hidden release, so this does not trigger another fetch.
+async fn hidden_release_date(
     config: &Arc<Config>,
     tv: &ToolVersion,
     hidden_version: &str,
-    age: Option<&str>,
-) -> (String, String) {
-    let created_at = match tv.backend() {
+) -> Option<jiff::Timestamp> {
+    match tv.backend() {
         Ok(backend) => {
             let listed = backend
                 .list_remote_versions_with_info(config)
@@ -3346,8 +3354,7 @@ async fn hidden_release_details(
             }
         }
         Err(_) => None,
-    };
-    format_hidden_release_details(created_at, age, jiff::tz::TimeZone::system())
+    }
 }
 
 static AFTER_LONG_HELP: &str = color_print::cstr!(
@@ -3412,7 +3419,8 @@ async fn configured_installed_version(
 mod tests {
     use super::{
         ExplicitConfigBump, current_version_satisfies_hidden_release,
-        explicit_bump_matches_successful, explicit_config_bump_line, locked_for,
+        explicit_bump_matches_successful, explicit_config_bump_line, held_back_release_level,
+        locked_for,
     };
     use crate::args::BackendArg;
     use crate::lockfile::LockfileTool;
@@ -3420,6 +3428,14 @@ mod tests {
     use crate::toolset::outdated_info::OutdatedInfo;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
     use std::sync::Arc;
+
+    #[test]
+    fn test_held_back_release_level() {
+        assert_eq!(held_back_release_level(true, true), log::Level::Info);
+        assert_eq!(held_back_release_level(true, false), log::Level::Warn);
+        assert_eq!(held_back_release_level(false, true), log::Level::Warn);
+        assert_eq!(held_back_release_level(false, false), log::Level::Warn);
+    }
 
     #[test]
     fn test_current_version_satisfies_hidden_release() {
