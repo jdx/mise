@@ -2,6 +2,7 @@
 //! independently verifies the selected ref before it loads any configuration.
 mod github;
 use super::{Offer, Setup, confirm, transport, wizard};
+use crate::cli::bootstrap::pull::executable;
 use crate::system::pull;
 use base64::{
     Engine,
@@ -256,11 +257,9 @@ pub(super) struct Installation {
 }
 
 impl Setup {
-    pub(super) fn privileged() -> Result<Command> {
+    pub(super) fn privileged(&self) -> Result<Command> {
         let exe = std::env::current_exe()?.canonicalize()?;
-        pull::check_root_only_file(&exe).wrap_err(
-            "automatic updates need a root-owned mise binary; see https://mise.jdx.dev/bootstrap/pull.html"
-        )?;
+        executable::check(&exe, None, |bin| self.continue_command(bin))?;
         let mut cmd = if crate::system::sudo::is_root() {
             Command::new(exe)
         } else {
@@ -328,7 +327,8 @@ impl Setup {
             "The private deploy key will stay in the root-owned pull directory. GitHub will receive only the public key."
         );
         confirm("Create or reuse this computer's deploy key?", deadline).await?;
-        let output = Self::privileged()?
+        let output = self
+            .privileged()?
             .args(["key", "--repo", repo])
             .stderr(std::process::Stdio::inherit())
             .output()?;
@@ -369,7 +369,7 @@ impl Setup {
         id: Option<u64>,
         allowed: Option<tempfile::NamedTempFile>,
     ) -> Result<()> {
-        let mut cmd = Self::privileged()?;
+        let mut cmd = self.privileged()?;
         cmd.args([
             "install",
             "--deploy-key",

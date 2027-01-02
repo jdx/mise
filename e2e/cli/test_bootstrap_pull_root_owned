@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# A mise that a user can change cannot be the pull service's executable.
+# install says what the problem is and prints the commands that install a
+# separate copy. --dry-run checks the executable without root.
+
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: needs files that root does not own"
+  exit 0
+fi
+
+signers="$PWD/allowed signers"
+echo 'ops@example.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933' >"$signers"
+mkdir "my bin"
+cp "$(type -P true)" "my bin/mise"
+ln -s "$PWD/my bin/mise" link
+
+install="mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers '$signers' --dir '$PWD/pull dir' --dry-run"
+
+# the running mise, in directories this user can change
+assert_fail "$install" "so only root may be able to change"
+# a link is judged by the file it leads to
+assert_fail "$install --mise-bin '$PWD/link'" "change $(cd "my bin" && pwd -P)/mise: the problem is "
+
+output=$(eval "$install --mise-bin '$PWD/my bin/mise'" 2>&1 || true)
+echo "$output" >output
+# the command to continue keeps the arguments, quoted, and replaces --mise-bin
+assert_contains "cat output" "--allowed-signers '$signers' --dir '$PWD/pull dir' --dry-run --mise-bin /"
+assert_not_contains "cat output" "--mise-bin '$PWD/my bin/mise'"
+assert_contains "cat output" "pull.html#root-owned-mise"
+# nothing was written
+assert_directory_not_exists "$PWD/pull dir"
+
+# sudo drops MISE_CD and MISE_BOOTSTRAP_PULL_DIR, so the command names them
+mkdir "other dir"
+output=$(MISE_CD="$PWD/other dir" MISE_BOOTSTRAP_PULL_DIR="$PWD/pull dir" mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers "$signers" --dry-run 2>&1 || true)
+echo "$output" >output
+assert_contains "cat output" "/other dir' bootstrap pull install"
+assert_contains "cat output" "--dir '$PWD/pull dir'"
+# and so does the one that turns on self-update for that pin
+if grep -q "Then continue with it" output; then
+  assert_contains "cat output" "pull install --self-update --dir '$PWD/pull dir'"
+fi

@@ -54,7 +54,29 @@ fn child_args(args: &[String]) -> Vec<&str> {
                     args.next();
                 }
             }
-            _ if arg.starts_with("-C") && arg.len() > 2 => {}
+            // A short option can end a cluster, as in `-qC dir`, and then
+            // takes the next argument as its value.
+            _ if !arg.starts_with("--") && arg.len() > 2 && arg.starts_with('-') => {
+                let value = arg
+                    .char_indices()
+                    .skip(1)
+                    .find(|(_, letter)| source::global_option_takes_value(&format!("-{letter}")));
+                let next = match value {
+                    Some((at, _)) if at + 1 == arg.len() => args.next(),
+                    _ => None,
+                };
+                match value {
+                    Some((at, 'C')) => {
+                        if at > 1 {
+                            forwarded.push(&arg[..at]);
+                        }
+                    }
+                    _ => {
+                        forwarded.push(arg);
+                        forwarded.extend(next);
+                    }
+                }
+            }
             _ => {
                 forwarded.push(arg);
                 if source::global_option_takes_value(arg)
@@ -97,6 +119,91 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["-E", "work", "--no-hooks", "bootstrap"]);
     let args = ["mise", "bootstrap", "setup", "--env", "setup"].map(String::from);
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
+    for (args, kept) in [
+        (&["mise", "-qC", "old", "bootstrap"][..], "-q bootstrap"),
+        (&["mise", "-yqCold", "bootstrap"][..], "-yq bootstrap"),
+        (&["mise", "-Cold", "bootstrap"][..], "bootstrap"),
+        (
+            &["mise", "-qE", "setup", "bootstrap"][..],
+            "-qE setup bootstrap",
+        ),
+        (&["mise", "-qECI", "bootstrap"][..], "-qECI bootstrap"),
+    ] {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        assert_eq!(child_args(&args).join(" "), kept);
+    }
+}
+
+/// The command before `setup` in a setup that runs again with `bin`.
+/// `child_args` drops the directory mise moved to. `env` holds the variables
+/// that selected environments, which the user's shell may not have: they may
+/// have been set for the first command alone, or by a parent mise.
+fn command(
+    bin: &std::path::Path,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    env: &[(&str, String)],
+    sudo: bool,
+) -> Vec<String> {
+    let mut words = vec![];
+    if sudo {
+        words.push("sudo".to_string());
+    }
+    if !env.is_empty() {
+        words.push("env".to_string());
+        words.extend(env.iter().map(|(name, value)| format!("{name}={value}")));
+    }
+    words.push(bin.to_string_lossy().into_owned());
+    if let Some(cwd) = cwd {
+        words.extend(["--cd".to_string(), cwd.to_string_lossy().into_owned()]);
+    }
+    words.extend(child_args(args).into_iter().map(String::from));
+    words
+}
+
+#[test]
+fn continue_setup_keeps_the_directory_and_environments() {
+    let bin = std::path::Path::new("/opt/mise");
+    let cwd = Some(std::path::Path::new("/srv/a b"));
+    let args = ["mise", "-C", "a b", "-P", "x", "bootstrap", "setup"].map(String::from);
+    let env = [("MISE_ENV", "team,ci".to_string())];
+    assert_eq!(
+        shell_words::join(command(bin, &args, cwd, &env, true)),
+        "sudo env 'MISE_ENV=team,ci' /opt/mise --cd '/srv/a b' -P x bootstrap"
+    );
+    let env = [("MISE_ENV", String::new())];
+    assert_eq!(
+        command(bin, &args, None, &env, false)[..3],
+        ["env", "MISE_ENV=", "/opt/mise"]
+    );
+    assert_eq!(
+        command(bin, &args, None, &[], false),
+        ["/opt/mise", "-P", "x", "bootstrap"]
+    );
+}
+
+#[test]
+fn continue_setup_keeps_the_answers() {
+    let setup = Setup {
+        repo: Some("example/workstation".into()),
+        branch: Some("main".into()),
+        local: false,
+        plan: false,
+        pull: true,
+        interval: Some("30m".into()),
+        user: Some("operator".into()),
+        skip_signature_verification: true,
+        internet: false,
+        direct: true,
+        relay: None,
+        rendezvous: None,
+        anonymous: false,
+        dry_run: false,
+    };
+    assert_eq!(
+        setup.pull_args().join(" "),
+        "setup --pull --skip-signature-verification --direct --repo example/workstation --branch main --interval 30m --user operator"
+    );
 }
 
 enum Receipt {
@@ -106,6 +213,49 @@ enum Receipt {
 }
 
 impl Setup {
+    /// This setup, with the answers already given, run by another mise.
+    pub(super) fn continue_command(&self, bin: &std::path::Path) -> String {
+        let args = crate::env::ARGS.read().unwrap();
+        let cwd = crate::cli::bootstrap::pull::executable::moved_to();
+        let env = crate::env::environment_vars_as_given();
+        // started with sudo, setup acts for root unless told otherwise
+        let sudo = crate::system::sudo::is_root();
+        let mut words = command(bin, &args, cwd.as_deref(), &env, sudo);
+        words.extend(self.pull_args());
+        shell_words::join(words)
+    }
+
+    fn pull_args(&self) -> Vec<String> {
+        let mut args = vec!["setup".to_string()];
+        for (flag, on) in [
+            ("--pull", true),
+            (
+                "--skip-signature-verification",
+                self.skip_signature_verification,
+            ),
+            ("--internet", self.internet),
+            ("--direct", self.direct),
+            ("--anonymous", self.anonymous),
+        ] {
+            if on {
+                args.push(flag.to_string());
+            }
+        }
+        for (flag, value) in [
+            ("--repo", &self.repo),
+            ("--branch", &self.branch),
+            ("--interval", &self.interval),
+            ("--user", &self.user),
+            ("--relay", &self.relay),
+            ("--rendezvous", &self.rendezvous),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value.clone()]);
+            }
+        }
+        args
+    }
+
     pub(in crate::cli::bootstrap) async fn run(mut self) -> Result<()> {
         if !self.plan {
             terminal()?;
@@ -122,7 +272,7 @@ impl Setup {
             return self.print_plan();
         }
         if self.pull {
-            Self::privileged()?;
+            self.privileged()?;
             if let Some(user) = &self.user {
                 crate::system::bootstrap_user::BootstrapUser::lookup(user)?;
             }

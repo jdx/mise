@@ -1008,28 +1008,44 @@ fn refuse(path: &Path, meta: &std::fs::Metadata) -> jdx_err::Report {
 /// the group mode bits show, so a mode with no group write covers them.
 #[cfg(unix)]
 pub fn check_root_only_path(path: &Path) -> Result<()> {
+    walk_path(path, check_root_only_component).map(|_| ())
+}
+
+/// The first directory, link or file that makes [`check_root_only_path`]
+/// refuse `path`. `None` when it accepts the path, or when it failed for
+/// another reason, such as a file that does not exist.
+#[cfg(unix)]
+pub fn first_not_root_only(path: &Path) -> Option<PathBuf> {
+    let refused = std::cell::RefCell::new(None);
+    let _ = walk_path(path, |path, meta| {
+        check_root_only_component(path, meta)
+            .inspect_err(|_| *refused.borrow_mut() = Some(path.to_path_buf()))
+    });
+    refused.into_inner()
+}
+
+/// What [`check_root_only_path`] asks of each directory, link and file.
+#[cfg(unix)]
+fn check_root_only_component(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    walk_path(path, |path, meta| {
-        // Linux reports every link as mode 0777, and a link's own mode means
-        // nothing: only a writer of its directory, which was checked before
-        // it, or an ACL entry can replace it
-        let owner_ok = if meta.file_type().is_symlink() {
-            meta.uid() == 0
-        } else {
-            root_only(meta)
-        };
-        if !owner_ok {
-            return Err(refuse(path, meta));
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(entry) = crate::macos_acl::others_can_change(path)
-            .wrap_err_with(|| format!("refusing {}", path.display()))?
-        {
-            bail!("refusing {}: {entry}", path.display());
-        }
-        Ok(())
-    })
-    .map(|_| ())
+    // Linux reports every link as mode 0777, and a link's own mode means
+    // nothing: only a writer of its directory, which was checked before
+    // it, or an ACL entry can replace it
+    let owner_ok = if meta.file_type().is_symlink() {
+        meta.uid() == 0
+    } else {
+        root_only(meta)
+    };
+    if !owner_ok {
+        return Err(refuse(path, meta));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(entry) = crate::macos_acl::others_can_change(path)
+        .wrap_err_with(|| format!("refusing {}", path.display()))?
+    {
+        bail!("refusing {}: {entry}", path.display());
+    }
+    Ok(())
 }
 
 /// Resolves `path` component by component, asking `trusted` about each
@@ -2692,6 +2708,11 @@ mod tests {
             assert!(check_root_only_path(&link).is_err());
         }
         assert!(check_root_only_path(Path::new("relative")).is_err());
+        assert_eq!(first_not_root_only(Path::new("/usr/bin")), None);
+        assert_eq!(first_not_root_only(Path::new("/usr/no-such-file")), None);
+        // a path below it is refused because of the directory, not the file
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert_eq!(first_not_root_only(&tmp.join("a b/mise")), Some(tmp));
         // a sticky, world-writable directory is not root's alone
         assert!(check_root_only_path(Path::new("/tmp")).is_err());
     }
