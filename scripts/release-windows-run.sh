@@ -28,9 +28,10 @@ start() {
 		if gh workflow run release-windows.yml --repo "$repo" --ref "$ref" -f "request_id=$request"; then
 			return
 		fi
-		[[ $attempt == 5 ]] || wait_before_retry "$attempt"
 		# It can have started although the answer was lost. A second run would
-		# ask SignPath for the same signatures again.
+		# ask SignPath for the same signatures again. Wait first, also after the
+		# last attempt, because GitHub lists a new run a little later.
+		wait_before_retry "$attempt"
 		found="$(find_run)" || return 1
 		if [[ -n $found ]]; then
 			echo "$found"
