@@ -373,6 +373,14 @@ fn paths(dir: Option<&Path>) -> Result<Paths> {
     Ok(Paths::new(dir))
 }
 
+#[cfg(unix)]
+// The systemd units or launchd plist are shared by every --dir. Keep
+// this lock across the review, pin write and service manager calls, even
+// when the per-directory lock is released for the service's first run.
+fn lock_service() -> Result<fslock::LockFile> {
+    pull::try_service_lock()?.ok_or_else(|| err!("another pull service change is in progress"))
+}
+
 impl BootstrapPullInstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
@@ -385,9 +393,18 @@ impl BootstrapPullInstall {
         if privileged {
             pull::windows::check_existing(&paths)?;
         }
+        #[cfg(windows)]
+        if self.review {
+            bail!("--review requires Linux or macOS");
+        }
+        #[cfg(unix)]
+        let _service = (privileged && !self.no_service && !self.dry_run)
+            .then(lock_service)
+            .transpose()?;
         // the pin as found, trusted or not, so a change while waiting for a
         // run is caught even when this install replaces a pin it did not keep
         let snapshot = read_pin_bytes(&paths);
+        #[cfg(unix)]
         if self.review && (paths.pin().try_exists()? || !pull::installed_service_files().is_empty())
         {
             bail!(
@@ -571,6 +588,7 @@ impl BootstrapPullInstall {
                 paths.pin().display()
             );
         }
+        #[cfg(unix)]
         if self.review {
             if paths.checkout().try_exists()?
                 || paths.state().try_exists()?
@@ -941,6 +959,7 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
 // A preview can execute arbitrary project code. Fetch and verify in a
 // disposable checkout before loading anything. The service independently
 // verifies the current tip at its first run, including if the ref advanced.
+#[cfg(unix)]
 fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()> {
     let staging = tempfile::tempdir_in(&paths.dir)?;
     let preview = Paths::new(staging.path().to_owned());
@@ -1328,6 +1347,8 @@ impl BootstrapPullUninstall {
             miseprintln!("Removed the local deploy key. {notice}");
             return Ok(());
         }
+        #[cfg(unix)]
+        let _service = pull::is_privileged()?.then(lock_service).transpose()?;
         // --purge deletes a whole directory, so it must be one that install
         // wrote, not a mistyped --dir
         if self.purge && paths.dir.exists() && !paths.pin().is_file() {
@@ -2507,6 +2528,7 @@ mod tests {
         assert!(finished.output.contains("second"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn preview_and_service_stay_in_the_verified_checkout() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -99,20 +99,6 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
-fn clone_branch(reference: &str) -> &str {
-    reference
-        .strip_prefix("refs/heads/")
-        .or_else(|| reference.strip_prefix("refs/tags/"))
-        .unwrap_or(reference)
-}
-
-#[test]
-fn clone_accepts_full_pull_refs() {
-    assert_eq!(clone_branch("refs/heads/stable"), "stable");
-    assert_eq!(clone_branch("refs/tags/release/v2"), "release/v2");
-    assert_eq!(clone_branch("release/v2"), "release/v2");
-}
-
 enum Receipt {
     Snapshot(String),
     Clone,
@@ -268,9 +254,7 @@ impl Setup {
             {
                 bail!("GitHub access declined");
             }
-            // clone --branch needs a short name. Keep the full ref for
-            // checkout_unapproved so a tag cannot silently select a branch.
-            clone_git(tls, request, checkout, git_ref.map(clone_branch)).await?;
+            clone_git(tls, request, checkout, git_ref).await?;
             // Give the offering peer time to observe the end of the HTTP/2 stream.
             let _ = timeout(Duration::from_secs(3), connection.closed()).await;
 

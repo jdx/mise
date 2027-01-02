@@ -282,6 +282,9 @@ impl Setup {
             return Ok(());
         }
         use crate::config::{Settings, SettingsExt};
+        if Settings::no_env() {
+            bail!("--pull cannot preserve --no-env or MISE_NO_ENV for future updates");
+        }
         if Settings::no_hooks() {
             bail!("--pull cannot preserve --no-hooks or MISE_NO_HOOKS for future updates");
         }

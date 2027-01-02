@@ -1175,16 +1175,32 @@ pub fn check_root_only_file(path: &Path) -> Result<()> {
     check_root_only_path(path)
 }
 
+/// Service definitions are host-wide, even for a custom pull directory.
+/// Only root takes this lock. Keep it outside directories purge can remove.
+#[cfg(unix)]
+pub fn try_service_lock() -> Result<Option<fslock::LockFile>> {
+    // macOS allows the daemon group to write /var/run.
+    let dir = if cfg!(target_os = "macos") {
+        Path::new("/var/db")
+    } else {
+        Path::new("/var/run")
+    };
+    #[cfg(unix)]
+    check_root_only_path(dir)?;
+    let mut lock = open_lock(&dir.join("mise-bootstrap-pull.lock"))?;
+    Ok(lock.try_lock()?.then_some(lock))
+}
+
 /// Holds the run lock until dropped. Returns `None` when another run holds it.
 pub fn try_lock(paths: &Paths) -> Result<Option<fslock::LockFile>> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     Ok(lock.try_lock()?.then_some(lock))
 }
 
 /// Waits for the run lock, so no run is fetching or applying while the
 /// caller changes the pull directory.
 pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     lock.lock()?;
     Ok(lock)
 }
@@ -1192,8 +1208,7 @@ pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
 /// Opens the lock file, which only its owner can open. `flock` needs no
 /// write access, so a lock file other users could read would let any of
 /// them hold the lock and stop every run.
-fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let path = paths.lock();
+fn open_lock(path: &Path) -> Result<fslock::LockFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1202,13 +1217,13 @@ fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
             .append(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&path)
+            .open(path)
             .wrap_err_with(|| format!("opening {}", path.display()))?;
         // a lock file an earlier version created may be readable by others
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .wrap_err_with(|| format!("restricting {}", path.display()))?;
     }
-    fslock::LockFile::open(&path).wrap_err_with(|| format!("opening {}", path.display()))
+    fslock::LockFile::open(path).wrap_err_with(|| format!("opening {}", path.display()))
 }
 
 /// Opens the log for appending, rotating it to `pull.log.1` first once it

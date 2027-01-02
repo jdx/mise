@@ -36,6 +36,8 @@ assert "$pull --direct | jq -r '.offer | join(\" \")'" 'mise bootstrap offer --d
 assert "$pull | jq -r '.setup | join(\" \")'" 'mise bootstrap setup --repo example/workstation --pull'
 assert_fail "mise --no-hooks bootstrap setup --plan --repo example/workstation --pull" "cannot preserve --no-hooks"
 assert_fail "MISE_NO_HOOKS=1 $pull" "cannot preserve --no-hooks"
+assert_fail "mise --no-env bootstrap setup --plan --repo example/workstation --pull" "cannot preserve --no-env"
+assert_fail "MISE_NO_ENV=1 $pull" "cannot preserve --no-env"
 assert_fail "$pull --interval 10s" "at least one minute"
 assert_fail "$pull --branch bad..ref" "valid branch"
 assert_fail "$pull --dry-run" "--dry-run"
