@@ -137,15 +137,27 @@ fn print_recording(recording: &Value) -> Result<()> {
 #[cfg(unix)]
 fn recorded(id: &str, run: &TaskRun) -> Option<Option<Value>> {
     use clx::execution::{explain::explain, recording, snapshot};
+    use mise_ui::run_summary::{executed, executed_in_both};
     let path = recording::resolve(id.as_ref()).ok()?;
     let all = snapshot::latest(&path).ok()?;
-    let Some(task) = only_task(&all, run) else {
+    let times = named(&all, &run.task);
+    // If the task ran several times, this is the one that took closest to as long as `run`.
+    let Some(task) = times
+        .iter()
+        .min_by_key(|a| work_ms(a).abs_diff(run.duration_ms))
+        .and_then(|task| only_task(&all, task))
+    else {
         return Some(None);
     };
-    let baseline = recording::baseline(&path, &all)
-        .and_then(|old| only_task(&old, run))
-        .filter(|old| executed(&old["activities"][0]))
-        .map(without_wait);
+    // Nothing says which of several times corresponds to which in another recording.
+    let baseline = (times.len() == 1 && executed(&task["activities"][0]))
+        .then(|| recording::baseline(&path, &all))
+        .flatten()
+        .and_then(|old| match named(&old, &run.task).as_slice() {
+            [task] if executed(task) => only_task(&old, task),
+            _ => None,
+        })
+        .map(|old| executed_in_both(&task, without_wait(old)));
     let own = &task["activities"][0];
     let waited_ms = own["wait_ms"].as_u64().unwrap_or(0);
     let waited_for = labels(&all, &own["waited_on"]);
@@ -155,17 +167,54 @@ fn recorded(id: &str, run: &TaskRun) -> Option<Option<Value>> {
     Some(Some(result))
 }
 
-/// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to the one that
-/// `run` is about and the steps inside it. The task comes first. If it ran several times,
-/// it is the time that took closest to as long as `run`.
+/// The activities of the task `name`, one for each time it ran. Recorded labels are
+/// redacted, so a name that contains a secret matches what is left of it, unless that
+/// could be more than one task.
 #[cfg(unix)]
-fn only_task(all: &Value, run: &TaskRun) -> Option<Value> {
+fn named<'a>(all: &'a Value, name: &str) -> Vec<&'a Value> {
+    let activities = || all["activities"].as_array().into_iter().flatten();
+    let exact: Vec<_> = activities().filter(|a| a["label"] == name).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let redacted: Vec<_> = activities()
+        .filter(|a| {
+            a["label"]
+                .as_str()
+                .is_some_and(|label| is_redacted(label, name))
+        })
+        .collect();
+    if redacted.iter().any(|a| a["label"] != redacted[0]["label"]) {
+        return vec![];
+    }
+    redacted
+}
+
+/// Whether `label` is `name` with parts replaced by `[redacted]`.
+#[cfg(unix)]
+fn is_redacted(label: &str, name: &str) -> bool {
+    let parts: Vec<_> = label.split("[redacted]").collect();
+    let [first, middle @ .., last] = parts.as_slice() else {
+        return false;
+    };
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    for part in middle {
+        let Some((_, after)) = rest.split_once(part) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.ends_with(last)
+}
+
+/// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to one of them and
+/// the steps inside it. The task comes first.
+#[cfg(unix)]
+fn only_task(all: &Value, task: &Value) -> Option<Value> {
     let activities = all["activities"].as_array()?;
-    let mut task = activities
-        .iter()
-        .filter(|a| a["label"] == run.task.as_str())
-        .min_by_key(|a| work_ms(a).abs_diff(run.duration_ms))?
-        .clone();
+    let mut task = task.clone();
     let mut ids = std::collections::HashSet::from([task["id"].as_u64()?]);
     // A step always comes after the one it is part of.
     let steps: Vec<_> = activities
@@ -209,11 +258,6 @@ fn without_wait(mut only: Value) -> Value {
 }
 
 #[cfg(unix)]
-fn executed(task: &Value) -> bool {
-    task["result"] != "cached" && task["result"] != "skipped"
-}
-
-#[cfg(unix)]
 fn labels(all: &Value, ids: &Value) -> Vec<String> {
     let activities = all["activities"].as_array().into_iter().flatten();
     let ids: Vec<_> = ids.as_array().into_iter().flatten().collect();
@@ -236,20 +280,7 @@ fn recorded(_: &str, _: &TaskRun) -> Option<Option<Value>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::task::task_history::RunStatus;
     use serde_json::json;
-
-    fn run(task: &str, duration_ms: u64) -> TaskRun {
-        TaskRun {
-            task: task.into(),
-            args: vec![],
-            started_at: "2027-01-01T00:00:00Z".into(),
-            duration_ms,
-            status: RunStatus::Ok,
-            exit_code: None,
-            clx_run_id: None,
-        }
-    }
 
     #[test]
     fn a_task_is_explained_without_the_other_tasks_of_its_run() {
@@ -261,21 +292,23 @@ mod tests {
              "wait_ms": 20_000, "waited_on": [2]},
             {"id": 5, "parent": 4, "label": "link", "state": "done", "start_ms": 21_000, "elapsed_ms": 9_000},
         ]});
-        let only = without_wait(only_task(&all, &run("fast", 10_000)).unwrap());
+        let only = without_wait(only_task(&all, named(&all, "fast")[0]).unwrap());
         let result = clx::execution::explain::explain(&only, None);
         assert_eq!(result["elapsed_ms"], 10_000);
         assert_eq!(result["slowest_leaf"]["path"], "fast → link");
         assert!(!result.to_string().contains("compile"));
         assert_eq!(labels(&all, &json!([2])), ["slow"]);
-        assert!(only_task(&all, &run("other", 1)).is_none());
+        assert!(named(&all, "other").is_empty());
     }
 
     #[test]
-    fn a_task_that_ran_twice_is_matched_by_its_duration() {
+    fn a_task_is_found_by_its_redacted_name() {
         let all = json!({"activities": [
-            {"id": 2, "parent": 1, "label": "test", "elapsed_ms": 1_000},
-            {"id": 3, "parent": 1, "label": "test", "elapsed_ms": 9_000}]});
-        let only = only_task(&all, &run("test", 8_990)).unwrap();
-        assert_eq!(only["activities"][0]["id"], 3);
+            {"id": 2, "label": "deploy-[redacted]"}, {"id": 3, "label": "[redacted]-a-[redacted]"},
+            {"id": 4, "label": "x[redacted]"}, {"id": 5, "label": "[redacted]y"}]});
+        assert_eq!(named(&all, "deploy-dev")[0]["id"], 2);
+        assert_eq!(named(&all, "one-a-two")[0]["id"], 3);
+        assert!(named(&all, "build").is_empty());
+        assert!(named(&all, "x-y").is_empty(), "could be either");
     }
 }

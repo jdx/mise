@@ -1,10 +1,11 @@
 //! What `mise run` says about a run after `Finished in`: where its time went.
 //! Nothing here is stored. Comparisons with earlier runs come from a CLX
 //! recording if the user keeps them, and from mise's own task history.
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use clx::execution::explain;
+use clx::execution::{explain, snapshot};
 use serde_json::Value;
 
 use mise_util::time::{format_duration, is_much_slower};
@@ -54,7 +55,8 @@ fn activities(run: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn lines(run: &Value, baseline: Option<&Value>) -> Vec<String> {
-    let result = explain::explain(run, baseline);
+    let baseline = baseline.map(|old| executed_in_both(run, old.clone()));
+    let result = explain::explain(run, baseline.as_ref());
     let mut out = vec![];
 
     // With one activity there is nothing to single out: `Finished in` said it.
@@ -114,6 +116,32 @@ fn lines(run: &Value, baseline: Option<&Value>) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether an activity did its work, instead of being restored from a cache or skipped.
+pub fn executed(activity: &Value) -> bool {
+    activity["result"] != "cached" && activity["result"] != "skipped"
+}
+
+/// Take the times out of `baseline` that say nothing about `run`, because the work was
+/// cached or skipped in either of them. CLX then doesn't compare it.
+pub fn executed_in_both(run: &Value, mut baseline: Value) -> Value {
+    let paths = snapshot::path_components(run);
+    let unexecuted: HashSet<_> = activities(run)
+        .filter(|a| !executed(a))
+        .filter_map(|a| paths.get(&a["id"].as_u64()?))
+        .collect();
+    let old_paths = snapshot::path_components(&baseline);
+    for a in baseline["activities"].as_array_mut().into_iter().flatten() {
+        let path = a["id"].as_u64().and_then(|id| old_paths.get(&id));
+        if (!executed(a) || path.is_some_and(|path| unexecuted.contains(path)))
+            && let Some(a) = a.as_object_mut()
+        {
+            a.remove("elapsed_ms");
+            a.remove("elapsed_s");
+        }
+    }
+    baseline
 }
 
 /// Totals of what workers such as mbx and aube report, and of tasks that mise
@@ -197,6 +225,22 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("slower"))
         );
+    }
+
+    #[test]
+    fn work_that_was_cached_in_either_run_is_not_compared() {
+        for result in ["cached", "skipped"] {
+            let mut old = run();
+            old["activities"][1]["elapsed_ms"] = json!(10);
+            old["activities"][1]["result"] = json!(result);
+            assert!(
+                !lines(&run(), Some(&old))
+                    .iter()
+                    .any(|l| l.contains("slower"))
+            );
+            let changes = explain::explain(&old, Some(&executed_in_both(&old, run())));
+            assert_eq!(changes["changes"], json!([]));
+        }
     }
 
     #[test]
