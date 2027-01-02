@@ -177,7 +177,35 @@ runs_node ambiguous-alias 22.0.0
 echo "path:$PWD/src/node-22.0.0" >ambiguous-path/.nvmrc
 mise -C ambiguous-path trust -q
 goes_through_mise ambiguous-path which-one
-rm -r ambiguous-plugin ambiguous-alias ambiguous-path
+# The registry does not know the version file of a plugin that only the project enables.
+mkdir ambiguous-setting
+echo '[settings]
+idiomatic_version_file_enable_tools = ["some-plugin"]' >ambiguous-setting/mise.toml
+mise -C ambiguous-setting trust -q
+goes_through_mise ambiguous-setting which-one
+# A plugin can take the place of a tool that reads the file, and read it in its own way.
+mkdir -p "$MISE_DATA_DIR/plugins/node/bin" replaced
+printf '#!/bin/sh\necho 22.0.0\n' >"$MISE_DATA_DIR/plugins/node/bin/list-all"
+chmod +x "$MISE_DATA_DIR/plugins/node/bin/list-all"
+echo 22.0.0 >replaced/.nvmrc
+mise -C replaced trust -q
+goes_through_mise replaced which-one
+rm -r "$MISE_DATA_DIR/plugins/node" replaced
+rm -r ambiguous-plugin ambiguous-alias ambiguous-path ambiguous-setting
+# A package manager can add a command to a shared install as well.
+mkdir -p shared/node/22.5.0/bin shared-install
+cp "$(command -v bash)" shared/node/22.5.0/bin/node
+echo 22.5.0 >shared-install/.nvmrc
+export MISE_SHARED_INSTALL_DIRS="$PWD/shared"
+mise reshim
+cp "$(command -v bash)" shared/node/22.5.0/bin/which-one
+mise -C shared-install trust -q
+goes_through_mise shared-install which-one
+runs_node shared-install 22.5.0
+assert_contains "cd shared-install && which-one -c 'echo \"\$BASH\"'" "/22.5.0/"
+unset MISE_SHARED_INSTALL_DIRS
+rm -r shared shared-install
+mise reshim
 unset MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS
 # Project settings can enable the file, and the caller can be elsewhere.
 mkdir local-settings

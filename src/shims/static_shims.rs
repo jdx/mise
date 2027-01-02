@@ -59,12 +59,9 @@ const TOOL_FILTER_SETTINGS: &[&str] = &[
     "enable_backends",
 ];
 
-/// Settings that contain the name of one in [`TOOL_FILTER_SETTINGS`], but only say which version
-/// files mise reads. Those files speak for themselves.
-const VERSION_FILE_SETTINGS: &[&str] = &[
-    "idiomatic_version_file_enable_tools",
-    "idiomatic_version_file_disable_tools",
-];
+/// A setting that contains the name of one in [`TOOL_FILTER_SETTINGS`], but only says which
+/// version files mise reads. Those files speak for themselves.
+const VERSION_FILE_SETTING: &str = "idiomatic_version_file_enable_tools";
 
 /// The option that names the commands of a tool that may not be installed. Where the options of
 /// a tool cannot be read, a config that mentions this one leaves every command to mise as well.
@@ -433,8 +430,7 @@ impl ProjectUse {
                 .ok()
                 // Until such a config is trusted, nothing looks for the version files it enables.
                 .filter(|text| {
-                    !VERSION_FILE_SETTINGS.iter().any(|name| text.contains(name))
-                        || config_file::is_path_trusted(path)
+                    !text.contains(VERSION_FILE_SETTING) || config_file::is_path_trusted(path)
                 })
                 .and_then(|text| written_names(path, &text))
         };
@@ -465,12 +461,10 @@ impl ProjectUse {
         let tools = config_file::registry_tools_reading(path);
         project.any = tools.is_empty()
             || tools.iter().any(|tool| aliases.contains(*tool))
-            // A plugin can name more files than the registry does, and has to start to say which.
+            // A plugin can read more files than the registry says, and in its own way. It would
+            // have to start to tell.
             || settings.is_none_or(|settings| {
-                settings
-                    .enable_tools
-                    .iter()
-                    .any(|tool| !tools.contains(tool.as_str()) && may_name_version_files(tool))
+                settings.enable_tools.iter().any(|tool| may_be_plugin(tool))
             })
             // The commands of such a version are not in an installs directory.
             || file::read_config_to_string(path).map_or(true, |text| text.contains("path:"));
@@ -488,9 +482,18 @@ impl ProjectUse {
     /// Add those of `names` that an install of one of its tools has now. A package manager can
     /// have added one since the last reshim, which the index does not show.
     fn add_installed_commands<'a>(&mut self, names: impl Iterator<Item = &'a String>) {
+        // Of the system and shared installs as well, which the tool has under the same name.
+        let shared = env::shared_install_dirs();
         let roots: Vec<PathBuf> = self
             .tools
             .iter()
+            .flat_map(|installs| {
+                let others = installs
+                    .file_name()
+                    .into_iter()
+                    .flat_map(|name| shared.iter().map(move |dir| dir.join(name)));
+                std::iter::once(installs.clone()).chain(others)
+            })
             .filter_map(|installs| installs.read_dir().ok())
             .flat_map(|versions| versions.flatten().map(|version| version.path()))
             .collect();
@@ -536,9 +539,9 @@ impl ProjectUse {
     }
 }
 
-/// Whether `tool` may read version files that the registry does not list for it, because a plugin
-/// provides it.
-fn may_name_version_files(tool: &str) -> bool {
+/// Whether a plugin may provide `tool`, so that the registry does not tell which version files it
+/// reads.
+fn may_be_plugin(tool: &str) -> bool {
     !REGISTRY.contains_key(tool)
         || install_state::get_plugin_type(tool).is_some()
         || matches!(
@@ -584,12 +587,31 @@ fn add_miserc_projects_for_dirs(projects: &mut Vec<ProjectUse>, listed: BTreeSet
     }));
 }
 
-/// Whether the text of a config mentions one of [`TOOL_FILTER_SETTINGS`].
+/// Whether the text of a config mentions one of [`TOOL_FILTER_SETTINGS`], or has mise read version
+/// files that a plugin names, which nothing here would look for.
 fn filters_tools(text: &str) -> bool {
-    let text = VERSION_FILE_SETTINGS
-        .iter()
-        .fold(text.to_string(), |text, name| text.replace(name, " "));
-    TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name))
+    let rest = text.replace(VERSION_FILE_SETTING, " ");
+    TOOL_FILTER_SETTINGS.iter().any(|name| rest.contains(name))
+        || (rest.len() != text.len() && enables_plugin_version_files(text))
+}
+
+/// Whether the text of a config enables the version files of a tool that may be a plugin, or does
+/// not tell.
+fn enables_plugin_version_files(text: &str) -> bool {
+    let Ok(config) = toml::from_str::<toml::Table>(text) else {
+        return true;
+    };
+    let enabled = config
+        .get("settings")
+        .and_then(|settings| settings.get(VERSION_FILE_SETTING));
+    match enabled.map(|tools| tools.as_array()) {
+        // Such as in a comment.
+        None => false,
+        Some(None) => true,
+        Some(Some(tools)) => tools
+            .iter()
+            .any(|tool| tool.as_str().is_none_or(may_be_plugin)),
+    }
 }
 
 /// The names in the text of a config.
@@ -1432,6 +1454,11 @@ mod tests {
             ),
             Some(WrittenNames::default())
         );
+        // A plugin can name files that the registry does not.
+        for tools in ["['node', 'my-plugin']", "'node'"] {
+            let text = format!("[settings]\nidiomatic_version_file_enable_tools = {tools}\n");
+            assert_eq!(names("/p/mise.toml", &text), None, "{tools}");
+        }
         assert_eq!(names("/p/.nvmrc", "20\n"), None);
         assert_eq!(
             names(
