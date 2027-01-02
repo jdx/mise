@@ -24,6 +24,7 @@ return function(hook)
   assert(versions[1].installed and versions[1].version)
   local path = versions[1].install_path
   assert(path:match("/artifact$"), path)
+  assert(tools.versions("artifact[bin=other]")[1].install_path == path)
   assert(not os.getenv("PATH"):find(path .. "/bin", 1, true))
   assert(versions[2].requested_version == "999.8.7")
   assert(not versions[2].installed and versions[2].install_path == nil)
