@@ -214,6 +214,16 @@ fn prune_skips_what_a_held_cask_may_depend_on() {
 }
 
 #[test]
+fn only_linux_refuses_an_app_and_every_platform_takes_a_font() {
+    let mut app = test_cask("app", "1.0.0");
+    app.artifacts = vec![serde_json::json!({"app": ["App.app"]})];
+    assert_eq!(platform_installs(&app), !cfg!(target_os = "linux"));
+    let mut font = test_cask("font", "1.0.0");
+    font.artifacts = vec![serde_json::json!({"font": ["Font.ttf"]})];
+    assert!(platform_installs(&font));
+}
+
+#[test]
 fn declining_ruby_also_holds_during_the_install() {
     let manager = BrewCaskManager::new();
     let opts = InstallOpts::default();

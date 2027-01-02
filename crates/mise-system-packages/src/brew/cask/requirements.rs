@@ -62,8 +62,12 @@ pub(super) async fn blocked_reason(cask: &Cask, provision_ruby: bool) -> Option<
 }
 
 /// Whether [`blocked_reason`] has no answer yet because a dependency's tap
-/// definition needs a Ruby this machine does not have.
+/// definition needs a Ruby this machine does not have. A cask that mise leaves
+/// alone whatever its dependencies say needs none.
 pub(super) async fn needs_ruby(cask: &Cask) -> bool {
+    if !platform_installs(cask) || !matches!(homebrew_installed_version(&cask.token), Ok(None)) {
+        return false;
+    }
     let mut unread = Vec::new();
     check(cask, false, &mut unread).await.is_none()
         && unread.iter().any(super::super::tap::RubyRequired::caused)
