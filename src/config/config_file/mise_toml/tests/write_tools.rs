@@ -2,18 +2,37 @@
 
 use super::*;
 
+/// Writes `body` to a `.mise.toml` in a directory of its own. Keep the directory until the test
+/// is done: it is deleted when dropped.
+fn write_config(body: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join(".mise.toml");
+    file::write(&p, body).unwrap();
+    (dir, p)
+}
+
+/// Runs `f` with `p`, the random path from [`write_config`], replaced in its snapshots. It can be
+/// shortened to start with `~`, and debug output escapes it, such as the backslashes on Windows.
+fn with_stable_config_path(p: &Path, f: impl FnOnce()) {
+    let paths = [p.to_string_lossy().into_owned(), file::display_path(p)]
+        .into_iter()
+        .flat_map(|path| [format!("{path:?}").trim_matches('"').to_string(), path])
+        .map(|path| regex::escape(&path))
+        .collect::<Vec<_>>();
+    let filters = paths
+        .iter()
+        .map(|path| (path.as_str(), "[DIR]/.mise.toml"))
+        .collect::<Vec<_>>();
+    insta::with_settings!({filters => filters}, { f() });
+}
+
 #[tokio::test]
 async fn test_replace_versions() {
     let _config = Config::get().await.unwrap();
-    let p = PathBuf::from("/tmp/.mise.toml");
-    file::write(
-        &p,
-        formatdoc! {r#"
-            [tools]
-            node = ["16.0.0", "18.0.0"]
-            "#},
-    )
-    .unwrap();
+    let (_dir, p) = write_config(indoc! {r#"
+        [tools]
+        node = ["16.0.0", "18.0.0"]
+    "#});
     let cf = MiseToml::from_file(&p).unwrap();
     let node = "node".into();
     cf.replace_versions(
@@ -25,12 +44,13 @@ async fn test_replace_versions() {
     )
     .unwrap();
 
-    assert_debug_snapshot!(cf.to_toolset().unwrap());
-    let cf: Box<dyn ConfigFile> = Box::new(cf);
-    assert_snapshot!(cf.dump().unwrap());
-    assert_snapshot!(cf);
-    assert_debug_snapshot!(cf);
-    file::remove_all(&p).unwrap();
+    with_stable_config_path(&p, || {
+        assert_debug_snapshot!(cf.to_toolset().unwrap());
+        let cf: Box<dyn ConfigFile> = Box::new(cf);
+        assert_snapshot!(cf.dump().unwrap());
+        assert_snapshot!(cf);
+        assert_debug_snapshot!(cf);
+    });
 }
 
 /// Versions are rendered as templates when the file is loaded, and `--pin` and `--bump`
@@ -518,23 +538,20 @@ async fn test_replace_versions_keeps_sorted_across_multiple_updates() {
 #[tokio::test]
 async fn test_remove_plugin() {
     let _config = Config::get().await.unwrap();
-    let p = PathBuf::from("/tmp/.mise.toml");
-    file::write(
-        &p,
-        formatdoc! {r#"
-            [tools]
-            node = ["16.0.0", "18.0.0"]
-            "#},
-    )
-    .unwrap();
+    let (_dir, p) = write_config(indoc! {r#"
+        [tools]
+        node = ["16.0.0", "18.0.0"]
+    "#});
     let cf = MiseToml::from_file(&p).unwrap();
     cf.remove_tool(&"node".into()).unwrap();
 
-    assert_debug_snapshot!(cf.to_toolset().unwrap());
-    let cf: Box<dyn ConfigFile> = Box::new(cf);
-    assert_snapshot!(cf.dump().unwrap());
-    assert_snapshot!(cf);
-    assert_debug_snapshot!(cf);
+    with_stable_config_path(&p, || {
+        assert_debug_snapshot!(cf.to_toolset().unwrap());
+        let cf: Box<dyn ConfigFile> = Box::new(cf);
+        assert_snapshot!(cf.dump().unwrap());
+        assert_snapshot!(cf);
+        assert_debug_snapshot!(cf);
+    });
 }
 
 #[tokio::test]

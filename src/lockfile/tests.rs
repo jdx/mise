@@ -2251,8 +2251,8 @@ fn test_save_uses_array_format() {
     lockfile.tools.insert("node".to_string(), vec![tool]);
 
     // Create a temporary file to test saving
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_lockfile.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_lockfile.lock");
 
     // Save and verify it uses multi-version format
     lockfile.save(&test_lockfile).unwrap();
@@ -2263,9 +2263,6 @@ fn test_save_uses_array_format() {
     assert!(content.contains("[[tools.node]]"));
     // Verify it doesn't use single-version format (but allow platforms sections)
     assert!(!content.lines().any(|line| line.trim() == "[tools.node]"));
-
-    // Clean up
-    let _ = std::fs::remove_file(&test_lockfile);
 }
 
 #[test]
@@ -2409,16 +2406,14 @@ fn test_options_field_not_serialized_when_empty() {
     };
     lockfile.tools.insert("ripgrep".to_string(), vec![tool]);
 
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_lockfile_no_options.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_lockfile_no_options.lock");
 
     lockfile.save(&test_lockfile).unwrap();
     let content = std::fs::read_to_string(&test_lockfile).unwrap();
 
     // Should NOT contain "options" when it's empty
     assert!(!content.contains("options"));
-
-    let _ = std::fs::remove_file(&test_lockfile);
 }
 
 #[test]
@@ -2441,8 +2436,8 @@ fn test_options_field_serialized_when_present() {
     };
     lockfile.tools.insert("ripgrep".to_string(), vec![tool]);
 
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_lockfile_with_options.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_lockfile_with_options.lock");
 
     lockfile.save(&test_lockfile).unwrap();
     let content = std::fs::read_to_string(&test_lockfile).unwrap();
@@ -2451,8 +2446,6 @@ fn test_options_field_serialized_when_present() {
     assert!(content.contains("options"));
     assert!(content.contains("exe"));
     assert!(content.contains("rg"));
-
-    let _ = std::fs::remove_file(&test_lockfile);
 }
 
 #[test]
@@ -4591,8 +4584,8 @@ backend = "conda:jq"
 "platforms.macos-arm64" = { url = "https://example.com/jq.conda", checksum = "sha256:def456", conda_deps = ["ncurses-6.4-h7ea286d_0", "readline-8.2-h92ec313_1"] }
 "#;
 
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_conda_parse.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_conda_parse.lock");
     std::fs::write(&test_lockfile, toml_with_conda).unwrap();
 
     let lockfile = Lockfile::read(&test_lockfile).unwrap();
@@ -4621,8 +4614,6 @@ backend = "conda:jq"
             "readline-8.2-h92ec313_1".to_string()
         ])
     );
-
-    let _ = std::fs::remove_file(&test_lockfile);
 }
 
 /// Inline `"platforms.<name>"` keys are split off a tool entry wherever they
@@ -4759,8 +4750,8 @@ fn test_conda_packages_serialization() {
         }],
     );
 
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_conda_serialize.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_conda_serialize.lock");
 
     lockfile.save(&test_lockfile).unwrap();
     let content = std::fs::read_to_string(&test_lockfile).unwrap();
@@ -4789,8 +4780,6 @@ fn test_conda_packages_serialization() {
     let reloaded = Lockfile::read(&test_lockfile).unwrap();
     let packages = reloaded.conda_packages.get("macos-arm64").unwrap();
     assert!(packages.contains_key("ncurses-6.4-h7ea286d_0"));
-
-    let _ = std::fs::remove_file(&test_lockfile);
 }
 
 #[test]
@@ -5767,11 +5756,10 @@ fn test_set_platform_info_all_platforms_get_slsa_url() {
             },
         );
     }
-    let temp_dir = std::env::temp_dir();
-    let test_lockfile = temp_dir.join("test_provenance_all_platforms.lock");
+    let temp_dir = tempfile::tempdir().unwrap();
+    let test_lockfile = temp_dir.path().join("test_provenance_all_platforms.lock");
     lockfile.save(&test_lockfile).unwrap();
     let serialized = std::fs::read_to_string(&test_lockfile).unwrap();
-    let _ = std::fs::remove_file(&test_lockfile);
     // ALL platform entries should have the expanded provenance.slsa form
     for platform in &platforms {
         assert!(
