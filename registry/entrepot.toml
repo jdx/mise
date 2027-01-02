@@ -1,0 +1,8 @@
+backends = [
+  { full = "packslip:github.com/jdx/entrepot", options = { workflow = "release.yml@refs/heads/main" } },
+  "github:jdx/entrepot",
+]
+bins = ["entrepot"]
+description = "Runs heavy commands on the right machine"
+test = { cmd = "entrepot --version", expected = "entrepot {{version}}" }
+version_order = "semver"
