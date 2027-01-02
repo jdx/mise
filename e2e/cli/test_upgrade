@@ -174,7 +174,7 @@ mise install dummy@1.0.0 tiny@1.0.0
 # Upgrade only dummy, should not see any warnings about tiny
 output=$(mise upgrade dummy --bump --prune 2>&1)
 assert_not_contains_text "$output" "Error getting latest version for tiny"
-assert_not_contains_text "$output" "WARN.*tiny"
+assert_not_contains_text "$(grep WARN <<<"$output")" "tiny"
 assert_contains "mise ls --installed dummy" "2.0.0"
 # dummy 1.0.0 should have been uninstalled since we upgraded it
 assert_not_contains "mise ls --installed dummy" "1.0.0"
