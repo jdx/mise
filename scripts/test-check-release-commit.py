@@ -1,5 +1,7 @@
 """Only a plain version bump on top of main may be signed before confirmation."""
 
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,10 +38,10 @@ class CheckReleaseCommit(unittest.TestCase):
         self.commit()
         self.git("switch", "-q", "-c", "release")
 
-    def git(self, *args):
+    def git(self, *args, cwd=None):
         config = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
         subprocess.run(
-            ["git", *config, *args], cwd=self.root, check=True, capture_output=True
+            ["git", *config, *args], cwd=cwd or self.root, check=True, capture_output=True
         )
 
     def file(self, name, text):
@@ -55,10 +57,35 @@ class CheckReleaseCommit(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "--no-verify", "-m", "x")
 
-    def check(self, expected=None):
+    def upstream(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.git("init", "-q", "-b", "main", cwd=root)
+        self.git("config", "uploadpack.allowFilter", "true", cwd=root)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=root)
+        (root / "registry.yaml").write_text("packages: []")
+        (root / "LICENSE").write_text("MIT")
+        self.git("add", "-A", cwd=root)
+        self.git("commit", "-q", "--no-verify", "-m", "x", cwd=root)
+        return root
+
+    def vendor(self, upstream, registry="packages: []"):
+        tag = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=upstream, text=True
+        ).strip()
+        self.git("switch", "-q", "-C", "release", "main")
+        self.write()
+        self.file("vendor/aqua-registry/metadata.json", json.dumps({"tag": tag}))
+        self.file("vendor/aqua-registry/registry.yml", registry)
+        self.file("vendor/aqua-registry/LICENSE", "MIT")
+        self.commit()
+
+    def check(self, expected=None, **env):
         result = subprocess.run(
             [sys.executable, SCRIPT, "release", "main"],
             cwd=self.root, capture_output=True, text=True,
+            env={**os.environ, **env},
         )
         if expected is None:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -105,6 +132,18 @@ class CheckReleaseCommit(unittest.TestCase):
         (self.root / "CHANGELOG.md").symlink_to("src/main.rs")
         self.commit()
         self.check("CHANGELOG.md was removed or changed its type")
+
+    def test_registry_has_to_be_the_one_of_upstream(self):
+        upstream = self.upstream()
+        url = upstream.as_uri()
+        self.vendor(upstream)
+        self.check(AQUA_REGISTRY_URL=url)
+        self.vendor(upstream, "packages: [evil]")
+        self.check("registry.yml differs from upstream", AQUA_REGISTRY_URL=url)
+        self.git("switch", "-q", "-c", "fork", cwd=upstream)
+        self.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "x", cwd=upstream)
+        self.vendor(upstream)
+        self.check("is not on main of", AQUA_REGISTRY_URL=url)
 
     def test_second_commit_and_empty_commit_are_refused(self):
         self.file("src/main.rs", "evil")

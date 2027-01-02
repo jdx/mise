@@ -206,6 +206,7 @@ fn build_enclave_helper() -> Result<()> {
     if let Some(dir) = env::var_os("MISE_MACOS_HELPERS_DIR") {
         // Already signed by scripts/sign-macos.sh. Copy it unchanged.
         let source = PathBuf::from(dir).join("mise-enclave.app");
+        println!("cargo:rerun-if-changed={}", source.display());
         let copied = Command::new("/usr/bin/ditto")
             .arg(&source)
             .arg(&app)

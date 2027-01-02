@@ -4,26 +4,34 @@ check-release-commit.py <commit> <main ref>
 
 Run it in a clone that has both. It passes only if the commit is a single commit
 on top of a commit of main and changes nothing but versions and the data that
-xtasks/release-plz refreshes. So whoever can push to a release branch, but not
+xtasks/release-plz refreshes. The aqua registry is built into mise, so it also has to
+be what aquaproj/aqua-registry has on main at the commit in metadata.json. So whoever can push to a release branch, but not
 merge into main, can't have code of their own signed.
 
 A refused commit is no error: its macOS binaries are built after confirmation.
 """
 
+import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ALLOWED = re.compile(
     r"""
     CHANGELOG\.md | README\.md | default\.nix | snapcraft\.yaml | mise\.lock
-    | mise\.usage\.kdl | packaging/rpm/mise\.spec | release-notes/[^/]+\.md
+    | packaging/rpm/mise\.spec | release-notes/[^/]+\.md
     | docs/\.vitepress/(releases-issues\.json|stars\.data\.ts)
-    | completions/.+ | man/.+
     | vendor/aqua-registry/(LICENSE|metadata\.json|registry\.yml)
     """,
     re.VERBOSE,
+)
+AQUA = "vendor/aqua-registry/"
+# Another address is only for the tests.
+AQUA_URL = os.environ.get(
+    "AQUA_REGISTRY_URL", "https://github.com/aquaproj/aqua-registry"
 )
 MANIFEST = re.compile(r"Cargo\.toml|crates/[^/]+/Cargo\.toml")
 
@@ -58,6 +66,28 @@ def without_workspace_versions(lock):
     return lock
 
 
+def registry_problem(commit):
+    """Compare the vendored registry with upstream's main."""
+    tag = json.loads(git("show", f"{commit}:{AQUA}metadata.json"))["tag"]
+    if not re.fullmatch("[0-9a-f]{40}", tag):
+        return f"{AQUA}metadata.json names no commit"
+    with tempfile.TemporaryDirectory() as clone:
+        # Only the history at first. `show` below fetches the two files.
+        git("clone", "-q", "--bare", "--single-branch", "--branch=main",
+            "--filter=tree:0", AQUA_URL, clone)
+        upstream = ["git", "-C", clone]
+        ancestor = [*upstream, "merge-base", "--is-ancestor", tag, "main"]
+        # GitHub also serves commits of forks, so the hash alone proves nothing.
+        if subprocess.run(ancestor, stderr=subprocess.DEVNULL).returncode:
+            return f"{tag} is not on main of {AQUA_URL}"
+        for ours, theirs in (("registry.yml", "registry.yaml"), ("LICENSE", "LICENSE")):
+            if git("show", f"{commit}:{AQUA}{ours}") != git(
+                "-C", clone, "show", f"{tag}:{theirs}"
+            ):
+                return f"{AQUA}{ours} differs from upstream at {tag}"
+    return None
+
+
 def problem(commit, main):
     parents = git("show", "-s", "--format=%P", commit).split()
     if len(parents) != 1:
@@ -66,6 +96,7 @@ def problem(commit, main):
     on_main = subprocess.run(["git", "merge-base", "--is-ancestor", parent, main])
     if on_main.returncode:
         return f"its parent {parent} is not on main"
+    registry_changed = False
     changes = git("diff", "--raw", "-z", "--no-renames", "--abbrev=40", parent, commit)
     if not changes:
         return "it changes nothing"
@@ -79,6 +110,7 @@ def problem(commit, main):
         elif MANIFEST.fullmatch(path):
             normalize = without_own_versions
         elif ALLOWED.fullmatch(path):
+            registry_changed |= path.startswith(AQUA)
             continue
         else:
             return f"it changes {path}"
@@ -86,7 +118,7 @@ def problem(commit, main):
             git("show", f"{commit}:{path}")
         ):
             return f"it changes more than our own versions in {path}"
-    return None
+    return registry_problem(commit) if registry_changed else None
 
 
 if __name__ == "__main__":

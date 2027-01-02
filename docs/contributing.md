@@ -851,8 +851,8 @@ macOS is the one platform that is signed before the confirmation, because mise
 embeds two signed apps when it is compiled. `release-plz.yml` calls
 `release-macos.yml`, which signs both apps, compiles mise with them, then signs and
 notarizes the executable. It does this only if the release commit is a single commit
-on top of `main` that changes nothing but versions and release data
-(`scripts/check-release-commit.py`). The jobs with the Developer ID key run
+on top of `main` that changes nothing but versions and release data, with the aqua registry exactly as
+upstream has it (`scripts/check-release-commit.py`). The jobs with the Developer ID key run
 scripts from `main` and never compile.
 
 The results are workflow artifacts named `unreleased-<target>-<commit>`, kept for
@@ -860,9 +860,15 @@ three days. The tag build uses them only if `scripts/verify-macos.sh` confirms t
 commit, the checksums, the signatures of the executable and both embedded apps, and
 the notarization. Otherwise it warns and builds from source.
 
-The Apple secrets can be limited to these jobs with an environment, whose name goes
-in the repository variable `MACOS_SIGNING_ENVIRONMENT`. It has to allow the branch
-`main` and the tags `v*`, and can't require reviewers, or signing would wait.
+The Apple secrets are repository secrets, which every branch can read. To limit them
+to these jobs, in this order:
+
+1. Create an environment that allows only the branch `main` and the tags `v*`. Don't
+   add reviewers, or signing would wait for them.
+2. Store all five `APPLE_*` secrets in it.
+3. Put its name in the repository variable `MACOS_SIGNING_ENVIRONMENT`.
+4. Once a release has been signed that way, delete the repository secrets. Until then,
+   nothing is limited.
 
 ## Packaging and self-update instructions {#packaging-and-self-update-instructions}
 

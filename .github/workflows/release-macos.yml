@@ -152,23 +152,18 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  build:
-    name: build ${{ matrix.name }}
+  # Keep the two builds the same as build-tarball-macos in release.yml. They are
+  # separate jobs, not a matrix, so that neither waits for the other to be signed.
+  build-arm64:
+    name: build macos-arm64
     continue-on-error: true
     needs: sign-helpers
     runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
     timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep this the same as build-tarball-macos in release.yml.
-        include:
-          - name: macos-x64
-            target: x86_64-apple-darwin
-          - name: macos-arm64
-            target: aarch64-apple-darwin
-            pgo: 1
-    steps:
+    env:
+      TARGET: aarch64-apple-darwin
+      PGO: 1
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.commit }}
@@ -178,62 +173,61 @@ jobs:
           name: unreleased-signed-macos-helpers
           path: ${{ runner.temp }}/signed
       - name: Unpack the signed apps
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
           mkdir "$RUNNER_TEMP/helpers"
           tar -xf "$RUNNER_TEMP/signed/helpers-$TARGET.tar" -C "$RUNNER_TEMP/helpers"
           echo "MISE_MACOS_HELPERS_DIR=$RUNNER_TEMP/helpers" >>"$GITHUB_ENV"
       - name: Setup Rust toolchain
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+        run: rustup toolchain install stable --profile minimal --target ${{ env.TARGET }}
       - name: Install llvm-tools (PGO)
-        if: matrix.pgo
+        if: env.PGO
         run: rustup component add --toolchain stable llvm-tools
-      - name: build ${{ matrix.target }}
+      - name: build ${{ env.TARGET }}
         uses: jdx/workflows/retry@v1
         env:
           MISE_MACOS_STEP: compile
-          MISE_PGO: ${{ matrix.pgo || '' }}
+          MISE_PGO: ${{ env.PGO }}
         with:
           timeout_minutes: 280
           max_attempts: 3
-          command: rustup run stable scripts/build-tarball.sh ${{ matrix.target }}
+          command: rustup run stable scripts/build-tarball.sh ${{ env.TARGET }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unreleased-unsigned-${{ matrix.target }}
+          name: unreleased-unsigned-${{ env.TARGET }}
           path: dist/unsigned-mise.tar
           if-no-files-found: error
           overwrite: true
           retention-days: 1
 
-  sign:
-    name: sign ${{ matrix.name }}
+  build-x64:
+    name: build macos-x64
     continue-on-error: true
-    # One architecture can be ready without the other.
-    needs: [sign-helpers, build]
-    if: ${{ !cancelled() && needs.sign-helpers.result == 'success' }}
+    needs: sign-helpers
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    timeout-minutes: 300
+    env:
+      TARGET: x86_64-apple-darwin
+      PGO: ""
+    steps: *build-steps
+
+  sign-arm64:
+    name: sign macos-arm64
+    continue-on-error: true
+    needs: build-arm64
     runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
     environment: ${{ vars.MACOS_SIGNING_ENVIRONMENT }}
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos-x64
-            target: x86_64-apple-darwin
-          - name: macos-arm64
-            target: aarch64-apple-darwin
     env:
       COMMIT: ${{ inputs.commit }}
-      NAME: mise-${{ inputs.tag }}-${{ matrix.name }}
-      TARGET: ${{ matrix.target }}
-    steps:
+      NAME: mise-${{ inputs.tag }}-macos-arm64
+      TARGET: aarch64-apple-darwin
+    steps: &sign-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unreleased-unsigned-${{ matrix.target }}
+          name: unreleased-unsigned-${{ env.TARGET }}
           path: unsigned
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -257,8 +251,20 @@ jobs:
       # release-prebuilt.sh looks for this name.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unreleased-${{ matrix.target }}-${{ inputs.commit }}
+          name: unreleased-${{ env.TARGET }}-${{ inputs.commit }}
           path: out
           if-no-files-found: error
           overwrite: true
           retention-days: 3
+  sign-x64:
+    name: sign macos-x64
+    continue-on-error: true
+    needs: build-x64
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    environment: ${{ vars.MACOS_SIGNING_ENVIRONMENT }}
+    timeout-minutes: 60
+    env:
+      COMMIT: ${{ inputs.commit }}
+      NAME: mise-${{ inputs.tag }}-macos-x64
+      TARGET: x86_64-apple-darwin
+    steps: *sign-steps
