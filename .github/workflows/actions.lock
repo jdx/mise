@@ -92,6 +92,7 @@ workflows:
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
         - 'jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59'
+        - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
         - 'jdx/workflows@v1'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/release-preview.yml':
