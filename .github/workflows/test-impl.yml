@@ -1102,11 +1102,21 @@ jobs:
       - run: ls target\debug
       - run: Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\target\debug"
       - uses: $/.github/actions/mise-tools
+      - name: Test Windows e2e runner selection
+        if: ${{ !startsWith(github.head_ref, 'release/') }}
+        shell: bash
+        run: bash scripts/test-ci-windows.sh
       - name: e2e
-        # The Pester runner retries only files with failed tests.
         timeout-minutes: 61
         shell: pwsh
-        run: pwsh -NoProfile -File e2e-win\ci.ps1
+        run: |
+          # A release head can predate the merge workflow's split Pester runner.
+          $runner = 'e2e-win/ci.ps1'
+          if ($env:GITHUB_HEAD_REF -like 'release/*' -and !(Test-Path -LiteralPath $runner)) {
+            $runner = 'e2e-win/run.ps1'
+          }
+          pwsh -NoProfile -File $runner
+          exit $LASTEXITCODE
 
   test-ci:
     permissions: {}
