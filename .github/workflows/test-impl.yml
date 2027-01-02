@@ -66,9 +66,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read # to find the pull request of a commit on main
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      # Set on main when the pull request already passed these tests. 'all' runs
+      # nothing again, 'except-linux' runs build-ubuntu, unit-linux and lint.
+      reused: ${{ steps.classify.outputs.reused }}
       boat: ${{ steps.self-hosted-queue.outputs.boat }}
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
       elm: ${{ steps.self-hosted-queue.outputs.elm }}
@@ -87,9 +91,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
+      # Most merges were tested by their pull request, if only on a main that was a
+      # few commits older. Without evidence for that, everything runs. So do merges
+      # of releases and "Re-run all jobs". Set the variable REUSE_PR_TESTS to false
+      # to test every push to main again.
+      - name: Find the pull request run that already tested this merge
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.REUSE_PR_TESTS != 'false'
+        continue-on-error: true
+        uses: jdx/workflows/reuse-pr-ci@v1
+        with:
+          # The required check. It also passes for docs without the full suite, which
+          # the next step takes into account.
+          jobs: test-ci
+          max-base-age-hours: 24
       - name: Classify changes
         id: classify
         env:
+          GH_TOKEN: ${{ github.token }}
+          REUSED_RUN: ${{ steps.reuse.outputs.run }}
+          BEFORE_SHA: ${{ github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CHECK_RUNNER: ${{ inputs.check-runner }}
@@ -109,6 +130,23 @@ jobs:
                 exit 1
                 ;;
             esac
+            echo "full-ci=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$REUSED_RUN" ]]; then
+            # The Linux jobs save the caches that pull requests restore, and need new
+            # ones when dependencies change. They also run the unit tests that read
+            # the docs, which a pull request with only docs has skipped.
+            reused=except-linux
+            if paths=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE_SHA...$GITHUB_SHA" --jq '.files[].filename') &&
+              [[ -n "$paths" ]] && (( $(wc -l <<<"$paths") < 300 )) && # the API lists no more
+              ! grep -qE '(^|/)Cargo\.(toml|lock)$|^(rust-toolchain|\.cargo/|\.mbx\.toml$|mise\.lock$)' <<<"$paths" &&
+              grep -qvE '^docs/|\.md$' <<<"$paths"; then
+              reused=all
+            fi
+            echo "Reusing the results of run $REUSED_RUN: $reused" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "reused=$reused" >> "$GITHUB_OUTPUT"
             echo "full-ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -251,7 +289,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && !steps.classify.outputs.reused && ((inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -545,7 +583,7 @@ jobs:
 
   build-ubuntu:
     needs: classify-changes
-    if: inputs.check-job == ''
+    if: inputs.check-job == '' && needs.classify-changes.outputs.reused != 'all'
     uses: $/.github/workflows/build-ubuntu.yml
     secrets:
       BOAT_LIMITS_KEY: ${{ needs.classify-changes.outputs.boat == 'true' && secrets.BOAT_LIMITS_KEY || '' }}
@@ -723,7 +761,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: [classify-changes, build-ubuntu]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'true' || needs.classify-changes.outputs.reused == 'except-linux'
     env:
       # Limit concurrent compiles to reduce memory pressure on GitHub-hosted runners.
       CARGO_BUILD_JOBS: "2"
@@ -1312,18 +1350,32 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REUSED: ${{ needs.classify-changes.outputs.reused }}
         run: |
           full_ci="${{ needs.classify-changes.outputs.full-ci }}"
           if [[ "${{ needs.classify-changes.result }}" != success || ! "$full_ci" =~ ^(true|false)$ ]]; then
             echo "Missing or failed CI classification"
             exit 1
           fi
-          if [ "${{ needs.build-ubuntu.result }}" != "success" ]; then
-            echo "build-ubuntu failed or was skipped"
+          # Only a push to main can rest on the results of its pull request.
+          linux=success
+          unit_linux=skipped
+          case "$REUSED" in
+            '') ;;
+            all) linux=skipped ;;
+            except-linux) unit_linux=success ;;
+            *) echo "Unknown value for reused"; exit 1 ;;
+          esac
+          if [[ -n "$REUSED" && ("$full_ci" != false || "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != refs/heads/main) ]]; then
+            echo "This run must not reuse results"
             exit 1
           fi
-          if [ "${{ needs.lint.result }}" != "success" ]; then
-            echo "lint failed or was skipped"
+          if [ "${{ needs.build-ubuntu.result }}" != "$linux" ]; then
+            echo "build-ubuntu should be $linux"
+            exit 1
+          fi
+          if [ "${{ needs.lint.result }}" != "$linux" ]; then
+            echo "lint should be $linux"
             exit 1
           fi
 
@@ -1366,17 +1418,20 @@ jobs:
               exit 1
             fi
           else
+            if [ "${{ needs.unit-linux.result }}" != "$unit_linux" ]; then
+              echo "unit-linux should be $unit_linux"
+              exit 1
+            fi
             for result in \
               "${{ needs.build-windows.result }}" \
               "${{ needs.unit.result }}" \
-              "${{ needs.unit-linux.result }}" \
               "${{ needs.e2e.result }}" \
               "${{ needs.bootstrap-linux-host.result }}" \
               "${{ needs.windows-unit.result }}" \
               "${{ needs.windows-lint.result }}" \
               "${{ needs.windows-e2e.result }}"; do
               if [ "$result" != "skipped" ]; then
-                echo "docs-only jobs should be skipped"
+                echo "jobs should be skipped for docs and reused results"
                 exit 1
               fi
             done

@@ -42,6 +42,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: $/.github/workflows/test-impl.yml
     with:
       runner-policy: maintainer

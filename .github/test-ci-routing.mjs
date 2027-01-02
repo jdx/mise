@@ -2,7 +2,13 @@
 // These admission expressions use the subset shared by Actions and JavaScript.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,9 +20,10 @@ function jobs(name) {
     readFileSync(new URL(`./workflows/${name}.yml`, import.meta.url), "utf8"),
   ).jobs;
 }
-function matches(expression, github) {
+function matches(expression, github, context = {}) {
   return runInNewContext(`(${expression.replace(/^\$\{\{|\}\}$/g, "")})`, {
     github,
+    ...context,
     startsWith: (value, prefix) => value.startsWith(prefix),
     contains: (values, value) => values.includes(value),
     fromJSON: JSON.parse,
@@ -90,15 +97,18 @@ for (const [label, github, expected] of [
   });
 }
 
-// Runs the shell of a step as Actions does and returns its outputs.
-function outputs(step, env) {
+// Runs the shell of a step as Actions does and returns its outputs. `gh` is the
+// shell that stands in for the GitHub CLI.
+function outputs(step, env, gh = "exit 1") {
   const dir = mkdtempSync(join(tmpdir(), "mise-ci-"));
   try {
+    writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash\n${gh}\n`);
+    chmodSync(join(dir, "gh"), 0o755);
     const file = join(dir, "output");
     writeFileSync(file, "");
     execFileSync("bash", ["-e", "-c", step.run], {
       env: {
-        PATH: process.env.PATH,
+        PATH: `${dir}:${process.env.PATH}`,
         GITHUB_OUTPUT: file,
         GITHUB_STEP_SUMMARY: join(dir, "summary"),
         ...env,
@@ -172,6 +182,142 @@ test("a release pull request tests everything, whatever it changes", () => {
   );
   assert.ok(!matches(list, pr("mise-en-dev", { branch: "release/2027.1.1" })));
   assert.ok(matches(list, pr("jdx", { branch: "registry/add-tool" })));
+});
+
+const impl = jobs("test-impl");
+const mainPush = { event_name: "push", ref: "refs/heads/main", sha: "abc" };
+
+test("only pushes to main look for results to reuse", () => {
+  const steps = impl["classify-changes"].steps;
+  const reuse = steps.find((step) => step.id === "reuse");
+  assert.equal(reuse["continue-on-error"], true);
+  // The check that main requires and that start-release.yml looks for.
+  assert.equal(reuse.with.jobs, "test-ci");
+  for (const [github, vars, expected] of [
+    [mainPush, {}, true],
+    [mainPush, { REUSE_PR_TESTS: "false" }, false],
+    [{ ...mainPush, ref: "refs/heads/mise" }, {}, false],
+    [{ ...mainPush, event_name: "schedule" }, {}, false],
+    [{ ...mainPush, event_name: "workflow_dispatch" }, {}, false],
+    [{ ...pr("jdx"), ref: "refs/pull/1/merge" }, {}, false],
+  ]) {
+    assert.equal(matches(reuse.if, github, { vars }), expected);
+  }
+
+  for (const [name, job] of [
+    ["test", "maintainer"],
+    ["test", "hosted"],
+    ["windows-cache", "test"],
+    ["runner-check", "check"],
+  ]) {
+    // GitHub starts no run if a called job asks for more than its caller has.
+    for (const [scope, access] of Object.entries(
+      impl["classify-changes"].permissions,
+    )) {
+      assert.equal(jobs(name)[job].permissions[scope], access, name);
+    }
+  }
+});
+
+test("a push that reuses results never replaces one that waits", () => {
+  const { concurrency } = parse(
+    readFileSync(new URL("./workflows/test.yml", import.meta.url), "utf8"),
+  );
+  const group = concurrency.group.slice(concurrency.group.lastIndexOf("${{"));
+  const groupOf = (github, vars = {}) => matches(group, github, { vars });
+  assert.equal(groupOf(mainPush), "abc");
+  assert.equal(groupOf(mainPush, { REUSE_PR_TESTS: "false" }), mainPush.ref);
+  const pull = { ...pr("jdx"), ref: "refs/pull/1/merge", sha: "abc" };
+  assert.equal(groupOf(pull), pull.ref);
+});
+
+test("reused results leave only the Linux jobs that are still needed", () => {
+  const classify = impl["classify-changes"].steps.find(
+    (step) => step.id === "classify",
+  );
+  const env = {
+    GITHUB_EVENT_NAME: "push",
+    GITHUB_REPOSITORY: "jdx/mise",
+    GITHUB_SHA: "abc",
+    BEFORE_SHA: "def",
+    REUSED_RUN: "7",
+  };
+  const many = Array.from({ length: 300 }, (_, i) => `src/${i}.rs`);
+  for (const [paths, reused] of [
+    [["src/main.rs"], "all"],
+    [["src/main.rs", "docs/index.md", "README.md"], "all"],
+    [["docs/index.md", "README.md"], "except-linux"],
+    [["src/main.rs", "Cargo.lock"], "except-linux"],
+    [["src/main.rs", "crates/vfox/Cargo.toml"], "except-linux"],
+    [["src/main.rs", "mise.lock"], "except-linux"],
+    [[], "except-linux"],
+    [many, "except-linux"],
+  ]) {
+    assert.deepEqual(
+      outputs(classify, env, `printf '%s' '${paths.join("\n")}'`),
+      { reused, "full-ci": "false" },
+      paths.slice(0, 3).join(),
+    );
+  }
+  assert.deepEqual(outputs(classify, env, "echo src/main.rs; exit 1"), {
+    reused: "except-linux",
+    "full-ci": "false",
+  });
+  assert.deepEqual(outputs(classify, { ...env, REUSED_RUN: "" }), {
+    "full-ci": "true",
+  });
+});
+
+test("test-ci accepts skipped jobs only for docs and reused results", () => {
+  const gate = impl["test-ci"];
+  const check = gate.steps.find((step) => step.name === "Check CI job results");
+  const linux = ["build-ubuntu", "lint"];
+  const rest = gate.needs.filter(
+    (job) => job !== "classify-changes" && !linux.includes(job),
+  );
+  const passes = (fullCi, reused, succeeded, event = mainPush) => {
+    const run = check.run.replace(/\$\{\{ (.*?) \}\}/g, (_, key) => {
+      if (key === "github.event_name") return event.event_name;
+      if (key.endsWith(".outputs.full-ci")) return fullCi;
+      const job = key.match(/^needs\.(.*)\.result$/)[1];
+      return job === "classify-changes" || succeeded.includes(job)
+        ? "success"
+        : "skipped";
+    });
+    try {
+      outputs(
+        { run },
+        {
+          GITHUB_EVENT_NAME: event.event_name,
+          GITHUB_REF: event.ref,
+          REUSED: reused,
+        },
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const all = [...linux, ...rest];
+  const pull = { event_name: "pull_request", ref: "refs/pull/1/merge" };
+
+  assert.ok(passes("true", "", all));
+  for (const job of all) {
+    const others = all.filter((other) => other !== job);
+    assert.ok(!passes("true", "", others), job);
+  }
+  assert.ok(passes("false", "", linux, pull));
+  assert.ok(!passes("false", "", [], pull));
+
+  assert.ok(passes("false", "all", []));
+  assert.ok(passes("false", "except-linux", [...linux, "unit-linux"]));
+  assert.ok(!passes("false", "except-linux", linux));
+  assert.ok(!passes("false", "except-linux", []));
+  assert.ok(!passes("true", "all", []));
+  assert.ok(!passes("false", "other", []));
+  for (const event of [pull, { ...mainPush, event_name: "schedule" }]) {
+    assert.ok(!passes("false", "all", [], event));
+  }
 });
 
 test("shared Linux steps use the selected cache backend", () => {

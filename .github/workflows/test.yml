@@ -18,8 +18,10 @@ on:
 
 # Held by the caller, which only calls test-impl.yml: a group set inside the
 # called workflow would use this workflow's name too and wait for this run.
+# Each push to main has its own group. In a shared one, a push that reuses the
+# results of its pull request could replace a waiting one that has to run everything.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.REUSE_PR_TESTS != 'false' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions: {}
@@ -30,6 +32,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: $/.github/workflows/test-impl.yml
     with:
       runner-policy: maintainer
@@ -54,6 +57,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: $/.github/workflows/test-impl.yml
     with:
       runner-policy: hosted
