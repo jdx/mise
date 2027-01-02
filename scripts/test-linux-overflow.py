@@ -69,6 +69,13 @@ class Overflow(unittest.TestCase):
         self.jobs.update(total_count=2, jobs=[self.job, waiting])
         self.assertEqual(self.choose(), {"lint": 0, "e2e": 5})
 
+    def test_pending_group(self):
+        pending = dict(self.job, id=3, name="trusted / e2e", status="pending")
+        self.jobs.update(total_count=2, jobs=[self.job, pending])
+        for labels in ([], ["ubuntu-latest"]):
+            pending["labels"] = labels
+            self.assertEqual(self.choose(6), {"e2e": 1})
+
     def test_unrelated(self):
         for name in ("untrusted / lint", "trusted / windows-lint", "trusted / unit"):
             self.job["name"] = name
