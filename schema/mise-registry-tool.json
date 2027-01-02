@@ -164,17 +164,34 @@
             },
             "required": ["full"],
             "unevaluatedProperties": false,
-            "if": {
-              "required": ["attestations_since"]
-            },
-            "then": {
-              "properties": {
-                "full": {
-                  "type": "string",
-                  "pattern": "^(github|aqua):"
+            "allOf": [
+              {
+                "if": {
+                  "required": ["attestations_since"]
+                },
+                "then": {
+                  "properties": {
+                    "full": {
+                      "type": "string",
+                      "pattern": "^(github|aqua):"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["signing_environment"]
+                },
+                "then": {
+                  "properties": {
+                    "full": {
+                      "type": "string",
+                      "pattern": "^packslip:"
+                    }
+                  }
                 }
               }
-            }
+            ]
           }
         ]
       },

@@ -364,7 +364,9 @@ there:
 A project can protect a GitHub environment with rules, such as a required
 reviewer or a limit on which branches may use it. Sigstore records the
 environment in the signing certificate, so with this option a release signed by a
-job that skipped those rules is refused. The name must match exactly.
+job outside the environment is refused. The certificate holds only the name, which
+must match exactly. Whether the rules were met is up to the project: GitHub, for
+example, lets administrators bypass them unless the environment forbids it.
 
 Releases signed before the project moved the job into the environment name none
 and are refused too. Set the option only when every version you install was
@@ -374,7 +376,8 @@ For some tools the [registry](/contributing/registry.html#signing-environment)
 already names the environment and the first version signed in it, and mise
 requires it without this option. Your own `environment` replaces the registry's,
 and so does a signer of your own, such as `workflow` or `identity`, which leaves
-the environment unchecked unless you name one.
+the environment unchecked unless you name one. Repeating the registry's own signer
+keeps its environment.
 
 A release list isn't held to the environment. The option cannot be combined with
 `pubkey`, because a key-signed bundle has no certificate.

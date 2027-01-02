@@ -222,22 +222,15 @@ impl<'a> PackslipOptions<'a> {
         })
     }
 
-    /// The environment the mise registry says `version` was signed in. It is
-    /// one of the repository whose workflow the registry names, so a signer
-    /// of the user's own retires it.
+    /// The environment the mise registry says `version` was signed in, unless
+    /// the user set a signer of their own.
     fn registry_environment(&self, project: &str, version: &str) -> Option<String> {
-        let (name, backend) =
-            crate::registry::required_signing_environment(&format!("packslip:{project}"), version)?;
-        let own_signer = crate::toolset::SIGNER_OPTION_KEYS.iter().any(|key| {
-            self.raw.opts.get(*key).is_some_and(|value| {
-                let registered = backend.options.iter().find(|(name, _)| name == key);
-                registered
-                    .and_then(|(_, value)| value.parse::<toml::Value>().ok())
-                    .as_ref()
-                    != Some(value)
-            })
-        });
-        (!own_signer).then(|| name.to_string())
+        let signer: Vec<_> = crate::toolset::SIGNER_OPTION_KEYS
+            .iter()
+            .filter_map(|key| Some((*key, self.raw.opts.get(*key)?)))
+            .collect();
+        let full = format!("packslip:{project}");
+        crate::registry::required_signing_environment(&full, version, &signer).map(str::to_string)
     }
 
     /// `vendor` takes the vendor's own manifest with no stamp from the

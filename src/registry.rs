@@ -1434,19 +1434,49 @@ pub(crate) fn requires_github_attestations(full: &str, version: &str) -> bool {
 }
 
 /// The deployment environment the mise registry says `version` of `full` (a
-/// backend, without options) was signed in, with the entry that says so. As for
-/// attestations, every entry that lists the backend counts, and a floating
-/// registry that says nothing does not drop what this mise release ships.
+/// backend, without options) was signed in, for a request whose signer options
+/// are `signer`. As for attestations, every entry that lists the backend
+/// counts, and a floating registry that says nothing does not drop what this
+/// mise release ships.
 pub(crate) fn required_signing_environment(
     full: &str,
     version: &str,
-) -> Option<(&'static str, &'static RegistryBackend)> {
-    REGISTRY
+    signer: &[(&str, &toml::Value)],
+) -> Option<&'static str> {
+    let entries: Vec<_> = REGISTRY
         .iter()
         .chain(BAKED_REGISTRY.iter())
         .flat_map(|(_, tool)| tool.backends)
         .filter(|backend| backend.full.eq_ignore_ascii_case(full))
-        .find_map(|backend| Some((backend.required_signing_environment(version)?, backend)))
+        .collect();
+    signing_environment_among(&entries, version, signer)
+}
+
+/// [`required_signing_environment`] among the `entries` of one backend. An
+/// environment is one of the repository whose workflow the registry names, so
+/// a signer option no entry has, which is the user's own, retires it. The
+/// option is looked for in every entry, not only in the one that names the
+/// environment: a request can carry the defaults of another version range,
+/// platform or registry copy, and those are no choice of the user's.
+fn signing_environment_among(
+    entries: &[&RegistryBackend],
+    version: &str,
+    signer: &[(&str, &toml::Value)],
+) -> Option<&'static str> {
+    let name = entries
+        .iter()
+        .find_map(|backend| backend.required_signing_environment(version))?;
+    let from_registry = |key: &str, value: &toml::Value| {
+        entries
+            .iter()
+            .flat_map(|backend| backend.options)
+            .filter(|(name, _)| *name == key)
+            .any(|(_, text)| text.parse::<toml::Value>().is_ok_and(|v| v == *value))
+    };
+    signer
+        .iter()
+        .all(|(key, value)| from_registry(key, value))
+        .then_some(name)
 }
 
 /// Whether installing `tv` from `full` must carry GitHub artifact attestations.
@@ -2093,6 +2123,43 @@ backends = [{{ full = "{full}", attestations_since = {since} }}]
             assert!(parse(packslip, environment).is_err(), "{environment}");
         }
         assert!(parse("github:example/tool", r#"{ name = "release" }"#).is_err());
+    }
+
+    #[test]
+    fn only_a_signer_of_the_users_own_retires_the_signing_environment() {
+        use super::*;
+        let source = r#"
+version_order = "semver"
+backends = [
+  { full = "packslip:github.com/example/tool", min_version = "2.0.0", signing_environment = { name = "release" }, options = { workflow = "new.yml" } },
+  { full = "packslip:github.com/example/tool", max_version = "2.0.0", options = { workflow = ["old.yml", "older.yml"] } },
+]
+"#;
+        let (tool, _) =
+            parse_registry_tool("example", &toml::from_str::<toml::Value>(source).unwrap())
+                .unwrap();
+        let entries: Vec<_> = tool.backends.iter().collect();
+        let required = |version: &str, signer: &[(&str, &str)]| {
+            let signer: Vec<_> = signer
+                .iter()
+                .map(|(key, value)| (*key, value.parse::<toml::Value>().unwrap()))
+                .collect();
+            let signer: Vec<_> = signer.iter().map(|(key, value)| (*key, value)).collect();
+            signing_environment_among(&entries, version, &signer)
+        };
+        assert_eq!(required("2.0.0", &[]), Some("release"));
+        assert_eq!(
+            required("2.0.0", &[("workflow", r#""new.yml""#)]),
+            Some("release")
+        );
+        // The defaults of the other range are the registry's too.
+        assert_eq!(
+            required("2.0.0", &[("workflow", r#"["old.yml", "older.yml"]"#)]),
+            Some("release")
+        );
+        assert_eq!(required("1.9.0", &[("workflow", r#""new.yml""#)]), None);
+        assert_eq!(required("2.0.0", &[("workflow", r#""mine.yml""#)]), None);
+        assert_eq!(required("2.0.0", &[("identity", r#""new.yml""#)]), None);
     }
 
     #[test]
