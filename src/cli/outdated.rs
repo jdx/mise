@@ -184,6 +184,7 @@ impl Outdated {
             &config,
             &self.tool,
             builder(),
+            scope,
             self.inactive,
             self.include_task_tools,
         )?;
@@ -333,12 +334,7 @@ impl Outdated {
             Default::default()
         };
         let plugins = if sweep || !plugins.is_empty() {
-            let global = match scope {
-                ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
-                ConfigScope::LocalOnly => Some(false),
-                ConfigScope::All => None,
-            };
-            crate::cli::bootstrap::plugin_updates(&config, global, self.bump, &plugins).await?
+            crate::cli::bootstrap::plugin_updates(&config, scope, self.bump, &plugins).await?
         } else {
             Default::default()
         };

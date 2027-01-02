@@ -22,7 +22,7 @@ use crate::plugins::{
 };
 use crate::system::history::OperationScope;
 use crate::system::{self, DeclaredPlugin, PluginVersion};
-use crate::toolset::ToolSource;
+use crate::toolset::{ConfigScope, ToolSource};
 use crate::ui::table::MiseTable;
 use mise_config::experimental::PLUGIN_VERSIONS;
 
@@ -439,11 +439,20 @@ pub(in crate::cli) struct PluginUpdates {
     pub(in crate::cli) unchecked: Vec<String>,
 }
 
+fn plugin_in_scope(plugin: &DeclaredPlugin, scope: ConfigScope) -> bool {
+    match scope {
+        ConfigScope::GlobalOnly | ConfigScope::SystemOnly => is_global_config(&plugin.config),
+        ConfigScope::LocalOnly => !is_global_config(&plugin.config),
+        ConfigScope::All => true,
+    }
+}
+
 /// A plugin-only request must never become an empty tool list (an upgrade of everything).
 pub(in crate::cli) fn named_plugins(
     config: &Arc<Config>,
     args: &[crate::args::ToolArg],
     builder: crate::toolset::ToolsetBuilder,
+    scope: ConfigScope,
     inactive: bool,
     include_task_tools: bool,
 ) -> Result<Vec<String>> {
@@ -457,7 +466,11 @@ pub(in crate::cli) fn named_plugins(
     // A backend named "plugin" can also supply tools, including aliases
     // and inactive installations. Leave those requests on the tool path.
     let declarations = system::plugin_declarations_from_config(config);
-    if !names.iter().any(|name| declarations.contains_key(name)) {
+    if !names.iter().any(|name| {
+        declarations
+            .get(name)
+            .is_some_and(|d| plugin_in_scope(d, scope))
+    }) {
         return Ok(Vec::new());
     }
     if names.len() != args.len() {
@@ -467,16 +480,17 @@ pub(in crate::cli) fn named_plugins(
         bail!("plugin selectors cannot be combined with --inactive or --include-task-tools");
     }
     let tools = builder.build_unresolved(config)?;
-    let configured = tools
-        .versions
-        .keys()
-        .map(|ba| ba.as_ref())
-        .collect::<Vec<_>>();
     for arg in args {
         if arg.version.is_some() || arg.ba.opts.is_some() {
             bail!("use plugin:<name> without a version or options");
         }
-        if !crate::cli::configured_args::matching_names(&configured, &arg.ba).is_empty() {
+        // Compare the literal selector. Resolving it as an asdf backend
+        // would drop the suffix and match an unrelated tool called "plugin".
+        if tools
+            .versions
+            .keys()
+            .any(|ba| ba.short == arg.short || ba.full_without_opts() == arg.short)
+        {
             bail!("{} names both a tool and a bootstrap plugin", arg.short);
         }
     }
@@ -489,7 +503,7 @@ pub(in crate::cli) fn named_plugins(
 /// holds are left out.
 pub(in crate::cli) async fn plugin_updates(
     config: &Arc<Config>,
-    global: Option<bool>,
+    scope: ConfigScope,
     bump: bool,
     names: &[String],
 ) -> Result<PluginUpdates> {
@@ -501,9 +515,10 @@ pub(in crate::cli) async fn plugin_updates(
     }
     let declarations = system::plugin_declarations_from_config(config);
     for name in names {
-        if !declarations.get(name).is_some_and(|d| {
-            d.version.is_some() && global.is_none_or(|g| g == is_global_config(&d.config))
-        }) {
+        if !declarations
+            .get(name)
+            .is_some_and(|d| d.version.is_some() && plugin_in_scope(d, scope))
+        {
             bail!("plugin:{name} is not configured with a version in this scope");
         }
     }
@@ -514,9 +529,7 @@ pub(in crate::cli) async fn plugin_updates(
         let Some(spec) = declared.version.clone() else {
             continue;
         };
-        if global.is_some_and(|global| global != is_global_config(&declared.config))
-            || held_by_locked_mode(config, &declared)
-        {
+        if !plugin_in_scope(&declared, scope) || held_by_locked_mode(config, &declared) {
             continue;
         }
         let checked = async {

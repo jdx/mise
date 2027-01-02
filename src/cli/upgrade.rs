@@ -709,13 +709,9 @@ impl Upgrade {
             }
             return Ok((upgraded, failed));
         }
-        let global = match self.scope() {
-            ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
-            ConfigScope::LocalOnly => Some(false),
-            ConfigScope::All => None,
-        };
+
         let checked =
-            crate::cli::bootstrap::plugin_updates(config, global, self.bump, names).await?;
+            crate::cli::bootstrap::plugin_updates(config, self.scope(), self.bump, names).await?;
         // A named run bypasses the regular tool upgrade's migration. PluginPin
         // reads legacy pins but writes only to the shared monorepo lockfile.
         // This path never runs tool lock generation, so both modes need it.
@@ -1064,6 +1060,7 @@ impl Upgrade {
             &config,
             &self.tool,
             self.toolset_builder(),
+            self.scope(),
             self.inactive,
             self.include_task_tools,
         )?;
