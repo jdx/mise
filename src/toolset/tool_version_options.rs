@@ -656,7 +656,7 @@ impl ResolvedToolOptions {
 /// signer options are one policy, so a user's own signer option replaces all
 /// of them: packslip rejects `workflow` next to any other, and a registry
 /// `identity` beside a user's `workflow` would be rejected the same way.
-const SIGNER_OPTION_KEYS: [&str; 5] = [
+pub(crate) const SIGNER_OPTION_KEYS: [&str; 5] = [
     "workflow",
     "pubkey",
     "identity",

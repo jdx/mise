@@ -25,6 +25,9 @@ pub(crate) const FULCIO_SOURCE_REPOSITORY_REF_OID: &str = "1.3.6.1.4.1.57264.1.1
 /// before the one above existed. Raw bytes, not DER.
 pub(crate) const FULCIO_GITHUB_WORKFLOW_REF_OID: &str = "1.3.6.1.4.1.57264.1.6";
 /// The identity GitHub signs its own release attestations with.
+/// The deployment environment the signing job ran in; absent when it ran in
+/// none.
+const FULCIO_DEPLOYMENT_ENVIRONMENT_OID: &str = "1.3.6.1.4.1.57264.1.23";
 pub(crate) const GITHUB_RELEASE_ATTESTER_IDENTITY: &str = "https://dotcom.releases.github.com";
 pub(crate) const IN_TOTO_RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
 
@@ -114,6 +117,34 @@ fn shown_tag(tag: &str) -> String {
     } else {
         shown
     }
+}
+
+/// The deployment environment of the CI job that signed a keyless bundle, such
+/// as the GitHub `environment:` of a release job, or `None` when the job ran in
+/// no environment.
+///
+/// This only reads the certificate. It means something for a bundle whose
+/// signature and certificate have already been verified.
+pub fn bundle_deployment_environment(bundle_json: &str) -> Result<Option<String>> {
+    let bundle = Bundle::from_json(bundle_json)
+        .map_err(|e| AttestationError::Sigstore(format!("failed to parse bundle: {e}")))?;
+    let cert = bundle
+        .signing_certificate()
+        .ok_or_else(|| AttestationError::Verification("bundle has no certificate".into()))?;
+    certificate_deployment_environment(cert.as_bytes())
+}
+
+fn certificate_deployment_environment(cert_der: &[u8]) -> Result<Option<String>> {
+    use x509_cert::der::{self, Decode, asn1::Utf8StringRef};
+
+    let invalid = |e: der::Error| {
+        AttestationError::Verification(format!("unreadable deployment environment: {e}"))
+    };
+    let cert = x509_cert::Certificate::from_der(cert_der).map_err(invalid)?;
+    certificate_extension(&cert, FULCIO_DEPLOYMENT_ENVIRONMENT_OID)
+        .map(|value| Utf8StringRef::from_der(value).map(|value| value.as_str().to_string()))
+        .transpose()
+        .map_err(invalid)
 }
 
 fn certificate_extension<'c>(cert: &'c x509_cert::Certificate, oid: &str) -> Option<&'c [u8]> {

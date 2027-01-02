@@ -208,6 +208,8 @@ other keys narrow or configure it:
   [minimum backend versions](#minimum-backend-versions).
 - `attestations_since`: the first version whose GitHub release assets all carry
   attestations; see [required attestations](#required-attestations).
+- `signing_environment`: the deployment environment the project signs its
+  packslips in; see [signing environment](#signing-environment).
 
 Long tables read better as `[[backends]]` sections. This is
 `registry/twg.toml`:
@@ -524,6 +526,35 @@ boundary is the first release where every asset passes, and every later
 semantic version must pass too. Watch for projects that publish backports out
 of order: if a patch to an older line was the first attested release, a newer
 line released before it would wrongly be required to have attestations.
+
+## Signing environment {#signing-environment}
+
+When a project signs its [packslips](/dev-tools/backends/packslip.html) in a job
+that runs in a GitHub or GitLab deployment environment, name the environment on
+its `packslip:` backend, with the first version signed there:
+
+<!-- schema: skip -->
+
+```toml
+backends = [
+  { full = "packslip:github.com/owner/repo", signing_environment = { name = "release", since = "2.20.0" }, options = { workflow = "release.yml@refs/heads/main" } },
+]
+```
+
+From that version on, mise refuses a release whose signing certificate doesn't
+name that environment. Versions are compared as for
+[`attestations_since`](#required-attestations), so earlier ones are unaffected.
+Leave out `since` when every release was signed in the environment. Users who set
+a signer or an [`environment`](/dev-tools/backends/packslip.html#environment) of
+their own are held to that instead.
+
+Put it beside `options`, not in it: mise releases that don't know
+`signing_environment` ignore it when they read the
+[floating registry](/configuration/settings.html#registry_floating), but refuse
+to install a tool with an option they don't know.
+
+`packslip verify` with `--environment release` shows whether a release passes.
+Check the `since` release and the one before it.
 
 ## Idiomatic version files {#idiomatic-version-files}
 

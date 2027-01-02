@@ -147,6 +147,13 @@ fn build_provenance_names_its_source_repository() {
 }
 
 #[test]
+fn a_bundle_signed_outside_an_environment_names_none() {
+    let json = include_str!("../../tests/fixtures/github_build_provenance_jdx_mise.json");
+    assert_eq!(bundle_deployment_environment(json).unwrap(), None);
+    assert!(bundle_deployment_environment("{}").is_err());
+}
+
+#[test]
 fn github_release_attestation_names_its_repository() {
     let bundle = fixture_bundle(include_str!(
         "../../tests/fixtures/github_release_attestation_jdx_mise.json"

@@ -5,6 +5,7 @@ version_order = "semver"
 
 [[backends]]
 full = "packslip:packslip.dev"
+signing_environment = { name = "release", since = "1.13.1" }
 
 [backends.options]
 identity_prefix = "https://github.com/jdx/packslip/.github/workflows/release.yml@"

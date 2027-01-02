@@ -35,7 +35,7 @@ mod trust;
 /// The Sigstore public-good TUF repository URL.
 pub const DEFAULT_TUF_URL: &str = "https://tuf-repo-cdn.sigstore.dev";
 
-pub use certificate::normalize_github_repository;
+pub use certificate::{bundle_deployment_environment, normalize_github_repository};
 pub use client::{
     Attestation, AttestationClient, AttestationClientBuilder, FetchParams, GitHubSource, sources,
 };

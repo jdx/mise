@@ -2475,7 +2475,7 @@ impl UnifiedGitBackend {
         let configured = since.is_some_and(|since| {
             [tv.version.clone(), tv.request.version()]
                 .iter()
-                .any(|version| crate::registry::version_requires_attestations(&since, version))
+                .any(|version| crate::registry::version_is_at_or_after(&since, version))
         });
         let api_url = opts.api_url();
         if !attestations_supported(&api_url) {

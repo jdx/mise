@@ -495,6 +495,7 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                             min_version: None,
                             max_version: None,
                             attestations_since: None,
+                            signing_environment: None,
                             options: &[],
                         }}"##
                     ));
@@ -568,6 +569,36 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                             format!("Some({})", raw_string_literal(value))
                         })
                         .unwrap_or_else(|| "None".to_string());
+                    let signing_environment = backend
+                        .get("signing_environment")
+                        .map(|value| {
+                            assert!(
+                                full.starts_with("packslip:"),
+                                "[{short}] backend signing_environment is only supported for packslip: backends"
+                            );
+                            let name = value
+                                .get("name")
+                                .and_then(toml::Value::as_str)
+                                .filter(|name| !name.trim().is_empty())
+                                .expect("backend signing_environment must have a name");
+                            let since = value
+                                .get("since")
+                                .map(|since| {
+                                    let since = since
+                                        .as_str()
+                                        .expect("backend signing_environment since must be a string");
+                                    semver::Version::parse(since).expect(
+                                        "backend signing_environment since must be a semantic version",
+                                    );
+                                    format!("Some({})", raw_string_literal(since))
+                                })
+                                .unwrap_or_else(|| "None".to_string());
+                            format!(
+                                "Some(SigningEnvironment{{ name: {}, since: {since} }})",
+                                raw_string_literal(name)
+                            )
+                        })
+                        .unwrap_or_else(|| "None".to_string());
                     backends.push(format!(
                         r##"RegistryBackend{{
                             full: r#"{full}"#,
@@ -575,6 +606,7 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                             min_version: {min_version},
                             max_version: {max_version},
                             attestations_since: {attestations_since},
+                            signing_environment: {signing_environment},
                             options: &[{options}],
                         }}"##,
                         platforms = platforms
