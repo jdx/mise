@@ -1255,6 +1255,14 @@ directories.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-completions\fR
+Register completions for mise and the active tools
+
+Works in bash, zsh, fish and PowerShell, and only in an interactive shell that no AI agent runs. Registering them adds time to shell startup and to each directory change. To always do this, set `activate_completions = true`. See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#completions.
+.TP
+\fB\-\-no\-completions\fR
+Do not register completions, even with `activate_completions = true`
+.TP
 \fB\-q, \-\-quiet\fR
 Suppress non\-error messages from the hook that runs at each prompt
 .TP

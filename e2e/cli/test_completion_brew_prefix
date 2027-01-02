@@ -39,7 +39,7 @@ bash --noprofile --norc <<'BASH' >session.out
 set -eu
 eval "$(mise activate bash)"
 cd project
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 test "$MISE_SYSTEM_BREW_PREFIX" = "$PWD/other"
 __mise_complete_brewprobe brewprobe '' || test "$?" = 124
 complete -p brewprobe

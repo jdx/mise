@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+
+# `mise activate` registers completions only when asked to, and only in an
+# interactive shell that no agent runs.
+
+export MISE_OFFLINE=1 MISE_EXPERIMENTAL=1
+
+run_bash() {
+  bash --norc --noprofile "$@" 2>/dev/null
+}
+bash_probe='complete -p mise 2>/dev/null || echo none'
+# zsh waits for compdef, so what shows a registration is the pending one.
+zsh_probe='typeset -f __mise_pending_completions >/dev/null && echo registered || echo none'
+
+in_bash() {
+  local flags="$1"
+  shift
+  run_bash "$@" -c "eval \"\$(mise activate bash $flags)\"; $bash_probe"
+}
+in_zsh() {
+  local flags="$1"
+  shift
+  zsh -f "$@" -c "eval \"\$(mise activate zsh $flags)\"; $zsh_probe" 2>/dev/null
+}
+
+export -f run_bash in_bash in_zsh
+export bash_probe zsh_probe
+
+# Off by default
+assert "in_bash '' -i" "none"
+assert "in_zsh '' -i" "none"
+assert_not_contains "mise hook-env -s bash --force" "__complete_word__"
+
+# The flag and the setting
+assert_contains "in_bash --completions -i" "mise"
+assert_not_contains "in_bash --completions -i" "none"
+assert "in_zsh --completions -i" "registered"
+assert_not_contains "MISE_ACTIVATE_COMPLETIONS=1 in_bash '' -i" "none"
+assert "MISE_ACTIVATE_COMPLETIONS=1 in_zsh '' -i" "registered"
+assert "MISE_ACTIVATE_COMPLETIONS=1 in_bash --no-completions -i" "none"
+assert "MISE_ACTIVATE_COMPLETIONS=1 in_zsh --no-completions -i" "none"
+
+# A shell that is not interactive, as for one command of a script or an agent
+assert "in_bash --completions" "none"
+assert "in_zsh --completions" "none"
+
+# An agent in an interactive shell
+assert "AI_AGENT=test in_bash --completions -i" "none"
+assert "AI_AGENT=test in_zsh --completions -i" "none"
+
+# A command that is only run must not start zsh's completion system for a tool
+mkdir -p tool/bin
+printf '#!/bin/sh\n' >tool/bin/probe
+chmod +x tool/bin/probe
+mise link http:tool@1 "$PWD/tool"
+mkdir project
+cat >project/mise.toml <<'EOF'
+[tools]
+"http:tool" = "1"
+
+[completions]
+probe = "probe completion {shell}"
+EOF
+cd project || exit 1
+assert "zsh -f -c 'eval \"\$(mise activate zsh --completions)\"; typeset -f compdef >/dev/null && echo loaded || echo none'" "none"
+assert "test ! -e ~/.zcompdump"
+assert "zsh -f -i -c 'eval \"\$(mise activate zsh --completions)\"; echo \$_comps[probe]' 2>/dev/null" "_probe"
+
+# doctor explains why a declaration has no effect
+assert_contains "run_bash -i -c 'eval \"\$(mise activate bash)\"; mise doctor || true'" "mise activate --completions"
+assert_not_contains "run_bash -i -c 'eval \"\$(mise activate bash --completions)\"; mise doctor || true'" "has no effect in this shell"
+cd ..
+
+if command -v fish >/dev/null; then
+  in_fish() {
+    local flags="$1"
+    shift
+    fish --no-config "$@" -c "mise activate fish $flags | source; functions -q __mise_builtin_completion; and echo registered; or echo none" 2>/dev/null
+  }
+  export -f in_fish
+  assert "in_fish '' -i" "none"
+  assert "in_fish --completions -i" "registered"
+  assert "in_fish --completions" "none"
+  assert "AI_AGENT=test in_fish --completions -i" "none"
+fi
+
+if command -v pwsh >/dev/null; then
+  cat >probe.ps1 <<'PS'
+& (Get-Command mise -CommandType Application)[0].Source activate pwsh --completions | Out-String | Invoke-Expression
+"count=$($Global:__mise_completions.Count)"
+PS
+  assert_contains "pwsh -NoProfile -File probe.ps1" "count=0"
+  assert_contains "pwsh -NoProfile -NoExit -File probe.ps1 </dev/null" "count=1"
+fi

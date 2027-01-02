@@ -166,6 +166,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         insta::assert_snapshot!(xonsh.activate(opts));

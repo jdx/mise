@@ -27,6 +27,22 @@ impl Shell for Pwsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
+        let completions = if opts.completions {
+            // PowerShell has no variable for this. `-Command`, `-File` and the like run
+            // something and exit, unless `-NoExit` keeps the session open.
+            out.push_str(indoc::indoc! {r#"
+                $Global:__mise_completions = @()
+                $__mise_arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
+                if (@($__mise_arguments -match '^[-/]noe\w*$').Count -gt 0 -or
+                    @($__mise_arguments -match '^[-/](noni\w*|c|cwa|comm\w*|e|ec|en\w*|f|fi\w*)$').Count -eq 0) {
+                    $Global:__mise_completions = @('--completions')
+                }
+                Remove-Variable -Name __mise_arguments
+            "#});
+            " $Global:__mise_completions"
+        } else {
+            ""
+        };
         out.push_str(&formatdoc! {r#"
             $env:MISE_SHELL = 'pwsh'
             if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {{
@@ -169,7 +185,7 @@ impl Shell for Pwsh {
             function Global:_mise_hook {{
                 if ($env:MISE_SHELL -eq "pwsh"){{
                     $status = $global:LASTEXITCODE
-                    $output = & '{exe}' hook-env{flags} $args -s pwsh | Out-String
+                    $output = & '{exe}' hook-env{flags}{completions} $args -s pwsh | Out-String
                     if ($output -and $output.Trim()) {{
                         $output | Invoke-Expression
                     }}
@@ -327,7 +343,7 @@ impl Shell for Pwsh {
                                     # the TTL fast path returns before the check that would
                                     # notice it, and the handoff below would find nothing.
                                     if ($env:MISE_SHELL -eq "pwsh"){{
-                                        $output = & '{exe}' hook-env{flags} --force -s pwsh | Out-String
+                                        $output = & '{exe}' hook-env{flags}{completions} --force -s pwsh | Out-String
                                         if ($output -and $output.Trim()) {{
                                             $output | Invoke-Expression
                                         }}
@@ -470,6 +486,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(pwsh.activate(opts));
@@ -484,6 +501,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         let script = Pwsh::default().activate(opts);
@@ -521,6 +539,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: true,
+            completions: false,
             prelude: vec![],
         };
         let script = Pwsh::default().activate(opts);
@@ -545,6 +564,7 @@ mod tests {
                 exe: Path::new("/some/dir/mise").to_path_buf(),
                 flags: " --status".into(),
                 no_hook_env,
+                completions: false,
                 prelude: vec![],
             };
             let script = Pwsh::default().activate(opts);
@@ -579,6 +599,7 @@ mod tests {
                 exe: Path::new("/some/dir/mise").to_path_buf(),
                 flags: "".into(),
                 no_hook_env,
+                completions: false,
                 prelude: vec![],
             });
 
@@ -732,6 +753,7 @@ mod tests {
             exe: Path::new(r"C:\Users\me\a$b\mise.exe").to_path_buf(),
             flags: "".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         });
         assert!(out.contains(r"& 'C:\Users\me\a$b\mise.exe'"), "{out}");

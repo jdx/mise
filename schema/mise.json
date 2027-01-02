@@ -1804,6 +1804,10 @@
           "description": "Keep mise's tool directories ahead of `PATH` entries added after `mise activate`.",
           "type": "boolean"
         },
+        "activate_completions": {
+          "description": "Let `mise activate` register completions for mise and the active tools.",
+          "type": "boolean"
+        },
         "activate_shims": {
           "default": true,
           "description": "Let `mise activate` add the shims directories to `PATH` for auto-install and lazy tools.",
@@ -3080,7 +3084,7 @@
           "properties": {
             "compinit": {
               "default": true,
-              "description": "Let zsh activation run `compinit -i` to register packslip completions when `compdef` is not defined yet.",
+              "description": "Let zsh activation run `compinit -i` to register tool completions when `compdef` is not defined yet.",
               "type": "boolean"
             },
             "exec": {

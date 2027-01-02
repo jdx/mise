@@ -35,6 +35,10 @@ directories.
   **Choices:** `bash`, `elvish`, `fish`, `nu`, `xonsh`, `zsh`, `pwsh`, `powershell`
 
 ## Flags
+- **`--completions`** — Register completions for mise and the active tools
+
+  Works in bash, zsh, fish and PowerShell, and only in an interactive shell that no AI agent runs. Registering them adds time to shell startup and to each directory change. To always do this, set `activate_completions = true`. See <https://mise.jdx.dev/dev-tools/packslip-resources.html#completions>.
+- **`--no-completions`** — Do not register completions, even with `activate_completions = true`
 - **`-q --quiet`** — Suppress non-error messages from the hook that runs at each prompt
 - **`--no-hook-env`** — Do not run hook-env automatically
 

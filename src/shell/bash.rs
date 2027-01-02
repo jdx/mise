@@ -92,13 +92,23 @@ impl Shell for Bash {
 
         let exe = exe.to_string_lossy();
         let exe = escape(crate::windows_posix::executable_for_shell(&exe));
-        let flags = render_flags_array(&opts.flags);
+        let mut flags = render_flags_array(&opts.flags);
 
         let mut out = String::new();
 
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
+        if opts.completions {
+            out.push_str(indoc::indoc! {r#"
+                __MISE_COMPLETIONS=
+                if [[ $- == *i* ]]; then
+                  __MISE_COMPLETIONS=--completions
+                fi
+            "#});
+            // Read once, when the array is assigned.
+            flags.push_str(" ${__MISE_COMPLETIONS:-}");
+        }
         let activate = render_template(
             include_str!("../assets/bash/activate.sh"),
             &[
@@ -223,6 +233,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(bash.activate(opts));

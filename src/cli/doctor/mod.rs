@@ -738,6 +738,7 @@ impl Doctor {
         }
         self.analyze_env_modules(config);
         self.analyze_package_json_files(config);
+        self.analyze_completions(config);
 
         if !env::is_activated() && !shims_on_path() {
             let shims = style::ncyan(display_path(dirs::shims()));
@@ -827,6 +828,24 @@ impl Doctor {
 
     /// A malformed `package.json` that mise reads as a version file is skipped without a message
     /// at runtime, so say so here.
+    /// `[completions]` does nothing in a shell that did not ask for completions. Activation says
+    /// nothing about it, since that would repeat for every shell.
+    fn analyze_completions(&mut self, config: &Config) {
+        if !env::is_activated() || *env::AI_AGENT || crate::hook_env::PREV_SESSION.completions {
+            return;
+        }
+        let declared = config
+            .config_files
+            .values()
+            .find(|cf| !cf.completions().is_empty());
+        if let Some(cf) = declared {
+            self.warnings.push(format!(
+                "[completions] in {} has no effect in this shell. Use `mise activate --completions` or `mise settings activate_completions=true`, then restart the shell",
+                display_path(cf.get_path())
+            ));
+        }
+    }
+
     fn analyze_package_json_files(&mut self, config: &Arc<Config>) {
         for path in config.config_files.keys() {
             if !crate::config::config_file::idiomatic_version::package_json::is_package_json(path) {

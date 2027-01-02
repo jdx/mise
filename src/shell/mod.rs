@@ -170,6 +170,9 @@ pub struct ActivateOptions {
     pub exe: PathBuf,
     pub flags: String,
     pub no_hook_env: bool,
+    /// Ask `hook-env` for completions. The script still leaves them out where the shell is not
+    /// interactive, which only the shell itself can tell.
+    pub completions: bool,
     pub prelude: Vec<ActivatePrelude>,
 }
 

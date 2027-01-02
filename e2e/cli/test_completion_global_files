@@ -19,7 +19,7 @@ zsh -f <<'ZSH' >zsh.out
 autoload -Uz compinit
 compinit -i -D
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 typeset -A compstate
 compstate[nmatches]=0
 compadd() { print -r -- "$@"; }
@@ -31,7 +31,7 @@ assert_fail 'MISE_EXPERIMENTAL=0 mise completion bash --tool hostprobe' 'not an 
 bash --noprofile --norc <<'BASH' >session.out
 set -eu
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 echo 'complete -W updated hostprobe' >scripts/hostprobe.bash
 __mise_complete_hostprobe || test "$?" = 124
 complete -p hostprobe
@@ -48,7 +48,7 @@ assert_fail 'mise -C project completion bash --tool hostprobe' 'not an active'
 assert_fail 'mise -C project completion zsh --tool otherprobe' 'not an active'
 mv scripts/hostprobe.bash scripts/removed
 assert 'mise completion bash --tool hostprobe 2>/dev/null; echo $?' 3
-assert_not_contains 'mise hook-env -s bash --force' __mise_complete_hostprobe
+assert_not_contains 'mise hook-env --completions -s bash --force' __mise_complete_hostprobe
 
 # A package install can add the file after activation, with an old mtime.
 # Stay in the same directory and let the ordinary prompt refresh the loader.
@@ -56,13 +56,13 @@ bash --noprofile --norc <<'BASH' >refresh.out
 set -eu
 complete -W original hostprobe
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p hostprobe
 mv scripts/removed scripts/hostprobe.bash
-eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env --completions -s bash)"
 complete -p hostprobe
 mv scripts/hostprobe.bash scripts/removed
-eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env --completions -s bash)"
 complete -p hostprobe
 BASH
 assert_contains 'sed -n 1p refresh.out' original
@@ -76,7 +76,7 @@ bash --noprofile --norc <<'BASH' >retry.out
 set -eu
 complete -W original hostprobe
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 __mise_complete_hostprobe hostprobe '' || test "$?" = 124
 complete -p hostprobe
 echo 'complete -W repaired hostprobe' >scripts/hostprobe.bash
