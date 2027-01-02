@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+
+export MISE_OFFLINE=1 MISE_EXPERIMENTAL=1
+mkdir off
+printf '[completions]\nmise = false\n' >off/mise.toml
+
+assert 'mise completion bash --tool mise' "$(mise completion bash)"
+# Linux activation keeps the symlink that a later upgrade can repoint.
+if [[ $(uname -s) == Linux ]]; then
+  mkdir current
+  ln -s "$(type -P mise)" current/mise
+  assert_contains '"$PWD/current/mise" hook-env -s bash --force' "/current/mise __complete_word__"
+fi
+
+mkdir shadow
+printf '#!/bin/sh\nexit 1\n' >shadow/mise
+chmod +x shadow/mise
+
+# No installed tools. Re-register twice and check that cleanup still restores
+# the completion from before activation.
+bash --noprofile --norc <<'BASH'
+set -e
+complete -W original mise
+original=$(complete -p mise)
+eval "$(MISE_EXPERIMENTAL=0 mise hook-env -s bash --force)"
+[[ $(complete -p mise) == "$original" ]]
+eval "$(mise activate bash)"
+for i in 1 2; do eval "$(command mise hook-env -s bash --force)"; done
+read -r _ _ loader _ <<<"$(complete -p mise)"
+COMP_LINE='mise activ'
+COMP_POINT=${#COMP_LINE}
+COMP_WORDS=(mise activ)
+COMP_CWORD=1
+compopt() { :; } # Outside Readline, the builtin would fail.
+# A different mise on PATH must not answer for the activated binary.
+original_path=$PATH
+PATH="$PWD/shadow:$PATH"
+"$loader" mise activ mise
+PATH=$original_path
+[[ ${COMPREPLY[*]} == 'activate ' ]]
+cd off
+eval "$(command mise hook-env -s bash --force)"
+[[ $(complete -p mise) == "$original" ]]
+BASH
+
+zsh -f <<'ZSH' >zsh.out
+set -e
+eval "$(mise activate zsh)"
+for i in 1 2; do eval "$(command mise hook-env -s zsh --force)"; done
+(( ! $+functions[compdef] ))
+autoload -Uz compinit
+compinit -i -D
+_mise() { print original; }
+compdef _mise mise
+__mise_pending_completions
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -l -- "${inserts_done[@]}"; }
+BUFFER='mise activ'
+CURSOR=${#BUFFER}
+_mise
+eval "$(command mise deactivate)"
+_mise
+ZSH
+assert 'cat zsh.out' $'activate\noriginal'
+
+if command -v fish >/dev/null; then
+  fish --no-config <<'FISH' >fish.out
+complete -c mise -f -a original
+mise activate fish | source
+for i in 1 2
+    command mise hook-env -s fish --force | source
+end
+complete -C 'mise activ' | cut -f1
+command mise deactivate | source
+complete -C 'mise orig' | cut -f1
+FISH
+  assert 'cat fish.out' $'activate\noriginal'
+fi
+
+if command -v pwsh >/dev/null; then
+  cat >self.ps1 <<'PS'
+$ErrorActionPreference = 'Stop'
+$mise = (Get-Command mise).Source
+Register-ArgumentCompleter -Native -CommandName mise -ScriptBlock { 'original' }
+& $mise activate pwsh | Out-String | Invoke-Expression
+foreach ($i in 1,2) {
+    & $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+}
+(TabExpansion2 'mise activ' 10).CompletionMatches.CompletionText
+& $mise deactivate | Out-String | Invoke-Expression
+(TabExpansion2 'mise orig' 9).CompletionMatches.CompletionText
+PS
+  pwsh -NoProfile -File self.ps1 >pwsh.out
+  assert 'cat pwsh.out' $'activate\noriginal'
+fi
+
+# A managed executable can already have its own completion declaration.
+mkdir -p custom/bin
+printf '#!/bin/sh\necho "complete -W custom mise"\n' >custom/bin/mise
+chmod +x custom/bin/mise
+mise link http:custom@1 "$PWD/custom"
+cat >custom/mise.toml <<'TOML'
+[tools]
+"http:custom" = "1"
+
+[completions]
+mise = "mise completion {shell}"
+TOML
+assert_contains "mise -C custom hook-env -s bash --force" "__mise_complete_mise"
+assert "mise -C custom completion bash --tool mise" "complete -W custom mise"
+
+# A global completion file also takes precedence without a managed tool.
+mkdir -p "$MISE_CONFIG_DIR"
+echo 'complete -W global mise' >mise.bash
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[completions]
+mise = { file = "$PWD/mise.bash", shells = ["bash"] }
+EOF
+assert_contains 'mise hook-env -s bash --force' '__mise_complete_mise'
+assert 'mise completion bash --tool mise' 'complete -W global mise'

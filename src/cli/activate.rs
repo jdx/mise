@@ -90,24 +90,7 @@ impl Activate {
         // touch ROOT to allow hook-env to run
         let _ = touch_dir(&dirs::DATA);
 
-        let mise_bin = if cfg!(target_os = "linux") {
-            // linux dereferences symlinks, so use argv0 instead
-            let argv0 = PathBuf::from(&*env::ARGV0);
-            let path = if argv0.is_absolute() {
-                argv0
-            } else {
-                which::which(&*env::ARGV0).unwrap_or_else(|_| env::MISE_BIN.clone())
-            };
-            if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(path))
-                    .unwrap_or_else(|_| env::MISE_BIN.clone())
-            }
-        } else {
-            env::MISE_BIN.clone()
-        };
+        let mise_bin = crate::shell::activation_path();
         match self.shims {
             true => self.activate_shims(shell.as_ref(), &mise_bin)?,
             false => self.activate(shell.as_ref(), &mise_bin)?,

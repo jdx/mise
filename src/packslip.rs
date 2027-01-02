@@ -2405,7 +2405,16 @@ async fn find_completion(
         return script;
     }
     let ts = config.get_toolset().await?;
-    let (backend, tv) = find_tool(config, ts, tool).await?;
+    let (backend, tv) = match find_tool(config, ts, tool).await {
+        Ok(found) => found,
+        Err(_) if tool == "mise" => {
+            crate::tool_completions::ensure_not_off(config, tool, shell)?;
+            let shell = usage_rs::complete::Shell::from_name(shell)
+                .ok_or_else(|| err!("unsupported completion shell: {shell}"))?;
+            return Ok(usage_rs::script::script("mise", shell));
+        }
+        Err(err) => return Err(err),
+    };
     // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
     // declarations are keyed by command, so the second is resolved to the command they
     // have for that tool.
