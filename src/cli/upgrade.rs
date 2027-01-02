@@ -716,6 +716,12 @@ impl Upgrade {
         };
         let checked =
             crate::cli::bootstrap::plugin_updates(config, global, self.bump, names).await?;
+        // A named run bypasses the regular tool upgrade's migration. PluginPin
+        // reads legacy pins but writes only to the shared monorepo lockfile.
+        // This path never runs tool lock generation, so both modes need it.
+        if !names.is_empty() && !checked.updates.is_empty() && !self.is_dry_run() {
+            crate::lockfile::migrate_tool_lockfiles(config)?;
+        }
         failed.extend(checked.unchecked);
         for update in checked.updates {
             let change = format!(
