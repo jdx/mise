@@ -25,6 +25,9 @@ use super::go_majors::{Major, MajorPlan};
 use super::group::go_unquote;
 use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock, bump, private_tempdir, probe};
+use crate::cache::{CacheManager, CacheManagerBuilder};
+use crate::config::{Settings, SettingsExt};
+use crate::dirs;
 
 /// Module paths and versions given to one `go` command, which Windows limits
 /// the length of.
@@ -92,6 +95,7 @@ pub(super) struct GoMod {
     toolchain: String,
     require: Option<Vec<Module>>,
     replace: Option<Vec<Replace>>,
+    exclude: Option<Vec<Module>>,
     tool: Option<Vec<Module>>,
 }
 
@@ -118,6 +122,12 @@ impl GoMod {
     fn replaced(&self) -> BTreeSet<&str> {
         let replaced = self.replace.iter().flatten();
         replaced.map(|replace| replace.old.path.as_str()).collect()
+    }
+
+    /// The modules go.mod excludes releases of, which Go then does not list.
+    pub(super) fn excluded(&self) -> BTreeSet<&str> {
+        let excluded = self.exclude.iter().flatten();
+        excluded.map(|module| module.path.as_str()).collect()
     }
 
     /// Why go.mod itself keeps a module from moving.
@@ -217,6 +227,17 @@ fn run_go(
     }
     Ok(String::from_utf8(output.stdout)?)
 }
+
+/// The settings of Go that decide where it looks for a module.
+const SOURCE_SETTINGS: &[&str] = &[
+    "GOVERSION",
+    "GOFLAGS",
+    "GOPROXY",
+    "GOPRIVATE",
+    "GONOPROXY",
+    "GOVCS",
+    "GOINSECURE",
+];
 
 /// Runs the project's `go` on copies of its module files.
 pub(super) struct Go<'a> {
@@ -336,6 +357,67 @@ impl<'a> Go<'a> {
             let modules = serde_json::Deserializer::from_str(&output).into_iter::<Module>();
             for module in modules {
                 found.push(module.wrap_err("reading go list -m -json")?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// What decides where `go` looks for a module: its settings, and the rules
+    /// by which Git goes to another repository than the one a path names.
+    /// None when those rules are not known.
+    fn source(&self) -> Result<Option<[String; 2]>> {
+        let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
+        let git = DepsCommand {
+            program: "git".into(),
+            ..self.cmd.clone()
+        };
+        let keys = r"^(url\..*\.insteadof|includeif\..*)$";
+        let args = ["config", "--get-regexp", keys];
+        let Ok(output) = probe(&git, self.env, self.remove, &self.root, &args) else {
+            return Ok(None);
+        };
+        let rules = String::from_utf8_lossy(&output.stdout).into_owned();
+        // Git ends with 1 when there are none. Go runs it in another directory,
+        // where an `includeIf` can apply that does not apply here.
+        let known = matches!(output.status.code(), Some(0 | 1))
+            && !rules.lines().any(|line| line.starts_with("includeif."));
+        Ok(known.then_some([settings, rules]))
+    }
+
+    /// The modules at `paths`, which name new major versions, with their releases.
+    /// Leaves out those Go found no releases of a short while ago, for this
+    /// project or another: the update groups of a project often have the same
+    /// modules, and each directory has a mise of its own.
+    ///
+    /// Only an answer without an error is kept. An error that says there is no
+    /// such module can also mean that this project has no access to it.
+    pub(super) fn major_versions(&self, go_mod: &GoMod, paths: &[String]) -> Result<Vec<Module>> {
+        let source = self.source()?;
+        // Go lists the releases of these otherwise because of this go.mod.
+        let mut own = go_mod.replaced();
+        own.extend(go_mod.excluded());
+        let shared = |path: &str| source.is_some() && !own.contains(path);
+        let absent = |path: &str| -> CacheManager<bool> {
+            let file = dirs::CACHE.join("go-majors").join("absent.msgpack.z");
+            let builder = CacheManagerBuilder::new(file).with_cache_key(path.to_string());
+            let keys = source.iter().flatten().cloned();
+            keys.fold(builder, CacheManagerBuilder::with_cache_key)
+                .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
+                .build()
+        };
+        let asked = paths
+            .iter()
+            .filter(|path| !shared(path) || !absent(path).has_fresh_value())
+            .cloned()
+            .collect_vec();
+        let found = self.list(&["-versions"], &asked)?;
+        for module in &found {
+            if module.error().is_none()
+                && module.versions.is_empty()
+                && shared(&module.path)
+                && let Err(err) = absent(&module.path).write(&true)
+            {
+                debug!("could not keep that there is no {}: {err:#}", module.path);
             }
         }
         Ok(found)

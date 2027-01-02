@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use jdx_err::{Result, bail};
 
-use super::go::{Go, GoMod, MAX_STEPS, NewerGo, Refused, Target, Targets, go_version, is_crossing};
+use super::go::{
+    Go, GoMod, MAX_STEPS, Module, NewerGo, Refused, Target, Targets, go_version, is_crossing,
+};
 use super::go_imports::{Import, imports, is_generated, rewrite};
 use super::{DepsCommand, PlannedChange, ProjectLock, bump, private_tempdir, probe};
 use crate::cli::upgrade_pr::links;
@@ -275,6 +277,18 @@ fn is_absent(error: &str) -> bool {
     .any(|text| error.contains(text))
 }
 
+/// Whether there is a module. For a major version that a repository does not
+/// have, Go fails only if a proxy says so. When it asks the repository itself,
+/// as it does by default after the proxy, it lists no versions and no error.
+/// It does the same for one whose releases are all `excluded` by go.mod.
+fn exists<'a>(module: &'a Module, excluded: &BTreeSet<&str>) -> Result<bool, &'a str> {
+    match module.error() {
+        Some(error) if is_absent(error) => Ok(false),
+        Some(error) => Err(error),
+        None => Ok(!module.versions.is_empty() || excluded.contains(module.path.as_str())),
+    }
+}
+
 /// The releases among `versions`, newest first.
 fn releases(versions: &[String]) -> Vec<String> {
     versions
@@ -364,7 +378,7 @@ impl ProjectLock {
             reason.or_else(|| unmovable(major, &sources, &packages, &root))
         };
         let mut majors = vec![];
-        let (found, candidates) = self.newer_majors(&go, &go_mod.versions(), &names)?;
+        let (found, candidates) = self.newer_majors(&go, &go_mod, &names)?;
         for major in found {
             let reason = blocked(&major);
             match reason {
@@ -410,9 +424,11 @@ impl ProjectLock {
     fn newer_majors(
         &self,
         go: &Go,
-        versions: &BTreeMap<&str, &str>,
+        go_mod: &GoMod,
         names: &[String],
     ) -> Result<(Vec<Major>, Candidates)> {
+        let versions = go_mod.versions();
+        let excluded = go_mod.excluded();
         let mut searches: BTreeMap<&str, Search> = BTreeMap::new();
         for name in names {
             let from = versions[name.as_str()];
@@ -454,15 +470,17 @@ impl ProjectLock {
                 search.done = true;
             }
             let paths = asked.keys().cloned().collect_vec();
-            for module in go.list(&["-versions"], &paths)? {
+            for module in go.major_versions(go_mod, &paths)? {
                 let Some(&name) = asked.get(&module.path) else {
                     continue;
                 };
-                if let Some(error) = module.error() {
-                    if !is_absent(error) {
+                match exists(&module, &excluded) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
                         failed.push(format!("{}: {error}", module.path));
+                        continue;
                     }
-                    continue;
                 }
                 let releases = releases(&module.versions);
                 if let Some(search) = searches.get_mut(name) {
@@ -910,6 +928,23 @@ mod tests {
         ] {
             assert!(!is_absent(error), "{error}");
         }
+    }
+
+    #[test]
+    fn a_module_without_versions_does_not_exist() {
+        let exists = |json: &str| {
+            let module: Module = serde_json::from_str(json).unwrap();
+            exists(&module, &BTreeSet::from(["a/v4"])).map_err(String::from)
+        };
+        // What Go prints for a major version that the repository does not have.
+        assert_eq!(exists(r#"{"Path": "example.com/x/v68"}"#), Ok(false));
+        assert_eq!(exists(r#"{"Path": "a/v4"}"#), Ok(true));
+        let gone = r#"{"Path": "a/v3", "Error": {"Err": "a/v3: 404 Not Found"}}"#;
+        assert_eq!(exists(gone), Ok(false));
+        let pre = r#"{"Path": "a/v3", "Versions": ["v3.0.0-rc.1"]}"#;
+        assert_eq!(exists(pre), Ok(true));
+        let broken = r#"{"Path": "a/v3", "Error": {"Err": "i/o timeout"}}"#;
+        assert_eq!(exists(broken), Err("i/o timeout".into()));
     }
 
     #[test]
