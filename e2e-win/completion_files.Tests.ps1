@@ -29,8 +29,8 @@ powershell = "_probe.ps1"
     It 'lets a script load a file next to itself' {
         $bin = Join-Path $TestDrive "it's a tool"
         $share = Join-Path $bin 'share'
-        New-Item -ItemType Directory -Path (Join-Path $bin 'bin'), $share -Force | Out-Null
-        Set-Content (Join-Path $bin 'bin/nearprobe.cmd') '@exit /b 1'
+        New-Item -ItemType Directory -Path $share -Force | Out-Null
+        Set-Content (Join-Path $bin 'nearprobe.cmd') '@exit /b 1'
         # Not named .ps1, so PowerShell could not dot-source it by its path.
         Set-Content (Join-Path $share 'nearprobe.completion') ". (Join-Path `$PSScriptRoot 'neighbor.ps1')"
         Set-Content (Join-Path $share 'neighbor.ps1') "Register-ArgumentCompleter -Native -CommandName nearprobe -ScriptBlock { 'from-neighbor' }"
@@ -42,7 +42,7 @@ experimental = true
 node = "path:./it's a tool"
 
 [completions.nearprobe.files]
-powershell = "../share/nearprobe.completion"
+powershell = "share/../share/nearprobe.completion"
 '@ | Set-Content (Join-Path $TestDrive 'mise.toml')
         Push-Location $TestDrive
         try {
