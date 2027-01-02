@@ -1,5 +1,96 @@
 # Changelog
 
+## [2027.1.2](https://github.com/jdx/mise/releases/tag/v2027.1.2) - 2027-01-02
+
+### 🚀 Features
+
+- **(activate)** **breaking** make shell completions opt-in with --completions by @jdx in [#18253](https://github.com/jdx/mise/pull/18253)
+- **(bootstrap)** manage a dedicated GitHub deploy key for pull mode by @jdx in [#18219](https://github.com/jdx/mise/pull/18219)
+- **(bootstrap)** enroll a paired computer in automatic pull updates by @jdx in [#18221](https://github.com/jdx/mise/pull/18221)
+- **(bootstrap)** repeat settings plugin keys and packages by @jdx in [#18244](https://github.com/jdx/mise/pull/18244)
+- **(task)** explain where a run's time went by @jdx in [#18257](https://github.com/jdx/mise/pull/18257)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** report services and timers that share a systemd unit name by @jdx in [#18262](https://github.com/jdx/mise/pull/18262)
+- **(bootstrap)** stop a machine in the middle from forging the pairing name by @jdx in [#18282](https://github.com/jdx/mise/pull/18282)
+- **(bootstrap)** keep tracked dotfiles in history when pull mode acts for an account by @jdx in [#18285](https://github.com/jdx/mise/pull/18285)
+- **(bootstrap)** say that pull mode does not retry restarts other runs skipped by @jdx in [#18293](https://github.com/jdx/mise/pull/18293)
+- **(bootstrap)** keep prompts from a remote host visible in a terminal by @jdx in [#18298](https://github.com/jdx/mise/pull/18298)
+- **(bootstrap)** let an updated mise finish and record the pull that installed it by @jdx in [#18295](https://github.com/jdx/mise/pull/18295)
+- **(bootstrap)** keep the installed cask when a new version can't run on this Mac by @jdx in [#18287](https://github.com/jdx/mise/pull/18287)
+- **(install)** keep global links when --no-config installs a tool by @jdx in [#18251](https://github.com/jdx/mise/pull/18251)
+- **(self-update)** keep mise-shim.exe protected in directories only administrators can write by @jdx in [#18301](https://github.com/jdx/mise/pull/18301)
+- **(task)** drop the header row from the available tasks list by @jdx in [#18266](https://github.com/jdx/mise/pull/18266)
+- **(task)** render docs with the mise built from the checkout by @jdx in [#18279](https://github.com/jdx/mise/pull/18279)
+- **(upgrade)** end the search for new major versions of Go modules by @jdx in [#18271](https://github.com/jdx/mise/pull/18271)
+- **(upgrade)** open no security pull request when no version moved by @jdx in [#18299](https://github.com/jdx/mise/pull/18299)
+
+### ⚡ Performance
+
+- **(shim)** keep unrelated static shims fast in projects with version files by @jdx in [#18264](https://github.com/jdx/mise/pull/18264)
+
+### 🧪 Testing
+
+- **(bootstrap)** pass the pull test on machines that run pull mode by @jdx in [#18286](https://github.com/jdx/mise/pull/18286)
+- **(e2e)** check captured output without passing it back through a shell by @jdx in [#18263](https://github.com/jdx/mise/pull/18263)
+- **(system)** make permission tests pass under umask 002 by @jdx in [#18260](https://github.com/jdx/mise/pull/18260)
+- **(system)** wait longer for a script to start on a busy Mac by @jdx in [#18297](https://github.com/jdx/mise/pull/18297)
+- **(task)** check terminal redraws only while the task runs by @jdx in [#18261](https://github.com/jdx/mise/pull/18261)
+- report skipped system plugin checks in the e2e runner by @jdx in [#18246](https://github.com/jdx/mise/pull/18246)
+- make install and Homebrew permission tests pass under umask 002 by @jdx in [#18273](https://github.com/jdx/mise/pull/18273)
+
+### 📦️ Dependency Updates
+
+- update cargo-jdx dependencies by @jdx-octroi[bot] in [#18305](https://github.com/jdx/mise/pull/18305)
+
+### 📦 Registry
+
+- add chsrc by @jdx in [#18277](https://github.com/jdx/mise/pull/18277)
+- add guichet and entrepot by @jdx in [#18288](https://github.com/jdx/mise/pull/18288)
+
+### Ci
+
+- **(release)** wait for the GitHub API quota to reset instead of failing by @jdx in [#18281](https://github.com/jdx/mise/pull/18281)
+- **(release)** run the tests of a release commit once by @jdx in [#18289](https://github.com/jdx/mise/pull/18289)
+- **(release)** sign macOS binaries before the release is approved by @jdx in [#18290](https://github.com/jdx/mise/pull/18290)
+- check included Boat credit and recover from runner refusals by @jdx in [#18239](https://github.com/jdx/mise/pull/18239)
+- publish dependency updates through Octroi by @jdx in [#18250](https://github.com/jdx/mise/pull/18250)
+- route Windows bursts to hosted runners before queues age by @jdx in [#18213](https://github.com/jdx/mise/pull/18213)
+- restore Linux overflow to GitHub and try Boat after Bamboo refuses by @jdx in [#18255](https://github.com/jdx/mise/pull/18255)
+- try elm for Linux PR builds after Bamboo refuses by @jdx in [#18258](https://github.com/jdx/mise/pull/18258)
+- keep the release token out of the test workflows by @jdx in [#18270](https://github.com/jdx/mise/pull/18270)
+- run lint on Bamboo or elm when they have room by @jdx in [#18268](https://github.com/jdx/mise/pull/18268)
+- name runner policies and match maintainer jobs for Linux overflow by @jdx in [#18256](https://github.com/jdx/mise/pull/18256)
+- check for a replacement build before repeating a cancelled release by @jdx in [#18276](https://github.com/jdx/mise/pull/18276)
+- run the inner test-ci verdict on ubuntu-latest by @jdx in [#18254](https://github.com/jdx/mise/pull/18254)
+- run registry change detection and result checks on ubuntu-latest by @jdx in [#18275](https://github.com/jdx/mise/pull/18275)
+- give e2e tests of maintainer pull requests tokens from the mise-versions pool by @jdx in [#18283](https://github.com/jdx/mise/pull/18283)
+- fix an endless loop in the Windows Ctrl+C tests and report hangs by @jdx in [#18278](https://github.com/jdx/mise/pull/18278)
+
+### New Contributors
+
+- @jdx-octroi[bot] made their first contribution in [#18305](https://github.com/jdx/mise/pull/18305)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (6)
+
+- [`0xJ1nn/ezcode`](https://github.com/0xJ1nn/ezcode)
+- [`apenugon/maraca`](https://github.com/apenugon/maraca)
+- [`automatio-co/cli`](https://github.com/automatio-co/cli)
+- [`kuma0128/az2aws`](https://github.com/kuma0128/az2aws)
+- [`leanprover/lean4`](https://github.com/leanprover/lean4)
+- [`zozo123/boat-factory`](https://github.com/zozo123/boat-factory)
+
+#### Updated Packages (5)
+
+- [`helm/helm`](https://github.com/helm/helm)
+- [`nickel-lang/nickel`](https://github.com/nickel-lang/nickel)
+- [`s0undt3ch/ToolR`](https://github.com/s0undt3ch/ToolR)
+- [`smol-machines/smolvm`](https://github.com/smol-machines/smolvm)
+- [`tak848/ccgate`](https://github.com/tak848/ccgate)
+
 ## [2027.1.1](https://github.com/jdx/mise/releases/tag/v2027.1.1) - 2027-01-02
 
 ### 🚀 Features
