@@ -1934,6 +1934,35 @@ end
         Ok(serde_json::from_str(&runner.read().await?)?)
     }
 
+    /// A formula that names macOS 27 is read on older releases too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn formula_metadata_knows_golden_gate() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let formula = formula_metadata(
+            &ruby,
+            "widget",
+            r#"
+class Widget < Formula
+  url "https://example.com/widget-1.0.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  depends_on "release-27" if MacOS.version >= :golden_gate
+  on_golden_gate { depends_on "on-27" }
+  on_golden_gate(:or_older) { depends_on "on-27-or-older" }
+  on_system(:linux, macos: :golden_gate_or_older) { depends_on "system-27-or-older" }
+end
+"#,
+        )
+        .await?;
+        assert_eq!(
+            formula.dependencies,
+            ["on-27-or-older", "system-27-or-older"]
+        );
+        Ok(())
+    }
+
     /// `option`, and the options Homebrew gives optional and recommended
     /// dependencies, are what `[bootstrap.packages]` options are checked against.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
