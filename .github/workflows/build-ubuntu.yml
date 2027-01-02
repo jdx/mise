@@ -55,7 +55,7 @@ jobs:
             echo "Bamboo permit result=admitted"
             echo "admitted=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Bamboo permit result=refused No fresh capacity permit. Using Namespace."
+            echo "Bamboo permit result=refused No fresh capacity permit. Using Boat if eligible, otherwise Namespace."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.capacity.outputs.admitted == 'true'
@@ -94,7 +94,13 @@ jobs:
 
   # Never run checkout, build steps or third-party actions with this key.
   boat-budget:
-    if: inputs.boat && inputs.trusted && !inputs.bamboo && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Bamboo goes first. Continue if it was not chosen or refused the build.
+    needs: local-build
+    if: >-
+      !cancelled() && inputs.boat && inputs.trusted && github.event_name == 'pull_request' &&
+      !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -139,7 +145,8 @@ jobs:
 
   boat:
     needs: boat-budget
-    if: needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Without a status function, a skipped local-build would skip this job too.
+    if: ${{ !cancelled() && needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' }}
     runs-on: boat-large
     timeout-minutes: 60
     # hosted below enforces failures after the runner starts.

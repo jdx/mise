@@ -21,12 +21,16 @@ gh() {
 		printf 'a\t10\t%s\nb\t20\tfalse\n' "$release"
 		;;
 	*/10/jobs*)
-		printf '{"total_count":%d,"jobs":[{"status":"queued","labels":["%s"],"created_at":"%s","run_id":10,"name":"lint"},{"status":"%s","labels":["%s"],"run_id":10,"name":"trusted / classify-changes"}]}\n' \
-			"$total" "$label" "$(date -u -d "@$((${now:?} - age))" +%FT%TZ)" "$classifier" "$classifier_label"
+		jq -nc --argjson queued "$queued" --argjson extra "$((total - 2))" --arg label "$label" \
+			--arg created "$(date -u -d "@$((${now:?} - age))" +%FT%TZ)" \
+			--arg classifier "$classifier" --arg classifier_label "$classifier_label" '
+			[range($queued) | {status: "queued", labels: [$label], created_at: $created, run_id: 10, name: "lint"}] +
+			[{status: $classifier, labels: [$classifier_label], run_id: 10, name: "maintainer / classify-changes"}] |
+			{total_count: (length + $extra), jobs: .}'
 		;;
 	*/20/jobs*)
 		if [[ $extra == error ]]; then return 1; fi
-		printf '{"total_count":1,"jobs":[{"status":"in_progress","labels":["%s"],"run_id":20,"name":"trusted / classify-changes"}]}\n' "$extra"
+		printf '{"total_count":1,"jobs":[{"status":"in_progress","labels":["%s"],"run_id":20,"name":"maintainer / classify-changes"}]}\n' "$extra"
 		;;
 	*/jobs*) echo '{"total_count":0,"jobs":[]}' ;;
 	*) return 1 ;;
@@ -39,8 +43,8 @@ check() (
 	expected=$1
 	shift
 	export classifier_label=ubuntu-latest run_count=2 GITHUB_HEAD_REF=feature
-	export BOAT_ENABLED=true BOAT_WAIT=15 FAVOR_RELEASE=false BAMBOO=false
-	export release=false total=2 classifier=completed label=$namespace age=900 extra=ubuntu-latest
+	export BOAT_ENABLED=true BOAT_WAIT=15 BOAT_QUEUED=3 FAVOR_RELEASE=false BAMBOO=false
+	export release=false total=2 classifier=completed label=$namespace age=900 extra=ubuntu-latest queued=3
 	for setting in "$@"; do export "${setting?}"; done
 	: >"$GITHUB_OUTPUT"
 	log=$(bash -e -c "$scan")
@@ -55,11 +59,20 @@ check() (
 )
 check boat=true
 check '' BOAT_ENABLED=false
+# A starved job or two is no reason to pay for Boat.
+check '' queued=1
+check '' queued=2
+check boat=true queued=1 BOAT_QUEUED=1
+check '' BOAT_QUEUED=0
+check '' label=namespace-profile-endev-linux-amd64
+check '' label=namespace-profile-endev-linux-amd64-xlarge
 check '' age=899
 check '' BOAT_WAIT=0
 check boat=true BOAT_WAIT=5 age=300
 check '' age=10 release=true
 check boat=true age=10 release=true FAVOR_RELEASE=true
+check boat=true age=10 release=true FAVOR_RELEASE=true queued=1
+check '' release=true FAVOR_RELEASE=true queued=0
 check '' age=10 FAVOR_RELEASE=true
 check '' label=namespace-profile-endev-macos-arm64
 check '' classifier=in_progress
@@ -68,19 +81,22 @@ check '' extra=boat-large
 check '' extra=error
 check '' total=101
 check '' MAX_RUNS=1
-check bamboo=true BAMBOO=true
+both=$'bamboo=true\nboat=true'
+check "$both" BAMBOO=true
+check bamboo=true BAMBOO=true age=899
+check bamboo=true BAMBOO=true BOAT_ENABLED=false
 
 linux=jdx-linux-trusted-v1
-check bamboo=true BAMBOO=true run_count=40 summary='selected active=40 scanned=40 complete=true occupied=0'
+check "$both" BAMBOO=true run_count=40 summary='selected active=40 scanned=40 complete=true occupied=0'
 check '' BAMBOO=true run_count=41 summary='scan_limit active=41 scanned=0 complete=false'
-check bamboo=true BAMBOO=true extra=$linux summary='selected active=2 scanned=2 complete=true occupied=1'
+check "$both" BAMBOO=true extra=$linux summary='selected active=2 scanned=2 complete=true occupied=1'
 check '' BAMBOO=true classifier=in_progress classifier_label=$linux extra=$linux summary='occupied active=2 scanned=2 complete=true occupied=2'
-check '' BAMBOO=true label=$linux summary='pending active=2 scanned=2 complete=true occupied=0 pending=1'
+check '' BAMBOO=true label=$linux queued=1 summary='pending active=2 scanned=2 complete=true occupied=0 pending=1'
 check '' BAMBOO=true total=101 summary='incomplete_jobs active=2 scanned=2 complete=false occupied=0 pending=0 incomplete=1'
 check '' BAMBOO=true extra=error summary='api_error active=2 scanned=1 complete=false'
-check bamboo=true BAMBOO=true GITHUB_HEAD_REF=release/1 summary=release_excluded
-check '' BAMBOO=true GITHUB_HEAD_REF=release/1 classifier=in_progress classifier_label=$linux extra=$linux summary='release_excluded active=2 scanned=2 complete=true occupied=2'
-check '' BAMBOO=true GITHUB_HEAD_REF=Release/1 run_count=41 summary=release_excluded
+check bamboo=true BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=release/1 summary=release_excluded
+check '' BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=release/1 classifier=in_progress classifier_label=$linux extra=$linux summary='release_excluded active=2 scanned=2 complete=true occupied=2'
+check '' BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=Release/1 run_count=41 summary=release_excluded
 
 # A successful local job may have declined before checkout.
 capacity=$(sed -n '/- id: capacity/,/^      - uses:/p' workflows/build-ubuntu.yml |

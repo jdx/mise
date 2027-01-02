@@ -2,7 +2,8 @@
 
 Leave `BOAT_ENABLED` unset for normal routing. Only the hosted Linux test
 artifact build in test.yml can overflow. The existing Bamboo permit path
-takes precedence when enabled. Namespace remains the primary hosted runner.
+takes precedence when enabled. If Bamboo refuses the build, an eligible
+run checks the Boat budget next. Namespace remains the primary hosted runner.
 The first attempt must be a trusted same-repository PR outside `release/`.
 The build uses the read-only job token, local mbx with a cold store, and
 the usual artifact name. No release, signing or deployment job moves.
@@ -50,19 +51,22 @@ still cause overages.
 
 - Set `BOAT_ENABLED=true` to opt in. Remove the old `BOAT_WINDOW` variable
   before enabling so branches using the old workflow cannot bypass the check.
-- `BOAT_WAIT_MINUTES` defaults to 15 (1–999). One queued Namespace Linux
-  job at least that old in the active test runs qualifies. Age uses GitHub
-  job creation time, an approximation of runner wait.
-- `BOAT_FAVOR_RELEASE=true` drops the threshold to zero for a queued
-  Namespace Linux job on a release/ branch. Only new PR builds divert.
+- `BOAT_QUEUED_JOBS` defaults to 3 (1–99) and `BOAT_WAIT_MINUTES` to 15
+  (1–999). Boat is only for a real backlog: at least that many jobs in the
+  active test runs must have waited that long for the large Namespace runners
+  that the build would use. One starved job does not count as a backlog. Age
+  uses GitHub job creation time, an approximation of runner wait.
+- `BOAT_FAVOR_RELEASE=true` lets a single job queued for those runners on a
+  release/ branch qualify, without a wait. Only new PR builds divert.
 
 Check the classification queue step for run IDs,
 thresholds, pressure and busy decisions. The scan targets one Boat job at
 a time. An active Boat job, an older unfinished classifier or budget check, an incomplete
 scan, or API failure prevents overflow. The shared scan covers eight runs
 (up to 40 when Bamboo is enabled) and 100 jobs per run.
-Concurrent scans can race before GitHub shows the jobs. There is no atomic
-reservation.
+Concurrent scans can race before GitHub shows the jobs. A run waiting for
+Bamboo's answer does not count as a Boat job yet, which widens that race.
+There is no atomic reservation.
 
 For a pilot, compare one to three ordinary trusted PR builds to similar
 Namespace builds. Record queue delay, cold compile time, artifact availability,

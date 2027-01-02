@@ -254,6 +254,8 @@ jobs:
           MAX_RUNS: "8"
           BOAT_ENABLED: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_ENABLED == 'true' }}
           BOAT_WAIT: ${{ vars.BOAT_WAIT_MINUTES || '15' }}
+          # One starved job is not a backlog, and Boat costs money.
+          BOAT_QUEUED: ${{ vars.BOAT_QUEUED_JOBS || '3' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
         run: |
@@ -296,7 +298,8 @@ jobs:
 
           boat=false
           pressure=false
-          if [[ "$BOAT_ENABLED" == true && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ ]]; then
+          backlog=0
+          if [[ "$BOAT_ENABLED" == true && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$BOAT_QUEUED" =~ ^[1-9][0-9]?$ ]]; then
             boat=true
           fi
 
@@ -344,23 +347,28 @@ jobs:
               # Inspect the whole sample before inferring a free slot.
               all_past=false
               wait=$((BOAT_WAIT * 60))
+              release=false
               if [[ "$FAVOR_RELEASE" == true ]] && grep -q $'\t'"$id"$'\ttrue$' <<<"$listed"; then
                 wait=0
+                release=true
               fi
               state=$(jq -er --argjson cutoff "$((now - wait))" --argjson current "$GITHUB_RUN_ID" '
                 if .total_count != (.jobs | length) then "busy"
                 elif any(.jobs[]; .status != "completed" and
                     (any(.labels[]; startswith("boat")) or
                      (.run_id < $current and (.name | endswith("/ classify-changes") or endswith("/ boat-budget"))))) then "busy"
-                elif any(.jobs[]; .status == "queued" and
-                    any(.labels[]; startswith("namespace-profile-endev-linux-amd64")) and
-                    (.created_at | fromdateiso8601) <= $cutoff) then "pressure"
-                else "idle" end' <<<"$jobs") || state=busy
-              echo "Boat scan run $id: $state (threshold ${wait}s)"
-              case "$state" in
-                busy) boat=false ;;
-                pressure) pressure=true ;;
-              esac
+                else [.jobs[] | select(.status == "queued" and
+                    any(.labels[]; startswith("namespace-profile-endev-linux-amd64-large")) and
+                    (.created_at | fromdateiso8601) <= $cutoff)] | length end' <<<"$jobs") || state=busy
+              echo "Boat scan run $id: $state (jobs for large Namespace runners queued for ${wait}s or longer)"
+              if [[ "$state" == busy ]]; then
+                boat=false
+              else
+                backlog=$((backlog + state))
+                if (( backlog >= BOAT_QUEUED )) || { $release && (( state > 0 )); }; then
+                  pressure=true
+                fi
+              fi
             fi
             if [[ "$BAMBOO" == true && "$runs" == "$all_runs" ]]; then
               counts=$(jq -er '
@@ -417,10 +425,13 @@ jobs:
 
           if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
-          elif $boat && $pressure; then
-            echo "Checking Boat budget for this Linux build"
+          fi
+          # Bamboo can still refuse the build, so offer Boat as well.
+          # build-ubuntu.yml only tries it if Bamboo does not build.
+          if $boat && $pressure; then
+            echo "This Linux build may use Boat if Bamboo does not take it"
             echo "boat=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$BOAT_ENABLED" == true ]]; then
+          elif [[ "$BOAT_ENABLED" == true ]] && ! $selected; then
             echo "Keeping Linux build on Namespace"
           fi
           for label in "${labels[@]}"; do
@@ -861,6 +872,8 @@ jobs:
           - run: python3 -B scripts/test-linux-overflow.py
             # Release PRs check out a frozen head that may predate this script.
             if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
+          - run: python3 -B scripts/test-build-routing.py
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-build-routing.py') != '' }}
           # Nothing builds the packaged crates, and releases publish them with
           # --no-verify, so a file missing from `include` breaks `cargo install`.
           - run: python3 scripts/test-check-crate-includes.py

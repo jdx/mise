@@ -7,6 +7,15 @@ import time
 from datetime import datetime, timezone
 
 
+# Job names start with the job in test.yml that calls test-impl.yml.
+# Branches from before its rename still use "trusted".
+CHECKS = {
+    f"{caller} / {check}"
+    for caller in ("maintainer", "trusted")
+    for check in ("lint", "e2e")
+}
+
+
 def api(path):
     return json.loads(
         subprocess.check_output(
@@ -54,7 +63,7 @@ def route(number, now, fetch=api):
             # Jobs blocked on dependencies may have no runner labels yet.
             if job["status"] in ("completed", "waiting", "requested"):
                 continue
-            if job["name"] not in ("trusted / lint", "trusted / e2e"):
+            if job["name"] not in CHECKS:
                 continue
             if job["run_attempt"] != run["run_attempt"]:
                 raise ValueError("stale attempt")

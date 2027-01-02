@@ -1,8 +1,10 @@
+import re
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 
-from linux_overflow import route
+from linux_overflow import CHECKS, route
 
 
 class Overflow(unittest.TestCase):
@@ -12,7 +14,7 @@ class Overflow(unittest.TestCase):
             run_id=1,
             run_attempt=1,
             status="queued",
-            name="trusted / lint",
+            name="maintainer / lint",
             labels=[
                 "namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache"
             ],
@@ -56,7 +58,7 @@ class Overflow(unittest.TestCase):
                 dict(
                     self.job,
                     id=3,
-                    name="trusted / e2e",
+                    name="maintainer / e2e",
                     labels=["ubuntu-latest"],
                     status="in_progress",
                 ),
@@ -65,19 +67,40 @@ class Overflow(unittest.TestCase):
         self.assertEqual(self.choose(6), {"e2e": 1})
 
     def test_waiting_for_dependencies(self):
-        waiting = dict(self.job, id=3, name="trusted / e2e", labels=[], status="waiting")
+        waiting = dict(self.job, id=3, name="maintainer / e2e", labels=[], status="waiting")
         self.jobs.update(total_count=2, jobs=[self.job, waiting])
         self.assertEqual(self.choose(), {"lint": 0, "e2e": 5})
 
     def test_pending_group(self):
-        pending = dict(self.job, id=3, name="trusted / e2e", status="pending")
+        pending = dict(self.job, id=3, name="maintainer / e2e", status="pending")
         self.jobs.update(total_count=2, jobs=[self.job, pending])
         for labels in ([], ["ubuntu-latest"]):
             pending["labels"] = labels
             self.assertEqual(self.choose(6), {"e2e": 1})
 
+    def test_old_job_names(self):
+        self.job["name"] = self.pages["jobs/2"]["name"] = "trusted / lint"
+        self.assertEqual(self.choose(), {"lint": 0, "e2e": 5})
+
+    def test_names_match_the_workflow(self):
+        # Renaming the caller must not silently hide its queue.
+        workflow = Path(__file__).parents[1] / ".github/workflows/test.yml"
+        jobs = re.split(r"^  ([\w-]+):\n", workflow.read_text(), flags=re.M)
+        callers = [
+            name
+            for name, body in zip(jobs[1::2], jobs[2::2])
+            if re.search(r"^      trusted: true$", body, flags=re.M)
+        ]
+        self.assertTrue(callers)
+        for caller in callers:
+            self.assertLessEqual({f"{caller} / lint", f"{caller} / e2e"}, CHECKS)
+
     def test_unrelated(self):
-        for name in ("untrusted / lint", "trusted / windows-lint", "trusted / unit"):
+        for name in (
+            "hosted / lint",
+            "maintainer / windows-lint",
+            "maintainer / unit",
+        ):
             self.job["name"] = name
             self.assertEqual(self.choose(), {})
 
