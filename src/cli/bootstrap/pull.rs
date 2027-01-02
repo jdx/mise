@@ -1358,6 +1358,15 @@ fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// Refuses to remove the files of an installed service without root.
+#[cfg(unix)]
+fn check_may_remove(service_files: &[PathBuf], privileged: bool) -> Result<()> {
+    if !service_files.is_empty() && !privileged {
+        bail!("removing the pull service needs root: run it with sudo");
+    }
+    Ok(())
+}
+
 impl BootstrapPullUninstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
@@ -1417,9 +1426,7 @@ impl BootstrapPullUninstall {
     #[cfg(unix)]
     fn uninstall_service(paths: &Paths) -> Result<Option<fslock::LockFile>> {
         let files = pull::installed_service_files();
-        if !files.is_empty() && !pull::is_privileged()? {
-            bail!("removing the pull service needs root: run it with sudo");
-        }
+        check_may_remove(&files, pull::is_privileged()?)?;
         let mut problems = vec![];
         if cfg!(target_os = "macos")
             && let Err(err) = launchd_bootout()
@@ -2557,6 +2564,16 @@ mod tests {
         assert!(message.contains("files were kept"));
         assert!(message.contains("same options"));
         assert!(!message.contains("--purge"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_an_installed_service_needs_root() {
+        let installed = [PathBuf::from("/service")];
+        let error = check_may_remove(&installed, false).unwrap_err();
+        assert!(error.to_string().contains("needs root"));
+        assert!(check_may_remove(&installed, true).is_ok());
+        assert!(check_may_remove(&[], false).is_ok());
     }
 
     #[test]
