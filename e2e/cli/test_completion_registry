@@ -36,10 +36,10 @@ cat >registry-default/mise.toml <<'EOF'
 [tools]
 kubectl = "1.0.0"
 EOF
-assert_contains "mise -C registry-default hook-env -s bash --force" "__mise_complete_kubectl"
+assert_contains "mise -C registry-default hook-env --completions -s bash --force" "__mise_complete_kubectl"
 assert "mise -C registry-default completion bash --tool kubectl" "complete -W 'completion-bash' kubectl"
 # Like the table, the registry's completions are experimental.
-assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env -s bash --force 2>&1" "__mise_complete_kubectl"
+assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env --completions -s bash --force 2>&1" "__mise_complete_kubectl"
 assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "completions for kubectl from mise's registry are experimental"
 # --install keeps the stub, and says why it has nothing to load.
 assert_contains "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl --install --force 2>&1" "from mise's registry are experimental"
@@ -54,13 +54,13 @@ cat >registry-shadowed/mise.toml <<'EOF'
 "http:impostor" = "1.0.0"
 kubectl = "1.0.0"
 EOF
-assert_not_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+assert_not_contains "mise -C registry-shadowed hook-env --completions -s bash --force" "__mise_complete_kubectl"
 cat >registry-shadowed/mise.toml <<'EOF'
 [tools]
 kubectl = "1.0.0"
 "http:impostor" = "1.0.0"
 EOF
-assert_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+assert_contains "mise -C registry-shadowed hook-env --completions -s bash --force" "__mise_complete_kubectl"
 
 # The config has the last word over the registry.
 cat >registry-replaced/mise.toml <<'EOF'
@@ -78,7 +78,7 @@ kubectl = "1.0.0"
 [completions]
 kubectl = false
 EOF
-assert_not_contains "mise -C registry-off hook-env -s bash --force" "__mise_complete_kubectl"
+assert_not_contains "mise -C registry-off hook-env --completions -s bash --force" "__mise_complete_kubectl"
 assert_fail "mise -C registry-off completion bash --tool kubectl" "turns off completions for kubectl"
 
 # The registry gives the command line of the latest release. An older version
@@ -136,14 +136,14 @@ set -eu
 cd "$FIXTURE_ROOT/$PROJECT"
 complete -W original kubectl
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p kubectl
 # Readline calls the loader and retries after status 124. Before 4.1 bash
 # does not retry, and the loader runs the registration itself.
 __mise_complete_kubectl || test "$?" = 124
 complete -p kubectl
 cd ../empty
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p kubectl
 BASH
   PROJECT=$project bash --noprofile --norc bash-fallback >bash-fallback.out
@@ -165,7 +165,7 @@ set -eu
 cd "$FIXTURE_ROOT/registry-broken"
 complete -W original kubectl
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 cp mise.toml mise.toml.good
 printf '[tools\n' >mise.toml
 __mise_complete_kubectl || test "$?" = 124
@@ -192,7 +192,7 @@ compadd() { print -r -- "$@"; }
 _probe() { compadd original-candidate; }
 compdef _probe probe
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 cp mise.toml mise.toml.good
 printf '[tools\n' >mise.toml
 _probe
@@ -209,7 +209,7 @@ if command -v fish >/dev/null; then
 cd "$FIXTURE_ROOT/probe-broken"
 complete -c probe -f -a original
 mise activate fish | source
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 cp mise.toml mise.toml.good
 printf '[tools\n' >mise.toml
 echo "broken:"(complete -C 'probe ')
@@ -239,7 +239,7 @@ set -eu
 cd "$FIXTURE_ROOT/refused"
 complete -W 'orig1 orig2' probe
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 complete -p probe
 __mise_complete_probe || test "$?" = 124
 complete -p probe
@@ -275,7 +275,7 @@ compadd() { print -r -- "$@"; }
 _original_quiet() { compadd original-candidate; }
 compdef _original_quiet quiet
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 _quiet
 print -r -- "still:${_comps[quiet]}"
 ZSH
@@ -294,13 +294,13 @@ compadd() { print -r -- "$@"; }
 _kubectl() { compadd original-candidate; }
 compdef _kubectl kubectl
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 [[ ${functions[_kubectl]} == *"mise completion zsh"* ]] && print -r -- loader-registered
 _kubectl
 [[ ${functions[_kubectl]} == *original-candidate* ]] && print -r -- original-restored
 _kubectl
 cd ../empty
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 print -r -- "after-leaving:${_comps[kubectl]}"
 ZSH
 assert_contains 'cat zsh-fallback.out' 'loader-registered'
@@ -318,7 +318,7 @@ set -eu
 cd "$FIXTURE_ROOT/registry-old"
 source "${BASH_STUB/#\~/$HOME}"
 eval "$(mise activate bash)"
-eval "$(mise hook-env -s bash --force)"
+eval "$(mise hook-env --completions -s bash --force)"
 __mise_complete_kubectl && echo "status:0" || echo "status:$?"
 complete -p kubectl
 BASH
@@ -339,7 +339,7 @@ compstate[nmatches]=0
 compadd() { print -r -- "$@"; }
 print -r -- "before:${_comps[kubectl]}"
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 _kubectl
 print -r -- "finished"
 ZSH
@@ -363,7 +363,7 @@ compstate[nmatches]=0
 compadd() { print -r -- "$@"; }
 print -r -- "before:${_comps[kubectl]}"
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 [[ ${functions[_kubectl]} == *"mise completion zsh"* ]] && print -r -- loader-registered
 _kubectl
 _kubectl
@@ -417,7 +417,7 @@ compinit -i -D
 typeset -A compstate
 compstate[nmatches]=0
 eval "$(mise activate zsh)"
-eval "$(mise hook-env -s zsh --force)"
+eval "$(mise hook-env --completions -s zsh --force)"
 _eager
 _eager
 ZSH
@@ -439,7 +439,7 @@ if command -v fish >/dev/null; then
 cd "$FIXTURE_ROOT/registry-old"
 complete -c kubectl -f -a original
 mise activate fish | source
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 echo first:(complete -C 'kubectl ' | string join ,)
 echo second:(complete -C 'kubectl ' | string join ,)
 complete -c kubectl
@@ -450,7 +450,7 @@ FISH
   fish --no-config <<'FISH' >fish-nothing-saved.out
 cd "$FIXTURE_ROOT/registry-old"
 mise activate fish | source
-mise hook-env -s fish --force | source
+mise hook-env --completions -s fish --force | source
 complete -C 'kubectl ' >/dev/null
 complete -c kubectl
 FISH
@@ -464,7 +464,7 @@ $mise = (Get-Command mise -CommandType Application | Select-Object -First 1).Sou
 Set-Location "$env:FIXTURE_ROOT/registry-old"
 Register-ArgumentCompleter -Native -CommandName kubectl -ScriptBlock { 'original' }
 & $mise activate pwsh | Out-String | Invoke-Expression
-& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+& $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 if (-not (Test-Path Function:__mise_load_kubectl)) { throw 'missing completion registration' }
 'first:' + ((TabExpansion2 -inputScript 'kubectl ' -cursorColumn 8).CompletionMatches.CompletionText -join ',')
 'second:' + ((TabExpansion2 -inputScript 'kubectl ' -cursorColumn 8).CompletionMatches.CompletionText -join ',')

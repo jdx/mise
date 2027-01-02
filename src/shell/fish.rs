@@ -26,6 +26,17 @@ impl Shell for Fish {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
+        let completions = if opts.completions {
+            out.push_str(indoc::indoc! {r#"
+                set -g __mise_completions
+                if status is-interactive
+                    set -g -- __mise_completions --completions
+                end
+            "#});
+            " $__mise_completions"
+        } else {
+            ""
+        };
 
         // much of this is from direnv
         // https://github.com/direnv/direnv/blob/cb5222442cb9804b1574954999f6073cc636eff0/internal/cmd/shell_fish.go#L14-L36
@@ -69,14 +80,14 @@ impl Shell for Fish {
             out.push_str(&formatdoc! {r#"
 
             function __mise_env_eval --description {description};
-                {exe} hook-env{flags} --shell-pid $fish_pid -s fish $argv | source;
+                {exe} hook-env{flags}{completions} --shell-pid $fish_pid -s fish $argv | source;
 
                 if test "$mise_fish_mode" != "disable_arrow";
                     function __mise_cd_hook --on-variable PWD --description {description};
                         if test "$mise_fish_mode" = "eval_after_arrow";
                             set -g __mise_env_again 0;
                         else;
-                            {exe} hook-env{flags} --shell-pid $fish_pid -s fish | source;
+                            {exe} hook-env{flags}{completions} --shell-pid $fish_pid -s fish | source;
                         end;
                     end;
                 end;
@@ -97,7 +108,7 @@ impl Shell for Fish {
             function __mise_env_eval_2 --on-event fish_preexec --description {description};
                 if set -q __mise_env_again;
                     set -e __mise_env_again;
-                    {exe} hook-env{flags} --shell-pid $fish_pid -s fish | source;
+                    {exe} hook-env{flags}{completions} --shell-pid $fish_pid -s fish | source;
                     echo;
                 end;
 
@@ -126,7 +137,7 @@ impl Shell for Fish {
             function fish_command_not_found
                 if string match -qrv -- '^(?:.*/)?(?:mise|mise-[^/]*)$' $argv[1] &&
                     {exe} hook-not-found -s fish -- $argv[1]
-                    {exe} hook-env{flags} --shell-pid $fish_pid -s fish | source
+                    {exe} hook-env{flags}{completions} --shell-pid $fish_pid -s fish | source
                 else if functions -q __mise_fish_command_not_found
                     __mise_fish_command_not_found $argv
                 else
@@ -352,6 +363,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(fish.activate(opts));

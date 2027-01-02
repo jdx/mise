@@ -9,7 +9,7 @@ assert 'mise completion bash --tool mise' "$(mise completion bash)"
 if [[ $(uname -s) == Linux ]]; then
   mkdir current
   ln -s "$(type -P mise)" current/mise
-  assert_contains '"$PWD/current/mise" hook-env -s bash --force' "/current/mise __complete_word__"
+  assert_contains '"$PWD/current/mise" hook-env --completions -s bash --force' "/current/mise __complete_word__"
 fi
 
 mkdir shadow
@@ -22,10 +22,10 @@ bash --noprofile --norc <<'BASH'
 set -e
 complete -W original mise
 original=$(complete -p mise)
-eval "$(MISE_EXPERIMENTAL=0 mise hook-env -s bash --force)"
+eval "$(MISE_EXPERIMENTAL=0 mise hook-env --completions -s bash --force)"
 [[ $(complete -p mise) == "$original" ]]
 eval "$(mise activate bash)"
-for i in 1 2; do eval "$(command mise hook-env -s bash --force)"; done
+for i in 1 2; do eval "$(command mise hook-env --completions -s bash --force)"; done
 read -r _ _ loader _ <<<"$(complete -p mise)"
 COMP_LINE='mise activ'
 COMP_POINT=${#COMP_LINE}
@@ -39,14 +39,14 @@ PATH="$PWD/shadow:$PATH"
 PATH=$original_path
 [[ ${COMPREPLY[*]} == 'activate ' ]]
 cd off
-eval "$(command mise hook-env -s bash --force)"
+eval "$(command mise hook-env --completions -s bash --force)"
 [[ $(complete -p mise) == "$original" ]]
 BASH
 
 zsh -f <<'ZSH' >zsh.out
 set -e
 eval "$(mise activate zsh)"
-for i in 1 2; do eval "$(command mise hook-env -s zsh --force)"; done
+for i in 1 2; do eval "$(command mise hook-env --completions -s zsh --force)"; done
 (( ! $+functions[compdef] ))
 autoload -Uz compinit
 compinit -i -D
@@ -69,7 +69,7 @@ if command -v fish >/dev/null; then
 complete -c mise -f -a original
 mise activate fish | source
 for i in 1 2
-    command mise hook-env -s fish --force | source
+    command mise hook-env --completions -s fish --force | source
 end
 complete -C 'mise activ' | cut -f1
 command mise deactivate | source
@@ -85,7 +85,7 @@ $mise = (Get-Command mise).Source
 Register-ArgumentCompleter -Native -CommandName mise -ScriptBlock { 'original' }
 & $mise activate pwsh | Out-String | Invoke-Expression
 foreach ($i in 1,2) {
-    & $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+    & $mise hook-env --completions -s pwsh --force | Out-String | Invoke-Expression
 }
 (TabExpansion2 'mise activ' 10).CompletionMatches.CompletionText
 & $mise deactivate | Out-String | Invoke-Expression
@@ -107,7 +107,7 @@ cat >custom/mise.toml <<'TOML'
 [completions]
 mise = "mise completion {shell}"
 TOML
-assert_contains "mise -C custom hook-env -s bash --force" "__mise_complete_mise"
+assert_contains "mise -C custom hook-env --completions -s bash --force" "__mise_complete_mise"
 assert "mise -C custom completion bash --tool mise" "complete -W custom mise"
 
 # A global completion file also takes precedence without a managed tool.
@@ -117,5 +117,5 @@ cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
 [completions]
 mise = { file = "$PWD/mise.bash", shells = ["bash"] }
 EOF
-assert_contains 'mise hook-env -s bash --force' '__mise_complete_mise'
+assert_contains 'mise hook-env --completions -s bash --force' '__mise_complete_mise'
 assert 'mise completion bash --tool mise' 'complete -W global mise'

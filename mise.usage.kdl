@@ -286,6 +286,14 @@ Use `mise exec -- command` for scripts and CI that do not need interactive hooks
 The `status.*` settings control the messages mise prints when you change
 directories.
 """#
+    flag --completions help="Register completions for mise and the active tools" overrides=--no-completions {
+        long_help #"""
+Register completions for mise and the active tools
+
+Works in bash, zsh, fish and PowerShell, and only in an interactive shell that no AI agent runs. Registering them adds time to shell startup and to each directory change. To always do this, set `activate_completions = true`. See https://mise.jdx.dev/dev-tools/packslip-resources.html#completions.
+"""#
+    }
+    flag --no-completions help="Do not register completions, even with `activate_completions = true`" overrides=--completions
     flag "-q --quiet" help="Suppress non-error messages from the hook that runs at each prompt"
     flag "-s --shell" help="Shell type to generate the script for" hide=#true {
         arg <SHELL> {
@@ -5819,6 +5827,13 @@ The shell hook that `mise activate` installs runs this command.
     flag --status help="Show \"mise: <TOOL>@<VERSION>\" message when changing directories" hide=#true
     flag --shell-pid hide=#true {
         arg <SHELL_PID>
+    }
+    flag --completions help="Register shell completions, as `mise activate --completions` asks for" hide=#true {
+        long_help #"""
+Register shell completions, as `mise activate --completions` asks for
+
+Ignored when an AI agent runs the shell, and with `--env-only`.
+"""#
     }
     flag --env-only help="Print only what sets up tools and `[env]`" env=__MISE_HOOK_ENV_ONLY {
         long_help #"""

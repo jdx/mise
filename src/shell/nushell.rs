@@ -263,6 +263,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(nushell.activate(opts));
@@ -303,6 +304,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: "".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![ActivatePrelude::Set(
                 "__MISE_ENV_CACHE_KEY".into(),
                 "c2VjcmV0LWtleQ==".into(),
@@ -320,6 +322,7 @@ mod tests {
             exe: Path::new(r#"/a "b"\c/mise"#).to_path_buf(),
             flags: "".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         let out = nushell.activate(opts);

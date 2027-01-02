@@ -27,6 +27,15 @@ impl Shell for Pwsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
+        // Completions are registered when the first one is asked for, so a script or a command never
+        // pays for them. Every activation sets both variables, because the functions of an earlier
+        // one stay.
+        out.push_str(&formatdoc! {r#"
+            $Global:__mise_completions = @()
+            $Global:__mise_tab_completions = @({})
+            "#,
+            if opts.completions { "'--completions'" } else { "" }
+        });
         out.push_str(&formatdoc! {r#"
             $env:MISE_SHELL = 'pwsh'
             if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {{
@@ -169,7 +178,7 @@ impl Shell for Pwsh {
             function Global:_mise_hook {{
                 if ($env:MISE_SHELL -eq "pwsh"){{
                     $status = $global:LASTEXITCODE
-                    $output = & '{exe}' hook-env{flags} $args -s pwsh | Out-String
+                    $output = & '{exe}' hook-env{flags} $Global:__mise_completions $args -s pwsh | Out-String
                     if ($output -and $output.Trim()) {{
                         $output | Invoke-Expression
                     }}
@@ -266,6 +275,45 @@ impl Shell for Pwsh {
             _mise_hook
             "#});
         }
+        if opts.completions && !opts.no_hook_env {
+            // PowerShell and PSReadLine call this function for every completion, and nothing else
+            // does, so this needs neither a guess at whether the session is interactive nor the
+            // prompt, which tools such as Starship replace.
+            out.push_str(indoc::indoc! {r#"
+                if ((Test-Path Function:\TabExpansion2) -and -not (Test-Path variable:global:__mise_pwsh_previous_tab_expansion)) {
+                    $Global:__mise_pwsh_previous_tab_expansion = $function:TabExpansion2
+                    # The parameters are those of the function it wraps.
+                    function Global:TabExpansion2 {
+                        [CmdletBinding(DefaultParameterSetName = 'ScriptInputSet')]
+                        [OutputType([System.Management.Automation.CommandCompletion])]
+                        param(
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Mandatory = $true, Position = 0)]
+                            [AllowEmptyString()]
+                            [string] $inputScript,
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Position = 1)]
+                            [int] $cursorColumn,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 0)]
+                            [System.Management.Automation.Language.Ast] $ast,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 1)]
+                            [System.Management.Automation.Language.Token[]] $tokens,
+                            [Parameter(ParameterSetName = 'AstInputSet', Mandatory = $true, Position = 2)]
+                            [System.Management.Automation.Language.IScriptPosition] $positionOfCursor,
+                            [Parameter(ParameterSetName = 'ScriptInputSet', Position = 2)]
+                            [Parameter(ParameterSetName = 'AstInputSet', Position = 3)]
+                            [Hashtable] $options = $null
+                        )
+                        if ($Global:__mise_tab_completions.Count -ne $Global:__mise_completions.Count) {
+                            $Global:__mise_completions = $Global:__mise_tab_completions
+                            if (Test-Path -Path Function:\_mise_hook) {
+                                # What it prints must not end up among the completions.
+                                _mise_hook --force | Out-Null
+                            }
+                        }
+                        & $Global:__mise_pwsh_previous_tab_expansion @PSBoundParameters
+                    }
+                }
+            "#});
+        }
         if Settings::get().not_found_auto_install {
             out.push_str(&formatdoc! {r#"
             if (-not (Test-Path variable:global:__mise_pwsh_command_not_found)){{
@@ -327,7 +375,7 @@ impl Shell for Pwsh {
                                     # the TTL fast path returns before the check that would
                                     # notice it, and the handoff below would find nothing.
                                     if ($env:MISE_SHELL -eq "pwsh"){{
-                                        $output = & '{exe}' hook-env{flags} --force -s pwsh | Out-String
+                                        $output = & '{exe}' hook-env{flags} $Global:__mise_completions --force -s pwsh | Out-String
                                         if ($output -and $output.Trim()) {{
                                             $output | Invoke-Expression
                                         }}
@@ -470,6 +518,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(pwsh.activate(opts));
@@ -484,6 +533,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         let script = Pwsh::default().activate(opts);
@@ -521,6 +571,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: true,
+            completions: false,
             prelude: vec![],
         };
         let script = Pwsh::default().activate(opts);
@@ -530,7 +581,7 @@ mod tests {
         // With the definition gone, the only `hook-env` left in the script is this refresh.
         // `--force` so an inherited `__MISE_SESSION` plus `hook_env.cache_ttl` cannot make it
         // exit early on the one call that follows a fresh install.
-        assert!(script.contains("hook-env --status --force -s pwsh"));
+        assert!(script.contains("hook-env --status $Global:__mise_completions --force -s pwsh"));
     }
 
     /// `deactivate` unsets `MISE_SHELL` but leaves the handler registered, and a
@@ -545,6 +596,7 @@ mod tests {
                 exe: Path::new("/some/dir/mise").to_path_buf(),
                 flags: " --status".into(),
                 no_hook_env,
+                completions: false,
                 prelude: vec![],
             };
             let script = Pwsh::default().activate(opts);
@@ -554,7 +606,7 @@ mod tests {
                 .find(r#"if ($env:MISE_SHELL -eq "pwsh"){"#)
                 .expect("the refresh should be gated on MISE_SHELL");
             let refresh = branch
-                .find("hook-env --status --force -s pwsh")
+                .find("hook-env --status $Global:__mise_completions --force -s pwsh")
                 .expect("the handler should refresh the environment after an install");
             assert!(gate < refresh, "the gate has to precede what it guards");
             assert!(
@@ -579,6 +631,7 @@ mod tests {
                 exe: Path::new("/some/dir/mise").to_path_buf(),
                 flags: "".into(),
                 no_hook_env,
+                completions: false,
                 prelude: vec![],
             });
 
@@ -732,6 +785,7 @@ mod tests {
             exe: Path::new(r"C:\Users\me\a$b\mise.exe").to_path_buf(),
             flags: "".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         });
         assert!(out.contains(r"& 'C:\Users\me\a$b\mise.exe'"), "{out}");

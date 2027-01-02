@@ -640,7 +640,7 @@ fn has_only_prompt_options(args: &[String]) -> bool {
         !arg.starts_with('-')
             || matches!(
                 name,
-                "-s" | "--shell" | "--shell-pid" | "--reason" | "--status"
+                "-s" | "--shell" | "--shell-pid" | "--reason" | "--status" | "--completions"
             )
     })
 }
@@ -716,6 +716,9 @@ pub struct HookEnvSession {
     /// Whether `hook-env --env-only` wrote it, which sets up no aliases and runs no hooks.
     #[serde(default)]
     pub env_only: bool,
+    /// Whether completions were asked for, as `mise activate --completions` does.
+    #[serde(default)]
+    pub completions: bool,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -1084,6 +1087,7 @@ pub async fn build_session(
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
+        completions: false,
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms(&settings) == 0,
     })
 }

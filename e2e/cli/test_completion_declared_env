@@ -28,13 +28,13 @@ cat >mise.toml <<'EOF'
 [completions]
 clicky = { run = "clicky", env = { _CLICKY_COMPLETE = "{shell}_source" }, shells = ["bash", "zsh"] }
 EOF
-assert_contains "mise hook-env -s bash --force" "__mise_complete_clicky"
+assert_contains "mise hook-env --completions -s bash --force" "__mise_complete_clicky"
 assert "mise completion bash --tool clicky" "complete -W 'from-env' clicky"
 assert_contains "mise completion zsh --tool clicky" "compdef _clicky clicky"
 assert "cat '$CALL_LOG'" "clicky bash_source
 clicky zsh_source"
 # The variable is set for the generator only, not in the shell's environment.
-assert_not_contains "mise hook-env -s bash --force" "_CLICKY_COMPLETE"
+assert_not_contains "mise hook-env --completions -s bash --force" "_CLICKY_COMPLETE"
 assert_not_contains "mise env -s bash" "_CLICKY_COMPLETE"
 
 # The script is cached, and a changed value is a new entry that runs the tool

@@ -25,6 +25,17 @@ impl Shell for Zsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
+        // Set by every activation, also without completions: the command-not-found handler of an
+        // earlier one stays and reads it. Not exported, and not a function: a shell restored from a
+        // snapshot of this one's functions has no value here, so its hooks ask for no completions.
+        out.push_str("__MISE_COMPLETIONS=\n");
+        if opts.completions {
+            out.push_str(indoc::indoc! {r#"
+                if [[ -o interactive ]]; then
+                  __MISE_COMPLETIONS=--completions
+                fi
+            "#});
+        }
 
         // much of this is from direnv
         // https://github.com/direnv/direnv/blob/cb5222442cb9804b1574954999f6073cc636eff0/internal/cmd/shell_zsh.go#L10-L22
@@ -63,7 +74,7 @@ impl Shell for Zsh {
 
             autoload -Uz add-zsh-hook
             _mise_hook() {{
-              eval "$({exe} hook-env{flags} --shell-pid $$ -s zsh "$@")";
+              eval "$({exe} hook-env{flags} ${{__MISE_COMPLETIONS:-}} --shell-pid $$ -s zsh "$@")";
             }}
             _mise_hook_env_state() {{
               # enumerate MISE_* vars with the typeset builtin rather than
@@ -128,7 +139,7 @@ impl Shell for Zsh {
                       # and an inherited `__MISE_SESSION`, the TTL fast path returns before the
                       # check that would notice it, and "$@" would fail exactly as before.
                       if [ -n "${{MISE_SHELL:-}}" ]; then
-                        eval "$({exe} hook-env{flags} --shell-pid $$ --force -s zsh)"
+                        eval "$({exe} hook-env{flags} ${{__MISE_COMPLETIONS:-}} --shell-pid $$ --force -s zsh)"
                       fi
                       "$@"
                     elif [ -n "$(declare -f _command_not_found_handler)" ]; then
@@ -216,6 +227,7 @@ mod tests {
             exe: exe.to_path_buf(),
             flags: " --status".into(),
             no_hook_env: false,
+            completions: false,
             prelude: vec![],
         };
         assert_snapshot!(zsh.activate(opts));
@@ -238,6 +250,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: true,
+            completions: false,
             prelude: vec![],
         };
         let script = Zsh::default().activate(opts);
@@ -247,7 +260,11 @@ mod tests {
         // With the definition gone, the only `hook-env` left in the script is this refresh.
         // `--force` so an inherited `__MISE_SESSION` plus `hook_env.cache_ttl` cannot make it
         // exit early on the one call that follows a fresh install.
-        assert!(script.contains("hook-env --status --shell-pid $$ --force -s zsh"));
+        assert!(
+            script.contains(
+                "hook-env --status ${__MISE_COMPLETIONS:-} --shell-pid $$ --force -s zsh"
+            )
+        );
     }
 
     /// `deactivate` unsets `MISE_SHELL` but leaves this handler registered, so an
@@ -260,6 +277,7 @@ mod tests {
                 exe: Path::new("/some/dir/mise").to_path_buf(),
                 flags: " --status".into(),
                 no_hook_env,
+                completions: false,
                 prelude: vec![],
             };
             let script = Zsh::default().activate(opts);
@@ -269,7 +287,7 @@ mod tests {
                 .find(r#"if [ -n "${MISE_SHELL:-}" ]; then"#)
                 .expect("the refresh should be gated on MISE_SHELL");
             let refresh = handler
-                .find("hook-env --status --shell-pid $$ --force -s zsh")
+                .find("hook-env --status ${__MISE_COMPLETIONS:-} --shell-pid $$ --force -s zsh")
                 .expect("the handler should refresh the environment after an install");
             assert!(gate < refresh, "the gate has to precede what it guards");
         }
@@ -285,6 +303,7 @@ mod tests {
             exe: Path::new("/some/dir/mise").to_path_buf(),
             flags: " --status".into(),
             no_hook_env: true,
+            completions: false,
             prelude: vec![],
         };
         let script = Zsh::default().activate(opts);

@@ -18,6 +18,7 @@ use crate::git::Git;
 use crate::plugins::PluginType;
 use crate::plugins::core::CORE_PLUGINS;
 use crate::registry::REGISTRY;
+use crate::shell::ShellType;
 use crate::toolset::install_state;
 use crate::toolset::{ConfigScope, ToolRequest, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::{info, style};
@@ -327,6 +328,7 @@ impl Doctor {
         if let Some(config) = &config {
             self.analyze_env_modules(config);
             self.analyze_package_json_files(config);
+            self.analyze_completions(config);
             self.analyze_plugin_drift(config);
         }
         self.analyze_backend_mismatches().await;
@@ -738,6 +740,7 @@ impl Doctor {
         }
         self.analyze_env_modules(config);
         self.analyze_package_json_files(config);
+        self.analyze_completions(config);
 
         if !env::is_activated() && !shims_on_path() {
             let shims = style::ncyan(display_path(dirs::shims()));
@@ -827,6 +830,27 @@ impl Doctor {
 
     /// A malformed `package.json` that mise reads as a version file is skipped without a message
     /// at runtime, so say so here.
+    /// Activation leaves out `[completions]` in a shell that did not ask for completions. It says
+    /// nothing about it itself, since that would repeat for every shell.
+    fn analyze_completions(&mut self, config: &Config) {
+        let shell = match *env::MISE_SHELL {
+            Some(ShellType::Bash) => "bash",
+            Some(ShellType::Zsh) => "zsh",
+            Some(ShellType::Fish) => "fish",
+            // PowerShell registers them on the first Tab, so before that they only look missing.
+            _ => return,
+        };
+        if !env::is_activated() || *env::AI_AGENT || crate::hook_env::PREV_SESSION.completions {
+            return;
+        }
+        if let Some(source) = crate::tool_completions::declared_in(config, shell) {
+            self.warnings.push(format!(
+                "activation did not register the [completions] in {}. It does so only in an interactive shell, with `mise activate --completions` or `mise settings activate_completions=true`; restart the shell after turning them on. Completions installed with `mise completion --install` work without it",
+                display_path(&source)
+            ));
+        }
+    }
+
     fn analyze_package_json_files(&mut self, config: &Arc<Config>) {
         for path in config.config_files.keys() {
             if !crate::config::config_file::idiomatic_version::package_json::is_package_json(path) {

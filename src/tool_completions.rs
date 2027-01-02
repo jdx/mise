@@ -111,6 +111,14 @@ pub(crate) fn declared(config: &Config) -> IndexMap<String, Declared> {
     found
 }
 
+/// A config that declares a completion for `shell`, leaving out the ones that are turned off.
+pub fn declared_in(config: &Config, shell: &str) -> Option<PathBuf> {
+    declared(config)
+        .into_values()
+        .find(|d| d.decl.covers(shell) && !matches!(d.decl, CompletionDecl::Off(_)))
+        .map(|d| d.source)
+}
+
 /// What the registry says about completing `command` in `shell`, for a tool installed by its
 /// registry shorthand. Part of the experimental `[completions]`, so nothing without it.
 fn registry_default(
