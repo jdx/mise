@@ -1,6 +1,16 @@
 backends = [
-  { full = "packslip:github.com/jdx/entrepot", options = { workflow = "release.yml@refs/heads/main" } },
-  "github:jdx/entrepot",
+  { full = "packslip:github.com/jdx/entrepot", platforms = [
+    "linux-arm64",
+    "linux-x64",
+    "macos-arm64",
+    "windows-x64",
+  ], options = { workflow = "release.yml@refs/heads/main" } },
+  { full = "github:jdx/entrepot", platforms = [
+    "linux-arm64",
+    "linux-x64",
+    "macos-arm64",
+    "windows-x64",
+  ] },
 ]
 bins = ["entrepot"]
 description = "Runs heavy commands on the right machine"
