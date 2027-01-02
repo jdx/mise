@@ -79,10 +79,23 @@ printf '[tools]\n%s\n' "$tool" >project/mise.toml
 mise trust project/mise.toml
 (cd project && mise reshim)
 assert_no_shim
+# A file written since a command last ran in the project counts as well.
+printf '[settings]\ndisable_tools = []\n' >project/mise.local.toml
+mise trust project/mise.local.toml
+assert_shim
+rm project/mise.local.toml
+assert_no_shim
+
 printf '[settings]\ndisable_tools = []\n[tools]\n%s\n' "$tool" >project/mise.toml
 mise trust project/mise.toml
 (cd project && mise reshim)
 assert_shim
+assert_contains "cd project && MISE_NOT_FOUND_AUTO_INSTALL=0 '$shims/dummy' --version" "This is Dummy 1.0.0"
+
+# A variable that picks another backend for one command does not count either.
+mise uninstall --all dummy
+(cd "$elsewhere" && MISE_BACKENDS_DUMMY=github:jdx/dummy MISE_DISABLE_BACKENDS=github mise reshim)
+assert_succeed "test -e '$shims/dummy'"
 assert_contains "cd project && MISE_NOT_FOUND_AUTO_INSTALL=0 '$shims/dummy' --version" "This is Dummy 1.0.0"
 
 # An installed tool keeps its shims, whatever disables it.

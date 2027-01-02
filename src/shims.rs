@@ -3030,9 +3030,18 @@ fn written_lazy_bins(
         return None;
     }
     let written: toml::Table = toml::from_str(&text).ok()?;
+    let aliases = written_aliases(&written)?;
+    let aliases = with_global_aliases(aliases, global_aliases);
+    other_project_tools(path, aliases.clone())
+        .scope(|| lazy_bins_in_toml(&written, &aliases, usable))
+}
+
+/// The `[tool_alias]` in the text of a config, without the versions, or `None` when it does not
+/// tell.
+fn written_aliases(config: &toml::Table) -> Option<AliasMap> {
     let mut aliases = AliasMap::new();
     for key in ["alias", "tool_alias"] {
-        let Some(entries) = written.get(key) else {
+        let Some(entries) = config.get(key) else {
             continue;
         };
         for (short, entry) in entries.as_table()? {
@@ -3044,9 +3053,7 @@ fn written_lazy_bins(
             aliases.insert(short.clone(), entry.try_into().ok()?);
         }
     }
-    let aliases = with_global_aliases(aliases, global_aliases);
-    other_project_tools(path, aliases.clone())
-        .scope(|| lazy_bins_in_toml(&written, &aliases, usable))
+    Some(aliases)
 }
 
 /// Whether `tool` sets a lazy option in brackets, as in `dummy[lazy=true]`.

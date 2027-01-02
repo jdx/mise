@@ -6,16 +6,19 @@
 //! project below that has settings of its own. Only config files count. A variable such as
 //! `MISE_ENABLE_TOOLS` narrows one command.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{fill_aliases, is_system_config, static_shims::is_global};
+use super::{
+    fill_aliases, is_system_config, other_project_tools, static_shims::is_global, written_aliases,
+};
 use crate::args::{BackendArg, split_bracketed_opts};
 use crate::backend;
-use crate::config::config_file::ConfigFile;
+use crate::backend::backend_type::BackendType;
 use crate::config::config_file::config_root::project_by_name;
+use crate::config::config_file::{ConfigFile, is_path_trusted};
 use crate::config::settings::SettingsPartial;
 use crate::config::{
     AliasMap, Settings, SettingsExt, TOML_CONFIG_FILENAMES, is_global_config,
@@ -53,9 +56,7 @@ impl ToolFilters {
     }
 
     /// Those in the text of a config that is not loaded, or `None` when it does not tell.
-    fn written(path: &Path) -> Option<Self> {
-        let text = file::read_config_to_string(path).ok()?;
-        let config: toml::Table = toml::from_str(&text).ok()?;
+    fn written(config: &toml::Table) -> Option<Self> {
         let mut settings = match config.get("settings") {
             Some(settings) => settings.as_table()?.clone(),
             None => return Some(Self::default()),
@@ -90,7 +91,8 @@ impl ToolFilters {
         fill(&mut self.disable_backends, &lower.disable_backends);
     }
 
-    /// Whether they leave `tool` in, where `aliases` apply.
+    /// Whether they leave `tool` in, where `aliases` apply. The scope of that project has to be
+    /// current.
     fn allow(&self, tool: &BackendArg, aliases: &AliasMap) -> bool {
         // As in `tool_enabled_for_backend`, a name can be an alias of the tool's backend.
         let names = |names: &BTreeSet<String>| {
@@ -121,6 +123,7 @@ impl ToolFilters {
 }
 
 /// A config as far as it matters here.
+#[derive(Clone)]
 struct Layer {
     path: PathBuf,
     /// The directory of the project it is in, without links in it.
@@ -132,6 +135,67 @@ struct Layer {
     loaded: bool,
 }
 
+impl Layer {
+    fn new(path: &Path, filters: Option<ToolFilters>, aliases: AliasMap, loaded: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            dir: file::canonicalize_or_self(&project_by_name(path)),
+            filters,
+            aliases,
+            loaded,
+        }
+    }
+
+    /// The config at `path`, by its text alone: nothing in it is rendered or run.
+    fn written(path: &Path, trusted: bool) -> Self {
+        let read = || {
+            // Paranoid mode does not go by a config that is not trusted.
+            if !trusted && Settings::get().paranoid.config() {
+                return None;
+            }
+            let config = toml::from_str(&file::read_config_to_string(path).ok()?).ok()?;
+            Some((ToolFilters::written(&config)?, written_aliases(&config)?))
+        };
+        match read() {
+            Some((filters, aliases)) => Self::new(path, Some(filters), aliases, trusted),
+            None => Self::new(path, None, AliasMap::new(), false),
+        }
+    }
+
+    /// Whether it can change which tools a project uses.
+    fn matters(&self) -> bool {
+        self.filters.as_ref().is_none_or(|f| !f.is_empty()) || !self.aliases.is_empty()
+    }
+
+    fn is_local(&self) -> bool {
+        (self.path.file_name().and_then(|name| name.to_str()))
+            .is_some_and(|name| name.ends_with(".local.toml"))
+    }
+
+    /// Whether this config, of an environment that is not selected, would go before `other` if
+    /// it were. In one directory, `mise.local.toml` goes before `mise.prod.toml`.
+    fn precedes(&self, other: &Self) -> bool {
+        let same_dir = match (is_global(&self.path), is_global(&other.path)) {
+            (true, false) => return false,
+            (false, true) => return true,
+            (true, true) => {
+                let system = (is_system_config(&self.path), is_system_config(&other.path));
+                if system.0 != system.1 {
+                    return system.1;
+                }
+                true
+            }
+            (false, false) => {
+                if !self.dir.starts_with(&other.dir) {
+                    return false;
+                }
+                self.dir == other.dir
+            }
+        };
+        !same_dir || self.is_local() || !other.is_local()
+    }
+}
+
 /// The configs of every project this process knows, to tell which tools each can use.
 pub(super) struct LazyFilters {
     /// Loaded configs first, and of these the ones of the current directory by precedence.
@@ -140,6 +204,8 @@ pub(super) struct LazyFilters {
     by_path: HashMap<PathBuf, usize>,
     /// The layers that a project directory has, by precedence.
     found: RefCell<HashMap<PathBuf, Arc<Vec<usize>>>>,
+    /// The same with the configs in these projects that no command has loaded yet.
+    discovered: OnceCell<Box<LazyFilters>>,
 }
 
 impl LazyFilters {
@@ -151,31 +217,58 @@ impl LazyFilters {
     ) -> Self {
         // Safe mode takes no such setting from a project.
         let counts = |path: &Path| !Settings::safe_mode() || is_global_config(path);
-        let layer = |path: &PathBuf, filters, aliases, loaded| Layer {
-            path: path.clone(),
-            dir: file::canonicalize_or_self(&project_by_name(path)),
-            filters,
-            aliases,
-            loaded,
-        };
+        let mut filters = Self::of(vec![]);
+        for (path, cf) in loaded.filter(|(path, _)| counts(path)) {
+            let own = cf.settings().map(ToolFilters::new).unwrap_or_default();
+            filters.add(Layer::new(
+                path,
+                Some(own),
+                cf.aliases_without_versions(),
+                true,
+            ));
+        }
+        for path in unread.filter(|path| counts(path)) {
+            filters.add(Layer::written(path, false));
+        }
+        filters
+    }
+
+    fn of(layers: Vec<Layer>) -> Self {
         let mut filters = Self {
             layers: vec![],
             by_path: HashMap::new(),
             found: RefCell::default(),
+            discovered: OnceCell::new(),
         };
-        for (path, cf) in loaded.filter(|(path, _)| counts(path)) {
-            let own = cf.settings().map(ToolFilters::new).unwrap_or_default();
-            filters.add(layer(path, Some(own), cf.aliases_without_versions(), true));
-        }
-        // Paranoid mode does not look into a config that is not trusted, and `existing_lazy_shims`
-        // takes no shim away while there is one.
-        if !Settings::get().paranoid.config() {
-            for path in unread.filter(|path| counts(path)) {
-                let own = ToolFilters::written(path);
-                filters.add(layer(path, own, AliasMap::new(), false));
-            }
+        for layer in layers {
+            filters.add(layer);
         }
         filters
+    }
+
+    /// Mise tracks a config once a command loads it, so a project can have a newer one, such as a
+    /// `mise.local.toml` written since.
+    fn discover(&self) -> Self {
+        let mut all = Self::of(self.layers.clone());
+        // No setting of a project counts in safe mode.
+        if Settings::safe_mode() {
+            return all;
+        }
+        let dirs: BTreeSet<PathBuf> = self
+            .layers
+            .iter()
+            .filter(|layer| !is_global(&layer.path))
+            .map(|layer| project_by_name(&layer.path))
+            .collect();
+        for dir in dirs {
+            for path in load_config_paths_from(&dir, &TOML_CONFIG_FILENAMES, false) {
+                if !all.by_path.contains_key(&file::canonicalize_or_self(&path)) {
+                    let trusted = is_global_config(&path) || is_path_trusted(&path);
+                    all.add(Layer::written(&path, trusted));
+                }
+            }
+        }
+        all
     }
 
     fn add(&mut self, layer: Layer) {
@@ -188,6 +281,17 @@ impl LazyFilters {
 
     /// Whether `tool`, which the config at `path` declares, can be used somewhere.
     pub(super) fn usable(&self, tool: &BackendArg, path: &Path) -> Usable {
+        match self.usable_by_known(tool, path) {
+            Usable::Yes => Usable::Yes,
+            // Looking through every project takes a while, so do it only before a shim goes.
+            Usable::Maybe | Usable::No => self
+                .discovered
+                .get_or_init(|| Box::new(self.discover()))
+                .usable_by_known(tool, path),
+        }
+    }
+
+    fn usable_by_known(&self, tool: &BackendArg, path: &Path) -> Usable {
         let narrows = |layer: &Layer| layer.filters.as_ref().is_none_or(|f| !f.is_empty());
         if !self.layers.iter().any(narrows) {
             return Usable::Yes;
@@ -199,7 +303,7 @@ impl LazyFilters {
         let places: Vec<Vec<usize>> = std::iter::once(own)
             .chain(
                 (0..self.layers.len())
-                    .filter(|i| *i != own && narrows(&self.layers[*i]))
+                    .filter(|i| *i != own && self.layers[*i].matters())
                     .filter(|i| self.applies_at(own, *i)),
             )
             .map(|place| self.layers_at(place, own))
@@ -207,7 +311,7 @@ impl LazyFilters {
         let allowed = |unread: bool| {
             places
                 .iter()
-                .any(|place| self.allowed_at(place, tool, unread))
+                .any(|place| self.allowed_at(place, tool, path, unread))
         };
         if allowed(false) {
             Usable::Yes
@@ -242,12 +346,9 @@ impl LazyFilters {
         // A config of an environment that is not selected is not found.
         for missing in [own, place] {
             if !layers.contains(&missing) {
-                let dir = &self.layers[missing].dir;
-                let global = is_global(&self.layers[missing].path);
-                let at = layers.iter().position(|i| {
-                    let layer = &self.layers[*i];
-                    is_global(&layer.path) || !global && dir.starts_with(&layer.dir)
-                });
+                let at = layers
+                    .iter()
+                    .position(|i| self.layers[missing].precedes(&self.layers[*i]));
                 layers.insert(at.unwrap_or(layers.len()), missing);
             }
         }
@@ -271,7 +372,7 @@ impl LazyFilters {
 
     /// Whether the configs in `place` leave `tool` in. With `unread`, those this process does not
     /// trust count too.
-    fn allowed_at(&self, place: &[usize], tool: &BackendArg, unread: bool) -> bool {
+    fn allowed_at(&self, place: &[usize], tool: &BackendArg, path: &Path, unread: bool) -> bool {
         let mut filters = ToolFilters::default();
         let mut aliases = AliasMap::new();
         for layer in place.iter().map(|i| &self.layers[*i]) {
@@ -284,7 +385,7 @@ impl LazyFilters {
             filters.fill(own);
             fill_aliases(&mut aliases, layer.aliases.clone());
         }
-        filters.allow(tool, &aliases)
+        other_project_tools(path, aliases.clone()).scope(|| filters.allow(tool, &aliases))
     }
 }
 
@@ -292,27 +393,28 @@ impl BackendArg {
     /// Whether `allowed` accepts a backend this tool can be installed with. A registry tool falls
     /// back to the next one of its entry.
     fn has_backend_allowed_by(&self, allowed: impl Fn(&str) -> bool) -> bool {
-        let current = self.backend_type();
-        // It may be a plugin that is not known here.
-        let Some(key) = current.disable_key() else {
-            return self
-                .registry_fallback()
-                .is_none_or(|tool| tool.has_backend_allowed_by(allowed));
-        };
-        allowed(key)
-            || self
-                .registry_fallback()
-                .is_some_and(|tool| tool.has_backend_allowed_by(allowed))
-    }
-
-    /// The registry entry that picks this tool's backend, unless an alias does.
-    fn registry_fallback(&self) -> Option<&'static crate::registry::RegistryTool> {
-        let aliased = self.tool_alias().is_some_and(|alias| {
-            split_bracketed_opts(&alias)
+        let alias = self.tool_alias().filter(|alias| {
+            split_bracketed_opts(alias)
                 .map_or(alias.as_str(), |(name, _)| name)
                 .contains(':')
         });
-        (!aliased).then(|| self.registry_tool()).flatten()
+        let registry = match alias {
+            Some(_) => None,
+            None => self.registry_tool(),
+        };
+        // `MISE_BACKENDS_<TOOL>` is for one command, as the other variables are.
+        let current = match &alias {
+            _ if !self.has_env_backend_override() => self.backend_type(),
+            Some(alias) => BackendArg::from(alias).backend_type(),
+            None => BackendType::Unknown,
+        };
+        match (current.disable_key(), registry) {
+            (Some(key), _) if allowed(key) => true,
+            (_, Some(tool)) => tool.has_backend_allowed_by(allowed),
+            (Some(_), None) => false,
+            // It may be a plugin that is not known here.
+            (None, None) => true,
+        }
     }
 }
 
@@ -468,5 +570,53 @@ mod tests {
         assert!(usable(tool.short, "disable_backends = ['aqua']"));
         assert!(usable(tool.short, "disable_backends = ['github']"));
         assert!(!usable(tool.short, "enable_backends = ['not-one']"));
+    }
+
+    #[test]
+    fn a_file_keeps_its_place_when_its_environment_is_not_selected() {
+        let layer = |path: &str| Layer::new(Path::new(path), None, AliasMap::new(), true);
+        for (first, second) in [
+            ("/a/mise.prod.toml", "/a/mise.toml"),
+            ("/a/mise.local.toml", "/a/mise.prod.toml"),
+            ("/a/mise.prod.local.toml", "/a/mise.local.toml"),
+            ("/a/b/mise.prod.toml", "/a/mise.local.toml"),
+        ] {
+            assert!(layer(first).precedes(&layer(second)), "{first} {second}");
+        }
+        for (first, second) in [
+            ("/a/mise.prod.toml", "/a/mise.local.toml"),
+            ("/a/mise.prod.local.toml", "/a/b/mise.toml"),
+        ] {
+            assert!(!layer(first).precedes(&layer(second)), "{first} {second}");
+        }
+    }
+
+    #[test]
+    fn aliases_apply_where_a_config_does() {
+        let github = "github:jdx/mine";
+        let only_mine = "[settings]\nenable_tools = ['mine']\n";
+        let alias = "[tool_alias]\nmine = 'github:jdx/mine'\n";
+        // A project below can have the alias that an allowlist above names.
+        let parent = ("a/.test.mise.toml", only_mine);
+        let child = ("a/b/.test.mise.toml", alias);
+        let projects = Projects::new(&[parent], &[]);
+        assert_eq!(projects.usable(github, parent.0), Usable::No);
+        let projects = Projects::new(&[parent, child], &[]);
+        assert_eq!(projects.usable(github, parent.0), Usable::Yes);
+        let projects = Projects::new(&[parent], &[child]);
+        assert_eq!(projects.usable(github, parent.0), Usable::Maybe);
+        // An alias of another alias resolves there too.
+        let chained = format!("{only_mine}[tool_alias]\nmine = 'node'\nnode = 'github:jdx/node'\n");
+        let projects = Projects::new(&[(parent.0, &chained)], &[]);
+        assert_eq!(projects.usable("node", parent.0), Usable::Yes);
+    }
+
+    #[test]
+    fn a_config_that_no_command_has_loaded_yet_is_found() {
+        let projects = Projects::new(&[("a/.test.mise.toml", OFF)], &[]);
+        assert_eq!(projects.usable("dummy", "a/.test.mise.toml"), Usable::No);
+        // It goes before the one beside it. Whether it is trusted here does not matter.
+        std::fs::write(projects.dir.path().join("a/test.config.toml"), ON).unwrap();
+        assert_ne!(projects.usable("dummy", "a/.test.mise.toml"), Usable::No);
     }
 }

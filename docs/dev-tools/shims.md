@@ -627,8 +627,9 @@ deleted, or once nothing can use it there because of
 [`disable_backends`](/configuration/settings.html#disable_backends) or
 [`enable_backends`](/configuration/settings.html#enable_backends). Reshim goes by
 the config files of each project, so a project that sets `disable_tools = []`
-keeps the shim of a tool that global config disables. It ignores these settings
-in variables such as `MISE_DISABLE_TOOLS`, which narrow one command. If mise cannot tell which lazy tools another project's config declares,
+keeps the shim of a tool that global config disables. A variable such as
+`MISE_DISABLE_TOOLS` narrows one command, so it never removes the shim of a tool
+that the config files allow. If mise cannot tell which lazy tools another project's config declares,
 for example because the file is not valid TOML, reshim keeps every existing shim
 until it can.
 
