@@ -130,12 +130,15 @@ impl SystemImport {
         }
 
         let config = Config::get().await?;
-        let requested = formulae
+        let mut requested = formulae
             .iter()
             .map(|formula| formula.config_key())
             .collect();
         let (existing_global_paths, has_new_global_entries) =
-            self.global_write_paths(&config, &requested);
+            self.global_write_paths(&config, &mut requested)?;
+        if requested.is_empty() {
+            return Ok(());
+        }
         let path = resolve_target_config_path(ConfigPathOptions {
             global: self.global,
             path: self.path.clone(),
@@ -159,7 +162,7 @@ impl SystemImport {
             MiseToml::init(&path)
         };
         let target = cf.bootstrap_config().unwrap_or_default();
-        let repeated = system::repeat::package_blocks(&target, &path)?;
+        let repeated = system::bootstrap_host::package_blocks_for_edit(&config, &cf).await?;
         let target_packages = target.packages;
         // A skipped formula is left as it is, not recorded: skipped by the file
         // written to or one below it, under its own key or one that resolves to
@@ -180,7 +183,8 @@ impl SystemImport {
                 let target_skips = target_packages
                     .get(&key)
                     .is_some_and(PackageTomlConfig::is_skip);
-                !repeated.contains_key(&key)
+                requested.contains(&key)
+                    && !repeated.contains_key(&key)
                     && !target_skips
                     && key.split_once(':').is_none_or(|(manager, name)| {
                         !skipped.contains(&(manager.to_string(), name.to_string()))
@@ -251,21 +255,24 @@ impl SystemImport {
     fn global_write_paths(
         &self,
         config: &Config,
-        requested: &BTreeSet<String>,
-    ) -> (IndexSet<PathBuf>, bool) {
+        requested: &mut BTreeSet<String>,
+    ) -> Result<(IndexSet<PathBuf>, bool)> {
         if !(self.global || env::in_home_dir()) || self.path.is_some() || self.env.is_some() {
-            return (Default::default(), false);
+            return Ok((Default::default(), false));
         }
         let mut paths = IndexSet::new();
         let mut existing = BTreeSet::new();
-        let files = system::bootstrap_host::view_map_of(config, &config.config_files);
-        for (path, cf) in &files {
-            if !crate::config::is_global_config(path)
-                || crate::config::is_system_config(path)
-                || crate::config::is_override_config(path)
-            {
-                continue;
+        let globals = config.config_files.iter().filter(|(path, _)| {
+            crate::config::is_global_config(path)
+                && !crate::config::is_system_config(path)
+                && !crate::config::is_override_config(path)
+        });
+        for (_, cf) in globals.clone() {
+            for key in system::bootstrap_host::loaded_package_blocks(config, cf.as_ref())?.keys() {
+                requested.remove(key);
             }
+        }
+        for (path, cf) in globals {
             if let Some(bootstrap) = cf.bootstrap_config() {
                 for spec in bootstrap.packages.keys() {
                     if requested.contains(spec) {
@@ -275,7 +282,7 @@ impl SystemImport {
                 }
             }
         }
-        (paths, existing.len() != requested.len())
+        Ok((paths, existing.len() != requested.len()))
     }
 
     #[cfg(not(unix))]

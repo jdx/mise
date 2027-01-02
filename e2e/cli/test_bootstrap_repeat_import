@@ -25,3 +25,15 @@ assert_succeed "mise bootstrap packages import --manager brew --all"
 assert_not_contains "cat mise.toml" "brew:jq"
 assert_contains "cat mise.toml" "brew:curl"
 assert_contains "cat mise.toml" 'os = "macos"'
+
+# Ignore generated formulae before deciding which global file to edit.
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+cat >"$MISE_CONFIG_DIR/conf.d/utilities.toml" <<'TOML'
+[bootstrap.repeat.utilities]
+for_each = ["jq"]
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = "latest"
+TOML
+assert_succeed "mise bootstrap packages import --global --manager brew --all"
+assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "brew:jq"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "brew:curl"

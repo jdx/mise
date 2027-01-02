@@ -116,6 +116,22 @@ fn warn_once(message: String) {
     }
 }
 
+/// Expand the declaring file first, then its includes in priority order.
+fn ranked_blocks(repeat: &IndexMap<String, RepeatTomlConfig>) -> Vec<(&String, &RepeatTomlConfig)> {
+    let mut blocks: Vec<_> = repeat
+        .iter()
+        .flat_map(|(name, block)| {
+            block
+                .included
+                .iter()
+                .chain(std::iter::once(block))
+                .map(move |block| (name, block))
+        })
+        .collect();
+    blocks.sort_by_key(|(_, block)| block.rank);
+    blocks
+}
+
 /// [`expand`] against an explicit context, returning the warnings and the errors of the blocks
 /// that could not be expanded instead of printing them. A block with an error adds nothing.
 fn expand_with(
@@ -126,20 +142,11 @@ fn expand_with(
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
     let mut errors = vec![];
-    // blocks expand in the order of the files that declared them, the file's own first, so a
-    // higher-priority file's copies win
-    let mut blocks = vec![];
-    for (name, mut block) in std::mem::take(&mut bootstrap.repeat) {
-        for included in std::mem::take(&mut block.included) {
-            blocks.push((name.clone(), included));
-        }
-        blocks.push((name, block));
-    }
-    blocks.sort_by_key(|(_, block)| block.rank);
-    for (name, block) in blocks {
+    let repeat = std::mem::take(&mut bootstrap.repeat);
+    for (name, block) in ranked_blocks(&repeat) {
         let included = block.rank > 0;
         let mut unknown = vec![];
-        match expand_block(&name, &block, ctx, config_path, &mut unknown) {
+        match expand_block(name, block, ctx, config_path, &mut unknown) {
             Ok(mut generated) => {
                 for field in unknown {
                     warnings.push(format!(
@@ -182,23 +189,29 @@ fn expand_with(
 pub fn package_blocks(
     bootstrap: &BootstrapTomlConfig,
     path: &Path,
+    ctx: &Context,
 ) -> Result<IndexMap<String, String>> {
     let mut owners = IndexMap::new();
     if bootstrap.repeat.is_empty() {
         return Ok(owners);
     }
-    let ctx = context(path, None);
-    for (name, block) in &bootstrap.repeat {
-        for block in std::iter::once(block).chain(&block.included) {
-            if block.packages.is_empty() {
+    let ctx = context(path, Some(ctx));
+    for (name, block) in ranked_blocks(&bootstrap.repeat) {
+        if block.packages.is_empty() {
+            continue;
+        }
+        let generated = expand_block(name, block, &ctx, path, &mut vec![])
+            .map_err(|err| err!("[bootstrap.repeat.{name}] in {}: {err}", path.display()))?;
+        for (key, package) in generated.packages {
+            if package.is_skip() && !crate::skip_applies(&package) {
                 continue;
             }
-            let generated = expand_block(name, block, &ctx, path, &mut vec![])
-                .map_err(|err| err!("[bootstrap.repeat.{name}] in {}: {err}", path.display()))?;
-            for key in generated.packages.into_keys() {
-                if !bootstrap.packages.contains_key(&key) {
-                    owners.entry(key).or_insert_with(|| name.clone());
-                }
+            if bootstrap
+                .packages
+                .get(&key)
+                .is_none_or(|own| own.is_skip() && !crate::skip_applies(own))
+            {
+                owners.entry(key).or_insert_with(|| name.clone());
             }
         }
     }
