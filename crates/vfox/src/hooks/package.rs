@@ -179,9 +179,20 @@ impl FromLua for PackageOutdatedResponse {
             .sequence_values::<mlua::Table>()
             .map(|item| {
                 let item = item?;
+                // Lua would turn the number 2.0 into the string "2".
+                let available_version = match item.get("available_version")? {
+                    Value::Nil => None,
+                    Value::String(version) => Some(version.to_str()?.to_string()),
+                    other => {
+                        return Err(LuaError::runtime(format!(
+                            "PackageOutdated must return available_version as a string, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
                 Ok(AvailablePackage {
                     name: item.get("name")?,
-                    available_version: item.get("available_version")?,
+                    available_version,
                 })
             })
             .collect::<mlua::Result<Vec<_>>>()?;
@@ -343,6 +354,8 @@ mod tests {
         );
         let entry = r#"return { packages = { name = "diff", available_version = "2" } }"#;
         assert!(parse(entry).is_err());
+        let number = r#"return { packages = {{ name = "diff", available_version = 2.0 }} }"#;
+        assert!(parse(number).is_err());
         assert!(parse("return nil").is_err());
     }
 

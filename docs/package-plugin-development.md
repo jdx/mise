@@ -117,7 +117,9 @@ function PLUGIN:PackageUpgrade(ctx)
     for _, pkg in ipairs(ctx.packages) do
         if ctx.dry_run then
             print("would upgrade " .. pkg.name)
-        elseif not pkg.version then
+        elseif pkg.version then
+            cmd.exec('code --install-extension "$EXTENSION"', { env = { EXTENSION = pkg.name .. "@" .. pkg.version } })
+        else
             -- --force updates this extension; --update-extensions would update all of them
             cmd.exec('code --install-extension "$EXTENSION" --force', { env = { EXTENSION = pkg.name } })
         end
@@ -126,6 +128,7 @@ end
 ```
 
 ```lua [hooks/package_outdated.lua]
+local cmd = require("cmd")
 local http = require("http")
 local json = require("json")
 
@@ -174,12 +177,18 @@ function PLUGIN:PackageOutdated(ctx)
             end
         end
     end
+    local installed = "\n" .. cmd.exec("code --list-extensions --show-versions", { timeout = 20 }):lower()
     local results = {}
     for _, pkg in ipairs(ctx.packages) do
-        table.insert(results, {
-            name = pkg.name,
-            available_version = available[pkg.name:lower()],
-        })
+        local version = available[pkg.name:lower()]
+        if pkg.version then
+            -- an upgrade moves a pinned extension to its pin, and no further
+            local pinned = "\n" .. (pkg.name .. "@" .. pkg.version):lower() .. "\n"
+            if not installed:find(pinned, 1, true) then
+                version = pkg.version
+            end
+        end
+        table.insert(results, { name = pkg.name, available_version = version })
     end
     return { packages = results }
 end
@@ -361,10 +370,10 @@ listed as `unknown`.
 Return `{ packages = { ... } }` with an entry for every package you know the
 answer for, also when it is up to date:
 
-| Field               | Value                                                                 |
-| ------------------- | --------------------------------------------------------------------- |
-| `name`              | The request's `name`                                                  |
-| `available_version` | The version `mise bootstrap packages upgrade` would install, or `nil` |
+| Field               | Value                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `name`              | The request's `name`                                                               |
+| `available_version` | The version `mise bootstrap packages upgrade` would install, as a string, or `nil` |
 
 ```lua
 return { packages = {
