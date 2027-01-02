@@ -2862,6 +2862,7 @@ impl ConfiguredTools {
                     })
                     .map(|path| static_shims::unread_project(path, &global_aliases)),
             );
+            static_shims::apply_path_aliases(&mut found, Some(config));
             static_shims::add_miserc_projects(&mut found, static_shims::listed_projects(shims_dir));
             projects = Some(found);
         }

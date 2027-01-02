@@ -174,6 +174,15 @@ mine = "22.0.0"' >ambiguous-alias/mise.toml
 mise -C ambiguous-alias trust -q
 goes_through_mise ambiguous-alias which-one
 runs_node ambiguous-alias 22.0.0
+# Once loaded, only an alias of a path leaves that open.
+mise reshim --force
+skips_mise ambiguous-alias which-one
+echo "[tool_alias.node.versions]
+mine = \"path:$PWD/src/node-22.0.0\"" >ambiguous-alias/mise.toml
+mise -C ambiguous-alias trust -q
+mise -C ambiguous-alias env >/dev/null
+mise reshim --force
+goes_through_mise ambiguous-alias which-one
 echo "path:$PWD/src/node-22.0.0" >ambiguous-path/.nvmrc
 mise trust -q ambiguous-path/.nvmrc
 goes_through_mise ambiguous-path which-one
@@ -183,9 +192,20 @@ goes_through_mise ambiguous-path which-one
 # The registry does not know the version file of a plugin that only the project enables.
 mkdir ambiguous-setting
 echo '[settings]
-idiomatic_version_file_enable_tools = ["some-plugin"]' >ambiguous-setting/mise.toml
+idiomatic_version_file_enable_tools = ["skilled"]' >ambiguous-setting/mise.toml
+echo 2.0.0 >ambiguous-setting/.skilled-version
+plugin="$MISE_DATA_DIR/plugins/skilled/bin"
+mkdir -p "$plugin" "$MISE_DATA_DIR/installs/skilled/2.0.0/bin"
+printf '#!/bin/sh\necho 2.0.0\n' >"$plugin/list-all"
+printf '#!/bin/sh\necho .skilled-version\n' >"$plugin/list-legacy-filenames"
+chmod +x "$plugin"/*
+cp "$(command -v bash)" "$MISE_DATA_DIR/installs/skilled/2.0.0/bin/which-one"
+unset MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS
 mise -C ambiguous-setting trust -q
 goes_through_mise ambiguous-setting which-one
+assert_contains "cd ambiguous-setting && which-one -c 'echo \"\$BASH\"'" "/skilled/2.0.0/"
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,python
+rm -r "$MISE_DATA_DIR/plugins/skilled" "$MISE_DATA_DIR/installs/skilled"
 # A plugin can take the place of a tool that reads the file, and read it in its own way.
 mkdir -p "$MISE_DATA_DIR/plugins/node/bin" replaced
 printf '#!/bin/sh\necho 22.0.0\n' >"$MISE_DATA_DIR/plugins/node/bin/list-all"

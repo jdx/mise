@@ -74,6 +74,10 @@ const LAZY_BINS: &str = "lazy_bins";
 /// Node.js without a reshim, so the index may not have Node.js as their provider.
 const COREPACK_BINS: &[&str] = &["corepack", "pnpm", "pnpx", "yarn", "yarnpkg"];
 
+/// Where in an install the tools that read version files have commands. Package managers add some
+/// of them: `mix escript.install` and `deno install` to the last two.
+const BIN_DIRS: &[&str] = &["", "bin", ".mix/escripts", ".deno/bin"];
+
 /// What one static shim is made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StaticShim {
@@ -381,6 +385,10 @@ pub(super) struct ProjectUse {
     commands: BTreeSet<String>,
     /// The tools it gives another backend or version alias.
     aliases: BTreeSet<String>,
+    /// The tools for which it has a version alias that may stand for a `path:` version.
+    path_aliases: BTreeSet<String>,
+    /// The tools that read it, when it is a version file such as `.nvmrc`.
+    version_file_tools: BTreeSet<String>,
     /// Whether it may change any command, because mise cannot tell what it says.
     any: bool,
 }
@@ -402,6 +410,7 @@ impl ProjectUse {
             if is_version_file {
                 project.any |= is_path_version(&request.version());
                 project.add_corepack(&ba.short);
+                project.version_file_tools.insert(ba.short.clone());
             }
             match request.lazy_bins() {
                 Ok(bins) => project.commands.extend(bins.into_iter().flatten()),
@@ -416,7 +425,10 @@ impl ProjectUse {
             Err(_) => project.any = true,
         }
         match cf.aliases() {
-            Ok(aliases) => project.aliases.extend(aliases.into_keys()),
+            Ok(aliases) => {
+                project.path_aliases.extend(path_alias_names(&aliases));
+                project.aliases.extend(aliases.into_keys());
+            }
             Err(_) => project.any = true,
         }
         // A flake shell sets variables for every command, and may have the command itself.
@@ -449,6 +461,12 @@ impl ProjectUse {
                     project.add_tool(&BackendArg::from(tool.as_str()));
                 }
                 project.commands.extend(names.commands);
+                project.path_aliases.extend(
+                    names
+                        .aliases
+                        .iter()
+                        .map(|tool| unalias_backend(tool).into_owned()),
+                );
                 project.aliases.extend(names.aliases);
             }
             None => project.any = true,
@@ -458,18 +476,14 @@ impl ProjectUse {
 
     /// What the version file at `path`, such as `.nvmrc`, says by its name alone. No backend
     /// starts to interpret it: the tools that can read it come from the registry. `settings` are
-    /// those of its project, if they loaded, and `aliases` the tools that configs which apply
-    /// there give another meaning.
-    fn version_file(
-        path: &Path,
-        settings: Option<&IdiomaticVersionFileSettings>,
-        aliases: &BTreeSet<String>,
-    ) -> Self {
+    /// those of its project, if they loaded.
+    fn version_file(path: &Path, settings: Option<&IdiomaticVersionFileSettings>) -> Self {
         let mut project = Self::at(path);
         // Every tool, enabled or not. Settings can change with no reshim to notice it.
         let tools = config_file::registry_tools_reading(path);
         project.any = tools.is_empty()
-            || tools.iter().any(|tool| aliases.contains(*tool))
+            // `cargo install` adds commands outside the install.
+            || tools.contains("rust")
             // A plugin can read more files than the registry says, and in its own way. It would
             // have to start to tell.
             || settings.is_none_or(|settings| {
@@ -480,6 +494,7 @@ impl ProjectUse {
         for tool in &tools {
             project.add_tool(&BackendArg::from(*tool));
             project.add_corepack(tool);
+            project.version_file_tools.insert(tool.to_string());
         }
         project
     }
@@ -514,7 +529,9 @@ impl ProjectUse {
             names
                 .filter(|name| {
                     roots.iter().any(|root| {
-                        root.join("bin").join(name).exists() || root.join(name).exists()
+                        BIN_DIRS
+                            .iter()
+                            .any(|dir| root.join(dir).join(name).exists())
                     })
                 })
                 .cloned(),
@@ -549,6 +566,43 @@ impl ProjectUse {
             || self.commands.iter().any(|own| same_command_name(own, name))
             || self.aliases.contains(&shim.tool)
             || !self.tools.is_disjoint(&shim.providers)
+    }
+}
+
+/// The tools for which `aliases` has a `path:` version, whose commands are in no installs directory.
+fn path_alias_names(aliases: &AliasMap) -> impl Iterator<Item = String> + '_ {
+    aliases
+        .iter()
+        .filter(|(_, alias)| alias.versions.values().any(|v| is_path_version(v)))
+        .map(|(name, _)| unalias_backend(name).into_owned())
+}
+
+/// Leave every command to mise where a version file may name an alias of a `path:` version, which
+/// another config of the project has, or global config as the loaded `config` says.
+pub(super) fn apply_path_aliases(projects: &mut [ProjectUse], config: Option<&Config>) {
+    if projects.iter().all(|p| p.version_file_tools.is_empty()) {
+        return;
+    }
+    let global: BTreeSet<String> = config
+        .into_iter()
+        .flat_map(|config| &config.config_files)
+        .filter(|(path, _)| is_global_config(path))
+        .filter_map(|(_, cf)| cf.aliases().ok())
+        .flat_map(|aliases| path_alias_names(&aliases).collect::<Vec<_>>())
+        .collect();
+    let aliased: Vec<(PathBuf, BTreeSet<String>)> = projects
+        .iter()
+        .filter(|project| !project.path_aliases.is_empty())
+        .map(|project| (project.dir.clone(), project.path_aliases.clone()))
+        .collect();
+    for project in projects {
+        let tools = &project.version_file_tools;
+        // A config in a directory below applies there, where the version file does as well.
+        project.any |= !tools.is_disjoint(&global)
+            || aliased.iter().any(|(dir, names)| {
+                !tools.is_disjoint(names)
+                    && (dir.starts_with(&project.dir) || project.dir.starts_with(dir))
+            });
     }
 }
 
@@ -1111,6 +1165,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
                 .map(|path| unread_project(path, &global_aliases)),
         );
     }
+    apply_path_aliases(&mut projects, Some(config));
     add_miserc_projects(&mut projects, BTreeSet::new());
     update_projects(shims_dir, index, &projects).await
 }
@@ -1156,7 +1211,6 @@ fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<Pr
         paths.push(path.to_path_buf());
     }
     let mut version_files = vec![];
-    let mut aliases = BTreeSet::new();
     for path in paths {
         if is_global(&path) || config_path_is_ignored(&path, false) || !path.is_file() {
             continue;
@@ -1171,20 +1225,12 @@ fn trusted_project_files(dir: &Path, named: Option<&Path>, projects: &mut Vec<Pr
         } else if config_file::is_path_trusted(&path)
             || (!Settings::get().paranoid.config() && !config_file::config_requires_trust(&path))
         {
-            let project = unread_project(&path, &AliasMap::default());
-            aliases.extend(
-                project
-                    .aliases
-                    .iter()
-                    .map(|tool| unalias_backend(tool).into_owned()),
-            );
-            projects.push(project);
+            projects.push(unread_project(&path, &AliasMap::default()));
         }
     }
     for path in version_files {
         let scope = super::other_project_tools(&path, AliasMap::default());
-        let mut project =
-            scope.scope(|| ProjectUse::version_file(&path, settings.as_ref(), &aliases));
+        let mut project = scope.scope(|| ProjectUse::version_file(&path, settings.as_ref()));
         // Paranoid mode does not go by what a config says here.
         project.any |= Settings::get().paranoid.config();
         // A reshim goes by the configs mise tracks. It has to find this one when it learns that
@@ -1235,6 +1281,8 @@ pub async fn register_trusted_configs(target: Option<&Path>, descendants: &[Path
     for dir in &dirs {
         trusted_project_files(dir, None, &mut projects);
     }
+    // `backend_aliases` has those of global config.
+    apply_path_aliases(&mut projects, None);
     // A hand edit can add an alias missing from the index. Trust does not rebuild
     // global targets, so only rely on the saved names while their inputs match.
     let aliases = global
@@ -1507,12 +1555,22 @@ mod tests {
     }
 
     /// What a version file `name` holding `text` says, with the tools `enabled`.
+    /// `aliases` are the tools that `mise.toml` in a subdirectory has aliases for.
     fn version_file(name: &str, text: &str, enabled: &[&str], aliases: &[&str]) -> ProjectUse {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(name);
         file::write(&path, text).unwrap();
-        let aliases = aliases.iter().map(|tool| tool.to_string()).collect();
-        ProjectUse::version_file(&path, Some(&version_settings(enabled)), &aliases)
+        let other = ProjectUse {
+            path_aliases: aliases.iter().map(|tool| tool.to_string()).collect(),
+            ..ProjectUse::in_dir(&tmp.path().join("sub"))
+        };
+        let project = ProjectUse::version_file(&path, Some(&version_settings(enabled)));
+        let mut projects = [project, other];
+        // Where the temporary directory is a link, only the existing one is resolved.
+        projects[1].dir = projects[0].dir.join("sub");
+        apply_path_aliases(&mut projects, None);
+        let [project, _] = projects;
+        project
     }
 
     #[test]
@@ -1547,15 +1605,16 @@ mod tests {
         assert!(version_file(".nvmrc", "20\n", &["node", "my-plugin"], &[]).any);
         // The commands are in a directory mise does not manage.
         assert!(version_file(".nvmrc", "path:/opt/node\n", &["node"], &[]).any);
+        // `cargo install` adds commands to a directory of its own.
+        assert!(version_file("rust-toolchain.toml", "", &["rust"], &[]).any);
         // No registry tool reads it.
         assert!(version_file(".my-version", "1\n", &["node"], &[]).any);
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(".nvmrc");
-        let none = BTreeSet::new();
         // The file is gone, then the settings of the project did not load.
-        assert!(ProjectUse::version_file(&path, Some(&version_settings(&["node"])), &none).any);
+        assert!(ProjectUse::version_file(&path, Some(&version_settings(&["node"]))).any);
         file::write(&path, "20\n").unwrap();
-        assert!(ProjectUse::version_file(&path, None, &none).any);
+        assert!(ProjectUse::version_file(&path, None).any);
     }
 
     #[test]
@@ -1569,11 +1628,16 @@ mod tests {
             tools: BTreeSet::from([tmp.path().to_path_buf(), "/missing".into()]),
             ..Default::default()
         };
-        let names = ["rg", "fd", "jq"].map(str::to_string);
+        for (dir, name) in [(".mix/escripts", "bat"), (".deno/bin", "yq")] {
+            let dir = tmp.path().join("20.0.0").join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            file::write(dir.join(name), "").unwrap();
+        }
+        let names = ["rg", "fd", "bat", "yq", "jq"].map(str::to_string);
         project.add_installed_commands(names.iter());
         assert_eq!(
             project.commands,
-            BTreeSet::from(["fd".to_string(), "rg".to_string()])
+            BTreeSet::from(["bat", "fd", "rg", "yq"].map(str::to_string))
         );
     }
 
