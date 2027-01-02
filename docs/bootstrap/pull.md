@@ -99,14 +99,15 @@ directory that is the problem, and print the commands for this machine. mise
 does not run them for you. They look like this:
 
 ```sh
-sudo /usr/bin/install -d -o root -g 0 -m 755 /usr/local/libexec
+sudo install -d -o root -g 0 -m 755 /usr/local/libexec
 curl -fsSL https://mise.run | sudo /usr/bin/env MISE_VERSION=v2026.10.4 MISE_INSTALL_PATH=/usr/local/libexec/mise MISE_INSTALL_HELP=0 sh
 ls -l /usr/local/libexec/mise
 /usr/local/libexec/mise --version
 sudo /usr/local/libexec/mise bootstrap pull install --repo ... --allowed-signers ...
 ```
 
-On macOS, the second command also sets `PATH`, because `sudo` keeps yours there.
+On macOS, they also use the system's `install` and `PATH`, because `sudo` keeps
+your `PATH` there.
 
 The [install script](/installing-mise.html#mise-run) downloads the release
 and checks its SHA-256, so the service's copy does not depend on the file in your

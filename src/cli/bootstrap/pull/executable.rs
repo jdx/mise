@@ -222,21 +222,21 @@ fn explain(
             lines.push(format!(
                 "\nInstall a separate copy for the service. The official installer downloads mise {this} and checks its SHA-256, so nothing is copied from the file above:\n"
             ));
+            // macOS keeps the user's PATH under sudo, and Homebrew's
+            // directories belong to a user. sudo finds its command there
+            // too, so the commands have full paths. NixOS has only env there
+            let (install, path) = if host.macos {
+                ("/usr/bin/install", "PATH=/usr/bin:/bin:/usr/sbin:/sbin ")
+            } else {
+                ("install", "")
+            };
             if !missing.is_empty() {
                 let dirs: Vec<_> = missing.iter().map(|dir| quote(dir)).collect();
                 lines.push(format!(
-                    "  {sudo}/usr/bin/install -d -o root -g 0 -m 755 {}",
+                    "  {sudo}{install} -d -o root -g 0 -m 755 {}",
                     dirs.join(" ")
                 ));
             }
-            // macOS keeps the user's PATH under sudo, and Homebrew's
-            // directories belong to a user. sudo finds its command there
-            // too, so the commands have full paths
-            let path = if host.macos {
-                "PATH=/usr/bin:/bin:/usr/sbin:/sbin "
-            } else {
-                ""
-            };
             let quoted = quote(&dest);
             lines.push(format!(
                 "  curl -fsSL https://mise.run | {sudo}/usr/bin/env {path}MISE_VERSION=v{this} MISE_INSTALL_PATH={quoted} MISE_INSTALL_HELP=0 sh"
@@ -335,7 +335,7 @@ mod tests {
         );
         for line in [
             format!(
-                "  sudo /usr/bin/install -d -o root -g 0 -m 755 {} {}",
+                "  sudo install -d -o root -g 0 -m 755 {} {}",
                 q("opt"),
                 q("opt/libexec")
             ),
@@ -369,6 +369,12 @@ mod tests {
         assert!(
             message.contains("| /usr/bin/env PATH=/usr/bin:/bin:"),
             "{message}"
+        );
+        // and not its PATH to find the commands that run as root
+        let message_for_new = self::message(&[base.join("new/mise")], &host);
+        assert!(
+            message_for_new.contains("\n  /usr/bin/install -d"),
+            "{message_for_new}"
         );
         // the directory is there already, so its mode is left alone
         assert!(!message.contains("install -d"), "{message}");
