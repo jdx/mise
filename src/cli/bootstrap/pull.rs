@@ -939,6 +939,13 @@ fn wait_for_runs(paths: &Paths, limit: Option<std::time::Duration>) -> Result<fs
             return Ok(lock);
         }
         if std::time::Instant::now() >= deadline {
+            if cfg!(windows) {
+                bail!(
+                    "No scheduled task remains for {}. A pull run is still active after {}s, so the pull files were kept. Once it finishes, rerun `mise bootstrap pull uninstall` with the same directory and add `--purge` to remove the files.",
+                    paths.dir.display(),
+                    limit.as_secs()
+                );
+            }
             bail!(
                 "a pull run has held {} for over {}s; stop it, for example by killing the `mise bootstrap pull run` process, and try again. Nothing was removed",
                 paths.lock().display(),
@@ -2242,6 +2249,21 @@ impl BootstrapPullStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_timeout_reports_that_scheduling_has_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let _running = pull::lock(&paths).unwrap();
+        let Err(error) = wait_for_runs(&paths, Some(std::time::Duration::ZERO)) else {
+            panic!("the active run still holds the lock");
+        };
+        let message = error.to_string();
+        assert!(message.contains("No scheduled task remains"));
+        assert!(message.contains("files were kept"));
+        assert!(message.contains("--purge"));
+    }
 
     #[test]
     fn service_failure_keeps_both_output_streams() {
