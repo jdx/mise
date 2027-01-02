@@ -37,3 +37,12 @@ TOML
 assert_succeed "mise bootstrap packages import --global --manager brew --all"
 assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "brew:jq"
 assert_contains "cat $MISE_CONFIG_DIR/config.toml" "brew:curl"
+
+# A higher-priority explicit declaration still owns the formula.
+rm brew/opt/curl
+cat >"$MISE_CONFIG_DIR/conf.d/zzz.toml" <<'TOML'
+[bootstrap.packages]
+"brew:jq" = "1"
+TOML
+assert_succeed "mise bootstrap packages import --global --manager brew --all"
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/zzz.toml" '"brew:jq" = "latest"'

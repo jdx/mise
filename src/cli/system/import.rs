@@ -267,9 +267,21 @@ impl SystemImport {
                 && !crate::config::is_system_config(path)
                 && !crate::config::is_override_config(path)
         });
+        // Files run from highest to lowest priority. Only the winning declaration
+        // decides whether import should leave the key to a repeat block.
+        let mut explicit = BTreeSet::new();
         for (_, cf) in globals.clone() {
             for key in system::bootstrap_host::loaded_package_blocks(config, cf.as_ref())?.keys() {
-                requested.remove(key);
+                if !explicit.contains(key) {
+                    requested.remove(key);
+                }
+            }
+            if let Some(bootstrap) = cf.bootstrap_config() {
+                for (key, package) in bootstrap.packages {
+                    if !package.is_skip() || system::skip_applies(&package) {
+                        explicit.insert(key);
+                    }
+                }
             }
         }
         for (path, cf) in globals {

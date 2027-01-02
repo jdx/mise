@@ -132,6 +132,15 @@ fn ranked_blocks(repeat: &IndexMap<String, RepeatTomlConfig>) -> Vec<(&String, &
     blocks
 }
 
+/// Keep the spelling already declared in the file for manager aliases and WinGet IDs.
+fn package_spellings(bootstrap: &BootstrapTomlConfig) -> std::collections::HashMap<String, String> {
+    bootstrap
+        .packages
+        .keys()
+        .map(|key| (crate::package_identity(key), key.clone()))
+        .collect()
+}
+
 /// [`expand`] against an explicit context, returning the warnings and the errors of the blocks
 /// that could not be expanded instead of printing them. A block with an error adds nothing.
 fn expand_with(
@@ -142,6 +151,7 @@ fn expand_with(
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
     let mut errors = vec![];
+    let mut spellings = None;
     let repeat = std::mem::take(&mut bootstrap.repeat);
     for (name, block) in ranked_blocks(&repeat) {
         let included = block.rank > 0;
@@ -165,7 +175,14 @@ fn expand_with(
                 }
                 // Within a block any duplicate is an error. Against the file, a package
                 // skip only wins when its selectors match, and inherits names for prune.
-                let packages = std::mem::take(&mut generated.packages);
+                let packages = std::mem::take(&mut generated.packages)
+                    .into_iter()
+                    .map(|(key, package)| {
+                        let names = spellings.get_or_insert_with(|| package_spellings(&bootstrap));
+                        let name = names.entry(crate::package_identity(&key)).or_insert(key);
+                        (name.clone(), package)
+                    })
+                    .collect();
                 let mut both = add_entries(&mut bootstrap, generated);
                 crate::merge_packages_below(&mut bootstrap, packages, |key| {
                     both.push(format!("packages.{key:?}"));
@@ -196,6 +213,7 @@ pub fn package_blocks(
         return Ok(owners);
     }
     let ctx = context(path, Some(ctx));
+    let spellings = package_spellings(bootstrap);
     for (name, block) in ranked_blocks(&bootstrap.repeat) {
         if block.packages.is_empty() {
             continue;
@@ -206,9 +224,9 @@ pub fn package_blocks(
             if package.is_skip() && !crate::skip_applies(&package) {
                 continue;
             }
-            if bootstrap
-                .packages
-                .get(&key)
+            if spellings
+                .get(&crate::package_identity(&key))
+                .map(|name| &bootstrap.packages[name])
                 .is_none_or(|own| own.is_skip() && !crate::skip_applies(own))
             {
                 owners.entry(key).or_insert_with(|| name.clone());
@@ -233,6 +251,7 @@ fn expand_block(
     let items = items(for_each, &mut tera, ctx, config_path)?;
     let body = block.body();
     let mut out = BootstrapTomlConfig::default();
+    let mut package_ids = HashSet::new();
     for (index, item) in items.into_iter().enumerate() {
         let repeat = serde_json::json!({ "name": name, "item": item, "index": index });
         let mut item_ctx = ctx.clone();
@@ -299,7 +318,12 @@ fn expand_block(
             .repos
             .values_mut()
             .for_each(|repo| repo.rendered = true);
-        if let Some(key) = add_entries(&mut out, parsed).first() {
+        let duplicate = parsed
+            .packages
+            .keys()
+            .find(|key| !package_ids.insert(crate::package_identity(key)))
+            .map(|key| format!("packages.{key:?}"));
+        if let Some(key) = duplicate.or_else(|| add_entries(&mut out, parsed).into_iter().next()) {
             bail!(
                 "item {item} declares {key} again; use {{{{ repeat.item }}}} or \
                  {{{{ repeat.index }}}} in the key, or declare it outside the block"
@@ -494,7 +518,7 @@ fn add_entries(own: &mut BootstrapTomlConfig, new: BootstrapTomlConfig) -> Vec<S
         }
     }
     let mut both = vec![];
-    add("packages", &mut own.packages, new.packages, &mut both);
+    own.packages.extend(new.packages);
     for (name, table) in new.settings {
         let plugin = crate::plugin_identity(&name);
         let settings = own.settings.entry(plugin.clone()).or_default();
@@ -1047,6 +1071,41 @@ mod tests {
         assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
         assert_eq!(warnings, Vec::<String>::new());
         assert!(errors[0].contains("for_each is required"), "{errors:?}");
+    }
+
+    #[test]
+    fn package_aliases_collide_before_status_and_apply() {
+        let input = bootstrap(
+            r#"
+            [packages]
+            "winget:Git.Git" = "2"
+            "flatpak_user:Maps" = "2"
+            [repeat.apps]
+            for_each = ["1"]
+            [repeat.apps.packages]
+            "winget:git.git" = "{{ repeat.item }}"
+            "flatpak-user:Maps" = "{{ repeat.item }}"
+        "#,
+        );
+        let path = Path::new("mise.toml");
+        assert!(package_blocks(&input, path, &ctx(None)).unwrap().is_empty());
+        let (out, warnings, errors) = expand_with(input, &ctx(None), path);
+        assert!(errors.is_empty());
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(out.packages.len(), 2);
+        assert_eq!(out.packages["winget:Git.Git"].version(), "2");
+        assert_eq!(out.packages["flatpak_user:Maps"].version(), "2");
+
+        let err = expand_err(
+            r#"
+            [repeat.apps]
+            for_each = ["Git.Git", "git.git"]
+            [repeat.apps.packages]
+            "winget:{{ repeat.item }}" = "latest"
+        "#,
+            &ctx(None),
+        );
+        assert!(err.contains("again"));
     }
 
     #[test]

@@ -1675,7 +1675,7 @@ fn skipped_identities_for_target(
 }
 
 /// Whether a `skip = true` entry's `os` and `env` selectors select this run.
-fn skip_applies(package: &PackageTomlConfig) -> bool {
+pub fn skip_applies(package: &PackageTomlConfig) -> bool {
     let env_applies = match package {
         PackageTomlConfig::Options(options) if !options.env.is_empty() => {
             package.is_env_supported(crate::host::mise_env_with_auto())
@@ -3900,15 +3900,19 @@ fn is_same_package_name(manager: &str, a: &str, b: &str) -> bool {
     a == b || (manager == "winget" && a.eq_ignore_ascii_case(b))
 }
 
+/// Hashable form of the comparison in `is_same_package`.
+fn package_identity(key: &str) -> String {
+    match key.split_once(':') {
+        Some(("winget", name)) => format!("winget:{}", name.to_ascii_lowercase()),
+        Some((manager, name)) => format!("{}:{name}", manager.replace('_', "-")),
+        None => key.to_owned(),
+    }
+}
+
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
 /// `brew-cask:firefox` do. WinGet IDs are case-insensitive.
 pub fn is_same_package(a: &str, b: &str) -> bool {
-    match (a.split_once(':'), b.split_once(':')) {
-        (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            is_same_manager(a_mgr, b_mgr) && is_same_package_name(a_mgr, a_name, b_name)
-        }
-        _ => a == b,
-    }
+    a == b || package_identity(a) == package_identity(b)
 }
 
 fn resolve_managers(
