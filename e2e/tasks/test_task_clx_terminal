@@ -88,9 +88,10 @@ assert b"hook-start\nhook-warning\nhook-end\n" in hook.replace(b"\r", b""), hook
 # must be drawn after the warning, without waiting for the task to exit.
 live = run("build")
 before, warning, after = live.partition(b"child warning")
-assert warning and b"1/5" in before and b"2/5" in after, live
-assert b"\x1b[?2026h" in before and b"\x1b[?2026h" in after, live
-assert b"child finished" in after, live
+between, finished, _ = after.partition(b"child finished")
+assert warning and finished, live
+assert b"\x1b[?2026h" in before and b"1/5" in before, live
+assert b"\x1b[?2026h" in between and b"2/5" in between, live
 assert b"\x1b[?2026h" in run("build", MISE_JOBS="1")
 assert b"\x1b[?2026h" not in run("direct", DIRECT="1")
 assert b"\x1b[?2026h" not in run("build", MISE_TASK_OUTPUT="interleave", DIRECT="1")
