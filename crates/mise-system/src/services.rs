@@ -66,7 +66,7 @@ enum ServiceInspection {
 struct ServiceAction {
     #[serde(default)]
     stop_only: bool,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     requires_paths: Vec<String>,
     /// the `[bootstrap.services]` entry it applies; not sent to the helper
     #[serde(skip)]
@@ -463,25 +463,19 @@ impl ServiceRequest {
     }
 
     fn plan_with_change(&self, change: ServiceChange) -> ResourcePlan {
-        let mut plan = self.plan();
+        let mut plan = self.ready_plan(change, self.plan());
         match self.waiting_for() {
-            Ok(Some(path)) => {
+            Ok(Some(path)) if plan.action != ResourceAction::Noop => {
+                // Keep the actual drift so status --missing still fails.
                 plan.current = format!("waiting for {path}");
-                plan.action = if self.stop_while_waiting().is_some() {
-                    ResourceAction::Update
-                } else {
-                    ResourceAction::Noop
-                };
-                return plan;
             }
             Err(error) => {
                 plan.current = error.to_string();
                 plan.action = ResourceAction::Unknown;
-                return plan;
             }
-            Ok(None) => {}
+            Ok(_) => {}
         }
-        self.ready_plan(change, plan)
+        plan
     }
 
     fn ready_plan(&self, change: ServiceChange, mut plan: ResourcePlan) -> ResourcePlan {
@@ -815,29 +809,37 @@ pub fn apply_with_notifications(
 
 /// Apply `actions`: user units from this process, system units through the
 /// privileged helper.
-fn apply_now(actions: Vec<ServiceAction>) -> Result<()> {
+fn apply_now(actions: Vec<ServiceAction>) -> Result<bool> {
     // A user manager needs no privileges, so those units are driven from this process.
     let (user_actions, actions): (Vec<_>, Vec<_>) =
         actions.into_iter().partition(|action| action.user);
-    apply_actions(&user_actions)?;
-    if actions.is_empty() {
-        return Ok(());
+    let mut waiting = apply_actions(&user_actions)?;
+    if !actions.is_empty() {
+        let input = serde_json::to_vec(&ServicePlan { actions })?;
+        let executable = std::env::current_exe()?.to_string_lossy().to_string();
+        let output = crate::sudo::run_with_input_output(
+            &executable,
+            &[
+                "--no-config".to_string(),
+                "--no-env".to_string(),
+                "--no-hooks".to_string(),
+                "bootstrap".to_string(),
+                "__apply-service-plan".to_string(),
+            ],
+            &input,
+        )?;
+        waiting.extend(serde_json::from_slice::<Waiting>(&output)?);
     }
-    let input = serde_json::to_vec(&ServicePlan { actions })?;
-    let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    crate::sudo::run_with_input(
-        &executable,
-        &[
-            "--no-config".to_string(),
-            "--no-env".to_string(),
-            "--no-hooks".to_string(),
-            "bootstrap".to_string(),
-            "__apply-service-plan".to_string(),
-        ],
-        &input,
-    )?;
-    Ok(())
+    let complete = waiting.is_empty();
+    for (unit, path) in waiting {
+        crate::restart_gate::wait_for_path(format!("services: {unit}"), &path, false)?;
+    }
+    Ok(complete)
 }
+
+/// Unit and missing prerequisite, returned to the process that owns the
+/// pending notification and pull report.
+type Waiting = Vec<(String, String)>;
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     let plan: ServicePlan = serde_json::from_reader(std::io::stdin().lock())?;
@@ -846,13 +848,15 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     if plan.actions.iter().any(|action| action.user) {
         bail!("refusing to apply a user service plan with elevated privileges");
     }
-    apply_actions(&plan.actions)
+    let waiting = apply_actions(&plan.actions)?;
+    serde_json::to_writer(std::io::stdout().lock(), &waiting)?;
+    Ok(())
 }
 
 /// Run the planned changes against one manager; every action targets the same one.
-fn apply_actions(actions: &[ServiceAction]) -> Result<()> {
+fn apply_actions(actions: &[ServiceAction]) -> Result<Waiting> {
     let Some(first) = actions.first() else {
-        return Ok(());
+        return Ok(vec![]);
     };
     let systemctl =
         systemctl_path().ok_or_else(|| err!("required command 'systemctl' was not found"))?;
@@ -863,7 +867,7 @@ fn apply_actions_with(
     systemctl: &std::path::Path,
     actions: &[ServiceAction],
     user: bool,
-) -> Result<()> {
+) -> Result<Waiting> {
     run_systemctl(systemctl, &["daemon-reload".to_string()], user)?;
     let mut commands = vec![];
     for action in actions {
@@ -882,12 +886,27 @@ fn apply_actions_with(
         ));
         commands.push(request.commands_after_reload(action.notified)?);
     }
-    for service_commands in commands {
+    let mut waiting = vec![];
+    for (action, service_commands) in actions.iter().zip(commands) {
+        // Authentication and daemon-reload may have taken long enough for
+        // registration to disappear. Check as the manager's own user.
+        if !action.stop_only
+            && (action.enabled || action.state == ServiceState::Running)
+            && let Some(path) = crate::systemd::missing_path(&action.requires_paths)?
+        {
+            waiting.push((action.unit.clone(), path.to_owned()));
+            if action.state == ServiceState::Stopped
+                && service_commands.iter().any(|cmd| cmd[0] == "stop")
+            {
+                run_systemctl(systemctl, &["stop".to_string(), action.unit.clone()], user)?;
+            }
+            continue;
+        }
         for command in service_commands {
             run_systemctl(systemctl, &command, user)?;
         }
     }
-    Ok(())
+    Ok(waiting)
 }
 
 /// `args` for `systemctl`, addressed to the user manager when `user` is set.
@@ -1260,6 +1279,23 @@ mod tests {
             notified: false,
             active: false,
         };
+        // Simulate the privileged plan round trip, losing registration
+        // after confirmation but before the helper runs.
+        let mut deferred = action.clone();
+        let missing = dir.path().join("registration").display().to_string();
+        deferred.requires_paths = vec![missing.clone()];
+        let wire = serde_json::to_vec(&ServicePlan {
+            actions: vec![deferred],
+        })
+        .unwrap();
+        let plan: ServicePlan = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(
+            apply_actions_with(&systemctl, &plan.actions, true).unwrap(),
+            vec![(action.unit.clone(), missing)]
+        );
+        let before = std::fs::read_to_string(&log).unwrap();
+        assert!(!before.contains("enable ") && !before.contains("start "));
+        std::fs::write(&log, "").unwrap();
         apply_actions_with(&systemctl, &[action], true).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
         let calls = calls.lines().collect::<Vec<_>>();
@@ -1760,7 +1796,7 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         request.inspection = Some(ServiceInspection::Missing);
         let change = notifications("/etc/systemd/system/example.service").change_for(&request);
         let plan = request.plan_with_change(change);
-        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(plan.action, ResourceAction::Update);
         assert_eq!(plan.current, format!("waiting for {}", path.display()));
         std::fs::write(path, "").unwrap();
         assert_eq!(

@@ -81,12 +81,14 @@ pub(crate) fn ready_actions<A: Action>(actions: Vec<A>) -> Result<Vec<A>> {
     Ok(ready)
 }
 
-/// Make `changes` with `apply_now`. `notifications` are those of this run.
+/// Make `changes` with `apply_now`. A false result means the manager
+/// deferred activation. Notified actions always run individually, so a
+/// deferred change never acknowledges its pending notification.
 pub(crate) fn run<A: Action>(
     changes: Changes<A>,
     notifications: &ServiceNotifications,
     yes: bool,
-    apply_now: fn(Vec<A>) -> Result<()>,
+    apply_now: fn(Vec<A>) -> Result<bool>,
 ) -> Result<GatedServices> {
     let Changes {
         mut actions,
@@ -168,8 +170,9 @@ pub(crate) fn run<A: Action>(
                             return Ok(());
                         }
                         let done = action.notified().then(|| action.name().to_string());
-                        apply_now(vec![action])?;
-                        if let Some(name) = done {
+                        if apply_now(vec![action])?
+                            && let Some(name) = done
+                        {
                             mark_applied(&name);
                         }
                         Ok(())
@@ -185,8 +188,12 @@ pub(crate) fn run<A: Action>(
         // restart its service again in the next run. The others go in
         // batches between them, and every change keeps its place in order.
         let mut result: Result<()> = Ok(());
-        let mut record = |outcome: Result<()>| match outcome {
-            Ok(()) => true,
+        let mut applied = false;
+        let mut record = |outcome: Result<bool>| match outcome {
+            Ok(complete) => {
+                applied |= complete;
+                complete
+            }
             Err(err) => {
                 if result.is_ok() {
                     result = Err(err);
@@ -223,7 +230,9 @@ pub(crate) fn run<A: Action>(
             // a later run to replay
             return gated.wait_after(Err(err));
         }
-        info!("services: applied changes");
+        if applied {
+            info!("services: applied changes");
+        }
     }
     Ok(gated)
 }

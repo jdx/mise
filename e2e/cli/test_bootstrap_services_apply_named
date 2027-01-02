@@ -206,6 +206,7 @@ cat <<EOF >mise.toml
 requires_paths = ["$STATE/pending"]
 EOF
 assert_contains "mise bootstrap services apply unregistered-runner --dry-run" "waits for $STATE/pending"
+assert_fail "mise bootstrap services status --missing"
 
 # A second declaration for the same unit shares the prerequisite, including
 # when the first declaration only requests enablement at boot.

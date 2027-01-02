@@ -740,7 +740,7 @@ fn apply_requests(
         },
         notifications,
         yes,
-        apply_now,
+        |actions| apply_now(actions).map(|()| true),
     )
 }
 
