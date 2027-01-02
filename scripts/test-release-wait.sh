@@ -127,6 +127,7 @@ answers
 printf '%s\n' "$draft" "$published" >"$work/answers/releases"
 both "$(run_of in_progress "" 1)" "$(run_of completed failure 2)" >"$work/answers/runs"
 passes published v2026.12.25
+[[ $(grep -c 'waiting for release.yml' "$work/out") == 1 ]]
 
 # It published the release after the releases were read, and before the runs were.
 answers
@@ -152,6 +153,7 @@ answers
 printf '%s\n' "$draft" "$published" >"$work/answers/releases"
 both "$(run_of completed failure 1)" "$(run_of queued "" 2)" >"$work/answers/runs"
 passes published v2026.12.25
+[[ $(grep -c 'waiting for release.yml' "$work/out") == 1 ]]
 fails "expected a tag" published vfox-v2026.12.1
 
 echo "release-wait: ok"
