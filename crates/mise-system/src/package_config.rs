@@ -58,10 +58,6 @@ impl PackageTomlConfigExt for PackageTomlConfig {
         let Self::Options(options) = self else {
             return true;
         };
-        options.os.is_empty()
-            || options
-                .os
-                .iter()
-                .any(|entry| mise_util::platform::os_selector_matches(entry))
+        mise_util::platform::os_selectors_match(&options.os)
     }
 }

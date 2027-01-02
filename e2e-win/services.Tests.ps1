@@ -62,6 +62,34 @@ command = "dockerd"
         $out | Should -Match 'only applies to `scope = "user"` services'
     }
 
+    It 'leaves out a service for other systems' {
+        @"
+[bootstrap.services.ssh-agent]
+scope = "user"
+os = ["linux"]
+command = "ssh-agent -D -a %t/ssh-agent.socket"
+
+[bootstrap.services.systemd-only]
+os = ["linux"]
+
+[bootstrap.services.agent]
+scope = "user"
+os = ["windows"]
+command = "C:\\Tools\\agent.exe --serve"
+"@ | Out-File -FilePath mise.toml -Encoding utf8NoBOM
+
+        foreach ($arguments in 'status --json', 'status', 'plan --json', 'services status') {
+            $out = mise bootstrap @($arguments -split ' ') 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0
+            $out | Should -Match 'agent'
+            $out | Should -Not -Match 'ssh-agent|systemd-only'
+        }
+        $out = mise bootstrap --only services --dry-run --yes 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -Match 'agent'
+        $out | Should -Not -Match 'ssh-agent|systemd-only'
+    }
+
     It 'installs, runs, and removes a scheduled task' {
         @"
 [bootstrap.services.mise-e2e-sleep]

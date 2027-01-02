@@ -1814,6 +1814,12 @@ description = "Sync notes"
 working_directory = "~/notes"
 environment = { RSYNC_RSH = "ssh" }
 `,
+  "bootstrap.services.<key>.os": toml`
+[bootstrap.services.ssh-agent]
+scope = "user"
+os = ["linux"]
+command = "ssh-agent -D -a %t/ssh-agent.socket"
+`,
   "bootstrap.compose": toml`
 [bootstrap.compose.app]
 project_dir = "/srv/app"

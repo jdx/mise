@@ -281,9 +281,10 @@ For packages, use the same key as the inherited entry. A prefixed key such as
 A skip keeps the `names` of the entry it replaces from a lower config. If you
 replace the only declaration of a package in place, leave its `names` on the
 skip, so that prune still knows which package to keep.
-On files, directories, and packages, a skip with `os` (and, for packages, `env`)
-applies only where the selector matches. Naming a package on the command line,
-as in `mise bootstrap packages apply apt:jq`, still installs it.
+On files, directories, packages, and services, a skip with `os` (and, for
+packages, `env`) applies only where the selector matches. Naming a package on
+the command line, as in `mise bootstrap packages apply apt:jq`, still installs
+it.
 
 ## Preview and inspect {#previewing-changes}
 

@@ -27,8 +27,13 @@ from your dotfiles checkout, and runs an agent:
 
 [bootstrap.services.ssh-agent]
 scope = "user"
+os = ["linux"]
 command = "ssh-agent -D -a %t/ssh-agent.socket"
 ```
+
+Only systemd expands `%t`, so `os = ["linux"]` leaves the service out if you
+also select this module on a Mac or a Windows computer. See
+[Choose platforms](/bootstrap/services.html#os).
 
 Create `~/src/dotfiles/ssh/config` before you apply this module. To use the
 agent from your shell, set `SSH_AUTH_SOCK` to

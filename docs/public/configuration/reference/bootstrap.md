@@ -114,6 +114,7 @@ is `success` or `failure`.
 - `bootstrap.services` (`table`): System services and portable user services managed by mise bootstrap, keyed by service name.
 - `bootstrap.services.<key>` (`table`): existing Linux systemd unit or Windows service that mise starts, stops, enables, or masks (with scope user, an existing systemd user unit), or a user service mise defines from command or builtin.
 - `bootstrap.services.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
+- `bootstrap.services.<key>.os` (`string | string[]`): OS or OS/arch selectors; the service is skipped on other platforms.
 - `bootstrap.services.<key>.state` (`string`): running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the service (system services and existing user units only). Choices: `"running"`, `"stopped"`, `"absent"`, `"unchanged"`. Default: `"running"`.
 - `bootstrap.services.<key>.enabled` (`boolean`): start the service at boot (system scope) or at login (user scope). Default: `true`.
 - `bootstrap.services.<key>.masked` (`boolean`): keep the service from starting at all: a masked unit on Linux, the startup type Disabled on Windows; system scope only. Default: `false`.
@@ -853,6 +854,15 @@ command = "mise run sync-notes"
 description = "Sync notes"
 working_directory = "~/notes"
 environment = { RSYNC_RSH = "ssh" }
+```
+
+### `bootstrap.services.<key>.os`
+
+```toml
+[bootstrap.services.ssh-agent]
+scope = "user"
+os = ["linux"]
+command = "ssh-agent -D -a %t/ssh-agent.socket"
 ```
 
 ### `bootstrap.compose`

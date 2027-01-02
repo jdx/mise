@@ -2,6 +2,8 @@ use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::refs;
+
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
@@ -92,6 +94,10 @@ pub struct ServiceTomlConfig {
     /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
     #[serde(default)]
     pub skip: bool,
+    /// OS or OS/arch selectors; the service is skipped on other platforms
+    #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
+    #[schemars(schema_with = "refs::os_filter")]
+    pub os: Vec<String>,
     /// running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the service (system services and existing user units only)
     #[serde(default)]
     pub state: ServiceState,
@@ -159,11 +165,22 @@ impl Default for ServiceTomlConfig {
             restart_when: None,
             requires_paths: vec![],
             skip: false,
+            os: vec![],
         }
     }
 }
 
 impl ServiceTomlConfig {
+    /// Whether `other` declares the same service. Where both apply, it does not matter which
+    /// other platforms each of them names.
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        let without_os = |config: &Self| Self {
+            os: vec![],
+            ..config.clone()
+        };
+        without_os(self) == without_os(other)
+    }
+
     /// The effective scope: explicit `scope`, else `"user"` when a `builtin`
     /// is named, else `"system"`.
     pub fn scope(&self) -> ServiceScope {
@@ -209,6 +226,23 @@ mod tests {
 
     fn parse(toml: &str) -> ServiceTomlConfig {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn os_takes_one_selector_or_a_list() {
+        assert_eq!(parse("os = \"linux\"").os, ["linux"]);
+        assert_eq!(
+            parse("os = [\"linux\", \"macos/arm64\"]").os,
+            ["linux", "macos/arm64"]
+        );
+        for os in ["[]", "\"\"", "[\"\"]"] {
+            let err = toml::from_str::<ServiceTomlConfig>(&format!("os = {os}")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("os must contain at least one non-empty selector"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

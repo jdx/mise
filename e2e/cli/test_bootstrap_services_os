@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# `os` on a `[bootstrap.services]` entry limits it to some platforms, for user,
+# built-in and system services; elsewhere the entry is left out
+
+case "$(uname -s)" in
+  Linux) here=linux other=macos ;;
+  Darwin) here=macos other=linux ;;
+  *) exit 0 ;;
+esac
+
+cat >mise.toml <<EOF
+[bootstrap.services.agent-here]
+scope = "user"
+os = ["$here"]
+command = "agent"
+
+[bootstrap.services.agent-other]
+scope = "user"
+os = ["$other", "windows"]
+command = "agent -a %t/agent.socket"
+
+[bootstrap.services.history-other]
+builtin = "history-watch"
+os = "$other"
+
+[bootstrap.services.system-other]
+os = "$other"
+
+[bootstrap.files."$PWD/notify"]
+content = "x"
+notify = ["system-other"]
+EOF
+
+for command in "services status" "services status --json" "status" "status --json" "plan" "plan --json"; do
+  assert_contains "mise bootstrap $command" "agent-here"
+  assert_not_contains "mise bootstrap $command" "-other"
+done
+assert_not_contains "mise bootstrap --only services --dry-run --yes 2>&1" "-other"
+assert_contains "MISE_DEBUG=1 mise bootstrap services status 2>&1" "skipping 'agent-other', not enabled for this platform"
+
+# a notification for a service left out here does not fail the apply
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat notify" "x"
+
+# naming it is an error, as for any service this machine does not declare
+assert_fail "mise bootstrap services apply agent-other --dry-run" "'agent-other' is not declared"
+
+# schema: invalid
+cat >mise.toml <<'EOF'
+[bootstrap.services.agent]
+scope = "user"
+command = "agent"
+os = []
+EOF
+assert_fail "mise bootstrap services status" "os must contain at least one non-empty selector"

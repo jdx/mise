@@ -10717,6 +10717,10 @@
                 "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
                 "default": false
               },
+              "os": {
+                "description": "OS or OS/arch selectors; the service is skipped on other platforms",
+                "$ref": "#/$defs/os_filter"
+              },
               "state": {
                 "type": "string",
                 "description": "running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the service (system services and existing user units only)",
