@@ -1,7 +1,7 @@
 //! Command scopes shared with a clx host. With no host there is no
 //! allocation, process-wide renderer or output from these scopes.
 #[cfg(unix)]
-use clx::execution::protocol::{self, Outcome, Record};
+use clx::execution::protocol::{self, Completion, Record};
 
 tokio::task_local! { static CURRENT: String; }
 
@@ -29,7 +29,8 @@ pub fn inherit_progress(command: &mut std::process::Command) {
 #[derive(Debug)]
 pub struct Activity {
     id: String,
-    success: bool,
+    #[cfg(unix)]
+    result: Completion,
 }
 
 impl Activity {
@@ -60,12 +61,12 @@ impl Activity {
     }
 
     #[cfg(not(unix))]
-    fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
+    pub fn begin(_: &str, _: Option<usize>, _: Option<&str>) -> Option<Self> {
         None
     }
 
     #[cfg(unix)]
-    fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
+    pub fn begin(label: &str, total: Option<usize>, parent: Option<&str>) -> Option<Self> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         if !protocol::attached() {
@@ -85,7 +86,10 @@ impl Activity {
             unit: None,
         })
         .ok()?;
-        Some(Self { id, success: false })
+        Some(Self {
+            id,
+            result: Completion::Cancelled,
+        })
     }
 
     pub fn id(&self) -> &str {
@@ -108,8 +112,25 @@ impl Activity {
         });
     }
 
-    pub fn finish(mut self, success: bool) {
-        self.success = success;
+    #[cfg(unix)]
+    pub fn complete(mut self, result: Completion) {
+        self.result = result;
+    }
+
+    pub async fn scope<T>(activity: Option<&Self>, work: impl Future<Output = T>) -> T {
+        match activity {
+            Some(activity) => CURRENT.scope(activity.id.clone(), work).await,
+            None => work.await,
+        }
+    }
+
+    pub fn finish(self, _success: bool) {
+        #[cfg(unix)]
+        self.complete(if _success {
+            Completion::Success
+        } else {
+            Completion::Failure
+        });
     }
 }
 
@@ -117,13 +138,6 @@ impl Activity {
 #[cfg(unix)]
 impl Drop for Activity {
     fn drop(&mut self) {
-        let _ = protocol::send(&Record::Finish {
-            id: std::mem::take(&mut self.id),
-            outcome: if self.success {
-                Outcome::Success
-            } else {
-                Outcome::Failure
-            },
-        });
+        let _ = protocol::Frame::finish(&self.id, self.result).send();
     }
 }

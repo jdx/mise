@@ -35,7 +35,7 @@ print("child finished")
 PY
 
 python3 - <<'PY'
-import fcntl, os, pty, select, struct, subprocess, termios, time
+import fcntl, glob, json, os, pty, select, struct, subprocess, termios, time
 
 def run(task, output_style="interleave", **overrides):
     env = {k:v for k,v in os.environ.items() if k.startswith(("MISE_", "XDG_")) or k in {"PATH", "HOME", "USER", "TMPDIR", "LANG"}}
@@ -84,6 +84,13 @@ assert b"plain-ok" in run("plain", AI_AGENT="1")
 assert b"\x1b]" not in run("build", MISE_TERMINAL_PROGRESS="0")
 with open("mise.toml", "a") as config:
     config.write('\n[env]\nCLX_TEST_SECRET = { value = "private-key", redact = true }\n')
-masked = run("build", "prefix", PREFIX="1")
+masked = run("build", "prefix", PREFIX="1", CLX_HISTORY="1", CLX_HISTORY_DIR=os.path.abspath("runs"))
 assert b"private-key" not in masked and b"[redacted]" in masked, masked
+[recording] = glob.glob("runs/*/*.jsonl")
+with open(recording) as stream:
+    data = stream.read()
+assert "private-key" not in data and "[redacted]" in data, data
+last = json.loads(data.splitlines()[-1])
+assert last["exit_code"] == 0
+assert any("Nested checks" in row["label"] for row in last["activities"])
 PY

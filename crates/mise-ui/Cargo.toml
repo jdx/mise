@@ -7,7 +7,7 @@ description = "Terminal UI helpers for mise: progress reports, prompts, tables, 
 repository = "https://github.com/jdx/mise"
 
 [dependencies]
-clx = "4"
+clx = "4.2"
 comfy-table = "8"
 console = "0.16"
 demand = "2"

@@ -25,7 +25,7 @@ use crate::task::task_helpers::task_needs_permit;
 use crate::task::task_list::{GlobalTasks, Picker, get_task_lists, resolve_depends};
 use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
-use crate::task::task_scheduler::RunLoopHooks;
+use crate::task::task_scheduler::{RunLoopHooks, SchedMsg};
 use crate::task::{Deps, Task, TaskCacheMode, usage_command_for_args};
 use crate::toolset::{
     InstallOptions, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ResolveOptions, ToolVersion,
@@ -2330,22 +2330,7 @@ impl Run {
                     on_task_dropped: |task: &Task| this.retire_keep_order_slot(task),
                     continue_on_error: this.continue_on_error,
                 },
-                |task, deps_for_remove, allow_during_interruption, injected, covered| {
-                    let this = this.clone();
-                    let spawn_context = spawn_context.clone();
-                    async move {
-                        Self::spawn_sched_job(
-                            this,
-                            task,
-                            deps_for_remove,
-                            allow_during_interruption,
-                            injected,
-                            covered,
-                            spawn_context,
-                        )
-                        .await
-                    }
-                },
+                |msg| Self::spawn_sched_job(this.clone(), msg, spawn_context.clone()),
             )
             .await?;
 
@@ -2392,13 +2377,19 @@ impl Run {
 
     async fn spawn_sched_job(
         this: Arc<Self>,
-        task: Task,
-        deps_for_remove: Arc<Mutex<Deps>>,
-        inherited_allow_during_interruption: bool,
-        injected: bool,
-        covered: crate::task::task_scheduler::Cover,
+        msg: SchedMsg,
         ctx: crate::task::task_scheduler::SpawnContext,
     ) -> Result<()> {
+        let SchedMsg {
+            task,
+            deps: deps_for_remove,
+            allow_during_interruption: inherited_allow_during_interruption,
+            injected,
+            covered,
+            activity_parent,
+        } = msg;
+        #[cfg(not(unix))]
+        let _ = activity_parent;
         if Self::should_abort_while_stopping(
             &this,
             &task,
@@ -2530,7 +2521,23 @@ impl Run {
                 .as_ref()
                 .zip(env_resolved.clone())
                 .and_then(|(history, flag)| start_task_run(history, &task, flag));
-            let (result, panicked) = match AssertUnwindSafe(this.run_task_sched(TaskRunContext {
+            // One public activity per task, including cache restores, skips and
+            // multiple run entries. The task-local parent isolates parallel jobs.
+            #[cfg(unix)]
+            let activity = this
+                .output_handler
+                .as_ref()
+                .filter(|oh| {
+                    has_task_body(&task)
+                        && oh.show_progress(&task, oh.output(Some(&task)))
+                        && !(mise_ui::terminal_host::enabled() && (task.raw || task.interactive))
+                })
+                .and_then(|_| {
+                    mise_ui::activity::Activity::begin(&task.name, None, activity_parent.as_deref())
+                });
+            #[cfg(not(unix))]
+            let activity = None;
+            let work = this.run_task_sched(TaskRunContext {
                 task: &task,
                 config: &ctx.config,
                 sched_tx: ctx.sched_tx.clone(),
@@ -2545,16 +2552,18 @@ impl Run {
                 covered,
                 env_resolved,
                 report_id,
-            }))
-            .catch_unwind()
-            .await
-            {
-                Ok(result) => (result, false),
-                Err(payload) => (
-                    Err(err!("task panicked: {}", panic_payload_message(&payload))),
-                    true,
-                ),
-            };
+            });
+            let (result, panicked) =
+                match AssertUnwindSafe(mise_ui::activity::Activity::scope(activity.as_ref(), work))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(result) => (result, false),
+                    Err(payload) => (
+                        Err(err!("task panicked: {}", panic_payload_message(&payload))),
+                        true,
+                    ),
+                };
             // Whatever it did, a task that starts now has to see it.
             this.context_builder.note_env_change();
             let abandoned = result.as_ref().is_err_and(never_started);
@@ -2651,6 +2660,18 @@ impl Run {
             // ends with "task sequence aborted". The run report and task history share
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
+            #[cfg(unix)]
+            if let Some(activity) = activity {
+                use crate::task::task_history::RunStatus;
+                use clx::execution::protocol::Completion;
+                activity.complete(match history_status(&result, panicked, stopped).0 {
+                    RunStatus::Ok => Completion::Success,
+                    RunStatus::Failed => Completion::Failure,
+                    RunStatus::Cached => Completion::Cached,
+                    RunStatus::Skipped => Completion::Skipped,
+                    RunStatus::Cancelled => Completion::Cancelled,
+                });
+            }
             // Provisional, for a `--timeout` that aborts this job before it records.
             // Nothing awaits between the task ending and this.
             if !abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
@@ -3124,10 +3145,14 @@ fn start_task_run(
     task: &Task,
     env_resolved: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<crate::task::task_history::PendingRunId> {
-    if task.file.is_none() && task.run().is_empty() {
+    if !has_task_body(task) {
         return None;
     }
     Some(history.start(&task.name, task.args.clone(), env_resolved))
+}
+
+fn has_task_body(task: &Task) -> bool {
+    task.file.is_some() || !task.run().is_empty()
 }
 
 /// Task arguments as history stores them: URL credentials and registered secrets removed, as

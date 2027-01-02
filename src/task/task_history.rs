@@ -66,6 +66,9 @@ impl RunStatus {
 /// One recorded run of a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRun {
+    /// Public CLX history identifier, never a path or the command's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clx_run_id: Option<String>,
     pub task: String,
     /// The task's arguments, redacted like terminal output.
     pub args: Vec<String>,
@@ -95,6 +98,9 @@ impl TaskRun {
             .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
             .to_string();
         Self {
+            clx_run_id: std::env::var("CLX_RUN_ID")
+                .ok()
+                .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())),
             task: task.to_string(),
             args,
             started_at,

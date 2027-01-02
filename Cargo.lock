@@ -2263,10 +2263,11 @@ dependencies = [
 
 [[package]]
 name = "clx"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68dbefdf295e1c3c419c35e6b451e28436704a17246f89fcef82bb8209471f37"
+checksum = "c8fae4189c38c9a7354668782c55d4012571e068880b5ff7ced794306540df5e"
 dependencies = [
+ "clx-protocol",
  "console",
  "ctrlc",
  "is_ci",
@@ -2274,12 +2275,23 @@ dependencies = [
  "nix 0.32.0",
  "serde",
  "serde_json",
- "signal-hook 0.3.18",
+ "signal-hook",
  "strum 0.28.0",
  "tera 2.4.0",
  "thiserror 2.0.21",
  "unicode-segmentation",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "clx-protocol"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3075,7 +3087,7 @@ dependencies = [
  "fuzzy-matcher",
  "itertools 0.16.0",
  "libc",
- "signal-hook 0.4.6",
+ "signal-hook",
  "termcolor",
 ]
 
@@ -4456,7 +4468,7 @@ dependencies = [
  "gix-zlib",
  "nonempty",
  "parking_lot 0.13.0",
- "signal-hook 0.4.6",
+ "signal-hook",
  "smallvec",
 ]
 
@@ -5174,7 +5186,7 @@ dependencies = [
  "gix-fs",
  "libc",
  "parking_lot 0.13.0",
- "signal-hook 0.4.6",
+ "signal-hook",
  "signal-hook-registry",
  "tempfile",
  "windows-sys 0.61.2",
@@ -7770,7 +7782,7 @@ dependencies = [
  "bytesize",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "clx 4.1.0",
+ "clx 4.2.0",
  "color-print",
  "comfy-table",
  "confique",
@@ -7887,7 +7899,7 @@ dependencies = [
  "sha2 0.11.3",
  "shell-escape",
  "shell-words",
- "signal-hook 0.4.6",
+ "signal-hook",
  "stacker",
  "strum 0.28.0",
  "stunclient",
@@ -8318,7 +8330,7 @@ dependencies = [
 name = "mise-ui"
 version = "2026.9.0"
 dependencies = [
- "clx 4.1.0",
+ "clx 4.2.0",
  "comfy-table",
  "console",
  "demand",
@@ -8417,7 +8429,7 @@ dependencies = [
  "sha2 0.11.3",
  "shell-escape",
  "shell-words",
- "signal-hook 0.4.6",
+ "signal-hook",
  "signal-hook-registry",
  "siphasher",
  "strum 0.28.0",
@@ -10854,7 +10866,7 @@ checksum = "792b59e1d2abe542f2ba9b10e9b19d46953e7b1dc7113897178074c6f1c04fe2"
 dependencies = [
  "libc",
  "nix 0.31.4",
- "signal-hook 0.4.6",
+ "signal-hook",
  "tokio",
 ]
 
@@ -12294,17 +12306,7 @@ checksum = "24f2b37f04360cd465089b87a9c3869c08220a2f3458463f0adf8badf5e77f2c"
 dependencies = [
  "libc",
  "os_pipe",
- "signal-hook 0.4.6",
-]
-
-[[package]]
-name = "signal-hook"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
-dependencies = [
- "libc",
- "signal-hook-registry",
+ "signal-hook",
 ]
 
 [[package]]
