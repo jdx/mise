@@ -73,15 +73,16 @@ assert_not_contains "tar -tzf '$plugin_layer'" ".git"
 
 # The tool layer records which plugin build produced it.
 tool_plugin="$(jq -r '.layers[] | select(.annotations."dev.mise.tool.short" == "ocidemo:hello") | .annotations."dev.mise.tool.plugin"' "$(manifest out)")"
-assert_contains "echo '$tool_plugin'" "sha256:"
+assert_contains_text "$tool_plugin" "sha256:"
 tool_layer="$(layer_blob out '.layers[] | select(.annotations."dev.mise.tool.short" == "ocidemo:hello") | .digest')"
 assert_contains "tar -tzf '$tool_layer'" "mise/installs/ocidemo-hello/1.0.0/bin/hello"
 
 # Env from the plugin hook is rebased onto the in-image install path.
 config="$(layer_blob out '.config.digest')"
 env="$(jq -r '.config.Env | join("\n")' "$config")"
-assert_contains "echo '$env'" "OCIDEMO_HOME=/mise/installs/ocidemo-hello/1.0.0"
-assert_contains "echo '$env' | grep '^PATH='" "/mise/installs/ocidemo-hello/1.0.0/bin"
+assert_contains_text "$env" "OCIDEMO_HOME=/mise/installs/ocidemo-hello/1.0.0"
+image_path="$(grep '^PATH=' <<<"$env")"
+assert_contains_text "$image_path" "/mise/installs/ocidemo-hello/1.0.0/bin"
 
 # Editing the plugin changes its fingerprint.
 echo "-- changed" >>"$PLUGIN_DIR/hooks/backend_exec_env.lua"

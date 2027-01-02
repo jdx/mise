@@ -132,7 +132,7 @@ assert "mise x -- sh -c dummy" "inherited-dummy"
 assert "mise x -- sh -c '\"\$(command -v dummy)\"'" "inherited-dummy"
 # `mise x -- dummy` looks mise's tools up first, as it does without that shim.
 mise_dummy="$(mise x -- dummy)"
-assert_not_contains "echo '$mise_dummy'" "inherited-dummy"
+assert_not_contains_text "$mise_dummy" "inherited-dummy"
 # Where the PATH lists mise's tools first, the shim passes the command on to mise's tool.
 assert "MISE_ACTIVATE_AGGRESSIVE=1 mise x -- sh -c dummy" "$mise_dummy"
 mv "$fake_bin/dummy" "$fake_bin/dummy.off"

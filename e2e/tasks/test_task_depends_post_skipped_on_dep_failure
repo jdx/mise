@@ -31,7 +31,7 @@ fi
 if [[ $output == *"deploying"* ]]; then
   fail "main task ran even though pre-dependency failed"
 fi
-assert_contains "echo '$output'" "check-failed"
+assert_contains_text "$output" "check-failed"
 ok "depends_post correctly skipped when pre-dependency fails"
 
 # Verify depends_post DOES run when the main task itself fails (not a pre-dep)
@@ -45,7 +45,7 @@ run = "echo deploying && exit 1"
 EOF
 
 output="$(MISE_FRIENDLY_ERROR=1 RUST_BACKTRACE=0 mise run deploy 2>&1)" || true
-assert_contains "echo '$output'" "cleanup-ran"
+assert_contains_text "$output" "cleanup-ran"
 ok "depends_post correctly runs when main task itself fails"
 
 # A post-dependency's own depends work like any other: when one fails, that
@@ -70,6 +70,6 @@ output="$(MISE_FRIENDLY_ERROR=1 RUST_BACKTRACE=0 mise run deploy 2>&1)" && fail 
 if [[ $output == *"teardown-should-not-run"* ]]; then
   fail "post-dependency ran even though its own dependency failed: $output"
 fi
-assert_contains "echo '$output'" "credentials-failed"
-assert_contains "echo '$output'" "notify-ran"
+assert_contains_text "$output" "credentials-failed"
+assert_contains_text "$output" "notify-ran"
 ok "post-dependency skipped when its own dependency fails"

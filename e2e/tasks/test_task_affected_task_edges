@@ -85,12 +85,12 @@ echo v3 >lib/src/value.txt
 git commit -qam 'lib: v3'
 
 output="$(mise run --affected --affected-explain --dry-run test 2>&1)"
-assert_contains "echo '$output'" "depends on affected task: //lib:build"
+assert_contains_text "$output" "depends on affected task: //lib:build"
 # web reaches lib through app.
-assert_contains "echo '$output'" "//web:test
+assert_contains_text "$output" "//web:test
     depends on affected task: //lib:build"
-assert_contains "echo '$output'" "changed source: lib/src/value.txt"
-assert_not_contains "echo '$output'" "//other:test"
+assert_contains_text "$output" "changed source: lib/src/value.txt"
+assert_not_contains_text "$output" "//other:test"
 
 json="mise run --affected --affected-json test"
 assert "$json | jq -r '.tasks[].name'" "//app:test

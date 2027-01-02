@@ -69,9 +69,9 @@ output=$(PATH="$PWD/bin:$PATH" mise run --force build 2>&1)
 
 # The declared source must be recognised even though it was traced under the
 # link's target rather than the configured dir.
-assert_not_contains "echo \"$output\"" "undeclared read: input.txt"
+assert_not_contains_text "$output" "undeclared read: input.txt"
 
 # The undeclared read is reported relative to the task dir, not climbed out of
 # it and back down through the link target.
-assert_contains "echo \"$output\"" "cache audit detected undeclared read: secret.txt"
-assert_not_contains "echo \"$output\"" "undeclared read: ../real/inner"
+assert_contains_text "$output" "cache audit detected undeclared read: secret.txt"
+assert_not_contains_text "$output" "undeclared read: ../real/inner"

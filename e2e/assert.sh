@@ -330,6 +330,18 @@ assert_not() {
   fi
 }
 
+# The *_text assertions compare text that the test already has, such as captured output.
+# Don't write assert_contains "echo '$output'" for that: a quote or $(...) in the output
+# becomes part of the command.
+assert_text() {
+  local actual="$1"
+  if [[ $actual == "$2" ]]; then
+    ok "[text] is equal to '$2'"
+  else
+    fail "[text] expected '$2' but got '$actual'"
+  fi
+}
+
 assert_contains() {
   local actual
   actual="$(quiet_assert_succeed "$1")"
@@ -345,7 +357,7 @@ assert_contains_text() {
   if [[ $actual == *"$2"* ]]; then
     ok "[text] '$2' is in output"
   else
-    fail "[text] expected '$2' to be in output"
+    fail "[text] expected '$2' to be in '$actual'"
   fi
 }
 
@@ -364,7 +376,7 @@ assert_not_contains_text() {
   if [[ $actual != *"$2"* ]]; then
     ok "[text] '$2' is not in output"
   else
-    fail "[text] expected '$2' not to be in output"
+    fail "[text] expected '$2' not to be in '$actual'"
   fi
 }
 

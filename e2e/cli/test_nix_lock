@@ -278,7 +278,7 @@ assert_fail_contains "MISE_OFFLINE=1 mise nix update" "offline mode"
 assert_contains "cd dep && mise nix update dep --flake .. 2>&1" "Updated input 'dep'"
 assert_succeed "jq -S . flake.lock | cmp - flake.lock"
 second=$(hash_of dep)
-assert_not_contains "echo $second" "$first"
+assert_not_contains_text "$second" "$first"
 assert "jq -r .nodes.extra.locked.narHash flake.lock" "$first"
 assert_contains "mise nix update typo 2>&1" "'typo' does not match any input"
 assert_contains "mise nix update 2>&1" "Updated input 'extra'"

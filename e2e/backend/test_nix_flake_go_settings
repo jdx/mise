@@ -73,8 +73,8 @@ asks "is not installed. Install it" ""
 
 # A default in `[env]` counts, but not if the user has a value.
 env_of 'GOPROXY = { default = "direct" }' >project/mise.toml
-refuses "" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
-refuses "GOPROXY=" "GOPROXY in $(shown "$project/mise.toml") names direct first" "mise nix build"
+refuses "" "GOPROXY in $(shown "$project/mise.toml") names 'direct' first" "mise nix build"
+refuses "GOPROXY=" "GOPROXY in $(shown "$project/mise.toml") names 'direct' first" "mise nix build"
 sent "GOPROXY=https://proxy.golang.org mise nix build"
 
 # Nobody without Go settings is stopped or asked: with a plugin, a script, dotenv files, values

@@ -17,12 +17,12 @@ session() {
 }
 
 out="$(session | mise lsp)"
-assert_contains "echo '$out'" '"hoverProvider":true'
-assert_contains "echo '$out'" 'unknown key'
-assert_contains "echo '$out'" "did you mean"
-assert_contains "echo '$out'" '**settings**'
+assert_contains_text "$out" '"hoverProvider":true'
+assert_contains_text "$out" 'unknown key'
+assert_contains_text "$out" "did you mean"
+assert_contains_text "$out" '**settings**'
 
 # files that are not mise configs get nothing
 uri="file://$PWD/Cargo.toml"
 out="$(session | mise lsp)"
-assert_contains "echo '$out'" '"diagnostics":[]'
+assert_contains_text "$out" '"diagnostics":[]'

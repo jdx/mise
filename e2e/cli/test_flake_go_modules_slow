@@ -115,7 +115,7 @@ assert_contains "cat ../proxy/requests" "cache.nixos.org"
 assert_not_contains "cat ../proxy/requests" "golang.org"
 assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
 output=$(mise install 2>&1) || fail "$output"
-assert_contains "cat <<<'${output//\'/}'" "$line"
+assert_contains_text "$output" "$line"
 assert_contains "cat ../proxy/requests" "proxy.golang.org"
 assert "mise x -- tool" "2 a module"
 # Prepared and offline, nothing is asked for again.

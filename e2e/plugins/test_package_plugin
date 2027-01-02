@@ -150,8 +150,8 @@ cat >tracked/mise.toml <<'EOF'
 EOF
 assert_succeed "mise -C tracked bootstrap packages status"
 output=$(mise bootstrap packages prune --manager fake --dry-run)
-assert_contains "echo '$output'" "remove fake:extension@2.0"
-assert_not_contains "echo '$output'" "manual"
+assert_contains_text "$output" "remove fake:extension@2.0"
+assert_not_contains_text "$output" "manual"
 assert "cat $HOME/.fake-packages/extension" "2.0"
 assert "mise bootstrap packages prune --manager fake --yes" ""
 assert_fail "test -e $HOME/.fake-packages/extension"
@@ -198,8 +198,8 @@ assert_fail \
 assert_fail "test -e $HOME/.fake-packages/a-removed"
 assert_succeed "test -e $HOME/.fake-packages/z-fails"
 output=$(mise bootstrap packages prune --manager fake --dry-run)
-assert_not_contains "echo '$output'" "a-removed"
-assert_contains "echo '$output'" "z-fails"
+assert_not_contains_text "$output" "a-removed"
+assert_contains_text "$output" "z-fails"
 rm -f "$HOME/.fake-packages/z-fails"
 assert_contains "mise bootstrap packages prune --manager fake --dry-run 2>&1" "nothing to prune"
 

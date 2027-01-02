@@ -66,8 +66,8 @@ refuses() {
   local command output
   for command in "${@:3}"; do
     output=$(cd project && eval "$1 $command" 2>&1 </dev/null) && fail "'$1 $command' did not stop: $output"
-    assert_contains "cat <<<'${output//\'/}'" "${2//\'/}"
-    assert_not_contains "cat <<<'${output//\'/}'" "from proxy.golang.org, which"
+    assert_contains_text "$output" "$2"
+    assert_not_contains_text "$output" "from proxy.golang.org, which"
   done
   nothing_sent
 }

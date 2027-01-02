@@ -68,11 +68,11 @@ assert_fail "test -e monorepo/packages/b/task-ran"
 
 echo "=== ls --monorepo includes every configured root ==="
 output=$(cd monorepo && mise ls --monorepo 2>&1)
-assert_contains "echo '$output'" "tiny"
-assert_contains "echo '$output'" "1.0.0"
-assert_contains "echo '$output'" "2.1.0"
-assert_contains "echo '$output'" "dummy"
-assert_contains "echo '$output'" "2.0.0"
+assert_contains_text "$output" "tiny"
+assert_contains_text "$output" "1.0.0"
+assert_contains_text "$output" "2.1.0"
+assert_contains_text "$output" "dummy"
+assert_contains_text "$output" "2.0.0"
 
 echo "=== ls --monorepo rejects modes that bypass monorepo union ==="
 assert_fail_contains "cd monorepo && mise ls --monorepo --prunable 2>&1" "cannot be used with"

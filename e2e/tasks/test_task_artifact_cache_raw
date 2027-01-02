@@ -115,8 +115,8 @@ assert "wc -l < build-runs.txt | tr -d ' '" "6"
 
 # The cache key is still explained for a fresh raw task.
 explain="$(PROFILE=debug mise run --task-cache-explain build 2>&1)"
-assert_contains "echo \"$explain\"" "cache key inputs:"
-assert_contains "echo \"$explain\"" "sources up-to-date, skipping"
+assert_contains_text "$explain" "cache key inputs:"
+assert_contains_text "$explain" "sources up-to-date, skipping"
 assert "PROFILE=debug mise run --dry-run --task-cache-explain-json build | jq -r .task" "build"
 assert "wc -l < build-runs.txt | tr -d ' '" "6"
 

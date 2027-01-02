@@ -26,8 +26,8 @@ rm -f mise.lock "$MISE_CONFIG_DIR/mise.lock" system-config/mise.lock
 
 # Running mise lock should only create the project lockfile, not the global one
 output=$(mise lock --platform linux-x64 2>&1)
-assert_contains "echo '$output'" "Processing 1 tool(s)"
-assert_contains "echo '$output'" "mikefarah/yq"
+assert_contains_text "$output" "Processing 1 tool(s)"
+assert_contains_text "$output" "mikefarah/yq"
 assert "test -f mise.lock"
 assert "test ! -f $MISE_CONFIG_DIR/mise.lock"
 assert "test ! -f system-config/mise.lock"
@@ -49,7 +49,7 @@ rm -rf mise.toml mise.lock "$MISE_CONFIG_DIR/mise.lock" system-config
 # jq is still declared in the global config, so `mise lock` has nothing in project
 # scope but `mise lock --global` does. Say so instead of "No tools configured".
 output=$(mise lock 2>&1)
-assert_contains "echo '$output'" "mise lock --global"
+assert_contains_text "$output" "mise lock --global"
 assert "test ! -f mise.lock"
 
 echo "=== Testing the dotfiles layout that symlinks the global config to a project config ==="
@@ -66,7 +66,7 @@ ln -sf "$PWD/dotfiles/mise.toml" "$MISE_CONFIG_DIR/config.toml"
   cd dotfiles
 
   output=$(mise lock 2>&1)
-  assert_contains "echo '$output'" "mise lock --global"
+  assert_contains_text "$output" "mise lock --global"
   assert "test ! -f mise.lock"
 
   # --global locks it, writing the lockfile beside the symlink target
@@ -90,26 +90,26 @@ EOF
 
 # A selector naming a tool that is not in global config must not point at --global
 output=$(mise lock "aqua:mikefarah/yq" 2>&1)
-assert_contains "echo '$output'" "No tools configured to lock"
-assert_not_contains "echo '$output'" "mise lock --global"
+assert_contains_text "$output" "No tools configured to lock"
+assert_not_contains_text "$output" "mise lock --global"
 
 # A selector naming a tool that *is* in global config should
 output=$(mise lock "aqua:jqlang/jq" 2>&1)
-assert_contains "echo '$output'" "mise lock --global"
+assert_contains_text "$output" "mise lock --global"
 
 echo "=== Testing the hint stays out of --local runs ==="
 # --local asks for mise.local.lock; there is no global equivalent to point at
 output=$(mise lock --local 2>&1)
-assert_contains "echo '$output'" "No tools configured to lock"
-assert_not_contains "echo '$output'" "mise lock --global"
+assert_contains_text "$output" "No tools configured to lock"
+assert_not_contains_text "$output" "mise lock --global"
 
 echo "=== Testing mise lock with nothing configured anywhere ==="
 rm -f "$MISE_CONFIG_DIR/config.toml" mise.toml
 rm -rf dotfiles
 
 output=$(mise lock 2>&1)
-assert_contains "echo '$output'" "No tools configured to lock"
-assert_not_contains "echo '$output'" "mise lock --global"
+assert_contains_text "$output" "No tools configured to lock"
+assert_not_contains_text "$output" "mise lock --global"
 
 echo "=== Cleanup ==="
 rm -rf mise.toml mise.lock "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock" system-config

@@ -180,7 +180,7 @@ touch uv.lock
 # which_no_shims() skips $MISE_DATA_DIR/shims, so the fake shim is never called;
 # since no real uv is available either, venv creation is silently skipped.
 output=$(mise env -s bash 2>&1 || true)
-assert_not_contains "printf '%s' \"$output\"" "ERROR: mise uv shim was invoked during venv creation"
+assert_not_contains_text "$output" "ERROR: mise uv shim was invoked during venv creation"
 rm -f "$MISE_DATA_DIR/shims/uv" uv.lock
 export PATH="$ORIG_PATH"
 

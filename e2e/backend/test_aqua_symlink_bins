@@ -25,12 +25,12 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 
   # List binaries in the .mise-bins directory - should only have aws and aws_completer
   bins=$(find "$bin_path" -maxdepth 1 \( -type l -o -type f \) -print0 | xargs -0 -n1 basename | sort | tr '\n' ' ')
-  assert_contains "echo '$bins'" "aws"
-  assert_contains "echo '$bins'" "aws_completer"
+  assert_contains_text "$bins" "aws"
+  assert_contains_text "$bins" "aws_completer"
 
   # Verify Python is NOT in the .mise-bins directory
-  assert_not_contains "echo '$bins'" "Python"
-  assert_not_contains "echo '$bins'" "python"
+  assert_not_contains_text "$bins" "Python"
+  assert_not_contains_text "$bins" "python"
 fi
 
 # Test that symlink_bins=true still exposes the main binary when the aqua registry entry has an empty `files` field.

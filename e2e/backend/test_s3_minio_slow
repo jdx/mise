@@ -144,9 +144,9 @@ EOF
 
 # List versions - should show 1.0.0, 0.9.0, 0.8.0
 VERSIONS=$(mise ls-remote s3:test-tool-manifest)
-assert_contains "echo '$VERSIONS'" "1.0.0"
-assert_contains "echo '$VERSIONS'" "0.9.0"
-assert_contains "echo '$VERSIONS'" "0.8.0"
+assert_contains_text "$VERSIONS" "1.0.0"
+assert_contains_text "$VERSIONS" "0.9.0"
+assert_contains_text "$VERSIONS" "0.8.0"
 
 # Test 3: Version listing from S3 object listing
 echo "Test 3: Version listing from S3 object listing"
@@ -170,9 +170,9 @@ EOF
 
 # List versions - should find versions from S3 listing
 VERSIONS=$(mise ls-remote s3:test-tool-listing)
-assert_contains "echo '$VERSIONS'" "1.0.0"
-assert_contains "echo '$VERSIONS'" "0.9.0"
-assert_contains "echo '$VERSIONS'" "0.8.0"
+assert_contains_text "$VERSIONS" "1.0.0"
+assert_contains_text "$VERSIONS" "0.9.0"
+assert_contains_text "$VERSIONS" "0.8.0"
 
 # Test 4: Checksum verification
 echo "Test 4: Checksum verification"

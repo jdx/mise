@@ -31,8 +31,8 @@ TOML
 
 # Every line survives. Before the fix this printed nothing at all.
 out="$(mise run --quiet --jobs 1 --output keep-order launch 2>&1)"
-assert_contains "echo \"$out\"" "[one] ONLY-LINE-ONE"
-assert_contains "echo \"$out\"" "[two] ONLY-LINE-TWO"
+assert_contains_text "$out" "[one] ONLY-LINE-ONE"
+assert_contains_text "$out" "[two] ONLY-LINE-TWO"
 
 # A task's own lines stay in order. Flushing the held lines when the task
 # finishes instead of when it becomes active would print 2, 3, then 1.
@@ -49,7 +49,7 @@ echo L3
 TOML
 
 out="$(mise run --quiet --jobs 1 --output keep-order launch 2>&1)"
-assert "printf '%s\n' \"$out\"" "[three] L1
+assert_text "$out" "[three] L1
 [three] L2
 [three] L3"
 
@@ -67,7 +67,7 @@ run = 'echo FAST'
 TOML
 
 out="$(MISE_JOBS=4 mise run --quiet --output keep-order launch 2>&1)"
-assert "printf '%s\n' \"$out\"" "[slow] SLOW
+assert_text "$out" "[slow] SLOW
 [fast] FAST"
 
 # Injected tasks take the position of the task that injected them, so they come
@@ -89,7 +89,7 @@ run = 'echo OTHER'
 TOML
 
 out="$(MISE_JOBS=4 mise run --quiet --output keep-order launch ::: other 2>&1)"
-assert "printf '%s\n' \"$out\"" "[slow] SLOW
+assert_text "$out" "[slow] SLOW
 [fast] FAST
 [other] OTHER"
 
@@ -113,7 +113,7 @@ run = 'echo LAST'
 TOML
 
 out="$(MISE_JOBS=4 mise run --quiet --output keep-order outer 2>&1)"
-assert "printf '%s\n' \"$out\"" "[a] A
+assert_text "$out" "[a] A
 [b] B
 [last] LAST"
 
@@ -150,7 +150,7 @@ run = 'sleep 1; echo DEP3'
 TOML
 
 out="$(MISE_JOBS=4 mise run --quiet --output keep-order launch 2>&1)"
-assert "printf '%s\n' \"$out\"" "[r1] R1
+assert_text "$out" "[r1] R1
 [r2] R2
 [r3] R3
 [dep3] DEP3

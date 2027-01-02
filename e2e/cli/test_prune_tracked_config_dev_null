@@ -12,8 +12,8 @@ mkdir -p "$tracked"
 ln -s /dev/null "$tracked/deadbeefdeadbeef"
 
 out="$(mise prune 2>&1)"
-assert_contains "echo '$out'" "pruned configuration links"
-assert_not_contains "echo '$out'" "unknown config file type"
+assert_contains_text "$out" "pruned configuration links"
+assert_not_contains_text "$out" "unknown config file type"
 
 # The entry is gone, so it cannot come back on the next command either.
 assert_fail "test -e '$tracked/deadbeefdeadbeef'"

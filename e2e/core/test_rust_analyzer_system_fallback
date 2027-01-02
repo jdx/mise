@@ -118,6 +118,7 @@ mv component "$RUSTUP_HOME/rust-analyzer"
 ra third
 SCRIPT
 output="$(bash wrapped.sh)"
-assert_contains "echo '$output'" "system rust-analyzer second"
-assert_contains "echo '$output' | tail -1" "component "
-assert_contains "echo '$output' | tail -1" "$TEST_SHIMS"
+assert_contains_text "$output" "system rust-analyzer second"
+last_line="$(tail -1 <<<"$output")"
+assert_contains_text "$last_line" "component "
+assert_contains_text "$last_line" "$TEST_SHIMS"

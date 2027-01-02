@@ -60,8 +60,8 @@ assert_contains "mise nix store gc 2>&1" "removing 1 shared packages that no fla
 assert_fail "test -e '$runtime/i/LEFT'"
 assert_not_contains "mise nix store gc 2>&1" "flake shell"
 listed=$(mise nix store gc --now --dry-run 2>&1) || fail "$listed"
-assert_contains "echo '$listed'" "as its flake is gone"
-assert_contains "echo '$listed'" "[dryrun] 2 flake shells and"
+assert_contains_text "$listed" "as its flake is gone"
+assert_contains_text "$listed" "[dryrun] 2 flake shells and"
 assert_not "stored jq" "0"
 
 assert_contains "mise nix store gc --now 2>&1" "removed 2 flake shells and"

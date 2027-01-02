@@ -69,7 +69,7 @@ check() {
   assert_contains_text "$out" "The $2 token from $3 goes there without encryption"
   assert_not_contains_text "$out" "$token"
   # Only once, and the token is still sent.
-  assert "grep -cF '$id' <<<'$out'" "1"
+  assert_text "$(grep -cF "$id" <<<"$out")" "1"
   assert_contains "cat $AUTH_LOG" "$host Bearer $token"
 
   # One stored for the host alone, which another port gets too.

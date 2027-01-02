@@ -64,10 +64,10 @@ printf 'package dep\n' >pkg/node_modules/dep.js
 # directory is declared, so the report must distinguish them.
 write_config '"node_modules/**"'
 output=$(PATH="$PWD/bin:$PATH" mise run --force build 2>&1)
-assert_contains "echo \"$output\"" "cache audit detected undeclared read: ../node_modules/dep.js"
-assert_not_contains "echo \"$output\"" "undeclared read: node_modules/dep.js"
+assert_contains_text "$output" "cache audit detected undeclared read: ../node_modules/dep.js"
+assert_not_contains_text "$output" "undeclared read: node_modules/dep.js"
 
 # The reported path is a usable sources entry: declaring it silences the audit.
 write_config '"node_modules/**", "../node_modules/**"'
 output=$(PATH="$PWD/bin:$PATH" mise run --force build 2>&1)
-assert_not_contains "echo \"$output\"" "cache audit detected undeclared read"
+assert_not_contains_text "$output" "cache audit detected undeclared read"
