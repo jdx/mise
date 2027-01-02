@@ -294,6 +294,12 @@ impl HookEnv {
                 .map(|notice| notice.text.as_str())
                 .collect(),
         };
+        let completions = if self.env_only {
+            String::new()
+        } else {
+            crate::packslip::completions::activate(&config, &ts, &shell.to_string(), &mut session)
+                .await
+        };
         session.env_only = self.env_only;
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);
@@ -374,10 +380,7 @@ impl HookEnv {
             hook_env::build_alias_commands(&*shell, &PREV_SESSION.aliases, &new_aliases);
         miseprint!("{alias_output}")?;
 
-        miseprint!(
-            "{}",
-            crate::packslip::completions::activate(&config, &ts, &shell.to_string()).await
-        )?;
+        miseprint!("{completions}")?;
 
         hooks::run_all_hooks(&config, &ts, &*shell).await;
         hooks::run_enter_hooks_for_newly_loaded_configs(&config, &ts, &*shell).await;

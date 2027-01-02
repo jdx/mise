@@ -59,7 +59,7 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     /// commands that intercept a binary name before delegating to the active toolset
     #[serde(default)]
     pub wrappers: IndexMap<String, CommandWrapper>,
-    /// shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in
+    /// shell completions keyed by command, registered for active tools or absolute script paths in global config
     #[serde(
         default,
         deserialize_with = "crate::completions::deserialize_completions"
