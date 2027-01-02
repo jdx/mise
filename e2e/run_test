@@ -42,6 +42,8 @@ done
 # What this script exits with for a test that ran into its limit, as `timeout`
 # does. run_all_tests does not retry it.
 TIMED_OUT_STATUS=124
+# Reserved for run_test to report an explicit skip to run_all_tests.
+SKIPPED_STATUS=77
 
 setup_isolated_env() {
   # macOS's per-user TMPDIR can exceed Pitchfork's Unix socket path limit.
@@ -186,6 +188,7 @@ within_isolated_env() {
         TMPDIR="$TEST_TMPDIR" \
         EXCLUDE_FROM_CI="${CI:-}" \
         MISE_E2E_INSIDE_DOCKER="${MISE_E2E_INSIDE_DOCKER:-}" \
+        E2E_SKIP_FILE="$TEST_ISOLATED_DIR/skip-reason" \
         E2E_ASSERTION_LOG="$E2E_ASSERTION_LOG" \
         "$@"
   ) || return $?
@@ -330,6 +333,9 @@ run_test() {
   mise_home_bin="$home_bin_dir:"
   [[ $MISE_BIN_DIR == "$home_bin_dir" ]] && mise_home_bin=""
 
+  # The fake home, workdir and plugin fixtures must not inherit group or
+  # world write access. Preserve any stricter permissions the caller chose.
+  umask go-w
   setup_isolated_env
   create_isolated_env
 
@@ -373,6 +379,17 @@ run_test() {
     return "$TIMED_OUT_STATUS"
   fi
 
+  # A subprocess can exit 77 for unrelated reasons. Only a successful
+  # test that explicitly recorded a reason counts as skipped.
+  if [[ $status == 0 && -s $TEST_ISOLATED_DIR/skip-reason ]]; then
+    local reason
+    reason="$(<"$TEST_ISOLATED_DIR/skip-reason")"
+    echo "SKIP: $TEST ($reason)" >&2
+    summary "$TEST" "$DURATION" ":zap: $reason"
+    remove_isolated_env
+    return "$SKIPPED_STATUS"
+  fi
+
   # Check if test took >20s and isn't marked as slow
   DURATION_NUM="${DURATION%s}"
   if [[ $DURATION_NUM -gt 20 && ! $TEST =~ "_slow"$ ]]; then
@@ -391,9 +408,9 @@ run_test() {
     summary "$TEST" "$DURATION" ":x:"
   fi
 
-  # run_all_tests reads that status as a time limit, so a test that exits with
-  # it on its own (a failed `timeout`) is passed on as a plain failure.
-  if [[ $status == "$TIMED_OUT_STATUS" ]]; then
+  # A test that exits with a reserved status on its own (for example a
+  # failed `timeout`) is passed on as a plain failure.
+  if [[ $status == "$TIMED_OUT_STATUS" || $status == "$SKIPPED_STATUS" ]]; then
     return 1
   fi
   return "$status"
