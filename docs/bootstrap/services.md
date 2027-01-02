@@ -479,9 +479,10 @@ If mise already installed a user service on a machine that `os` now leaves out,
 it stays installed and keeps running. Remove it there with
 [`mise bootstrap services remove <name>`](#remove-and-disable).
 
-mise 2027.1.1 and earlier warn about the unknown key and apply the service on
-every platform. Set [`min_version`](/configuration.html#minimum-mise-version) in
-a config that such a version might read.
+mise versions without `os` on services warn about the unknown key and apply the
+service on every platform, so set
+[`min_version`](/configuration.html#minimum-mise-version) in a config that uses
+it.
 
 ## Wait for registration {#requires-paths}
 
