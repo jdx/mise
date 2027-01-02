@@ -4,7 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-from linux_overflow import CHECKS, route, slot_count
+from linux_overflow import CHECKS, HOSTS, route, slot_count
 
 
 class Overflow(unittest.TestCase):
@@ -95,26 +95,25 @@ class Overflow(unittest.TestCase):
         for caller in callers:
             self.assertLessEqual({f"{caller} / lint", f"{caller} / e2e"}, CHECKS)
 
-    def test_bamboo(self):
-        build = dict(
-            self.job,
-            id=3,
-            name="maintainer / build-ubuntu / local-build",
-            labels=["jdx-linux-trusted-v1"],
-        )
+    def test_our_machines(self):
+        build = dict(self.job, id=3, name="maintainer / build-ubuntu / local-build")
         self.jobs.update(total_count=2, jobs=[self.job, build])
         overflow = {"lint": 0, "e2e": 5}
-        for status in ("queued", "in_progress"):
-            build["status"] = status
-            self.assertEqual(self.choose(bamboo_slots=1), overflow)
+        both = {"bamboo": True, "elm": True}
+        for host, other in (("bamboo", "elm"), ("elm", "bamboo")):
+            build["labels"] = [HOSTS[host]]
+            one, two = {"bamboo": 1, "elm": 1}, {"bamboo": 2, "elm": 2}
+            for status in ("queued", "in_progress"):
+                build["status"] = status
+                self.assertEqual(self.choose(host_slots=one), {other: True, **overflow})
+                self.assertEqual(self.choose(host_slots=two), {**both, **overflow})
+                # They are worth trying without a wait on Namespace too.
+                self.assertEqual(self.choose(now=600, host_slots=two), both)
+            build["status"] = "completed"
+            self.assertEqual(self.choose(host_slots=one), {**both, **overflow})
             self.assertEqual(
-                self.choose(bamboo_slots=2), {"bamboo": True, **overflow}
+                self.choose(host_slots={host: 0, other: 1}), {other: True, **overflow}
             )
-            # Bamboo is worth trying without a wait on Namespace too.
-            self.assertEqual(self.choose(now=600, bamboo_slots=2), {"bamboo": True})
-        build["status"] = "completed"
-        self.assertEqual(self.choose(bamboo_slots=1), {"bamboo": True, **overflow})
-        self.assertEqual(self.choose(bamboo_slots=0), overflow)
 
     def test_slot_count(self):
         for value, count in {"0": 0, "4": 4, "x": 2, "": 2, "10": 2, "-1": 2}.items():

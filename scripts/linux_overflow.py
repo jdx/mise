@@ -1,7 +1,7 @@
 """Choose where the trusted Linux PR checks run.
 
 Prints a shared GitHub Actions concurrency group for each check that should move
-from Namespace to GitHub, and whether lint may try Bamboo first.
+from Namespace to GitHub, and which of our machines lint may try first.
 """
 
 import json
@@ -20,7 +20,8 @@ CHECKS = {
     for check in ("lint", "e2e")
 }
 
-BAMBOO = "jdx-linux-trusted-v1"
+# Our machines that can run lint, in the order the workflow tries them.
+HOSTS = {"bamboo": "jdx-linux-trusted-v1", "elm": "jdx-linux-rented-v1"}
 
 
 def api(path):
@@ -34,7 +35,7 @@ def api(path):
 
 def slot_count(value):
     # The same rule as the build's queue scan. A typo must not stop the
-    # fallback to GitHub. 0 turns Bamboo off.
+    # fallback to GitHub. 0 turns a host off.
     return int(value) if re.fullmatch("[0-9]", value) else 2
 
 
@@ -51,9 +52,9 @@ def slots(number):
     return {"lint": number % 10, "e2e": (number + 5) % 10}
 
 
-def route(number, now, fetch=api, bamboo_slots=0):
+def route(number, now, fetch=api, host_slots={}):
     runs = {}
-    bamboo_jobs = 0
+    host_jobs = dict.fromkeys(host_slots, 0)
     for status in ("in_progress", "queued"):
         page = fetch(
             f"workflows/test.yml/runs?event=pull_request&status={status}&per_page=100"
@@ -74,8 +75,9 @@ def route(number, now, fetch=api, bamboo_slots=0):
         for job in complete(page, "jobs"):
             if job["run_id"] != run_id:
                 raise ValueError("wrong run")
-            if job["status"] != "completed" and BAMBOO in (job["labels"] or []):
-                bamboo_jobs += 1
+            if job["status"] != "completed":
+                for host in host_jobs:
+                    host_jobs[host] += HOSTS[host] in (job["labels"] or [])
             # Jobs blocked on dependencies may have no runner labels yet.
             if job["status"] in ("completed", "waiting", "requested"):
                 continue
@@ -108,10 +110,10 @@ def route(number, now, fetch=api, bamboo_slots=0):
 
     print(
         f"Oldest Namespace wait: {now - oldest:.0f}s, occupied groups: {sorted(busy)}, "
-        f"Bamboo jobs: {bamboo_jobs} of {bamboo_slots}"
+        f"jobs on our machines: {host_jobs} of {host_slots}"
     )
-    # Bamboo can still refuse, so always choose the next place as well.
-    chosen = {"bamboo": True} if bamboo_jobs < bamboo_slots else {}
+    # A host can still refuse, so always choose the next place as well.
+    chosen = {host: True for host, jobs in host_jobs.items() if jobs < host_slots[host]}
     if candidate is None or now - oldest < 600:
         return chosen
 
@@ -146,10 +148,14 @@ if __name__ == "__main__":
     chosen = route(
         int(os.environ["GITHUB_RUN_NUMBER"]),
         time.time(),
-        bamboo_slots=slot_count(os.environ.get("BAMBOO_SLOTS", "0")),
+        host_slots={
+            host: slot_count(os.environ.get(f"{host.upper()}_SLOTS", "0"))
+            for host in HOSTS
+        },
     )
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        if chosen.pop("bamboo", False):
-            print("bamboo=true", file=output)
+        for host in HOSTS:
+            if chosen.pop(host, False):
+                print(f"{host}=true", file=output)
         for name, slot in chosen.items():
             print(f"{name}=mise-linux-overflow-{slot}", file=output)

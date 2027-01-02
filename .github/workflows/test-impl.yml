@@ -782,6 +782,7 @@ jobs:
       lint: ${{ steps.route.outputs.lint }}
       e2e: ${{ steps.route.outputs.e2e }}
       bamboo: ${{ steps.route.outputs.bamboo }}
+      elm: ${{ steps.route.outputs.elm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         timeout-minutes: 1
@@ -793,12 +794,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BAMBOO_SLOTS: ${{ vars.BAMBOO_BUILDS == 'true' && (vars.LINUX_SLOTS || '2') || '0' }}
+          ELM_SLOTS: ${{ vars.ELM_BUILDS == 'true' && (vars.LINUX_SLOTS || '2') || '0' }}
         run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
 
-  # Ask Bamboo itself before sending lint there. The scan can't see whether it
-  # is busy with other work. Not elm: this workflow's environment has a token
-  # that must not reach a machine which also runs strangers' code.
-  lint-permit:
+  # Ask a machine of ours itself before sending lint there. The scan can't see
+  # whether it is busy with other work. Releases never get here, because
+  # linux-overflow skips them. elm also runs other projects' code, and must not
+  # get the secrets that release runs have.
+  lint-bamboo:
     needs: linux-overflow
     if: ${{ !cancelled() && needs.linux-overflow.outputs.bamboo == 'true' && vars.BAMBOO_BUILDS == 'true' }}
     runs-on: jdx-linux-trusted-v1
@@ -806,27 +809,39 @@ jobs:
     continue-on-error: true
     outputs:
       admitted: ${{ steps.capacity.outputs.admitted }}
-    steps:
+    steps: &lint-permit-steps
       - id: capacity
         run: |
+          host=${RUNNER_NAME%%-*}
           until=$(cat /capacity/until 2>/dev/null || true)
           if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
-            echo "Permit host=bamboo result=admitted"
+            echo "Permit host=$host result=admitted"
             echo "admitted=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Permit host=bamboo result=refused No fresh capacity permit. Using GitHub or Namespace."
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
           fi
+
+  lint-elm:
+    needs: [linux-overflow, lint-bamboo]
+    if: ${{ !cancelled() && needs.lint-bamboo.outputs.admitted != 'true' && needs.linux-overflow.outputs.elm == 'true' && vars.ELM_BUILDS == 'true' }}
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *lint-permit-steps
 
   # The scan avoids busy groups. Only Actions enforces mutual exclusion
   # when concurrent scans see the same free group. Keep pending jobs.
   lint:
     if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
     concurrency:
-      group: ${{ needs.lint-permit.outputs.admitted != 'true' && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      group: ${{ needs.lint-bamboo.outputs.admitted != 'true' && needs.lint-elm.outputs.admitted != 'true' && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ needs.lint-permit.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
-    needs: [classify-changes, build-ubuntu, linux-overflow, lint-permit]
+    needs:
+      [classify-changes, build-ubuntu, linux-overflow, lint-bamboo, lint-elm]
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
