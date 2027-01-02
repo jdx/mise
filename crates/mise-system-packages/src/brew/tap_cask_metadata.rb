@@ -264,6 +264,7 @@ class CaskMetadata
     @formula_dependencies = []
     @cask_dependencies = []
     @conflicting_casks = []
+    @arch_requirement = []
     @auto_updates = false
     @languages = {}
   end
@@ -309,6 +310,15 @@ class CaskMetadata
     return unless values.is_a?(Hash)
     @formula_dependencies.concat(Array(values[:formula] || values["formula"]).map(&:to_s))
     @cask_dependencies.concat(Array(values[:cask] || values["cask"]).map(&:to_s))
+    unless (macos = values[:macos] || values["macos"]).nil?
+      requirement = macos_requirement(macos, ">=")
+      # As in Homebrew, `:any` does not undo a release named before.
+      @macos = requirement if @macos.nil? || !requirement.empty?
+    end
+    unless (maximum = values[:maximum_macos] || values["maximum_macos"]).nil?
+      @maximum_macos = macos_requirement(maximum, "<=")
+    end
+    @arch_requirement.concat(Array(values[:arch] || values["arch"]).map { |arch| arch_requirement(arch) })
   end
 
   def conflicts_with(values = nil, **kwargs)
@@ -479,7 +489,10 @@ class CaskMetadata
       "artifacts" => @artifacts,
       "depends_on" => {
         "formula" => @formula_dependencies,
-        "cask" => @cask_dependencies
+        "cask" => @cask_dependencies,
+        "macos" => @macos,
+        "maximum_macos" => @maximum_macos,
+        "arch" => @arch_requirement.empty? ? nil : @arch_requirement
       },
       "conflicts_with" => { "cask" => @conflicting_casks },
       "ruby_source_path" => ENV.fetch("MISE_BREW_SOURCE_PATH"),
@@ -495,6 +508,29 @@ class CaskMetadata
   def respond_to_missing?(*) = true
 
   private
+
+  # Homebrew's API form of `depends_on macos:`, such as `{">=" => ["14"]}`. A
+  # release that is not known here keeps its name, which the Rust side refuses.
+  def macos_requirement(value, comparator)
+    values = Array(value)
+    first = values.first
+    return {} if first == :any
+    return { "==" => values.map { |release| macos_release(release) } } if values.size > 1
+    return { comparator => [macos_release(first)] } if first.is_a?(Symbol)
+    if (match = first.to_s.match(/\A\s*(<|>|[=<>]=)\s*:?(\S+)\s*\z/))
+      return { match[1] => [macos_release(match[2])] }
+    end
+    { "==" => [macos_release(first)] }
+  end
+
+  def macos_release(release) = MacOSVersion::SYMBOLS.fetch(release.to_s.to_sym, release.to_s)
+
+  # Likewise for `depends_on arch:`, such as `{"type" => "arm", "bits" => 64}`.
+  def arch_requirement(arch)
+    name = arch.to_s.downcase.delete_prefix(":").tr("-", "_")
+    type = { "x86_64" => "intel", "arm64" => "arm" }.fetch(name, name)
+    { "type" => type, "bits" => 64 }
+  end
 
   def add_flight_steps(kind, &block)
     collector = CaskFlightSteps.new(self)

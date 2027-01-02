@@ -386,13 +386,13 @@ It installs and upgrades nothing and never uses sudo. Each manager decides by
 its own rules which version is newer. For a pinned package, `Available` is the
 newest version that the pin allows, if that is newer than the installed one.
 
-| State      | Meaning                                                                                         |
-| ---------- | ----------------------------------------------------------------------------------------------- |
-| `outdated` | The manager offers a newer version, or a newer build of the same version                        |
-| `held`     | There is a newer version, but `upgrade` leaves the package alone, such as for a pin or a lock   |
-| `unknown`  | mise can't tell, such as for a package that no configured repository has                        |
-| `error`    | Asking failed. Other managers are still listed, and the command still exits 0                   |
-| `current`  | Up to date. Only in the JSON output, which has every installed package and the `reason`, if any |
+| State      | Meaning                                                                                                                         |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `outdated` | The manager offers a newer version, or a newer build of the same version                                                        |
+| `held`     | There is a newer version, but `upgrade` leaves the package alone, such as for a pin, a lock, or a cask that needs a newer macOS |
+| `unknown`  | mise can't tell, such as for a package that no configured repository has                                                        |
+| `error`    | Asking failed. Other managers are still listed, and the command still exits 0                                                   |
+| `current`  | Up to date. Only in the JSON output, which has every installed package and the `reason`, if any                                 |
 
 Packages that are not installed are left out; `status` lists those. A manager
 that does not answer within a minute counts as failed.

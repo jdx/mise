@@ -47,7 +47,9 @@ installs the cask's current version when the app is missing, and leaves an
 installed app alone. `mise bootstrap packages upgrade` installs the cask's
 current version when it differs from the installed one; an app that the cask
 marks as updating itself is replaced only when the installed bundle is older
-than the cask and not running. Uninstall and zap steps in the cask are
+than the cask and not running. A version that
+[needs another macOS or processor](/bootstrap/packages/brew-cask.html#requirements)
+is not installed, and the installed app stays. Uninstall and zap steps in the cask are
 not run; see [Remove an app](#remove-an-app).
 
 ## Declare a download

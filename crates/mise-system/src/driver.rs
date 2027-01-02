@@ -278,6 +278,16 @@ async fn run_manager(
             failures.push(jdx_err::err!("{name}: {}: {reason}", status.request));
         }
     }
+    // not on upgrade, which is about what is installed
+    if action == Action::Install {
+        for status in &statuses {
+            if status.request.desired == PackageDesiredState::Present
+                && let Some(reason) = status.state.incompatible_reason()
+            {
+                warn!("{reason}, skipping");
+            }
+        }
+    }
     let missing = statuses
         .iter()
         .filter(|status| status.request.desired == PackageDesiredState::Present)
@@ -438,7 +448,15 @@ async fn run_manager(
                 if changed.is_empty() {
                     // a declined upgrade has already been reported as skipped
                     if !mp.manager.upgrade_declined() {
-                        info!("{name}: already up to date");
+                        let mut held = false;
+                        for status in &after {
+                            held |= mp.manager.held_back(status, &mp.options).await.is_some();
+                        }
+                        if held {
+                            info!("{name}: nothing upgraded");
+                        } else {
+                            info!("{name}: already up to date");
+                        }
                     }
                 } else {
                     info!("{name}: upgraded {}", changed.join(", "));
@@ -473,6 +491,7 @@ mod tests {
             },
             state: PackageState::Unavailable {
                 reason: "unsupported on this platform".to_string(),
+                other_platform: true,
             },
             display_name: None,
         }];

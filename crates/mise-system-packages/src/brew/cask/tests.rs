@@ -776,7 +776,7 @@ fn externally_managed_version_precedes_artifact_parsing() -> Result<()> {
     };
 
     assert_eq!(
-        package_state(&request, &cask)?,
+        package_state(&request, &cask, None)?,
         PackageState::Installed {
             version: "1.0.0".to_string()
         }
@@ -808,7 +808,7 @@ fn both_receipt_types_satisfy_installed_state_without_mutation() -> Result<()> {
     };
 
     assert_eq!(
-        package_state(&request, &cask)?,
+        package_state(&request, &cask, None)?,
         PackageState::Installed {
             version: "1.0.0".to_string()
         }
@@ -822,7 +822,7 @@ fn both_receipt_types_satisfy_installed_state_without_mutation() -> Result<()> {
         "2.0.0",
     ))?;
     file::create_dir_all(metadata.parent().unwrap().join("2.0.0"))?;
-    let error = package_state(&request, &cask).unwrap_err();
+    let error = package_state(&request, &cask, None).unwrap_err();
     assert!(error.to_string().contains("multiple Caskroom versions"));
     assert_eq!(file::read_to_string(&mise_receipt)?, receipt_before);
     assert_eq!(file::read_to_string(&metadata)?, "homebrew");
@@ -848,15 +848,15 @@ fn mise_owned_state_validates_artifacts_before_receipt() -> Result<()> {
 
     // Linux reports the cask as unavailable rather than failing the query.
     #[cfg(target_os = "linux")]
-    match package_state(&request, &cask)? {
-        PackageState::Unavailable { reason } => {
+    match package_state(&request, &cask, None)? {
+        PackageState::Unavailable { reason, .. } => {
             assert!(reason.contains("unsupported artifact type"));
         }
         state => panic!("expected unavailable, got {state:?}"),
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let error = package_state(&request, &cask).unwrap_err();
+        let error = package_state(&request, &cask, None).unwrap_err();
         assert!(error.to_string().contains("unsupported artifact type"));
     }
     Ok(())
@@ -881,7 +881,7 @@ fn mise_owned_state_validates_platform_before_receipt() -> Result<()> {
     };
 
     assert!(matches!(
-        package_state(&request, &cask)?,
+        package_state(&request, &cask, None)?,
         PackageState::Unavailable { .. }
     ));
     Ok(())
@@ -1403,7 +1403,7 @@ fn missing_wrapper_executable_does_not_reinstall_self_updating_app() -> Result<(
         desired: crate::PackageDesiredState::Present,
     };
     assert_eq!(
-        package_state(&request, &cask)?,
+        package_state(&request, &cask, None)?,
         PackageState::InstalledAutoUpdates {
             version: cask.version.clone(),
         }
@@ -7166,7 +7166,7 @@ fn linux_skips_casks_with_unparseable_artifacts() -> Result<()> {
         desired: crate::PackageDesiredState::Present,
     };
 
-    let state = package_state(&req, &cask)?;
+    let state = package_state(&req, &cask, None)?;
     assert!(
         matches!(&state, PackageState::Unavailable { .. }),
         "{state:?}"
@@ -11758,6 +11758,82 @@ fn install_journals_are_scoped_per_manager() {
 }
 
 #[test]
+fn a_blocked_version_is_held_back_and_changes_nothing() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let why = "needs macOS 99 or later";
+    let request = PackageRequest {
+        name: "font-example".to_string(),
+        version: None,
+        tap_url: None,
+        desired: crate::PackageDesiredState::Present,
+    };
+    let mut cask = test_cask("font-example", "2.0");
+    cask.artifacts = vec![serde_json::json!({"font": ["Example.ttf"]})];
+
+    // a new machine
+    let state = package_state(&request, &cask, Some(why))?;
+    assert_eq!(
+        state.incompatible_reason(),
+        Some("brew-cask:font-example: 2.0 needs macOS 99 or later")
+    );
+    let error = keep_installed(&cask, why, InstallMode::Install).unwrap_err();
+    assert!(error.to_string().contains(why), "{error:#}");
+
+    let receipt =
+        caskroom_version_dir(CaskManager::BrewCask, "font-example", "1.0").join(".mise-cask.toml");
+    file::create_dir_all(receipt.parent().unwrap())?;
+    file::write(&receipt, "version = \"1.0\"\n")?;
+    assert_eq!(
+        package_state(&request, &cask, Some(why))?,
+        PackageState::Installed {
+            version: "1.0".to_string()
+        }
+    );
+    assert_eq!(
+        keep_installed(&cask, why, InstallMode::Upgrade)?,
+        "kept the installed version: 2.0 needs macOS 99 or later"
+    );
+    assert_eq!(
+        cask_update(&cask, Some(why.to_string()))?,
+        PackageUpdate::held(why, "2.0")
+    );
+
+    // artifacts mise cannot read do not matter when they are not installed
+    let mut unreadable = cask.clone();
+    unreadable.artifacts = vec![serde_json::json!({"hologram": ["Example"]})];
+    assert_eq!(
+        cask_update(&unreadable, Some(why.to_string()))?,
+        PackageUpdate::held(why, "2.0")
+    );
+
+    // nothing is held back from a cask that is at its version
+    cask.version = "1.0".to_string();
+    assert_eq!(
+        cask_update(&cask, Some(why.to_string()))?.state,
+        UpdateState::Current
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cask_backed_macos_app_keeps_what_the_app_needs() -> Result<()> {
+    let mut cask = test_cask("example", "2.0");
+    cask.sha256 = Some("0".repeat(64));
+    cask.url = "https://example.com/Example.zip".to_string();
+    cask.artifacts = vec![serde_json::json!({"app": ["Example.app"]})];
+    cask.depends_on = serde_json::from_value(serde_json::json!({
+        "macos": {">=": ["27"]},
+        "arch": [{"type": "arm", "bits": 64}],
+    }))?;
+    let app = app_cask_from_homebrew("mine", cask.clone())?;
+    assert_eq!(app.depends_on.macos, cask.depends_on.macos);
+    assert_eq!(app.depends_on.arch, cask.depends_on.arch);
+    Ok(())
+}
+
+#[test]
 fn macos_app_status_ignores_a_same_named_homebrew_cask() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
     let tmp = tempfile::tempdir()?;
@@ -11786,7 +11862,7 @@ fn macos_app_status_ignores_a_same_named_homebrew_cask() -> Result<()> {
     // Homebrew's 9.9.9 must not be reported as its state. On linux an .app is
     // unavailable, which is also proof the Homebrew probe was skipped — that
     // probe returns before the platform check.
-    let state = package_state(&req, &app_cask)?;
+    let state = package_state(&req, &app_cask, None)?;
     if cfg!(target_os = "macos") {
         assert_eq!(state, PackageState::Missing);
     } else {
@@ -11803,7 +11879,7 @@ fn macos_app_status_ignores_a_same_named_homebrew_cask() -> Result<()> {
     let mut cask_cask = app_cask.clone();
     cask_cask.manager = CaskManager::BrewCask;
     assert!(matches!(
-        package_state(&req, &cask_cask)?,
+        package_state(&req, &cask_cask, None)?,
         PackageState::VersionMismatch { installed } if installed == "9.9.9"
     ));
     Ok(())
@@ -13751,7 +13827,7 @@ fn an_update_is_what_upgrade_would_do() -> Result<()> {
         cask.artifacts = vec![serde_json::json!({
             "app": ["Example.app", {"target": "$HOMEBREW_PREFIX/Applications/Example.app"}]
         })];
-        let update = cask_update(&cask)?;
+        let update = cask_update(&cask, None)?;
         let available = (version != "latest").then_some(version);
         assert_eq!(update.available.as_deref(), available);
         Ok(update.state)

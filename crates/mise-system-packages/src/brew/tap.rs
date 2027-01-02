@@ -2406,6 +2406,9 @@ cask "widget" do
   sha256 :no_check
   url "https://example.com/café/widget-#{version}.zip"
   depends_on formula: "libfoo"
+  depends_on macos: :sonoma, arch: :arm64
+  depends_on maximum_macos: :tahoe
+  depends_on macos: :any, arch: [:x86_64]
   on_sonoma do
     url "https://example.com/wrong-platform.zip"
   end
@@ -2447,7 +2450,16 @@ end
         assert_eq!(metadata["version"], "1.2.3");
         assert_eq!(metadata["sha256"], "no_check");
         assert_eq!(metadata["url"], "https://example.com/café/widget-1.2.3.zip");
-        assert_eq!(metadata["depends_on"]["formula"][0], "libfoo");
+        assert_eq!(
+            metadata["depends_on"],
+            serde_json::json!({
+                "formula": ["libfoo"],
+                "cask": [],
+                "macos": {">=": ["14"]},
+                "maximum_macos": {"<=": ["26"]},
+                "arch": [{"type": "arm", "bits": 64}, {"type": "intel", "bits": 64}],
+            })
+        );
         assert_eq!(
             metadata["artifacts"][1]["binary"][0],
             "$APPDIR/Widget.app/Contents/MacOS/widget"

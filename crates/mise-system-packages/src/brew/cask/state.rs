@@ -728,7 +728,13 @@ pub(super) fn state_for_version(
     }
 }
 
-pub(super) fn package_state(req: &PackageRequest, cask: &Cask) -> Result<PackageState> {
+/// `blocked` says why the cask cannot be installed here, as
+/// [`blocked_reason`] does. An installed version stays installed then.
+pub(super) fn package_state(
+    req: &PackageRequest,
+    cask: &Cask,
+    blocked: Option<&str>,
+) -> Result<PackageState> {
     // Only the Homebrew-backed manager shares the Caskroom. For macos-app a
     // same-named Homebrew cask is a different install in a different state
     // root, so consulting it here would report Homebrew's version as this
@@ -739,20 +745,31 @@ pub(super) fn package_state(req: &PackageRequest, cask: &Cask) -> Result<Package
     {
         return Ok(state_for_version(req, cask, version));
     }
-    let artifacts = match cask_artifacts(cask) {
-        Ok(artifacts) => artifacts,
+    let artifacts = cask_artifacts(cask);
+    match &artifacts {
+        Ok(artifacts) => {
+            if let Some(state) = platform_unavailable_state(cask, artifacts) {
+                return Ok(state);
+            }
+        }
         // Linux installs only font casks, so a cask whose artifacts mise cannot
         // parse (an AppImage, say) is unavailable there, not a failure that
         // hides the state of every other package in the list.
         Err(err) if cfg!(target_os = "linux") => {
             return Ok(PackageState::unavailable(err.to_string()));
         }
-        Err(err) => return Err(err),
-    };
-    if let Some(state) = platform_unavailable_state(cask, &artifacts) {
-        return Ok(state);
+        Err(_) => {}
     }
     let installed = mise_installed_cask_version(cask)?;
+    if let Some(reason) = blocked {
+        // Neither a repair nor a changed artifact can be installed, so what is
+        // there counts as it is.
+        return Ok(match installed {
+            Some(version) => state_for_version(req, cask, version),
+            None => PackageState::incompatible(blocked_message(cask, reason)),
+        });
+    }
+    let artifacts = artifacts?;
     // Older receipts can record the wrapper link even when the executable it
     // invokes was never copied from the staging directory.
     if installed.as_deref() == Some(cask.version.as_str())

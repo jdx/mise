@@ -20,11 +20,18 @@ const MACOS_VERSIONS: &[(u32, &str)] = &[
     (11, "big_sur"),
 ];
 
+static MACOS_VERSION: Lazy<Option<String>> = Lazy::new(|| {
+    let version = cmd("sw_vers", ["-productVersion"]).read().ok()?;
+    Some(version.trim().to_string()).filter(|version| !version.is_empty())
+});
+
+/// The version of macOS this Mac runs, such as `26.7.3`
+pub(super) fn macos_version() -> Option<&'static str> {
+    MACOS_VERSION.as_deref()
+}
+
 static MACOS_MAJOR: Lazy<u32> = Lazy::new(|| {
-    let major = cmd("sw_vers", ["-productVersion"])
-        .read()
-        .ok()
-        .and_then(|v| v.trim().split('.').next()?.parse().ok());
+    let major = macos_version().and_then(|version| version.split('.').next()?.parse().ok());
     if major.is_none() {
         // without the OS version every versioned tag is filtered out and the
         // downstream "no bottle for this machine" error would be misleading
