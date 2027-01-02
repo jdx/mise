@@ -1,6 +1,7 @@
 self-hosted-runner:
   labels:
     - namespace-profile-*
+    - boat-large
     - jdx-*
 
 paths:

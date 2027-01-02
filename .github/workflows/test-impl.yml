@@ -33,6 +33,8 @@ on:
         type: string
         default: ""
     secrets:
+      BOAT_LIMITS_KEY:
+        required: false
       FORGEJO_TOKEN:
         required: false
       MISE_GH_TOKEN:
@@ -239,7 +241,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.BOAT_WINDOW != '')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -250,7 +252,7 @@ jobs:
           # Fall back to hosted runners when the oldest queued job has waited longer than this.
           MAX_WAIT_MINUTES: "15"
           MAX_RUNS: "8"
-          BOAT_WINDOW: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_WINDOW || '' }}
+          BOAT_ENABLED: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_ENABLED == 'true' }}
           BOAT_WAIT: ${{ vars.BOAT_WAIT_MINUTES || '15' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
@@ -293,21 +295,10 @@ jobs:
           [ "$WINDOWS_SELF_HOSTED" = true ] && labels+=(jdx-win-trusted-v1)
           [ "$MACOS_SELF_HOSTED" = true ] && labels+=(jdx-mac-trusted-v1)
 
-          # A finite slice of test.yml run numbers needs no mutable usage
-          # ledger. Every run consumes its number, even if it stays on Namespace.
           boat=false
           pressure=false
-          if [[ -n "$BOAT_WINDOW" ]]; then
-            if [[ "$BOAT_WINDOW" =~ ^([0-9]{4}-[0-9]{2}):([1-9][0-9]{0,8}):([1-9][0-9]?|100)$ ]]; then
-              month=${BASH_REMATCH[1]}
-              first=${BASH_REMATCH[2]}
-              count=${BASH_REMATCH[3]}
-              if [[ "$month" == "$(date -u +%Y-%m)" && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ ]] &&
-                (( GITHUB_RUN_NUMBER >= first && GITHUB_RUN_NUMBER < first + count )); then
-                boat=true
-              fi
-            fi
-            echo "Boat window eligible=$boat for test run $GITHUB_RUN_NUMBER"
+          if [[ "$BOAT_ENABLED" == true && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ ]]; then
+            boat=true
           fi
 
           listed=""
@@ -360,7 +351,7 @@ jobs:
                 if .total_count != (.jobs | length) then "busy"
                 elif any(.jobs[]; .status != "completed" and
                     (any(.labels[]; startswith("boat")) or
-                     (.run_id < $current and (.name | endswith("/ classify-changes"))))) then "busy"
+                     (.run_id < $current and (.name | endswith("/ classify-changes") or endswith("/ boat-budget"))))) then "busy"
                 elif any(.jobs[]; .status == "queued" and
                     any(.labels[]; startswith("namespace-profile-endev-linux-amd64")) and
                     (.created_at | fromdateiso8601) <= $cutoff) then "pressure"
@@ -427,9 +418,9 @@ jobs:
           if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
           elif $boat && $pressure; then
-            echo "Sending this Linux build to boat-large"
+            echo "Checking Boat budget for this Linux build"
             echo "boat=true" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$BOAT_WINDOW" ]]; then
+          elif [[ "$BOAT_ENABLED" == true ]]; then
             echo "Keeping Linux build on Namespace"
           fi
           for label in "${labels[@]}"; do
@@ -452,6 +443,8 @@ jobs:
     needs: classify-changes
     if: inputs.check-job == ''
     uses: $/.github/workflows/build-ubuntu.yml
+    secrets:
+      BOAT_LIMITS_KEY: ${{ needs.classify-changes.outputs.boat == 'true' && secrets.BOAT_LIMITS_KEY || '' }}
     with:
       trusted: ${{ inputs.trusted }}
       boat: ${{ inputs.trusted && needs.classify-changes.outputs.boat == 'true' }}
