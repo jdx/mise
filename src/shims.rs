@@ -1779,10 +1779,29 @@ fn shim_target() -> Result<Option<PathBuf>> {
 /// shims at the payload beneath its refresh-stable `current` symlink instead. For other package
 /// managers, retain the PATH-visible executable so their stable launcher survives upgrades.
 pub fn mise_bin_for_shims() -> PathBuf {
-    env::var_path("SNAP")
-        .as_deref()
-        .and_then(|snap| snap_mise_bin(&env::MISE_BIN, snap))
-        .unwrap_or_else(|| file::which_no_shims("mise").unwrap_or(env::MISE_BIN.clone()))
+    if let Some(snap) = env::var_path("SNAP")
+        && let Some(bin) = snap_mise_bin(&env::MISE_BIN, &snap)
+    {
+        return bin;
+    }
+    let Some(launcher) = file::which_no_shims("mise") else {
+        return env::MISE_BIN.clone();
+    };
+    // The generated install script runs mise-<version> with its own path as argv[0].
+    // A shim through that script fails Linux's same-file check in with_executed_name
+    // (#18210). Target the running binary only when this launcher handed off to it.
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = env::current_exe()
+        && exe
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("mise-"))
+        && file::same_file(Path::new(&*env::ARGV0), &launcher)
+        && !file::same_file(&launcher, &exe)
+    {
+        return exe;
+    }
+    launcher
 }
 
 fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
