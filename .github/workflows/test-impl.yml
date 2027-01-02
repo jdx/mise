@@ -417,10 +417,13 @@ jobs:
 
           if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
-          elif $boat && $pressure; then
-            echo "Checking Boat budget for this Linux build"
+          fi
+          # Bamboo can still refuse the build, so offer Boat as well.
+          # build-ubuntu.yml only tries it if Bamboo does not build.
+          if $boat && $pressure; then
+            echo "This Linux build may use Boat if Bamboo does not take it"
             echo "boat=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$BOAT_ENABLED" == true ]]; then
+          elif [[ "$BOAT_ENABLED" == true ]] && ! $selected; then
             echo "Keeping Linux build on Namespace"
           fi
           for label in "${labels[@]}"; do
