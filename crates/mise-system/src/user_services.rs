@@ -769,24 +769,33 @@ fn history_watcher_needs_restart(watch_lock_held: bool, failing_capture: Option<
         || failing_capture.is_some_and(crate::history::health::is_stale_watcher_schema_error)
 }
 
-/// Converge the given user services. Returns a reason when the platform's
-/// user service manager is unavailable and nothing was applied.
+#[derive(Default)]
+pub struct ApplyReport {
+    /// Why the whole section was skipped, if the manager was unavailable.
+    pub skipped_reason: Option<String>,
+    /// Services whose state could not be checked, even on a partial apply.
+    pub unchecked: Vec<String>,
+}
+
+/// Converge the given user services.
 pub async fn apply(
     requests: &[UserServiceRequest],
     dry_run: bool,
     yes: bool,
-) -> Result<Option<String>> {
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
     if requests.is_empty() {
-        return Ok(None);
+        return Ok(report);
     }
     if !is_available() {
         let reason = unavailable_reason();
         debug!("user services: skipping, {reason}");
-        return Ok(Some(reason));
+        report.skipped_reason = Some(reason);
+        report.unchecked = requests.iter().map(|req| req.name.clone()).collect();
+        return Ok(report);
     }
     let statuses = status(requests).await?;
     let mut targets = vec![];
-    let mut skipped = 0;
     for status in &statuses {
         match status.action {
             ResourceAction::Noop => {
@@ -801,7 +810,7 @@ pub async fn apply(
                 }
             }
             ResourceAction::Unknown => {
-                skipped += 1;
+                report.unchecked.push(status.name.clone());
                 warn!(
                     "user service {}: {}; not written",
                     status.name, status.current
@@ -810,12 +819,12 @@ pub async fn apply(
             _ => targets.push((status.request.clone(), Restart::Converge)),
         }
     }
-    let applied = statuses.len() - targets.len() - skipped;
+    let applied = statuses.len() - targets.len() - report.unchecked.len();
     if applied > 0 {
         info!("user services: {applied} service(s) already applied");
     }
     if targets.is_empty() {
-        return Ok(None);
+        return Ok(report);
     }
     let list = targets
         .iter()
@@ -825,7 +834,7 @@ pub async fn apply(
         let msg = format!("user services: apply {}?", list.join(", "));
         if !mise_ui::prompt::confirm(msg)?.is_yes() {
             info!("user services: skipped");
-            return Ok(None);
+            return Ok(report);
         }
     }
     // one of these may be the history watcher, which must not wait for the
@@ -860,7 +869,7 @@ pub async fn apply(
             info!("user services: applied {}", applied.join(", "));
         }
     }
-    Ok(None)
+    Ok(report)
 }
 
 /// Whether the service's process is running now, so that applying it would
