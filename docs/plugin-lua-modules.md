@@ -174,7 +174,7 @@ keep their top level to function definitions.
 | [Tool](/tool-plugin-development.html)               | `available.lua`, `pre_install.lua`, `env_keys.lua`                         | `post_install.lua`, `pre_uninstall.lua`, `parse_legacy_file.lua`, `mise_install_satisfied.lua` |
 | [Backend](/backend-plugin-development.html)         | `backend_list_versions.lua`, `backend_install.lua`, `backend_exec_env.lua` | `backend_uninstall.lua`, `backend_list_tools.lua`, `backend_search_tools.lua`                  |
 | [Environment](/env-plugin-development.html)         | `mise_env.lua`, `mise_path.lua`, or both                                   | none                                                                                           |
-| [Package manager](/package-plugin-development.html) | `package_installed.lua`, `package_install.lua`                             | `package_upgrade.lua`, `package_uninstall.lua`                                                 |
+| [Package manager](/package-plugin-development.html) | `package_installed.lua`, `package_install.lua`                             | `package_upgrade.lua`, `package_uninstall.lua`, `package_outdated.lua`                         |
 | [Settings](/settings-plugin-development.html)       | `settings_read.lua`, `settings_write.lua`                                  | none                                                                                           |
 
 mise decides a plugin's type from these files. A plugin with

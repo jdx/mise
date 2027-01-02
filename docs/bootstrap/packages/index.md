@@ -379,11 +379,11 @@ mise bootstrap packages outdated --json
 Manager  Package     Installed  Available  State
 pacman   ripgrep     14.1.0-1   14.1.1-1   outdated
 apt      postgresql  16+257     17+261     held (the config pins 16+257)
-vscode   golang.go   0.40.0     -          unknown (package plugins can't report updates yet)
+vscode   golang.go   0.40.0     -          unknown (the plugin has no PackageOutdated hook)
 ```
 
-It installs and upgrades nothing and never uses sudo. Each manager decides by
-its own rules which version is newer. For a pinned package, `Available` is the
+It installs and upgrades nothing and never uses sudo. Each built-in manager
+decides by its own rules which version is newer. For a pinned package, `Available` is the
 newest version that the pin allows, if that is newer than the installed one.
 
 | State      | Meaning                                                                                                                         |
@@ -412,7 +412,10 @@ refresh it, but `upgrade` does and can find more:
 | `snap`                    | The Snap Store, for the channel each snap tracks                                                                                                                          |
 
 Packages of `choco`, `macos-app`, `macports`, `mas`, `nix`, `scoop`,
-`windows-capability`, `winget` and [package plugins](/bootstrap/packages/plugins.html) are always `unknown`.
+`windows-capability` and `winget` are always `unknown`. So are those of a
+[package plugin](/bootstrap/packages/plugins.html#list-available-updates) that
+doesn't report available versions. For one that does, any version other than the
+installed one counts as an update.
 
 ### Upgrade installed packages
 

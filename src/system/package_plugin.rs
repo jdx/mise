@@ -10,13 +10,15 @@ use mise_util::env::env_key_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use vfox::{
-    PackageActionContext, PackageInstalledContext, PackageRequest as VfoxPackageRequest,
-    PackageUninstallContext,
+    AvailablePackage, PackageActionContext, PackageInstalledContext, PackageOutdatedContext,
+    PackageRequest as VfoxPackageRequest, PackageUninstallContext,
 };
 
 use crate::config::Config;
 use crate::plugins::mise_plugin_toml::{MisePluginToml, MisePluginTomlPackageManagerConfig};
 use crate::plugins::vfox_plugin::VfoxPlugin;
+use crate::system::packages::options::ManagerPackageOptions;
+use crate::system::packages::updates::{PackageUpdate, UpdateState};
 use crate::system::packages::{
     InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager,
 };
@@ -374,6 +376,36 @@ impl PackagePluginManager {
             vfox.package_install(&self.plugin.name, ctx).await?;
         }
         Ok(())
+    }
+
+    /// The answer for each of `installed`, from what `PackageOutdated` returned.
+    /// Versions are opaque: any other version than the installed one is an
+    /// update. What the hook says about packages nobody asked for is ignored.
+    fn compare_available(
+        installed: &[PackageStatus],
+        available: Vec<AvailablePackage>,
+    ) -> Vec<PackageUpdate> {
+        let available: BTreeMap<String, String> = available
+            .into_iter()
+            .filter_map(|pkg| Some((pkg.name, pkg.available_version?)))
+            .filter(|(_, version)| !version.is_empty())
+            .collect();
+        installed
+            .iter()
+            .map(|status| {
+                let Some(offered) = available.get(&status.request.name) else {
+                    return PackageUpdate::unknown("the plugin reported no available version");
+                };
+                match status.state.installed_version() {
+                    None | Some("") => PackageUpdate::new(
+                        UpdateState::Unknown("the plugin reported no installed version".into()),
+                        offered,
+                    ),
+                    Some(version) if version == offered => PackageUpdate::current(status),
+                    Some(_) => PackageUpdate::outdated(offered),
+                }
+            })
+            .collect()
     }
 
     async fn uninstall_action(&self, pkgs: &[PackageRequest]) -> Result<()> {
@@ -754,6 +786,35 @@ impl SystemPackageManager for PackagePluginManager {
         action_result
     }
 
+    async fn updates(
+        &self,
+        installed: &[PackageStatus],
+        _manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageUpdate>> {
+        if !self
+            .plugin
+            .plugin_path
+            .join("hooks/package_outdated.lua")
+            .exists()
+        {
+            let unknown = PackageUpdate::unknown("the plugin has no PackageOutdated hook");
+            return Ok(vec![unknown; installed.len()]);
+        }
+        let requests = installed
+            .iter()
+            .map(|status| status.request.clone())
+            .collect::<Vec<_>>();
+        let env = self.checked_hook_env().await?;
+        let ctx = PackageOutdatedContext {
+            packages: Self::requests(&requests),
+        };
+        let response = self
+            .vfox(env)?
+            .package_outdated(&self.plugin.name, ctx)
+            .await?;
+        Ok(Self::compare_available(installed, response.packages))
+    }
+
     fn supports_version_pins(&self) -> bool {
         self.config.supports_version_pins
     }
@@ -907,6 +968,59 @@ mod tests {
             Some("nightly-2026.08")
         );
         assert!(!state.packages.contains_key("manual"));
+    }
+
+    #[test]
+    fn available_versions_are_compared_without_ordering_them() {
+        let installed = |name: &str, version: &str| PackageStatus {
+            request: PackageRequest {
+                name: name.to_string(),
+                version: None,
+                tap_url: None,
+                desired: crate::system::packages::PackageDesiredState::Present,
+            },
+            state: PackageState::Installed {
+                version: version.to_string(),
+            },
+            display_name: None,
+        };
+        let available = |name: &str, version: Option<&str>| AvailablePackage {
+            name: name.to_string(),
+            available_version: version.map(str::to_string),
+        };
+        let updates = PackagePluginManager::compare_available(
+            &[
+                installed("same", "nightly"),
+                installed("looks-older", "9.0"),
+                installed("left-out", "1.0"),
+                installed("nil", "1.0"),
+                installed("empty", "1.0"),
+                installed("no-installed-version", ""),
+            ],
+            vec![
+                available("not-asked", Some("1.0")),
+                available("empty", Some("")),
+                available("nil", None),
+                available("no-installed-version", Some("2.0")),
+                available("looks-older", Some("2.0")),
+                available("same", Some("nightly")),
+            ],
+        );
+        let no_answer = PackageUpdate::unknown("the plugin reported no available version");
+        assert_eq!(
+            updates,
+            [
+                PackageUpdate::new(UpdateState::Current, "nightly"),
+                PackageUpdate::outdated("2.0"),
+                no_answer.clone(),
+                no_answer.clone(),
+                no_answer,
+                PackageUpdate::new(
+                    UpdateState::Unknown("the plugin reported no installed version".to_string()),
+                    "2.0"
+                ),
+            ]
+        );
     }
 
     #[test]

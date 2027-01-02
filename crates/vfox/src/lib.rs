@@ -19,8 +19,9 @@ pub use hooks::bootstrap_settings::{
 };
 pub use hooks::mise_install_satisfied::MiseInstallSatisfiedResult;
 pub use hooks::package::{
-    PackageActionContext, PackageActionResponse, PackageInstalledContext, PackageInstalledResponse,
-    PackageRequest, PackageUninstallContext,
+    AvailablePackage, PackageActionContext, PackageActionResponse, PackageInstalledContext,
+    PackageInstalledResponse, PackageOutdatedContext, PackageOutdatedResponse, PackageRequest,
+    PackageUninstallContext,
 };
 pub use hooks::pre_install::VerifiedAttestation;
 pub use metadata::{Metadata, SystemDependency};

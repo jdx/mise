@@ -447,17 +447,14 @@ pub trait SystemPackageManager: Send + Sync {
     /// Must never elevate, install, or ask for a refresh of the package index
     /// that installs read: without an upgrade, that leads to partial upgrades
     /// on Arch. dnf renews its cache by itself once that expires. Versions are ordered by the manager's own rules. A package whose
-    /// answer cannot be told is unknown, never current.
+    /// answer cannot be told is unknown, never current. A package plugin answers
+    /// through its optional `PackageOutdated` hook.
     async fn updates(
         &self,
         installed: &[PackageStatus],
         _manager_options: &ManagerPackageOptions,
     ) -> Result<Vec<PackageUpdate>> {
-        let reason = if self.is_plugin() {
-            "package plugins can't report updates yet".to_string()
-        } else {
-            format!("mise can't check {} for updates yet", self.name())
-        };
+        let reason = format!("mise can't check {} for updates yet", self.name());
         Ok(vec![PackageUpdate::unknown(reason); installed.len()])
     }
 
