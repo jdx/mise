@@ -29,6 +29,13 @@ slow-timeout = { period = "10s", terminate-after = 32 }
 filter = 'test(=backend::nix_backend::flake::runtime::sandboxed_macos::tests::a_detached_process_of_a_build_is_found_until_it_ends)'
 slow-timeout = { period = "1s", terminate-after = 10 }
 
+# This one runs a script that it has just written, and macOS checks a new executable
+# before its first run. The test returns as soon as the script has started and stopped,
+# in a few milliseconds on an idle machine, but it waits up to 8s for that on a busy one.
+[[profile.default.overrides]]
+filter = 'package(mise-system-packages) & test(=updates::tests::giving_up_on_a_script_stops_what_it_runs)'
+slow-timeout = { period = "1s", terminate-after = 10 }
+
 # Exercise both snapshot profiles on a manifest with over a million
 # tokens. Parsing the same input under both limits takes over a second
 # on an idle Apple Silicon runner.
