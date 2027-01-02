@@ -248,6 +248,9 @@ impl ServiceRequest {
         if name.is_empty() || name.contains(['\0', '/', '\\']) {
             bail!("invalid bootstrap service name '{name}'");
         }
+        if !config.requires_paths.is_empty() {
+            bail!("bootstrap service '{name}': `requires_paths` needs systemd");
+        }
         validate_masked(&name, &config)?;
         let restart_when =
             RestartWhen::from_toml(&format!("bootstrap service '{name}'"), config.restart_when)?;
@@ -737,7 +740,7 @@ fn apply_requests(
         },
         notifications,
         yes,
-        apply_now,
+        |actions| apply_now(actions).map(|()| true),
     )
 }
 

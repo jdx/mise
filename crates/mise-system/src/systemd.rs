@@ -64,6 +64,7 @@ pub struct SystemdRequest {
     pub persistent: Option<bool>,
     pub timer_unit: Option<String>,
     pub start: bool,
+    pub requires_paths: Vec<String>,
     pub wanted_by: Vec<String>,
     pub state: SystemdUnitState,
     /// Holds a restart or stop of the active unit until this check passes.
@@ -118,7 +119,91 @@ impl SystemdStatus {
     }
 }
 
+pub(crate) fn validate_required_paths(name: &str, paths: &[String]) -> Result<()> {
+    for path in paths {
+        if !path.starts_with('/') || path.contains('\0') {
+            bail!("service '{name}' `requires_paths` entry '{path}' must be an absolute path");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn missing_path(paths: &[String]) -> Result<Option<&str>> {
+    missing_path_for_manager(paths, false)
+}
+
+pub(crate) fn missing_path_for_manager(paths: &[String], system: bool) -> Result<Option<&str>> {
+    for path in paths {
+        let exists = match Path::new(path).try_exists() {
+            Ok(exists) => exists,
+            Err(e) if system && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Status and dry runs must not prompt for authentication.
+                let output =
+                    crate::sudo::output_quietly("test", &["-e".into(), path.clone()], &[])?;
+                match output.status.code() {
+                    Some(0) => true,
+                    Some(1) if output.stderr.is_empty() => false,
+                    _ => bail!(
+                        "could not check required path '{path}': {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                }
+            }
+            Err(e) => return Err(err!("checking required path '{path}': {e}")),
+        };
+        if !exists {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 impl SystemdRequest {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn activation_targets(&self) -> impl Iterator<Item = String> + '_ {
+        let timer = (self.kind == SystemdUnitKind::Timer).then(|| {
+            self.timer_unit
+                .as_deref()
+                .map(resolve_timer_unit)
+                .unwrap_or_else(|| sibling_unit(self))
+        });
+        self.wants
+            .iter()
+            .chain(&self.requires)
+            .chain(&self.binds_to)
+            .flat_map(|s| s.split_whitespace())
+            .map(str::to_owned)
+            .chain(timer)
+    }
+
+    pub(crate) fn stage_if_waiting(&self, dry_run: bool, user_service: bool) -> Result<bool> {
+        if self.is_absent() || (!self.start && self.wanted_by.is_empty()) {
+            return Ok(false);
+        }
+        if let Some(path) = missing_path(&self.requires_paths)? {
+            // Create a new definition, but never replace or disable an existing
+            // unit while its next start would be unsafe.
+            let file = unit_path(self);
+            if !entry_exists(&file) && !sibling_unit_path(self).exists() {
+                if dry_run {
+                    miseprintln!("write {}", shell_words::join([file.display().to_string()]));
+                } else {
+                    std::fs::create_dir_all(user_units_dir())?;
+                    use std::io::Write;
+                    std::fs::File::create_new(file)?.write_all(render_unit(self).as_bytes())?;
+                }
+            }
+            let identity = if user_service {
+                format!("user services: {}", self.name)
+            } else {
+                format!("systemd: {self}")
+            };
+            crate::restart_gate::wait_for_path(identity, path, dry_run)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn is_absent(&self) -> bool {
         self.state == SystemdUnitState::Absent
     }
@@ -180,6 +265,7 @@ impl SystemdRequest {
                 (config.restart.is_some(), "restart"),
                 (config.restart_sec.is_some(), "restart_sec"),
                 (config.restart_when.is_some(), "restart_when"),
+                (!config.requires_paths.is_empty(), "requires_paths"),
                 (config.standard_output.is_some(), "standard_output"),
                 (config.standard_error.is_some(), "standard_error"),
             ]
@@ -215,6 +301,7 @@ impl SystemdRequest {
                 "service unit '{name}' has invalid `umask` value '{umask}'; expected an octal access mask from 0000 through 0777"
             );
         }
+        validate_required_paths(&name, &config.requires_paths)?;
         let restart_when = crate::restart_gate::RestartWhen::from_toml(
             &format!("unit '{name}'"),
             config.restart_when,
@@ -271,6 +358,7 @@ impl SystemdRequest {
             persistent: config.persistent,
             timer_unit: config.unit,
             start: config.start,
+            requires_paths: config.requires_paths,
             wanted_by,
             state: config.state,
             restart_when,
@@ -437,6 +525,67 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
     Ok(out)
 }
 
+/// Follow only dependencies that can activate another unit. Ordering alone
+/// (After/Before) must not defer an unrelated service. Do this before status
+/// filtering, while the target of an already-installed timer is still known.
+#[cfg(target_os = "linux")]
+pub(crate) fn inherit_required_paths<'a>(
+    paths: &mut IndexMap<String, IndexSet<String>>,
+    units: &mut [SystemdRequest],
+    defined: impl Iterator<Item = &'a str>,
+) {
+    let mut dependents: IndexMap<String, Vec<String>> = IndexMap::new();
+    for name in defined {
+        let service = format!("dev.mise.{name}.service");
+        let timer = format!("dev.mise.{name}.timer");
+        dependents
+            .entry(service.clone())
+            .or_default()
+            .push(timer.clone());
+        dependents.entry(timer).or_default().push(service);
+    }
+    for req in units.iter().filter(|req| !req.is_absent()) {
+        if !req.requires_paths.is_empty() {
+            paths
+                .entry(req.unit.clone())
+                .or_default()
+                .extend(req.requires_paths.iter().cloned());
+        }
+        for target in req.activation_targets() {
+            dependents.entry(target).or_default().push(req.unit.clone());
+        }
+    }
+    // Each path is added once per unit, even for cycles.
+    let mut queue = paths.keys().cloned().collect::<Vec<_>>();
+    while let Some(unit) = queue.pop() {
+        if let Some(dependents) = dependents.get(&unit) {
+            let required = paths[&unit].clone();
+            for dependent in dependents {
+                let entry = paths.entry(dependent.clone()).or_default();
+                let before = entry.len();
+                entry.extend(required.iter().cloned());
+                if entry.len() > before {
+                    queue.push(dependent.clone());
+                }
+            }
+        }
+    }
+    for req in units {
+        if let Some(required) = paths.get(&req.unit) {
+            req.requires_paths = required.iter().cloned().collect();
+        }
+    }
+}
+
+pub(crate) async fn stop_only(unit: &str, dry_run: bool) -> Result<()> {
+    if dry_run {
+        miseprintln!("systemctl --user stop {unit}");
+        Ok(())
+    } else {
+        stop_unit(unit).await
+    }
+}
+
 /// Write, enable, and restart or stop each unit, or remove it. A unit with
 /// `restart_when` that is active is changed only once its check passes; the result names
 /// the units a timed-out check left as they were.
@@ -444,9 +593,27 @@ pub async fn apply(
     requests: &[SystemdRequest],
     dry_run: bool,
 ) -> Result<crate::restart_gate::Outcome> {
+    let mut waiting = vec![];
     let mut now = vec![];
     let mut gated = vec![];
     for req in requests {
+        if req.stage_if_waiting(dry_run, false)? {
+            waiting.push(req.to_string());
+            if !req.start && is_active(&req.unit).await? {
+                // An explicit stop must preserve both the installed definition
+                // and its enablement while registration is outstanding.
+                if let Some(check) = &req.restart_when {
+                    gated.push(crate::restart_gate::Gated {
+                        name: req.to_string(),
+                        check: check.clone(),
+                        item: (req.clone(), true),
+                    });
+                } else {
+                    stop_only(&req.unit, dry_run).await?;
+                }
+            }
+            continue;
+        }
         let Some(check) = &req.restart_when else {
             now.push(req.clone());
             continue;
@@ -464,17 +631,30 @@ pub async fn apply(
             gated.push(crate::restart_gate::Gated {
                 name: req.to_string(),
                 check: check.clone(),
-                item: req.clone(),
+                item: (req.clone(), false),
             });
         } else {
             now.push(req.clone());
         }
     }
     apply_now(&now, dry_run).await?;
-    crate::restart_gate::apply_when_ready("systemd", gated, dry_run, |req| async move {
-        apply_now(&[req], dry_run).await
-    })
-    .await
+    let mut outcome =
+        crate::restart_gate::apply_when_ready("systemd", gated, dry_run, async |(req, stop)| {
+            if stop {
+                stop_only(&req.unit, dry_run).await
+            } else if req.stage_if_waiting(dry_run, false)? {
+                waiting.push(req.to_string());
+                if !req.start {
+                    stop_only(&req.unit, dry_run).await?;
+                }
+                Ok(())
+            } else {
+                apply_now(&[req], dry_run).await
+            }
+        })
+        .await?;
+    outcome.held.extend(waiting);
+    Ok(outcome)
 }
 
 async fn apply_now(requests: &[SystemdRequest], dry_run: bool) -> Result<()> {

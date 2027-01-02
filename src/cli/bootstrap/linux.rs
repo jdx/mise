@@ -179,7 +179,12 @@ impl BootstrapSystemdApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        install::apply_systemd(system::systemd_from_config(&config), self.dry_run, self.yes).await
+        install::apply_systemd(
+            system::systemd_from_config(&config)?,
+            self.dry_run,
+            self.yes,
+        )
+        .await
     }
 }
 
@@ -187,7 +192,7 @@ impl BootstrapSystemdStatus {
     async fn run(self) -> Result<()> {
         mise_util::output::ignore_closed_if(self.missing);
         let config = Config::get().await?;
-        let units = system::systemd_from_config(&config);
+        let units = system::systemd_from_config(&config)?;
         let mut any_missing = false;
         let mut rows: Vec<Vec<String>> = vec![];
         let mut json_out = serde_json::Map::new();

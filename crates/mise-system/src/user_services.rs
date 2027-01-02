@@ -67,6 +67,7 @@ pub struct UserServiceRequest {
     pub environment: IndexMap<String, String>,
     pub working_directory: Option<String>,
     pub requires_tools: bool,
+    pub requires_paths: Vec<String>,
     pub state: ServiceState,
     pub enabled: bool,
     pub origin: Option<ResourceOrigin>,
@@ -93,6 +94,12 @@ impl UserServiceRequest {
             bail!(
                 "user service name '{name}' must contain only letters, numbers, '.', '_', or '-'"
             );
+        }
+        if !config.requires_paths.is_empty() {
+            if !cfg!(target_os = "linux") {
+                bail!("user service '{name}': `requires_paths` needs systemd");
+            }
+            systemd::validate_required_paths(&name, &config.requires_paths)?;
         }
         if config.masked {
             bail!("user service '{name}' cannot be masked; use `state = \"absent\"` to remove it");
@@ -183,6 +190,7 @@ impl UserServiceRequest {
             environment: config.environment,
             working_directory: config.working_directory,
             requires_tools: config.requires_tools,
+            requires_paths: config.requires_paths,
             state: config.state,
             enabled: config.enabled,
             origin,
@@ -219,6 +227,7 @@ impl UserServiceRequest {
             ),
             restart_sec: Some("5s".to_string()),
             start: self.start(),
+            requires_paths: self.requires_paths.clone(),
             wanted_by: (!self.enabled).then(Vec::new),
             ..Default::default()
         };
@@ -716,6 +725,12 @@ async fn status_one(request: &UserServiceRequest) -> Result<UserServiceStatus> {
         }
     };
     let mut out = UserServiceStatus::new(request, current.to_string(), action);
+    if action != ResourceAction::Noop
+        && (request.start() || request.enabled)
+        && let Some(path) = systemd::missing_path(&request.requires_paths)?
+    {
+        out.desired.push_str(&format!("; waiting for {path}"));
+    }
     out.path = Some(path);
     out.definition = Some(definition);
     Ok(out)
@@ -843,7 +858,18 @@ pub async fn apply(
     // A service whose restart waits for its `restart_when` check is applied
     // after the others, as soon as its check passes.
     let mut gated = vec![];
-    for (request, restart) in targets {
+    let mut waiting = vec![];
+    for (request, mut restart) in targets {
+        if request.state != ServiceState::Absent
+            && !request.requires_paths.is_empty()
+            && request.systemd_request()?.stage_if_waiting(dry_run, true)?
+        {
+            waiting.push(request.name.clone());
+            if request.start() || !is_running(&request).await? {
+                continue;
+            }
+            restart = Restart::StopOnly;
+        }
         match &request.restart_when {
             Some(check) if is_running(&request).await? => gated.push(Gated {
                 name: request.name.clone(),
@@ -857,13 +883,26 @@ pub async fn apply(
         "user services",
         gated,
         dry_run,
-        |(request, restart)| async move { apply_one(&request, restart, dry_run).await },
+        async |(request, restart)| {
+            if restart != Restart::StopOnly
+                && request.state != ServiceState::Absent
+                && !request.requires_paths.is_empty()
+                && request.systemd_request()?.stage_if_waiting(dry_run, true)?
+            {
+                waiting.push(request.name.clone());
+                if !request.start() {
+                    systemd::stop_only(&request.systemd_request()?.unit, dry_run).await?;
+                }
+                return Ok(());
+            }
+            apply_one(&request, restart, dry_run).await
+        },
     )
     .await?;
     if !dry_run {
         let applied = list
             .into_iter()
-            .filter(|name| !outcome.held.contains(name))
+            .filter(|name| !outcome.held.contains(name) && !waiting.contains(name))
             .collect::<Vec<_>>();
         if !applied.is_empty() {
             info!("user services: applied {}", applied.join(", "));
@@ -892,6 +931,8 @@ enum Restart {
     Converge,
     /// Restart regardless: the registered process is not the wanted one.
     Forced,
+    /// Stop without changing enablement or the installed definition.
+    StopOnly,
 }
 
 async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool) -> Result<()> {
@@ -900,6 +941,9 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
         return Ok(());
     }
     if cfg!(target_os = "linux") {
+        if restart == Restart::StopOnly {
+            return systemd::stop_only(&request.systemd_request()?.unit, dry_run).await;
+        }
         // `systemctl restart` restarts a running unit whatever changed
         systemd::apply(&[request.systemd_request()?], dry_run)
             .await

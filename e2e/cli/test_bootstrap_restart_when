@@ -97,6 +97,19 @@ assert_contains "mise bootstrap linux systemd-units apply --yes --force-restart 
 assert_succeed "grep -qx 'restart dev.mise.worker.service' $STATE/log"
 assert_succeed "grep -q 'sleep 4' $UNITS/dev.mise.worker.service"
 
+# Registration may disappear while a busy worker drains.
+touch "$STATE/registered"
+cat <<TOML >mise.toml
+[bootstrap.linux.systemd.units.worker]
+exec_start = "/bin/sleep 5"
+requires_paths = ["$STATE/registered"]
+restart_when = { run = "rm -f $STATE/registered", timeout = "1s" }
+TOML
+rm -f "$STATE/log"
+assert_contains "mise bootstrap linux systemd-units apply --yes 2>&1" "waits for $STATE/registered"
+assert_fail "grep -q 'restart dev.mise.worker.service' $STATE/log"
+assert_succeed "grep -q 'sleep 4' $UNITS/dev.mise.worker.service"
+
 # Removing a running unit stops it, so it waits the same way.
 cat <<TOML >mise.toml
 [bootstrap.linux.systemd.units.worker]
@@ -166,6 +179,11 @@ if [[ $(id -u) != 0 ]] && command -v ssh-keygen >/dev/null; then
 state = "absent"
 restart_when = { run = "test -e $IDLE", timeout = "1s", interval = "100ms", on_timeout = "skip" }
 TOML
+  cat <<TOML >>mise.toml
+[bootstrap.linux.systemd.units.registered]
+exec_start = "/bin/true"
+requires_paths = ["$STATE/ready"]
+TOML
   git init -q -b main fleet
   cp mise.toml fleet/
   ssh-keygen -q -t ed25519 -N '' -f "$PWD/key"
@@ -177,7 +195,7 @@ TOML
   status="mise bootstrap pull status --dir '$PWD/pull'"
   assert_succeed "mise bootstrap pull install --repo '$PWD/fleet' --allowed-signers '$PWD/allowed_signers' --dir '$PWD/pull' --no-service"
   assert_succeed "$run"
-  assert_contains "$status" "pending restarts: 2"
+  assert_contains "$status" "pending restarts: 3"
   assert_not_contains "$status --json" "$IDLE"
   assert_contains "$run 2>&1" "warning: a service restart is still pending"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
@@ -185,7 +203,7 @@ TOML
   # No user manager is not evidence of a restart.
   mv runtime/systemd runtime/away
   assert_succeed "DBUS_SESSION_BUS_ADDRESS='' $run"
-  assert_contains "$status" "pending restarts: 2"
+  assert_contains "$status" "pending restarts: 3"
   mv runtime/away runtime/systemd
 
   # Exercise the same account subprocess protocol root uses, without
@@ -199,6 +217,11 @@ TOML
   assert_succeed "$run"
   assert_succeed "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
   assert_fail "test -e $UNITS/dev.mise.worker.timer"
+  assert_contains "$status" "pending restarts: 1"
+  assert_fail "test -e $STATE/active/dev.mise.registered.service"
+  touch "$STATE/ready"
+  assert_succeed "$run"
+  assert_succeed "test -e $STATE/active/dev.mise.registered.service"
   assert_not_contains "$status" "pending restarts"
   assert_contains "$run 2>&1" "up to date"
   assert_succeed "$part >account.json"
