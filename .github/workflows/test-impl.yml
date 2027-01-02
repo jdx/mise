@@ -793,8 +793,8 @@ jobs:
       - id: route
         env:
           GH_TOKEN: ${{ github.token }}
-          BAMBOO_SLOTS: ${{ vars.BAMBOO_BUILDS == 'true' && (vars.LINUX_SLOTS || '2') || '0' }}
-          ELM_SLOTS: ${{ vars.ELM_BUILDS == 'true' && (vars.LINUX_SLOTS || '2') || '0' }}
+          BAMBOO_SLOTS: ${{ vars.BAMBOO_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
+          ELM_SLOTS: ${{ vars.ELM_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
         run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
 
   # Ask a machine of ours itself before sending lint there. The scan can't see
@@ -836,9 +836,9 @@ jobs:
   lint:
     if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
     concurrency:
-      group: ${{ needs.lint-bamboo.outputs.admitted != 'true' && needs.lint-elm.outputs.admitted != 'true' && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      group: ${{ !(vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true') && !(vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true') && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
     needs:
       [classify-changes, build-ubuntu, linux-overflow, lint-bamboo, lint-elm]
