@@ -90,4 +90,4 @@ EOF
 
 assert_not_contains "mise bootstrap repos status 2>&1" "mise-skipped-repo"
 # so a user service cannot write over what an earlier run installed
-assert_fail "mise bootstrap services apply --dry-run" "declare it once"
+assert_fail "mise bootstrap services apply --dry-run" "which leaves an installed unit as it is"
