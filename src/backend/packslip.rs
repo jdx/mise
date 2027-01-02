@@ -1125,7 +1125,8 @@ impl Pin {
         }
     }
 
-    fn verification_error(&self, error: packslip::verify::Error) -> jdx_err::Report {
+    // Release lists can use a separate `list_identity_prefix` policy.
+    fn bundle_verification_error(&self, error: packslip::verify::Error) -> jdx_err::Report {
         // A different workflow in the same repository is a different signer.
         // Only explain a ref change when the workflow itself matches.
         if let Pin::Workflows(policies) = self
@@ -1284,7 +1285,7 @@ fn verify_bundle(
         }
         let verified = pin.verify_any(|trust| {
             packslip::verify(bundle, trust, options, artifacts)
-                .map_err(|e| pin.verification_error(e))
+                .map_err(|e| pin.bundle_verification_error(e))
         })?;
         // A workflow pin, verified under its own policies, is held to the
         // repository ID as one verified under the forge's is.
@@ -1419,8 +1420,7 @@ async fn verify_project_release_list_uncached(
         // workflow need not belong to.
         let (list, check) = if matches!(pin, Pin::Workflows(_)) {
             let verified = pin.verify_any(|trust| {
-                packslip::verify_release_list(bundle, trust, options)
-                    .map_err(|e| pin.verification_error(e))
+                packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
             })?;
             let check = forge.check_source(
                 bundle,
@@ -1461,8 +1461,7 @@ pub(crate) fn verify_release_list(
             trusted_root: &root,
         };
         let verified = pin.verify_any(|trust| {
-            packslip::verify_release_list(bundle, trust, options)
-                .map_err(|e| pin.verification_error(e))
+            packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
         })?;
         check_list_current(&verified.list)?;
         Ok(verified.list)
@@ -5472,7 +5471,9 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             }
             .into()
         };
-        let error = pin.verification_error(mismatch(workflow)).to_string();
+        let error = pin
+            .bundle_verification_error(mismatch(workflow))
+            .to_string();
         assert!(error.contains(&format!("{workflow}@refs/heads/main")));
         assert!(error.contains(&format!("{workflow}@refs/tags/")));
         assert!(error.contains(r#"branch "main""#));
@@ -5480,7 +5481,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         assert!(error.contains("`workflow` in mise.toml"));
         let other = mismatch("https://github.com/o/r/.github/workflows/other.yml");
         let original = other.to_string();
-        assert_eq!(pin.verification_error(other).to_string(), original);
+        assert_eq!(pin.bundle_verification_error(other).to_string(), original);
     }
 
     #[test]
