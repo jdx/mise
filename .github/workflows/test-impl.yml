@@ -1110,13 +1110,10 @@ jobs:
       - run: Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\target\debug"
       - uses: $/.github/actions/mise-tools
       - name: e2e
-        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
-        with:
-          timeout_minutes: 30
-          retry_wait_seconds: 30
-          max_attempts: 2
-          shell: pwsh
-          command: pwsh e2e-win\ci.ps1
+        # The Pester runner retries only files with failed tests.
+        timeout-minutes: 61
+        shell: pwsh
+        run: pwsh -NoProfile -File e2e-win\ci.ps1
 
   test-ci:
     permissions: {}
