@@ -8,6 +8,10 @@ sha=${GITHUB_SHA:?}
 [[ $GITHUB_REF =~ ^refs/tags/v([0-9]{4}\.[0-9]+\.[0-9]+)$ ]] || exit 0
 branch=release/${BASH_REMATCH[1]}
 
+# shellcheck source=scripts/gh-api-retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gh-api-retry.sh"
+
+# Waiting for the quota to come back is still faster than building again.
 # Discovery is optional. A download or digest failure after selection is not.
 lookup() {
 	local answer attempt
@@ -16,7 +20,7 @@ lookup() {
 			printf '%s\n' "$answer"
 			return
 		fi
-		if [[ $attempt != 3 ]]; then sleep "${RELEASE_LOOKUP_RETRY_SECONDS:-5}"; fi
+		if [[ $attempt != 3 ]]; then wait_before_retry "$attempt"; fi
 	done
 	echo "::warning::Release build lookup unavailable. Building from source." >&2
 	echo '{"workflow_runs":[],"artifacts":[]}'

@@ -40,7 +40,8 @@ env:
 jobs:
   prebuilt:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # release-prebuilt.sh may wait up to 65 minutes for the API quota.
+    timeout-minutes: 75
     outputs:
       run-id: ${{ steps.prebuilt.outputs.run-id }}
     steps:

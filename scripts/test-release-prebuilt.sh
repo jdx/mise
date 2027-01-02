@@ -8,6 +8,7 @@ export GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_OUTPUT="$work/
 export FIXTURES="$work"
 cat >"$work/gh" <<'GH'
 #!/usr/bin/env bash
+if [[ $2 == rate_limit ]]; then echo "100 0"; exit; fi
 if [[ -f $FIXTURES/fail && $2 == *"$(cat "$FIXTURES/fail")"* ]]; then
 	echo failure >>"$FIXTURES/attempts"
 	exit 1
@@ -61,7 +62,7 @@ sed -i.bak 's/windows 42-/windows 99-/' "$work/windows"
 lookup windows
 [[ ! -s $GITHUB_OUTPUT ]]
 
-export RELEASE_LOOKUP_RETRY_SECONDS=0
+export GH_API_RETRY_SECONDS=0
 for request in /workflows/ /artifacts; do
 	echo "$request" >"$work/fail"
 	: >"$work/attempts"
