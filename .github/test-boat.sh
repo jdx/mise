@@ -6,10 +6,8 @@ scan=$(sed -n '/id: self-hosted-queue/,/^  build-ubuntu:/p' workflows/test-impl.
 	sed '1,/run: |/d; /^  build-ubuntu:/d; s/^          //')
 GITHUB_OUTPUT=$(mktemp)
 trap 'rm -f "$GITHUB_OUTPUT"' EXIT
-export GITHUB_RUN_ID=20 GITHUB_RUN_NUMBER=101 REPO=example/project
+export GITHUB_RUN_ID=20 REPO=example/project
 export MAX_RUNS=8 MAX_WAIT_MINUTES=15 WINDOWS_SELF_HOSTED=false MACOS_SELF_HOSTED=false
-month=$(date -u +%Y-%m)
-window=$month:100:2
 namespace='namespace-profile-endev-linux-amd64-large;github.run-id=10;job.priority=2'
 
 gh() {
@@ -40,8 +38,8 @@ export GITHUB_OUTPUT
 check() (
 	expected=$1
 	shift
-	export BOAT_WINDOW=$window BOAT_WAIT=15 FAVOR_RELEASE=false BAMBOO=false
 	export classifier_label=ubuntu-latest run_count=2 GITHUB_HEAD_REF=feature
+	export BOAT_ENABLED=true BOAT_WAIT=15 FAVOR_RELEASE=false BAMBOO=false
 	export release=false total=2 classifier=completed label=$namespace age=900 extra=ubuntu-latest
 	for setting in "$@"; do export "${setting?}"; done
 	: >"$GITHUB_OUTPUT"
@@ -56,11 +54,7 @@ check() (
 	fi
 )
 check boat=true
-check '' BOAT_WINDOW=
-check '' BOAT_WINDOW=2000-01:100:2
-check '' BOAT_WINDOW="$month:100:101"
-check '' GITHUB_RUN_NUMBER=102
-check '' GITHUB_RUN_NUMBER=99
+check '' BOAT_ENABLED=false
 check '' age=899
 check '' BOAT_WAIT=0
 check boat=true BOAT_WAIT=5 age=300
@@ -100,3 +94,51 @@ echo 1000000000 >"$permit"
 echo "$(($(date +%s) + 60))" >"$permit"
 [[ $(bash -e -c "$capacity") == "Bamboo permit result=admitted" ]]
 grep -qx admitted=true "$GITHUB_OUTPUT"
+# Run the limits step as written, without credentials or network access.
+limits=$(sed -n '/^      - id: limits$/,/^  boat:$/p' workflows/build-ubuntu.yml |
+	sed '1,/run: |/d; /^  boat:$/d; s/^          //')
+curl() {
+	[[ "$*" == *'https://boat.dev/api/v1/limits?org=personal&include=pastDue' ]] || return 1
+	[[ "$(cat)" == "Authorization: Bearer fixture" ]] || return 1
+	printf '%s' "$response"
+	return "$curl_result"
+}
+export -f curl
+plan='{"ok":true,"canStart":true,"pastDue":false,"sandboxPlanKey":"box_100",
+"sandboxPlanDollars":100,"activeSandboxes":1,"maxActiveSandboxes":2,
+"machineTypes":[{"type":"large","available":true}],
+"planIncluded":{"periodEnd":"2099-02-01T00:00:00.000Z","vmHoursRemaining":30},
+"overagePrices":{"vmHourDollars":0.036},"wallet":{"balanceDollars":500}}'
+budget() (
+	expected=$1
+	export response=$2 curl_result=${3:-0} BOAT_KEY=${4-fixture}
+	: >"$GITHUB_OUTPUT"
+	bash -e -c "$limits" >/dev/null
+	if [[ $(cat "$GITHUB_OUTPUT") != "$expected" ]]; then
+		echo "Unexpected budget decision for $response" >&2
+		exit 1
+	fi
+)
+budget allowed=true "$plan"
+budget allowed=true "$(jq '.planIncluded.vmHoursRemaining=25 | .overagePrices.vmHourDollars=0.04' <<<"$plan")"
+budget '' "$plan" 28
+budget '' "$plan" 0 ''
+budget '' 'invalid'
+budget '' "$plan$plan"
+for change in '.teamId="team"' '.canStart=false' '.pastDue=true' '.sandboxPlanKey="trial"' \
+	'.sandboxPlanDollars=20' '.machineTypes[0].available=false' '.activeSandboxes=2' \
+	'.planIncluded.vmHoursRemaining=27' '.planIncluded.vmHoursRemaining="100"' \
+	'.planIncluded.periodEnd="2020-01-01T00:00:00Z"' 'del(.overagePrices)' 'del(.planIncluded)'; do
+	budget '' "$(jq "$change" <<<"$plan")"
+done
+
+# A refusal leaves no start marker. A failed build sets one for this attempt.
+guard=$(sed -n '/^      - id: started$/,/^      - uses: actions\/checkout/p' workflows/build-ubuntu.yml |
+	sed '1,/run: |/d; /^      - uses:/d; s/^          //')
+export GITHUB_RUN_ATTEMPT=1
+PREVIOUS_START='' bash -e -c "$guard"
+if PREVIOUS_START=1 bash -e -c "$guard" >/dev/null; then
+	echo "A failed build must not fall through to Namespace" >&2
+	exit 1
+fi
+GITHUB_RUN_ATTEMPT=2 PREVIOUS_START=1 bash -e -c "$guard"

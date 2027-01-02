@@ -1,6 +1,9 @@
 name: Build Linux test artifact
 on:
   workflow_call:
+    secrets:
+      BOAT_LIMITS_KEY:
+        required: false
     inputs:
       trusted:
         type: boolean
@@ -19,6 +22,13 @@ permissions:
   contents: read
 
 env:
+  # Keep the binary at target/debug/mise, where the steps below copy it from,
+  # with either backend.
+  MBX_TARGET_VIEWS: "0"
+  # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+  # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+  # evict objects the next run needs.
+  MBX_GC_MAX_SIZE: 20GiB
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
@@ -35,14 +45,6 @@ jobs:
     if: inputs.trusted && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
     runs-on: jdx-linux-trusted-v1
     timeout-minutes: 60
-    env:
-      # Keep the binary at target/debug/mise, where the steps below copy it from,
-      # with either backend.
-      MBX_TARGET_VIEWS: "0"
-      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
-      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
-      # evict objects the next run needs.
-      MBX_GC_MAX_SIZE: 20GiB
     outputs:
       admitted: ${{ steps.capacity.outputs.admitted }}
     steps:
@@ -90,20 +92,69 @@ jobs:
           name: mise-ubuntu-latest
           path: target/ci-artifacts/mise
 
-  hosted:
-    needs: local-build
-    if: ${{ !cancelled() && (needs.local-build.result == 'skipped' || (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || (inputs.boat && github.run_attempt == 1 && vars.BOAT_WINDOW != '' && 'boat-large') || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
-    timeout-minutes: 60
-    env:
-      # Keep the binary at target/debug/mise, where the steps below copy it from,
-      # with either backend.
-      MBX_TARGET_VIEWS: "0"
-      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
-      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
-      # evict objects the next run needs.
-      MBX_GC_MAX_SIZE: 20GiB
+  # Never run checkout, build steps or third-party actions with this key.
+  boat-budget:
+    if: inputs.boat && inputs.trusted && !inputs.bamboo && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      allowed: ${{ steps.limits.outputs.allowed }}
     steps:
+      - id: limits
+        env:
+          BOAT_KEY: ${{ secrets.BOAT_LIMITS_KEY }}
+        run: |
+          if [[ -z "$BOAT_KEY" ]]; then
+            echo "Boat limits key unavailable. Using Namespace."
+            exit 0
+          fi
+          # Read only the personal plan. The wallet balance and any grace
+          # credit must never increase the amount available for CI.
+          set -o pipefail
+          if printf 'Authorization: Bearer %s\n' "$BOAT_KEY" |
+            curl --disable --silent --fail --max-time 10 --header @- \
+              'https://boat.dev/api/v1/limits?org=personal&include=pastDue' |
+            jq -es '
+              length == 1 and (.[0] |
+                .ok == true and .teamId == null and .pastDue == false and
+                .canStart == true and .sandboxPlanKey != "trial" and
+                (.sandboxPlanDollars | type == "number" and . >= 100) and
+                (.activeSandboxes | type == "number" and . >= 0) and
+                (.maxActiveSandboxes | type == "number") and
+                .activeSandboxes < .maxActiveSandboxes and
+                any(.machineTypes[]; .type == "large" and .available == true) and
+                (.planIncluded.periodEnd | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) > now and
+                (.planIncluded.vmHoursRemaining | type == "number" and . >= 0) and
+                (.overagePrices.vmHourDollars | type == "number" and . > 0) and
+                .planIncluded.vmHoursRemaining * .overagePrices.vmHourDollars >= 1)
+            ' >/dev/null 2>&1; then
+            echo "Boat has capacity and at least one dollar of included time."
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Boat capacity or included credit insufficient or unknown. Using Namespace."
+          fi
+
+  boat:
+    needs: boat-budget
+    if: needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    runs-on: boat-large
+    timeout-minutes: 60
+    # hosted below enforces failures after the runner starts.
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.started.outcome == 'success' && github.run_attempt || '' }}
+      uploaded: ${{ steps.upload.outcome }}
+    steps: &build-steps
+      # Boat can refuse in its job-start hook. Once this step runs, even a
+      # checkout failure is a real error and must not trigger a second build.
+      - id: started
+        run: |
+          if [[ "${PREVIOUS_START:-}" == "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Boat started but failed to produce the artifact"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -113,7 +164,7 @@ jobs:
       # and Cargo downloads on a Namespace volume. Only main pushes save it.
       # Other runs read the copy main saved.
       - name: Cache mbx objects and Cargo downloads on Namespace
-        if: inputs.trusted && !(inputs.boat && github.run_attempt == 1 && vars.BOAT_WINDOW != '')
+        if: env.NAMESPACE_CACHE == 'true'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: |
@@ -145,7 +196,21 @@ jobs:
         run: |
           install -Dm755 target/debug/mise target/ci-artifacts/mise
           strip --strip-debug target/ci-artifacts/mise
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mise-ubuntu-latest
           path: target/ci-artifacts/mise
+
+  hosted:
+    needs: [local-build, boat]
+    if: >-
+      !cancelled() && needs.boat.result != 'cancelled' && needs.boat.outputs.uploaded != 'success' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
+    timeout-minutes: 60
+    env:
+      PREVIOUS_START: ${{ needs.boat.outputs.started }}
+      NAMESPACE_CACHE: ${{ inputs.trusted }}
+    steps: *build-steps
