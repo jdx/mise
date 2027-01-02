@@ -6,6 +6,8 @@ on:
       - "crates/vfox/**"
       - ".github/workflows/test-vfox.yml"
       - ".github/workflows/test-vfox-impl.yml"
+  # A release is tested by this push, because its pull request may change none of the
+  # paths above. The jobs skip that pull request, so they don't run twice if it does.
   push:
     branches: ["release/**"]
 
@@ -19,7 +21,7 @@ permissions: {}
 
 jobs:
   maintainer:
-    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || ((github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
+    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || (!startsWith(github.head_ref, 'release/') && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
     permissions:
       contents: read
     uses: $/.github/workflows/test-vfox-impl.yml
@@ -47,7 +49,7 @@ jobs:
 
   test-vfox:
     name: test-vfox
-    if: ${{ always() && !cancelled() && needs.maintainer.result != 'cancelled' && needs.hosted.result != 'cancelled' }}
+    if: ${{ always() && !cancelled() && !startsWith(github.head_ref, 'release/') && needs.maintainer.result != 'cancelled' && needs.hosted.result != 'cancelled' }}
     permissions: {}
     needs: [maintainer, hosted]
     runs-on: ubuntu-latest

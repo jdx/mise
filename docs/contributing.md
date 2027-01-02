@@ -820,7 +820,9 @@ passed its tests, and makes the branch `release/<version>` from it with one rele
 commit and a pull request. It does nothing if there was no fix or feature since the
 last release. Merges to `main` don't change that branch.
 
-`release-plz.yml` then waits for the checks of that commit. Meanwhile Claude writes
+`release-plz.yml` then waits for the checks of that commit. The pull request runs
+them once, including every registry tool. Neither the push of the branch nor the
+tag repeats them. Meanwhile Claude writes
 the release notes and looks for obvious malware in what changed. @jdx confirms the
 release, and only then are the crates published and the tag pushed. The tag starts
 `release.yml`, which reuses the Linux and FreeBSD archives and unsigned Windows

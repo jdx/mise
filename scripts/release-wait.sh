@@ -33,8 +33,9 @@ retry() {
 	return 1
 }
 
-# The same check can run for the push and for the pull request. A skipped one
-# doesn't count: it has tested nothing.
+# The same check can run more than once, such as for the pull request and for the
+# tag. A skipped one doesn't count: it has tested nothing. Without any run, this
+# waits until the job's time is up, and nothing gets published.
 check_state() {
 	local runs
 	runs="$(retry gh api "repos/$repo/commits/$1/check-runs?check_name=$2&filter=latest&per_page=100")" || return 1
