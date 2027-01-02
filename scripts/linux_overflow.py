@@ -6,6 +6,7 @@ from Namespace to GitHub, and whether lint may try Bamboo first.
 
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -29,6 +30,12 @@ def api(path):
             timeout=10,
         )
     )
+
+
+def slot_count(value):
+    # The same rule as the build's queue scan. A typo must not stop the
+    # fallback to GitHub. 0 turns Bamboo off.
+    return int(value) if re.fullmatch("[0-9]", value) else 2
 
 
 def complete(page, key):
@@ -139,7 +146,7 @@ if __name__ == "__main__":
     chosen = route(
         int(os.environ["GITHUB_RUN_NUMBER"]),
         time.time(),
-        bamboo_slots=int(os.environ.get("BAMBOO_SLOTS") or 0),
+        bamboo_slots=slot_count(os.environ.get("BAMBOO_SLOTS", "0")),
     )
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         if chosen.pop("bamboo", False):

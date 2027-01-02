@@ -4,7 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-from linux_overflow import CHECKS, route
+from linux_overflow import CHECKS, route, slot_count
 
 
 class Overflow(unittest.TestCase):
@@ -115,6 +115,10 @@ class Overflow(unittest.TestCase):
         build["status"] = "completed"
         self.assertEqual(self.choose(bamboo_slots=1), {"bamboo": True, **overflow})
         self.assertEqual(self.choose(bamboo_slots=0), overflow)
+
+    def test_slot_count(self):
+        for value, count in {"0": 0, "4": 4, "x": 2, "": 2, "10": 2, "-1": 2}.items():
+            self.assertEqual(slot_count(value), count)
 
     def test_unrelated(self):
         for name in (
