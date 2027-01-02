@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+if ! command -v ssh-keygen >/dev/null || [[ $(id -u) == 0 ]]; then
+  exit 0
+fi
+
+dir="$PWD/pull keys"
+create="mise bootstrap pull key --dir '$dir'"
+assert_fail "$create --repo ../other" "OWNER/REPO"
+assert_fail "mise bootstrap --dry-run pull key --dir '$dir' --repo a/b" "--dry-run"
+assert "test ! -e '$dir'"
+public=$(mise bootstrap pull key --repo example/workstation --dir "$dir")
+assert_contains "echo '$public'" "ssh-ed25519 "
+assert "$create --repo Example/Workstation" "$public"
+other=$(mise bootstrap pull key --repo example/other --dir "$dir")
+assert "test '$public' != '$other'"
+echo "operator $other" >signers
+install="mise bootstrap pull install --no-service --dir '$dir'"
+assert_fail "$install --repo https://github.com/example/workstation.git --allowed-signers signers --deploy-key" "needs git@github.com"
+assert "$install --repo git@github.com:example/workstation.git --allowed-signers signers --deploy-key --deploy-key-id 123 >/dev/null"
+assert "$install --interval 5m >/dev/null"
+assert_contains "mise bootstrap pull status --dir '$dir'" "Revoke deploy key #123"
+assert_contains "mise bootstrap pull status --dir '$dir'" "$public"
+assert_fail "grep -q 'PRIVATE KEY' '$dir/pull.toml'"
+# A missing or substituted identity must fail before SSH can try another key.
+key=$(grep -lF "$public" "$dir"/deploy-*/identity.pub)
+other_key=$(grep -lF "$other" "$dir"/deploy-*/identity.pub)
+cp "${other_key%.pub}" "${key%.pub}"
+assert_fail "mise bootstrap pull run --dir '$dir'" "does not match"
+rm "${key%.pub}"
+assert_fail "mise bootstrap pull run --dir '$dir'" "identity"
+assert_fail "$create --repo example/workstation" "identity"
+assert "$install --repo https://github.com/example/other.git >/dev/null"
+assert "mise bootstrap pull status --dir '$dir' --json | jq '.pin.deploy_key'" null

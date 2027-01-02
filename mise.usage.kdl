@@ -2499,6 +2499,20 @@ checkout whose origin changed are refused and reported by `status`.
 See https://mise.jdx.dev/bootstrap/pull.html.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd key help="Create or show the public half of a repository-specific GitHub deploy key" effect=write {
+            long_help #"""
+Create or show the public half of a repository-specific GitHub deploy key
+
+Run as root before installing the service. Register the printed key as read-only in the repository's Settings > Deploy keys. Repeating this command prints the same key. The private key stays in the pull directory.
+"""#
+            flag --repo help="GitHub repository name without the .git suffix" required=#true {
+                arg "<OWNER/REPO>"
+            }
+            flag --dir help="Pull directory" {
+                arg <DIR>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
         cmd install help="Pin a repository and its signers, and install the service that applies it" effect=destructive {
             long_help #"""
 Pin a repository and its signers, and install the service that applies it
@@ -2530,6 +2544,10 @@ The repository to apply: an HTTPS or SSH URL, or a local path
 Required the first time; installing again keeps the pinned one.
 """#
                 arg <GIT_URL>
+            }
+            flag --deploy-key help="Use the identity created by mise bootstrap pull key for this GitHub SSH URL"
+            flag --deploy-key-id help="GitHub deploy key ID to show in status and removal instructions" requires=--deploy-key {
+                arg <DEPLOY_KEY_ID>
             }
             flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
                 long_help #"""

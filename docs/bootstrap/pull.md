@@ -97,6 +97,34 @@ key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
 error.
 
+### Use a dedicated GitHub deploy key
+
+To give a machine access to a single repository, generate its key on that machine.
+
+```sh
+sudo mise bootstrap pull key --repo example/fleet
+```
+
+Add the printed public key under **Settings → Deploy keys** in the repository on
+GitHub. Leave **Allow write access** unchecked. Then enable that identity for pulls.
+
+```sh
+sudo mise bootstrap pull install --repo git@github.com:example/fleet.git \
+  --deploy-key --allowed-signers ./allowed_signers
+```
+
+The deploy key lets the service fetch the repository. Use **different** keys to
+sign the commits that authorize root to apply changes. The service pins GitHub's
+SSH host key and uses only the generated identity for these fetches. It ignores
+SSH config and agents. Use the same `--dir` for both commands if you change it.
+
+Repeating `pull key` prints the same public key. Reinstalling keeps the selection
+for that URL. Switching repositories clears the selection. The private key stays
+in the pull directory until you purge it. Removing the service or purging local
+files does **not** revoke access on GitHub. Delete the matching entry in
+**Settings → Deploy keys** when retiring a host or switching repositories.
+`pull status` shows the public key and the settings link.
+
 ### Windows {#windows}
 
 Open PowerShell as Administrator. Use a machine-wide copy of mise and put
