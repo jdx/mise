@@ -398,7 +398,8 @@ jobs:
     needs: [gate]
     if: needs.gate.outputs.build == 'true' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    # The build, the signing and a wait of up to 65 minutes for the API quota.
+    timeout-minutes: 355
     permissions:
       actions: write
       contents: read

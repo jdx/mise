@@ -81,9 +81,13 @@ passes checks "$commit"
 # An exhausted quota is waited out.
 answers
 { echo error && runs success; } >"$work/answers/release"
-echo "0 $(($(date +%s) + 2))" >"$work/answers/quota"
+echo "0 110" >"$work/answers/quota"
+echo 'echo 100' >"$work/bin/date"
+echo 'echo "slept $1" >&2' >"$work/bin/sleep"
+chmod +x "$work/bin/date" "$work/bin/sleep"
 passes checks "$commit"
-grep -q "quota exhausted; waiting" "$work/out"
+rm "$work/bin/date" "$work/bin/sleep"
+grep -q "slept 15" "$work/out"
 
 answers
 echo error >"$work/answers/test-ci"
