@@ -24,6 +24,7 @@ cd ..
 
 # Skipping config says nothing about what it selects, so an install leaves the
 # link alone. Regression test for https://github.com/jdx/mise/issues/18249
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
 mise --no-config x tiny@1.0.0 -- true
 assert "test -d '$MISE_DATA_DIR/installs/tiny/1.0.0'"
 assert "test \"\$(readlink '$installs_dir/global')\" = ./2.0.0"
