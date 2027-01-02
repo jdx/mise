@@ -205,7 +205,8 @@ appear in `[bootstrap.linux.systemd.units]` or
 definition. That includes a systemd timer: applying a service removes a timer
 of the same name, so [give the timer its own name](/bootstrap/systemd.html#how-configs-combine).
 A user service with `state = "absent"` may share its name with a timer that
-replaces it, or with a unit that is absent too.
+replaces it, or with a unit that is absent too, unless it sets `restart_when`:
+the other entry would remove the service without waiting for that check.
 
 ### Platform differences
 

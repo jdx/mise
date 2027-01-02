@@ -1035,7 +1035,7 @@ pub(crate) const UNIT_SUFFIXES: &[&str] = &[
     ".scope",
 ];
 
-fn resolve_timer_unit(unit: &str) -> String {
+pub(crate) fn resolve_timer_unit(unit: &str) -> String {
     if UNIT_SUFFIXES.iter().any(|suffix| unit.ends_with(suffix)) {
         unit.to_string()
     } else {

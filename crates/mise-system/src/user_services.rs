@@ -337,7 +337,12 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
         config,
         requests.iter().filter_map(|request| {
             let origin = request.origin.as_ref()?;
-            Some((request.name.as_str(), request.state, origin))
+            Some(crate::unit_conflicts::DeclaredService {
+                name: &request.name,
+                state: request.state,
+                gated: request.restart_when.is_some(),
+                origin,
+            })
         }),
     )?;
     // Names as declared, not the requests built from them: an entry that fails

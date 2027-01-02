@@ -15,7 +15,9 @@ use crate::resources::ResourceOrigin;
 use crate::services_common::{
     ServiceScope, ServiceState, ServiceTomlConfig, raw_declarations, user_service_names,
 };
-use crate::systemd::{SystemdRequest, SystemdUnitKind, SystemdUnitState, declared_kind};
+use crate::systemd::{
+    SystemdRequest, SystemdUnitKind, SystemdUnitState, declared_kind, resolve_timer_unit,
+};
 
 /// A `[bootstrap.linux.systemd.units]` entry as its most local config declares it.
 struct DeclaredUnit {
@@ -25,6 +27,15 @@ struct DeclaredUnit {
     /// Whether a timer names the unit it starts.
     has_target: bool,
     config: PathBuf,
+}
+
+/// A `[bootstrap.services]` entry whose `dev.mise.<name>.service` mise manages.
+pub(crate) struct DeclaredService<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) state: ServiceState,
+    /// Whether a `restart_when` check holds its restart or removal.
+    pub(crate) gated: bool,
+    pub(crate) origin: &'a ResourceOrigin,
 }
 
 /// Every declared unit name, not only the requests built from them: an entry
@@ -54,12 +65,12 @@ fn declared_units(config: &Config) -> IndexMap<String, DeclaredUnit> {
 /// Reject a user service that shares its name with any declared unit.
 pub(crate) fn check_services<'a>(
     config: &Config,
-    services: impl IntoIterator<Item = (&'a str, ServiceState, &'a ResourceOrigin)>,
+    services: impl IntoIterator<Item = DeclaredService<'a>>,
 ) -> Result<()> {
     let units = declared_units(config);
-    for (name, state, origin) in services {
-        if let Some(unit) = units.get(name) {
-            check(config, name, state, origin, unit, &units)?;
+    for service in services {
+        if let Some(unit) = units.get(service.name) {
+            check(config, &service, unit, &units)?;
         }
     }
     Ok(())
@@ -90,7 +101,12 @@ pub(crate) fn check_units(config: &Config, requests: &[SystemdRequest]) -> Resul
         config,
         services
             .iter()
-            .map(|(name, (service, origin))| (name.as_str(), service.state, origin)),
+            .map(|(name, (service, origin))| DeclaredService {
+                name,
+                state: service.state,
+                gated: service.restart_when.is_some(),
+                origin,
+            }),
     )
 }
 
@@ -102,17 +118,17 @@ fn defines_user_service(service: &ServiceTomlConfig) -> bool {
 
 fn check(
     config: &Config,
-    name: &str,
-    state: ServiceState,
-    origin: &ResourceOrigin,
+    service: &DeclaredService,
     unit: &DeclaredUnit,
     units: &IndexMap<String, DeclaredUnit>,
 ) -> Result<()> {
-    let service_absent = state == ServiceState::Absent;
+    let name = service.name;
+    let service_absent = service.state == ServiceState::Absent;
     let is_timer = unit.kind == SystemdUnitKind::Timer;
     // Removing a service leaves the timer of that name alone, so an absent
-    // service next to a timer is a finished change of kind.
-    if service_absent && !unit.skip && (unit.absent || is_timer) {
+    // service next to a timer is a finished change of kind. Not with a
+    // `restart_when` check: the other entry removes the service without it.
+    if service_absent && !service.gated && !unit.skip && (unit.absent || is_timer) {
         return Ok(());
     }
     let service_entry = format!("[bootstrap.services.{}]", toml_key(name));
@@ -129,6 +145,14 @@ fn check(
             ),
             "Remove one of the two entries.".to_string(),
         )
+    } else if service_absent && is_timer {
+        (
+            format!(
+                "applying dev.mise.{name}.timer removes dev.mise.{name}.service without waiting for the service's `restart_when` check"
+            ),
+            "Apply the absent service before declaring the timer, or remove its `restart_when`."
+                .to_string(),
+        )
     } else if service_absent {
         (
             format!(
@@ -142,7 +166,14 @@ fn check(
         let target = if unit.has_target {
             String::new()
         } else {
-            format!(" Set `unit = \"{name}\"` there to keep starting dev.mise.{name}.service.")
+            let service_unit = format!("dev.mise.{name}.service");
+            // A name such as `agent.service` reads as a whole unit name.
+            let target = if resolve_timer_unit(name) == service_unit {
+                name
+            } else {
+                &service_unit
+            };
+            format!(" Set `unit = \"{target}\"` there to keep starting {service_unit}.")
         };
         (
             format!(
@@ -161,7 +192,7 @@ fn check(
     };
     bail!(
         "user service '{name}' is also declared in [bootstrap.linux.systemd.units]: {reason}\n\n  {service_entry}\n    {}\n\n  {unit_entry}\n    config: {}\n\n{fix}",
-        origin.conflict_description(),
+        service.origin.conflict_description(),
         unit.config.display(),
     )
 }
@@ -273,6 +304,35 @@ mod tests {
         ));
         assert!(err.contains("units.agent-timer-2]"), "{err}");
         assert!(err.contains("Set `unit = \"agent\"`"), "{err}");
+    }
+
+    #[test]
+    fn a_target_that_looks_like_a_unit_is_written_out() {
+        let err = conflict_in(
+            r#"
+            [bootstrap.services."agent.service"]
+            scope = "user"
+            command = "/bin/true"
+            [bootstrap.linux.systemd.units."agent.service"]
+            on_boot_sec = "5m"
+            "#,
+        );
+        assert!(
+            err.contains("Set `unit = \"dev.mise.agent.service.service\"`"),
+            "{err}"
+        );
+    }
+
+    /// The timer, or the absent unit, removes the service without its check.
+    #[test]
+    fn a_service_that_waits_to_be_removed_keeps_its_name() {
+        let service =
+            format!("{SERVICE}\nstate = \"absent\"\nrestart_when = {{ run = \"false\" }}");
+        let err = conflict_in(&format!("{service}\n{TIMER}"));
+        assert!(err.contains("`restart_when` check"), "{err}");
+        conflict_in(&format!(
+            "{service}\n[bootstrap.linux.systemd.units.agent]\nstate = \"absent\""
+        ));
     }
 
     #[test]
