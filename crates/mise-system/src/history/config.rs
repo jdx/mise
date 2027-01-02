@@ -191,6 +191,12 @@ pub(crate) fn can_record() -> bool {
         debug!("history: disabled by settings");
         return false;
     }
+    // it runs without the account's global config, so the dotfiles the account
+    // tracks look untracked, and a checkpoint would record them as removed
+    if crate::bootstrap_user::running_as_user() {
+        debug!("history: not recording a part run for a root bootstrap");
+        return false;
+    }
     if let Some(path) = ignored_layer() {
         debug!(
             "history: not recording because mise ignores {}",

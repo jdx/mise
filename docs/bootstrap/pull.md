@@ -227,7 +227,9 @@ The account never reads root's checkout, and root never writes into a directory
 the account owns, so root never works inside a Homebrew prefix or home
 directory that the account could redirect. The account's own global config is
 not loaded (only the verified checkout applies), and secret inputs that only
-root can read are not available to these parts.
+root can read are not available to these parts. For the same reason, these parts
+and hooks record no [dotfile history](/dotfiles/history.html): the account's
+watcher saves what they change in its tracked files.
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Package and settings plugins also run as
