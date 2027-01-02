@@ -257,8 +257,9 @@ account as a file owner with `--only`, include both parts:
 
 Account names use at most 32 ASCII letters, digits, `_`, or `-`, start with a
 letter or `_`, and may end with `$`. A user's `group` and `groups` may also name
-an existing group with dots, such as macOS's `com.apple.access_ssh`. Two
-present accounts of the same kind cannot declare the same `uid` or `gid`.
+an existing group with dots, such as macOS's `com.apple.access_ssh`, and on
+Windows `groups` may name any existing local group. Two present accounts of the
+same kind cannot declare the same `uid` or `gid`.
 
 User fields:
 

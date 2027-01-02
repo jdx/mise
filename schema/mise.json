@@ -13162,7 +13162,9 @@
                 "description": "supplementary groups; on Windows the local groups, by name or SID",
                 "items": {
                   "type": "string",
-                  "pattern": "^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\\$|[^\\\\/]*[^!-~][^\\\\/]*|S-1-[0-9-]+)$"
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\"/\\\\\\[\\]:;|=,+*?<>\\r\\n]+$"
                 }
               },
               "exclusive_groups": {

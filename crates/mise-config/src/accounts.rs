@@ -95,9 +95,12 @@ pub struct UserTomlConfig {
     #[schemars(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$"))]
     pub group: Option<String>,
     /// supplementary groups; on Windows the local groups, by name or SID
-    #[schemars(inner(regex(
-        pattern = r"^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[A-Za-z_][A-Za-z0-9_.-]{0,30}\$|[^\\/]*[^!-~][^\\/]*|S-1-[0-9-]+)$"
-    )))]
+    // Any name that Windows allows for a local group. Linux and macOS allow fewer, which mise
+    // checks when it runs: the schema does not know the platform.
+    #[schemars(inner(
+        length(min = 1, max = 256),
+        regex(pattern = r#"^[^"/\\\[\]:;|=,+*?<>\r\n]+$"#)
+    ))]
     pub groups: Option<Vec<String>>,
     /// remove the user from supplementary groups not listed in groups
     #[serde(default)]
@@ -151,4 +154,34 @@ pub struct SubordinateIdRange {
 // `AccountState` lives in mise-bootstrap, which does not depend on schemars.
 fn account_state(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"enum": ["present", "absent"], "default": "present"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_accept_every_name_windows_allows() {
+        let schema = serde_json::to_value(schemars::schema_for!(UserTomlConfig)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let valid = |name: &str| {
+            validator.is_valid(&serde_json::json!({"group": "main", "groups": [name]}))
+        };
+        for name in [
+            "docker",
+            "com.apple.access_ssh",
+            "Remote Desktop Users",
+            "Benutzer für CI",
+            "123Readers",
+            "SQLServerMSSQLUser$BUILDHOST$SQLEXPRESS",
+            "R&D",
+            "S-1-5-32-545",
+        ] {
+            assert!(valid(name), "{name}");
+        }
+        for name in ["", "DOMAIN\\readers", "a/b", "a,b", "a:b", "a\nb"] {
+            assert!(!valid(name), "{name:?}");
+        }
+        assert!(!valid(&"a".repeat(257)));
+    }
 }
