@@ -37,7 +37,8 @@ on:
         required: false
       FORGEJO_TOKEN:
         required: false
-      MISE_GH_TOKEN:
+      # No permissions, only a higher rate limit. Never the release token.
+      MISE_CI_GH_TOKEN:
         required: false
 
 permissions:
@@ -51,8 +52,8 @@ env:
   MISE_EXPERIMENTAL: 1
   MISE_LOCKFILE: 1
   RUST_BACKTRACE: 1
-  MISE_GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  MISE_GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
   FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
 
 jobs:
@@ -70,6 +71,7 @@ jobs:
     outputs:
       boat: ${{ steps.self-hosted-queue.outputs.boat }}
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
+      elm: ${{ steps.self-hosted-queue.outputs.elm }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
       skip-freebsd: ${{ steps.capacity.outputs.skip-freebsd }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
@@ -228,12 +230,12 @@ jobs:
       # Overflow to hosted runners when a self-hosted queue is deep, for each label
       # whose self-hosted decision above is 'true'. GitHub has no "queued jobs by
       # label" API and listing runners needs admin rights, so walk the oldest
-      # in-flight runs of the test workflow (2 + MAX_RUNS requests, plus one for
+      # in-flight runs of the test workflow (2 + up to 40 job requests, plus one for
       # every 100 runs in flight past the first 100 of a status) and measure, per
       # label, how long the oldest job still queued for it has waited. Each run's
-      # jobs are read once for both labels.
-      # A failed request, an empty result or a parse failure ends the step without
-      # an override, which leaves the self-hosted decisions above. So does a
+      # jobs are read once and shared across platforms.
+      # A shared lookup failure leaves the original choices in place. Extra
+      # Windows lookups cannot undo a Linux or Mac decision. Bound a
       # request that stalls: the step's own time limit fails the step, which
       # continue-on-error passes over, where the job's limit would cancel the job
       # and skip every job that needs it.
@@ -241,7 +243,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -254,8 +256,13 @@ jobs:
           MAX_RUNS: "8"
           BOAT_ENABLED: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_ENABLED == 'true' }}
           BOAT_WAIT: ${{ vars.BOAT_WAIT_MINUTES || '15' }}
+          # One starved job is not a backlog, and Boat costs money.
+          BOAT_QUEUED: ${{ vars.BOAT_QUEUED_JOBS || '3' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
+          # Registered runners on each of Bamboo and elm.
+          SLOTS: ${{ vars.LINUX_SLOTS || '2' }}
+          ELM: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && vars.ELM_BUILDS == 'true' }}
         run: |
           set +e
           set -o pipefail
@@ -266,8 +273,11 @@ jobs:
           occupied=0
           pending=0
           incomplete=0
+          elm_occupied=0
+          [[ "$SLOTS" =~ ^[1-9]$ ]] || SLOTS=2
+          elm_pending=0
           # Counts cover only the job lists inspected for Bamboo. A pending
-          # job or a truncated list blocks admission without occupying two slots.
+          # job or a truncated list blocks admission without occupying the slots.
           log_bamboo() {
             local reason=$1 complete=false
             # Match the downstream startsWith gate regardless of capacity.
@@ -281,23 +291,23 @@ jobs:
             fi
             echo "Bamboo routing reason=$reason active=$active scanned=$scanned complete=$complete occupied=$occupied pending=$pending incomplete=$incomplete elapsed_s=$(($(date +%s) - now))"
           }
-          # Every failure ends here, before anything is written to GITHUB_OUTPUT.
+          # A shared lookup failure leaves all choices unchanged.
           keep_self_hosted() {
             log_bamboo "${2:-api_error}"
             echo "$1: keeping the original Windows and macOS choices and hosted Linux"
             exit 0
           }
 
-          # Each checked label, the output it overrides and where its jobs go instead.
-          declare -A output=([jdx-win-trusted-v1]=windows-self-hosted [jdx-mac-trusted-v1]=macos-self-hosted)
-          declare -A hosted=([jdx-win-trusted-v1]=windows-latest [jdx-mac-trusted-v1]="the Namespace macOS runners")
+          declare -A job_cache=()
+          declare -A output=([jdx-mac-trusted-v1]=macos-self-hosted)
+          declare -A hosted=([jdx-mac-trusted-v1]="the Namespace macOS runners")
           labels=()
-          [ "$WINDOWS_SELF_HOSTED" = true ] && labels+=(jdx-win-trusted-v1)
           [ "$MACOS_SELF_HOSTED" = true ] && labels+=(jdx-mac-trusted-v1)
 
           boat=false
           pressure=false
-          if [[ "$BOAT_ENABLED" == true && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ ]]; then
+          backlog=0
+          if [[ "$BOAT_ENABLED" == true && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$BOAT_QUEUED" =~ ^[1-9][0-9]?$ ]]; then
             boat=true
           fi
 
@@ -314,10 +324,10 @@ jobs:
           # line, which sorts first and would take one of the MAX_RUNS places.
           all_runs=$(printf '%s' "$listed" | sort -u | cut -f2 | grep -E '^[0-9]+$')
           # A platform backlog can leave dozens of test runs open even when
-          # both Linux slots are idle. Expand the scan only when we can
+          # all Linux slots are idle. Expand the scan only when we can
           # cover every run within 40 job-list requests (two-minute limit).
           active=$(grep -c . <<<"$all_runs")
-          if [ "$BAMBOO" = true ] && [ "$active" -le 40 ]; then
+          if [[ "$BAMBOO" == true || "$ELM" == true ]] && [ "$active" -le 40 ]; then
             MAX_RUNS=40
           fi
           runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
@@ -339,41 +349,57 @@ jobs:
           for id in $runs; do
             jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
               keep_self_hosted "Could not read the jobs of run $id"
+            job_cache[$id]=$jobs
             all_past=true
             if $boat; then
               # Inspect the whole sample before inferring a free slot.
               all_past=false
               wait=$((BOAT_WAIT * 60))
+              release=false
               if [[ "$FAVOR_RELEASE" == true ]] && grep -q $'\t'"$id"$'\ttrue$' <<<"$listed"; then
                 wait=0
+                release=true
               fi
               state=$(jq -er --argjson cutoff "$((now - wait))" --argjson current "$GITHUB_RUN_ID" '
                 if .total_count != (.jobs | length) then "busy"
                 elif any(.jobs[]; .status != "completed" and
                     (any(.labels[]; startswith("boat")) or
                      (.run_id < $current and (.name | endswith("/ classify-changes") or endswith("/ boat-budget"))))) then "busy"
-                elif any(.jobs[]; .status == "queued" and
-                    any(.labels[]; startswith("namespace-profile-endev-linux-amd64")) and
-                    (.created_at | fromdateiso8601) <= $cutoff) then "pressure"
-                else "idle" end' <<<"$jobs") || state=busy
-              echo "Boat scan run $id: $state (threshold ${wait}s)"
-              case "$state" in
-                busy) boat=false ;;
-                pressure) pressure=true ;;
-              esac
+                else [.jobs[] | select(.status == "queued" and
+                    any(.labels[]; startswith("namespace-profile-endev-linux-amd64-large")) and
+                    (.created_at | fromdateiso8601) <= $cutoff)] | length end' <<<"$jobs") || state=busy
+              echo "Boat scan run $id: $state (jobs for large Namespace runners queued for ${wait}s or longer)"
+              if [[ "$state" == busy ]]; then
+                boat=false
+              else
+                backlog=$((backlog + state))
+                if (( backlog >= BOAT_QUEUED )) || { $release && (( state > 0 )); }; then
+                  pressure=true
+                fi
+              fi
             fi
-            if [[ "$BAMBOO" == true && "$runs" == "$all_runs" ]]; then
+            if [[ ("$BAMBOO" == true || "$ELM" == true) && "$runs" == "$all_runs" ]]; then
               counts=$(jq -er '
-                [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1")))] as $local_jobs |
-                ($local_jobs | map(select(.status == "in_progress")) | length) as $running |
-                [$running, (($local_jobs | length) - $running), (if (.total_count // 0) > (.jobs | length) then 1 else 0 end)] | @tsv' <<<"$jobs") ||
+                def slots($label):
+                  [.jobs[] | select(.status != "completed" and ((.labels // []) | index($label)))] |
+                  (map(select(.status == "in_progress")) | length) as $running |
+                  $running, length - $running;
+                [slots("jdx-linux-trusted-v1"), slots("jdx-linux-rented-v1"),
+                  (if (.total_count // 0) > (.jobs | length) then 1 else 0 end)] | @tsv' <<<"$jobs") ||
                 keep_self_hosted "Could not read Linux jobs" parse_error
-              read -r running waiting truncated <<<"$counts"
+              read -r running waiting elm_running elm_waiting truncated <<<"$counts"
               scanned=$((scanned + 1))
               occupied=$((occupied + running))
               pending=$((pending + waiting))
               incomplete=$((incomplete + truncated))
-              (( occupied >= 2 || pending || incomplete )) || all_past=false
+              elm_occupied=$((elm_occupied + elm_running))
+              elm_pending=$((elm_pending + elm_waiting))
+              if [[ "$BAMBOO" == true ]] && (( occupied < SLOTS && !pending && !incomplete )); then
+                all_past=false
+              fi
+              if [[ "$ELM" == true ]] && (( elm_occupied < SLOTS && !elm_pending && !incomplete )); then
+                all_past=false
+              fi
             fi
             for label in "${labels[@]}"; do
               created=$(jq -r --arg label "$label" \
@@ -408,7 +434,7 @@ jobs:
             log_bamboo incomplete_jobs
           elif (( pending )); then
             log_bamboo pending
-          elif (( occupied >= 2 )); then
+          elif (( occupied >= SLOTS )); then
             log_bamboo occupied
           else
             selected=true
@@ -417,10 +443,19 @@ jobs:
 
           if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
-          elif $boat && $pressure; then
-            echo "Checking Boat budget for this Linux build"
+          fi
+          # A host can still refuse the build, so offer the next ones as well.
+          # build-ubuntu.yml tries Bamboo, elm, Boat and Namespace in turn.
+          if [[ "$ELM" == true && -n "$runs" && "$runs" == "$all_runs" ]] &&
+            (( !incomplete && !elm_pending && elm_occupied < SLOTS )); then
+            echo "This Linux build may use elm if Bamboo does not take it"
+            echo "elm=true" >> "$GITHUB_OUTPUT"
+            selected=true
+          fi
+          if $boat && $pressure; then
+            echo "This Linux build may use Boat if no machine of ours takes it"
             echo "boat=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$BOAT_ENABLED" == true ]]; then
+          elif [[ "$BOAT_ENABLED" == true ]] && ! $selected; then
             echo "Keeping Linux build on Namespace"
           fi
           for label in "${labels[@]}"; do
@@ -439,6 +474,67 @@ jobs:
             fi
           done
 
+          # Windows alone can scan beyond the shared sample. Old runs can
+          # outlive their Windows jobs, but even a very old run can still
+          # have a genuinely queued job. Keep the oldest eight and fill the
+          # rest of the 40-request budget from the newest end for bursts.
+          [ "$WINDOWS_SELF_HOSTED" = true ] || exit 0
+          mapfile -t candidates < <(grep -E '^[0-9]+$' <<<"$all_runs")
+          scanned=0 queued=0 running=0 pending=0 waited=0 active=0
+          windows_fallback() {
+            echo "Windows: $1 after $scanned/${#candidates[@]} runs, keeping self-hosted"
+            exit 0
+          }
+          if (( ${#candidates[@]} > 40 )); then
+            sample=("${candidates[@]:0:8}" "${candidates[@]: -32}")
+          else
+            sample=("${candidates[@]}")
+          fi
+          # Five runners (three win-ci, two xps). Allow one batch to
+          # straddle capacity, then overflow new arrivals.
+          runner=self-hosted
+          for id in "${sample[@]}"; do
+            jobs=${job_cache[$id]}
+            if [ -z "$jobs" ]; then
+              jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
+                windows_fallback "could not read run $id"
+            fi
+            # Three jobs fan out after a trusted classifier. Reserve for
+            # earlier classifiers only so simultaneous runs have a stable
+            # order. Bridge the brief gap before GitHub publishes the jobs.
+            counts=$(jq -er --argjson earlier "$((id < GITHUB_RUN_ID))" --argjson now "$now" '
+              if (.jobs | type) != "array" or .total_count != (.jobs | length) then error("partial job list") else
+              def pool: (.labels // []) | index("jdx-win-trusted-v1") != null;
+              # Runs started before the caller rename still use trusted.
+              .jobs |= map(.name |= ((. // "") | sub("^trusted / "; "maintainer / "))) |
+              ["maintainer / build-windows", "maintainer / windows-unit", "maintainer / windows-lint"] as $batch |
+              [.jobs[] | select(.name as $name | $batch | index($name))] as $visible |
+              [.jobs[] | select(pool)] as $pool |
+              [$pool[] | select(.status == "queued")] as $queue |
+              [($queue | length), ([$pool[] | select(.status == "in_progress")] | length),
+               ([$queue[] | $now - (.created_at | fromdateiso8601)] | max // 0),
+               (if $earlier == 1 and
+                   (any(.jobs[]; .name == "maintainer / classify-changes" and
+                     (.status == "in_progress" or (.conclusion == "success" and
+                       $now - (.completed_at | fromdateiso8601) <= 30)))) and
+                   (all($visible[]; pool and .conclusion != "skipped"))
+                then ($batch - [$visible[].name] | length) else 0 end)] | @tsv end' <<<"$jobs") ||
+              windows_fallback "invalid jobs for run $id"
+            read -r q r age p <<<"$counts"
+            ((scanned+=1, queued+=q, running+=r, pending+=p))
+            if (( q + r + p > 0 )); then ((active+=1)); fi
+            if (( age > waited )); then waited=$age; fi
+            # No later sample can reverse an overflow decision.
+            if (( waited > max_wait || queued + running + pending >= 5 )); then
+              runner=windows-latest
+              break
+            fi
+          done
+          if [ "$runner" = windows-latest ]; then
+            echo "windows-self-hosted=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Windows: scanned=$scanned/${#candidates[@]} active=$active queued=$queued running=$running pending_jobs=$pending oldest=${waited}s runner=$runner"
+
   build-ubuntu:
     needs: classify-changes
     if: inputs.check-job == ''
@@ -449,6 +545,7 @@ jobs:
       trusted: ${{ inputs.trusted }}
       boat: ${{ inputs.trusted && needs.classify-changes.outputs.boat == 'true' }}
       bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
+      elm: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.elm == 'true' }}
       namespace-scheduling: ${{ inputs.namespace-scheduling }}
 
   build-windows:
@@ -685,6 +782,8 @@ jobs:
     outputs:
       lint: ${{ steps.route.outputs.lint }}
       e2e: ${{ steps.route.outputs.e2e }}
+      bamboo: ${{ steps.route.outputs.bamboo }}
+      elm: ${{ steps.route.outputs.elm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         timeout-minutes: 1
@@ -695,18 +794,55 @@ jobs:
       - id: route
         env:
           GH_TOKEN: ${{ github.token }}
+          BAMBOO_SLOTS: ${{ vars.BAMBOO_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
+          ELM_SLOTS: ${{ vars.ELM_BUILDS == 'true' && (vars.LINUX_SLOTS != '0' && vars.LINUX_SLOTS || '2') || '0' }}
         run: timeout 90 python3 scripts/linux_overflow.py || echo "Queue scan unavailable, keeping Namespace"
+
+  # Ask a machine of ours itself before sending lint there. The scan can't see
+  # whether it is busy with other work. Releases never get here, because
+  # linux-overflow skips them. elm also runs other projects' code, and must not
+  # get the secrets that release runs have.
+  lint-bamboo:
+    needs: linux-overflow
+    if: ${{ !cancelled() && needs.linux-overflow.outputs.bamboo == 'true' && vars.BAMBOO_BUILDS == 'true' }}
+    runs-on: jdx-linux-trusted-v1
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: &lint-permit-steps
+      - id: capacity
+        run: |
+          host=${RUNNER_NAME%%-*}
+          until=$(cat /capacity/until 2>/dev/null || true)
+          if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
+            echo "Permit host=$host result=admitted"
+            echo "admitted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
+          fi
+
+  lint-elm:
+    needs: [linux-overflow, lint-bamboo]
+    if: ${{ !cancelled() && needs.lint-bamboo.outputs.admitted != 'true' && needs.linux-overflow.outputs.elm == 'true' && vars.ELM_BUILDS == 'true' }}
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 2
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *lint-permit-steps
 
   # The scan avoids busy groups. Only Actions enforces mutual exclusion
   # when concurrent scans see the same free group. Keep pending jobs.
   lint:
     if: ${{ !cancelled() && needs.build-ubuntu.result == 'success' && needs.classify-changes.result == 'success' }}
     concurrency:
-      group: ${{ needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
+      group: ${{ !(vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true') && !(vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true') && needs.linux-overflow.outputs.lint || format('linux-lint-{0}-{1}', github.run_id, github.run_attempt) }}
       queue: max
-    runs-on: ${{ (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ vars.BAMBOO_BUILDS == 'true' && needs.lint-bamboo.outputs.admitted == 'true' && 'jdx-linux-trusted-v1' || vars.ELM_BUILDS == 'true' && needs.lint-elm.outputs.admitted == 'true' && 'jdx-linux-rented-v1' || (!inputs.trusted || needs.linux-overflow.outputs.lint) && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 80
-    needs: [classify-changes, build-ubuntu, linux-overflow]
+    needs:
+      [classify-changes, build-ubuntu, linux-overflow, lint-bamboo, lint-elm]
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
@@ -784,6 +920,9 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: mise run test:windows-overflow
+            # Release PRs may check out a frozen head from before this task.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-windows-overflow.py') != '' }}
           - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
@@ -797,6 +936,8 @@ jobs:
           - run: python3 -B scripts/test-linux-overflow.py
             # Release PRs check out a frozen head that may predate this script.
             if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
+          - run: python3 -B scripts/test-build-routing.py
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-build-routing.py') != '' }}
           # Nothing builds the packaged crates, and releases publish them with
           # --no-verify, so a file missing from `include` breaks `cargo install`.
           - run: python3 scripts/test-check-crate-includes.py

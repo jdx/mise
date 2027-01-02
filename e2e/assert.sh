@@ -514,7 +514,7 @@ skip_unless_system_plugin_path_is_trusted() {
       mode="${mode: -4}"
     fi
     if [[ $owner != 0 && $owner != "$uid" ]] || { ((8#$mode & 8#022)) && ! ((8#$mode & 8#1000)); }; then
-      echo "skipping: mise does not trust $dir to hold system plugins"
+      echo "mise does not trust $dir to hold system plugins" >"$E2E_SKIP_FILE"
       exit 0
     fi
     [[ $dir == / ]] && return 0

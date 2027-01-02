@@ -236,6 +236,10 @@ description = "test coding agent plugins with the built mise"
 depends = ["build"]
 run = 'PATH="$PWD/target/debug:$PATH" node --test packaging/agents/plugins.test.mjs'
 
+["test:windows-overflow"]
+description = "Replay Windows runner selection with mock GitHub responses"
+run = "python3 scripts/test-windows-overflow.py"
+
 ["test:unit"]
 description = "run unit tests"
 run = "cargo test --all-features --workspace"

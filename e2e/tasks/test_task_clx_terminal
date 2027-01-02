@@ -29,6 +29,7 @@ import json, os, sys, time
 
 if os.environ.get("DIRECT"):
     assert all(os.isatty(n) for n in range(3))
+    print("direct-start", flush=True)
 assert os.environ["CLX_PROTOCOL_VERSION"] == "1"
 def send(**event):
     os.write(int(os.environ["CLX_PROGRESS_FD"]), (json.dumps(dict(id="child", **event)) + "\n").encode())
@@ -42,7 +43,11 @@ print("child warning", file=sys.stderr, flush=True)
 send(event="advance")
 time.sleep(.6)
 send(event="finish", outcome="success")
-print("child finished")
+print("child finished", flush=True)
+if os.environ.get("DIRECT"):
+    # Leave time for a redraw that the last events cause.
+    time.sleep(.3)
+    print("direct-end", flush=True)
 PY
 
 python3 - <<'PY'
@@ -79,6 +84,17 @@ def run(task, output_style=None, **overrides):
             os.close(master)
     return output
 
+# The transcript, and the part of it from while the child owned the terminal. Progress may
+# be drawn before the child starts, so only the part between the child's markers is checked
+# for redraws.
+def direct(task, output_style=None, **overrides):
+    output = run(task, output_style, DIRECT="1", **overrides)
+    _, start, rest = output.partition(b"direct-start")
+    owned, end, _ = rest.partition(b"direct-end")
+    assert start and end and b"child warning" in owned and b"child finished" in owned, output
+    assert b"\x1b[?2026h" not in owned, output
+    return output, owned
+
 # Keep the test harness's isolated machine-wide record, even with passwordless sudo.
 hook = run("bootstrap", MISE_NO_HOOKS="0",
            __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR=os.environ["__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"])
@@ -93,13 +109,12 @@ assert warning and finished, live
 assert b"\x1b[?2026h" in before and b"1/5" in before, live
 assert b"\x1b[?2026h" in between and b"2/5" in between, live
 assert b"\x1b[?2026h" in run("build", MISE_JOBS="1")
-assert b"\x1b[?2026h" not in run("direct", DIRECT="1")
-assert b"\x1b[?2026h" not in run("build", MISE_TASK_OUTPUT="interleave", DIRECT="1")
-frame = run("build", "interleave", DIRECT="1")
-assert b"Nested checks" in frame and b"child finished" in frame, frame
+direct("direct")
+direct("build", MISE_TASK_OUTPUT="interleave")
+frame, owned = direct("build", "interleave")
+assert b"Nested checks" in owned, frame
 assert b"\x1b]9;4;" in frame and b"\x1b]9;4;0;" in frame, frame
 assert b"\x1b]7501;state=working" in frame, frame
-assert b"\x1b[?2026h" not in frame, frame
 prefixed = run("build", "prefix")
 assert b"Nested checks" in prefixed and b"\x1b[?2026h" in prefixed, prefixed
 assert b"got:answer" in run("prompt")
