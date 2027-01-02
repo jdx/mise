@@ -163,7 +163,13 @@ impl Trust {
                 }
             }
         }
-        crate::shims::register_trusted_configs(self.config_file.as_deref(), &descendants).await;
+        // --all scans from the working directory even when a path was supplied.
+        let target = if self.all {
+            None
+        } else {
+            self.config_file.as_deref()
+        };
+        crate::shims::register_trusted_configs(target, &descendants).await;
         Ok(())
     }
 

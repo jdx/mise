@@ -85,6 +85,10 @@ echo '[tools]
 jq = "3.0.0"' >batch/child/mise.toml
 mise -C batch trust --all
 runs batch/child 3.0.0
+mkdir batch/second
+cp batch/child/mise.toml batch/second/
+mise -C batch trust --all .
+runs batch/second 3.0.0
 rm -r batch
 
 # A named env file does not register a project. An enabled version file does.
