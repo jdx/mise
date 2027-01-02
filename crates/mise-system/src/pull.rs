@@ -545,8 +545,8 @@ pub struct State {
     /// with an apply or on the pin's self-update interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_update_checked_at: Option<u64>,
-    /// The applied commit, when a scheduled update installed a new mise and
-    /// the commit has not applied with it yet. Cleared only by an apply that
+    /// The applied commit, or the first one to apply, when an update
+    /// installed a new mise and the commit has not applied with it yet. Cleared only by an apply that
     /// succeeds, so a failed one is retried, with the backoff, even though
     /// the next check finds no newer release.
     #[serde(default, skip_serializing_if = "Option::is_none")]

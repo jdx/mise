@@ -292,15 +292,16 @@ you ask. Pass `--self-update` to `install` to update it with each apply, and
 sudo mise bootstrap pull install --self-update
 ```
 
-Each run that applies a commit runs `mise bootstrap --self-update`, which
-installs the newest eligible mise release (one at least
-`self_update.minimum_release_age` old) over the pinned executable, after checking
-the release's signature, and then applies the commit with the new version.
+Each run that applies a commit first installs the newest eligible mise release
+(one at least `self_update.minimum_release_age` old) over the pinned executable,
+after checking the release's signature. It then hands the run over to the new
+version, which fetches and verifies the commit again, applies it, and records
+the result.
 
 A run with no new commit to apply checks for a new release too, once a day by
 default. When it installs one, it applies the current commit again with the new
-mise, so configuration that needs a newer mise takes effect without anyone
-pushing a commit. When there is no new release, it changes nothing.
+mise in the same way, so configuration that needs a newer mise takes effect
+without anyone pushing a commit. When there is no new release, it changes nothing.
 
 The check runs from the applied commit, verified again, with the pinned
 environments, so the repository's settings, such as
@@ -323,7 +324,9 @@ A failed update fails the run, like a failed apply: the host stays on the
 mise and the commit it has, and the update is retried on the next run, then
 with the same growing backoff. When the update succeeds but applying the
 commit with the new mise fails, that apply is retried the same way, until it
-succeeds. `run --force` retries at once. It needs a
+succeeds. That includes a new mise that does not start, and a run that stops
+between the update and the apply. A run updates mise and hands over at most
+once. `run --force` retries at once. Self-update needs a
 mise installed from a release binary, not one that a package manager such as
 Homebrew installed.
 

@@ -15,6 +15,85 @@ Describe 'bootstrap pull' {
         Test-Path $dir | Should -BeFalse
     }
 
+    It 'hands the run over to the mise it updated' {
+        # a stand-in for the pinned mise that fakes the release
+        $bin = Join-Path $env:ProgramFiles "mise pull $([guid]::NewGuid())"
+        $exe = Join-Path $bin 'mise.exe'
+        $repo = Join-Path $dir 'source'
+        try {
+            New-Item -ItemType Directory -Path $bin | Out-Null
+            icacls $bin /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+            '1.0.0' | Set-Content (Join-Path $bin 'version')
+            (Get-Command mise.exe).Source | Set-Content (Join-Path $bin 'real')
+            # Windows PowerShell can compile an executable, PowerShell 7 cannot
+            $source = Join-Path $TestDrive 'stand-in.cs'
+            @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+static class StandIn {
+    static int Main(string[] args) {
+        var dir = AppDomain.CurrentDomain.BaseDirectory;
+        Func<string, string> read = name => File.ReadAllText(Path.Combine(dir, name)).Trim();
+        var version = read("version");
+        if (args[0] == "--version") { Console.WriteLine(version + " test"); return 0; }
+        File.AppendAllText(Path.Combine(dir, "calls"), version + " " + string.Join(" ", args.Take(3)) + "\n");
+        if (args[0] == "self-update") { File.WriteAllText(Path.Combine(dir, "version"), "2.0.0"); return 0; }
+        var line = string.Join(" ", args.Select(arg => "\"" + arg + "\""));
+        var mise = Process.Start(new ProcessStartInfo(read("real"), line) { UseShellExecute = false });
+        mise.WaitForExit();
+        return mise.ExitCode;
+    }
+}
+'@ | Set-Content $source
+            powershell.exe -NoProfile -Command "Add-Type -Path '$source' -OutputAssembly '$exe' -OutputType ConsoleApplication"
+            $LASTEXITCODE | Should -Be 0
+            icacls $bin /setowner '*S-1-5-32-544' /T | Out-Null
+            $LASTEXITCODE | Should -Be 0
+
+            mise bootstrap pull install --dir $dir --repo $repo --allowed-signers $signers --mise-bin $exe --self-update --no-service
+            $LASTEXITCODE | Should -Be 0
+            git init -q -b main $repo
+            git -C $repo config user.name ops
+            git -C $repo config user.email ops@example.com
+            git -C $repo config gpg.format ssh
+            '[tasks.bootstrap]', "run = 'echo applied'" | Set-Content (Join-Path $repo 'mise.toml') -Encoding utf8NoBOM
+            git -C $repo add mise.toml
+            git -C $repo -c "user.signingkey=$($key.Replace('\', '/'))" commit -qS -m signed
+            $LASTEXITCODE | Should -Be 0
+            icacls $repo /setowner '*S-1-5-32-544' /T | Out-Null
+
+            mise bootstrap pull run --dir $dir
+            $LASTEXITCODE | Should -Be 0 -Because (Get-Content (Join-Path $dir 'pull.log') -Raw)
+            (Get-Content (Join-Path $bin 'calls')).Trim() | Should -Be @(
+                '1.0.0 self-update --yes', '2.0.0 bootstrap pull run', '2.0.0 bootstrap --yes'
+            )
+            $state = (mise bootstrap pull status --dir $dir --json | ConvertFrom-Json).state
+            $state.good_commit | Should -Be (git -C $repo rev-parse HEAD)
+            $state.last_apply.mise_version | Should -Be '2.0.0'
+            $state.last_apply.mise_updated_from | Should -Be '1.0.0'
+            $state.reapply_pending | Should -BeNullOrEmpty
+
+            # the exit status of the mise that took over is the run's own
+            '1.0.0' | Set-Content (Join-Path $bin 'version')
+            '[tasks.bootstrap]', "run = 'exit 3'" | Set-Content (Join-Path $repo 'mise.toml') -Encoding utf8NoBOM
+            git -C $repo -c "user.signingkey=$($key.Replace('\', '/'))" commit -qaS -m broken
+            icacls $repo /setowner '*S-1-5-32-544' /T | Out-Null
+            mise bootstrap pull run --dir $dir
+            $LASTEXITCODE | Should -Not -Be 0
+            $state = (mise bootstrap pull status --dir $dir --json | ConvertFrom-Json).state
+            $state.last_run.outcome | Should -Be 'failed'
+            $state.failures | Should -Be 1
+        } finally {
+            if (Test-Path (Join-Path $dir 'pull.toml')) {
+                mise bootstrap pull uninstall --dir $dir --purge
+            }
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # Only register a SYSTEM task on a disposable hosted runner.
     It 'starts a signed pull, rejects unsigned updates and removes the task' -Skip:($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
         $bin = Join-Path $env:ProgramFiles "mise pull $([guid]::NewGuid())"
