@@ -69,6 +69,10 @@ pub struct TaskRun {
     /// Public CLX history identifier, never a path or the command's output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clx_run_id: Option<String>,
+    /// The label of the task's activity in that recording. `None` if it had none, such as a
+    /// quiet or raw task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clx_label: Option<String>,
     pub task: String,
     /// The task's arguments, redacted like terminal output.
     pub args: Vec<String>,
@@ -101,6 +105,7 @@ impl TaskRun {
             clx_run_id: std::env::var("CLX_RUN_ID")
                 .ok()
                 .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())),
+            clx_label: None,
             task: task.to_string(),
             args,
             started_at,
@@ -149,8 +154,18 @@ pub struct TaskHistory {
     /// before its job reports back is still recorded, as cancelled.
     pending: Mutex<HashMap<u64, PendingRun>>,
     next_id: AtomicU64,
+    /// Runs that took much longer than the task usually does, for the end of `mise run`.
+    slow: Mutex<Vec<SlowRun>>,
     /// Set by [`TaskHistory::take_cancelled`]: a run that starts afterwards is not recorded.
     cancelled: AtomicBool,
+}
+
+/// A successful run that took much longer than earlier ones with the same arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlowRun {
+    pub task: String,
+    pub duration_ms: u64,
+    pub usual_ms: u64,
 }
 
 #[derive(Debug)]
@@ -160,6 +175,7 @@ struct PendingRun {
     env_resolved: Arc<AtomicBool>,
     started: SystemTime,
     timer: Instant,
+    clx_label: Option<String>,
     /// How long the task took and how it ended, set by [`TaskHistory::ended`] as soon as
     /// its task returns.
     ended: Option<Ended>,
@@ -204,6 +220,7 @@ impl TaskHistory {
             limit: usize::try_from(limit).unwrap_or(0),
             pending: Default::default(),
             next_id: AtomicU64::new(0),
+            slow: Default::default(),
             cancelled: AtomicBool::new(false),
         }
     }
@@ -226,6 +243,7 @@ impl TaskHistory {
             env_resolved,
             started: SystemTime::now(),
             timer: Instant::now(),
+            clx_label: None,
             ended: None,
         };
         let mut pending = self.pending.lock().unwrap();
@@ -234,6 +252,13 @@ impl TaskHistory {
             pending.insert(id, run);
         }
         PendingRunId(id)
+    }
+
+    /// Note the label of a started run's CLX activity.
+    pub fn labelled(&self, id: PendingRunId, label: &str) {
+        if let Some(run) = self.pending.lock().unwrap().get_mut(&id.0) {
+            run.clx_label = Some(label.to_string());
+        }
     }
 
     /// Note that a started run's task returned, and how. Called as soon as it does, with no
@@ -363,6 +388,16 @@ impl TaskHistory {
             std::thread::sleep(Duration::from_millis(10));
         };
         let mut runs = read_file(&path).unwrap_or_default();
+        if run.status == RunStatus::Ok
+            && let Some(usual_ms) = usual_ms(&runs, &run)
+            && mise_util::time::is_much_slower(run.duration_ms, usual_ms)
+        {
+            self.slow.lock().unwrap().push(SlowRun {
+                task: run.task.clone(),
+                duration_ms: run.duration_ms,
+                usual_ms,
+            });
+        }
         runs.push(run);
         // Runs are appended as they end, so one that started earlier can arrive later.
         runs.sort_by_cached_key(|run| run.started());
@@ -385,6 +420,18 @@ impl TaskHistory {
         #[cfg(not(unix))]
         let _ = new;
         Ok(())
+    }
+
+    /// The runs recorded here that were much slower than usual, the worst first.
+    pub fn take_slow(&self) -> Vec<SlowRun> {
+        let mut slow = std::mem::take(&mut *self.slow.lock().unwrap());
+        slow.sort_by_key(|run| std::cmp::Reverse(run.duration_ms - run.usual_ms));
+        slow
+    }
+
+    /// Don't report the runs of a task whose timings the user asked not to see.
+    pub fn hide_slow(&self, task: &str) {
+        self.slow.lock().unwrap().retain(|run| run.task != task);
     }
 
     /// Every recorded run, or only `task`'s, oldest first.
@@ -424,7 +471,11 @@ impl PendingRun {
         } else {
             vec![]
         };
-        TaskRun::new(&self.task, args, self.started, duration, status, exit_code)
+        let run = TaskRun::new(&self.task, args, self.started, duration, status, exit_code);
+        TaskRun {
+            clx_label: self.clx_label,
+            ..run
+        }
     }
 }
 
@@ -462,6 +513,36 @@ fn read_file(path: &Path) -> Option<Vec<TaskRun>> {
     }
 }
 
+fn median(mut durations: Vec<u64>) -> Option<u64> {
+    durations.sort_unstable();
+    match durations.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(durations[n / 2]),
+        n => Some((durations[n / 2 - 1] + durations[n / 2]) / 2),
+    }
+}
+
+/// Whether `earlier` executed the same work as `run` and succeeded. Never if an argument was
+/// redacted: different secrets look the same.
+pub fn comparable(earlier: &TaskRun, run: &TaskRun) -> bool {
+    earlier.status == RunStatus::Ok
+        && earlier.task == run.task
+        && earlier.args == run.args
+        && !run.args.iter().any(|arg| arg.contains("[redacted]"))
+}
+
+/// How long `run`'s task usually takes: the median of the `earlier` runs that executed,
+/// succeeded and had the same arguments. `None` with fewer than five of them, when one
+/// slow run would decide it.
+pub fn usual_ms(earlier: &[TaskRun], run: &TaskRun) -> Option<u64> {
+    let durations: Vec<_> = earlier
+        .iter()
+        .filter(|earlier| comparable(earlier, run))
+        .map(|r| r.duration_ms)
+        .collect();
+    (durations.len() >= 5).then(|| median(durations)).flatten()
+}
+
 /// `runs` must be oldest first.
 fn summarize(runs: Vec<TaskRun>) -> Vec<TaskSummary> {
     let mut by_task: std::collections::BTreeMap<String, Vec<TaskRun>> = Default::default();
@@ -472,17 +553,12 @@ fn summarize(runs: Vec<TaskRun>) -> Vec<TaskSummary> {
         .into_iter()
         .filter_map(|(task, runs)| {
             let last = runs.last()?.clone();
-            let mut ok: Vec<u64> = runs
-                .iter()
-                .filter(|run| run.status == RunStatus::Ok)
-                .map(|run| run.duration_ms)
-                .collect();
-            ok.sort_unstable();
-            let median_ms = match ok.len() {
-                0 => None,
-                n if n % 2 == 1 => Some(ok[n / 2]),
-                n => Some((ok[n / 2 - 1] + ok[n / 2]) / 2),
-            };
+            let median_ms = median(
+                runs.iter()
+                    .filter(|run| run.status == RunStatus::Ok)
+                    .map(|run| run.duration_ms)
+                    .collect(),
+            );
             Some(TaskSummary {
                 task,
                 runs: runs.len(),
@@ -535,6 +611,43 @@ mod tests {
             status,
             None,
         )
+    }
+
+    #[test]
+    fn notes_runs_that_are_much_slower_than_usual() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = TaskHistory::at(tmp.path(), PathBuf::from("/project"), 20);
+        for i in 0..4 {
+            history.record(run("build", i, 3_000, RunStatus::Ok));
+        }
+        history.record(run("build", 4, 60_000, RunStatus::Ok));
+        assert_eq!(history.take_slow(), vec![], "too few runs to know");
+        history.record(run("build", 5, 4_000, RunStatus::Ok));
+        history.record(run("build", 6, 90_000, RunStatus::Failed));
+        assert_eq!(history.take_slow(), vec![]);
+        let mut other = run("build", 7, 90_000, RunStatus::Ok);
+        other.args = vec!["--release".into()];
+        history.record(other);
+        assert_eq!(history.take_slow(), vec![], "other arguments");
+        history.record(run("build", 8, 9_000, RunStatus::Ok));
+        assert_eq!(
+            history.take_slow(),
+            vec![SlowRun {
+                task: "build".into(),
+                duration_ms: 9_000,
+                usual_ms: 3_000,
+            }]
+        );
+        assert_eq!(history.take_slow(), vec![]);
+        history.record(run("build", 9, 9_000, RunStatus::Ok));
+        history.hide_slow("build");
+        assert_eq!(history.take_slow(), vec![], "a quiet task");
+        for i in 0..6 {
+            let mut secret = run("login", i, if i < 5 { 1_000 } else { 9_000 }, RunStatus::Ok);
+            secret.args = vec!["--token=[redacted]".into()];
+            history.record(secret);
+        }
+        assert_eq!(history.take_slow(), vec![], "maybe other secrets");
     }
 
     #[test]

@@ -1118,6 +1118,9 @@ Show the dependency tree of tasks
 \fBtasks edit\fR
 Open a task in your editor
 .TP
+\fBtasks explain\fR
+Explain where a task's last run spent its time
+.TP
 \fBtasks graph\fR
 Show the monorepo project graph
 .TP
@@ -14512,6 +14515,48 @@ Print the build task's file path
 .PP
 .RS 4
 mise tasks edit \-\-path build
+.RE
+.SH "MISE TASKS EXPLAIN"
+Explain where a task's last run spent its time
+
+Compares the run with how long the task usually takes, from the history that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`, this shows what the task waited for, the slow steps inside it, and what changed since its last successful recording with the same arguments.
+
+Recordings belong to the directory that `mise run` was started in, so explain a run from there. They are made on Linux and macOS only.
+.PP
+\fBUsage:\fR mise tasks explain [OPTIONS] [<TASK>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TASK>\fR
+Task to explain; defaults to the one that ran last
+\fBExamples:\fR
+.PP
+Explain the last task that ran in this project
+.PP
+.RS 4
+mise tasks explain
+.RE
+.PP
+Record a run, then see which of its steps were slow
+.PP
+.RS 4
+CLX_HISTORY=1 mise run build
+mise tasks explain build
+.RE
+.PP
+Get the same for scripts and agents
+.PP
+.RS 4
+mise tasks explain build \-\-json
 .RE
 .SH "MISE TASKS GRAPH"
 Show the monorepo project graph

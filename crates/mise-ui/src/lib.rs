@@ -28,6 +28,8 @@ mod ordered_transfer;
 pub mod progress_report;
 pub mod prompt;
 pub mod resolve_progress;
+#[cfg(unix)]
+pub mod run_summary;
 pub mod style;
 pub mod sudo;
 pub mod table;

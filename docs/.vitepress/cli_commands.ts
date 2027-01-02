@@ -1129,6 +1129,9 @@ export const commands: { [key: string]: Command } = {
       edit: {
         hide: false,
       },
+      explain: {
+        hide: false,
+      },
       graph: {
         hide: false,
       },

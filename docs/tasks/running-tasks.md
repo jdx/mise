@@ -618,6 +618,45 @@ task's definition learns how long it takes without a second command. It is
 mise tasks info test --json | jq '.history | {median_ms, last_status}'
 ```
 
+### Find out why a run was slow {#explain-a-run}
+
+On a Unix terminal with [shared progress](#shared-progress-on-unix), a
+successful `mise run` that takes five seconds or longer ends with where its time
+went:
+
+```text
+Finished in 42.10s
+  slowest  build → Cargo → Cargo target #3  31.20s
+  waited   verify  12.40s for compile
+  cache    318 hits, 4 misses · 80.00s of compiling saved
+  slower   build  42.05s, usually 20.31s
+```
+
+mise leaves out a line that has nothing to say. Steps, waits and cache counts
+come from tools that report progress, such as hk, mbx and aube. `slower`
+compares a task with the median of its earlier successful runs with the same
+arguments, once there are five of them. It skips tasks with secrets in their
+arguments.
+`--no-timings` and `--quiet` hide the
+summary.
+
+[`mise tasks explain`](/cli/tasks/explain.html) says more about a task's last
+run. To see the steps inside a run, record it. Recording is off by default, and
+works on Linux and macOS:
+
+```sh
+CLX_HISTORY=1 mise run build
+mise tasks explain build
+```
+
+This shows what the task waited for and the steps inside it, without the other
+tasks of that `mise run`. If there is a recording of an earlier successful run
+of the task with the same arguments, it also lists the steps whose times
+changed. A recording holds the names, messages, counts and
+times that tools report, never their output. It belongs to the directory that
+you started `mise run` in, where the last 20 are kept. Add `--json` for scripts
+and agents.
+
 A duration is the wall time from when the task was ready to start until it
 ended, including resolving its environment and waiting for a
 [`lock`](/tasks/resource-locks.html#lock). It does not include its

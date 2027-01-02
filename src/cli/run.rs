@@ -2366,6 +2366,11 @@ impl Run {
             Some(status) => Err(crate::request_exit(status)),
             None => results_display.display_results(num_tasks, timer),
         };
+        // The live display prints this once it has stopped, below `Finished in`.
+        #[cfg(unix)]
+        if result.is_ok() && this.timings() && mise_ui::terminal_host::enabled() {
+            this.explain_when_done();
+        }
         if this.task_cache_stats {
             this.display_task_cache_stats();
         }
@@ -2535,6 +2540,12 @@ impl Run {
                 .and_then(|_| {
                     mise_ui::activity::Activity::begin(&task.name, None, activity_parent.as_deref())
                 });
+            #[cfg(unix)]
+            if let (Some(history), Some(id), Some(activity)) =
+                (&this.task_history, history_run, &activity)
+            {
+                history.labelled(id, activity.label());
+            }
             #[cfg(not(unix))]
             let activity = None;
             let work = this.run_task_sched(TaskRunContext {
@@ -2693,6 +2704,9 @@ impl Run {
             }
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 finish_task_run(history, &task, id, &result, panicked, stopped).await;
+                if this.quiet(Some(&task)) {
+                    history.hide_slow(&task.name);
+                }
             }
             if let (Some(report), Some(id)) = (&this.run_report, report_id) {
                 let (status, exit_code) = report_status(&result, panicked, stopped);
@@ -3103,6 +3117,35 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    /// Have the summary of this run say where its time went, and which tasks were
+    /// slower than usual.
+    #[cfg(unix)]
+    fn explain_when_done(&self) {
+        use mise_ui::run_summary;
+        let slow = self
+            .task_history
+            .as_ref()
+            .map(|history| history.take_slow());
+        run_summary::request(
+            slow.unwrap_or_default()
+                .into_iter()
+                .take(3)
+                .map(|run| {
+                    let ms = |ms| mise_util::time::format_duration(Duration::from_millis(ms));
+                    run_summary::line(
+                        "slower",
+                        &format!(
+                            "{}  {}, usually {}",
+                            run.task,
+                            ms(run.duration_ms),
+                            ms(run.usual_ms)
+                        ),
+                    )
+                })
+                .collect(),
+        );
     }
 
     fn timings(&self) -> bool {

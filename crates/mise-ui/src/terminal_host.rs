@@ -13,7 +13,7 @@ use clx::execution::{
     Run, State,
     protocol::{self, Session},
     recording::{self, Recorder},
-    render,
+    render, snapshot,
 };
 use mise_util::env;
 
@@ -161,6 +161,29 @@ fn redacted(run: &Run) -> Run {
     }
 }
 
+// Read the public text of a snapshot only through this. See `redacted`.
+fn redact_snapshot(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => *s = mise_util::redactions::redact_output(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_snapshot),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_snapshot),
+        _ => {}
+    }
+}
+
+// Say where a successful run's time went. A failed one ends with its error,
+// which has to stay the last thing on the screen.
+fn summarize(session: &Session, t: u32) {
+    let mut run = session.snapshot(t);
+    snapshot::finish(&mut run, 0);
+    redact_snapshot(&mut run);
+    let lines = super::run_summary::take(&run);
+    if !lines.is_empty() {
+        clear();
+        let _ = writeln!(io::stderr(), "{}", lines.join("\n"));
+    }
+}
+
 fn display(
     label: &str,
     mut reader: io::PipeReader,
@@ -207,7 +230,10 @@ fn display(
                 recorder = None;
             }
         }
-        if exit.is_some() {
+        if let Some(code) = exit {
+            if code == 0 {
+                summarize(&session, t);
+            }
             break;
         }
         if Instant::now() >= next && session.run.activities.len() > 1 {

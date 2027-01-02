@@ -29,6 +29,7 @@ pub fn inherit_progress(command: &mut std::process::Command) {
 #[derive(Debug)]
 pub struct Activity {
     id: String,
+    label: String,
     #[cfg(unix)]
     result: Completion,
 }
@@ -80,19 +81,26 @@ impl Activity {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        let label = mise_util::redactions::redact_output(label).to_string();
         // A rejected (e.g. oversized) label must not orphan child records.
         protocol::send(&Record::Start {
             id: id.clone(),
             parent: Some(parent.map_or_else(protocol::parent, String::from)),
-            label: mise_util::redactions::redact_output(label).to_string(),
+            label: label.clone(),
             total: total.map(|n| n as u64),
             unit: None,
         })
         .ok()?;
         Some(Self {
             id,
+            label,
             result: Completion::Cancelled,
         })
+    }
+
+    /// The redacted label this was started with, as a recording has it.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     pub fn id(&self) -> &str {
