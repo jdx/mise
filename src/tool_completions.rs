@@ -47,10 +47,16 @@ impl From<String> for Script {
 }
 
 impl Script {
-    /// The script as the file at `path`.
+    /// The script as the file at `path`. Its directory is resolved, so that no `..` is left
+    /// for a shell to read differently than mise did (PowerShell drops the component before
+    /// it, also where that is a link). The file itself is not: a script that is a link has its
+    /// neighbors beside the link, not beside its target.
     fn at(mut self, path: &Path) -> Self {
-        // without the `\\?\` that canonicalize adds on Windows, which shells do not read
-        self.file = Some(dunce::simplified(path).to_path_buf());
+        self.file = path
+            .parent()
+            .and_then(|dir| dunce::canonicalize(dir).ok())
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(name));
         self
     }
 
@@ -494,9 +500,7 @@ async fn read_script(
     if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
-    let script = read_script_file(&path, command, missing)?;
-    // A script that is a symlink has its neighbors beside the link, not beside its target.
-    Ok(script.at(&declared))
+    Ok(read_script_file(&path, command, missing)?.at(&declared))
 }
 
 fn read_script_file(
@@ -984,6 +988,21 @@ mod tests {
             resolve_env([("SHELL", "{shell}")], "fish"),
             BTreeMap::from([("SHELL".to_string(), "fish".to_string())])
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_script_is_loaded_from_its_resolved_directory_by_its_own_name() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("deep/dir")).unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        std::fs::write(root.join("target"), "").unwrap();
+        symlink("../target", root.join("deep/script")).unwrap();
+        symlink("../deep/dir", root.join("bin/jump")).unwrap();
+        let script = Script::from(String::new()).at(&root.join("bin/jump/../script"));
+        assert_eq!(script.file, Some(root.join("deep/script")));
     }
 
     #[test]
