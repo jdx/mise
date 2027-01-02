@@ -582,6 +582,25 @@ fn child_env_vars(given: &[String], selected: &[String]) -> Vec<(&'static str, S
     ]
 }
 
+/// The variables that select environments, as this process got them, for a
+/// command that runs the same again from a shell that may not have them.
+/// Includes what a parent mise recorded while that applies.
+pub fn environment_vars_as_given() -> Vec<(&'static str, String)> {
+    let mut vars: Vec<_> = ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"]
+        .into_iter()
+        .find_map(|name| Some((name, var(name).ok()?)))
+        .into_iter()
+        .collect();
+    if selection_from_parent().is_some() {
+        vars.extend(
+            [MISE_ENV_GIVEN, MISE_ENV_SELECTED]
+                .into_iter()
+                .filter_map(|name| Some((name, var(name).ok()?))),
+        );
+    }
+    vars
+}
+
 /// The selection a parent mise recorded, while `MISE_ENV` is still the list
 /// it gave: `Some(None)` when the user selected nothing there.
 fn selection_from_parent() -> Option<Option<Vec<String>>> {
