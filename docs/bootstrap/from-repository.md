@@ -18,9 +18,12 @@ mise and you need to see both screens.
 
 1. On the new computer run `mise bootstrap setup`. Choose a GitHub repository
    or a local project. For GitHub, enter `OWNER/REPO` and optionally a branch
-   or tag. Use `mise bootstrap setup --dry-run` to stop after the preview.
+   or tag. Choose **Local network** for automatic discovery. Escape goes
+   back through the source questions. Use `mise bootstrap setup --dry-run`
+   to stop after the preview.
 2. On the computer that has access run `mise bootstrap offer`. It looks for
-   setup requests on the local network and shows a picker if it finds several.
+   setup requests on the local network and shows a live picker if it finds several.
+   The picker updates as computers arrive and leave.
    Hostnames are only hints. Use `mise bootstrap setup --anonymous` to hide
    the new computer's name in the list.
 3. **Compare the entire name on both screens** (for example,
@@ -47,6 +50,27 @@ Compare the SHA-256 digest on both computers before loading it.
 Applying keeps the project under `$MISE_DATA_DIR/bootstrap-projects`.
 A declined source or dry run discards the temporary copy. Pairing installs
 no service and grants no future access.
+
+### Prepare setup with an agent
+
+An agent can prepare the commands without pairing, signing in, or loading
+the incoming project. Supply `--repo OWNER/REPO` and optionally `--branch REF`,
+or `--local` for a snapshot. These flags skip the source questions and use
+LAN discovery unless you specify a connection mode.
+
+```sh
+mise bootstrap setup --plan --repo example/workstation --branch main --dry-run
+```
+
+The JSON contains `setup` and `offer` argument arrays for the two computers.
+Show the user both commands, quoting each argument for their shell. Run
+`setup` on the new computer and `offer` on the computer that has access.
+The user needs both terminals for the comparison and approvals. Neither
+`--yes` nor piped answers can approve a transfer.
+
+`--plan` ends before pairing. `--dry-run` on the actual setup command
+still transfers the project and asks before loading it, since even a preview
+can run code. Omit `--dry-run` to get the final apply prompt.
 
 ### Connect without discovery
 

@@ -693,6 +693,26 @@ fallback that reads what an older mise wrote, uses
 `remove_by!("2027.1.0", "id")`. The build fails once mise reaches that version,
 until the code is removed.
 
+## Linux CI capacity incidents
+
+When Linux runners are saturated, maintainers with repository variable write
+access can run `mise run ci-freebsd pause` to save one Linux job per eligible
+run. This skips only the optional `check-freebsd` cross-compilation on trusted,
+same-repository pull requests to `main`. The classification job summary shows
+the skip and its UTC expiry. Required checks, forks, release branches, pushes,
+tags and manual runs keep their usual coverage.
+
+The task sets the Actions variable `MISE_CI_CAPACITY_STARTED` to the current
+Unix time in seconds. Each classification checks whether that timestamp is
+within the past hour. Repeat the task to start another hour or run
+`mise run ci-freebsd resume` to set it to `off` early. Missing, malformed,
+future and expired timestamps leave coverage unchanged.
+
+Treat changes as applying to new runs. Already queued workflows may use an
+earlier value. Once classification finishes, changing the variable cannot
+cancel a queued job or restore a skipped one. Push a new commit after
+restoring coverage to get a fresh run.
+
 ## Dependencies {#dependencies}
 
 Use the least specific version requirement that works in `Cargo.toml`: `"1"`

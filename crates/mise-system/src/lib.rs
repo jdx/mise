@@ -277,6 +277,8 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.groups, lower.groups);
         fill(&mut self.users, lower.users);
         fill(&mut self.tools, lower.tools);
+        or(&mut self.health.os_updates, lower.health.os_updates);
+        fill(&mut self.health.checks, lower.health.checks);
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);

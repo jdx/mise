@@ -7,6 +7,10 @@ Type: `table`
 
 machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell).
 
+- `bootstrap.health` (`table`): Checks run only by `mise bootstrap health`.
+- `bootstrap.health.os_updates` (`boolean`): Warn about available updates in the local APT or macOS update list.
+- `bootstrap.health.<key>` (`table`): A command to run when checking machine health.
+- `bootstrap.health.<key>.run` (`string`): Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail.
 - `bootstrap.files` (`table`): Managed system files keyed by absolute target path.
 - `bootstrap.files.<key>` (`table`): file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path.
 - `bootstrap.files.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
@@ -646,6 +650,16 @@ url = "https://github.com/me/dotfiles.git"
 
 [tools]
 node = "24"
+```
+
+### `bootstrap.health`
+
+```toml
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
 ```
 
 ### `bootstrap.files`
