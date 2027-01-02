@@ -323,6 +323,7 @@ class CaskContext
   def on_sonoma(method = nil, &block) run_macos_condition(:sonoma, method, &block) end
   def on_sequoia(method = nil, &block) run_macos_condition(:sequoia, method, &block) end
   def on_tahoe(method = nil, &block) run_macos_condition(:tahoe, method, &block) end
+  def on_golden_gate(method = nil, &block) run_macos_condition(:golden_gate, method, &block) end
   def on_intel(&block) instance_eval(&block) if Hardware::CPU.intel? end
   def on_arm(&block) instance_eval(&block) if Hardware::CPU.arm? end
   def on_macos(&block) instance_eval(&block) if OS.mac? end
@@ -407,7 +408,7 @@ class CaskContext
     target = MacOSVersion.from_symbol(version)
     host = MacOSVersion.host
     matched = case method
-    when :or_older then host <= target
+    when :or_older then host <= target || host.same_release?(target)
     when :or_newer then host >= target
     when nil then host.same_release?(target)
     else shim_unsupported!("on_#{version} #{method}")

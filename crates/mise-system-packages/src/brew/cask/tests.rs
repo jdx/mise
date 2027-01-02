@@ -4501,6 +4501,52 @@ end
 
 #[test]
 #[cfg(unix)]
+fn cask_shim_runs_golden_gate_blocks_only_on_macos_27() -> Result<()> {
+    let Some(ruby) = working_ruby() else {
+        return Ok(());
+    };
+    for (host, expected) in [
+        ("27.1", "exact newer older release"),
+        ("26.2", "older"),
+        ("28.0", "newer release"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("cask_shim.rb");
+        let cask = tmp.path().join("example.rb");
+        let result = tmp.path().join("result");
+        file::write(
+            &shim,
+            format!("{}{CASK_SHIM_RB}", crate::brew::tag::fake_macos_host(host)),
+        )?;
+        file::write(
+            &cask,
+            r#"matched = []
+cask "example" do
+  version "1.0.0"
+  on_golden_gate { matched << "exact" }
+  on_golden_gate(:or_newer) { matched << "newer" }
+  on_golden_gate(:or_older) { matched << "older" }
+  preflight do
+    matched << "release" if MacOS.version >= :golden_gate
+    File.write staged_path/"result", matched.join(" ")
+  end
+end
+"#,
+        )?;
+
+        let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "1.0.0")?;
+        assert!(
+            output.status.success(),
+            "{host}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(file::read_to_string(result)?, expected, "{host}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn cask_shim_supports_completion_stanzas_and_system_command() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
