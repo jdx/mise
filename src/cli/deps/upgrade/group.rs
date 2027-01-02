@@ -302,6 +302,7 @@ pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<Stri
         program: "cargo".into(),
         args: vec![],
         env: Default::default(),
+        env_remove: Default::default(),
         cwd: None,
         description: String::new(),
     };

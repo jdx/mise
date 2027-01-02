@@ -1221,6 +1221,7 @@ mod tests {
                 program: "aube".into(),
                 args: vec![],
                 env: Default::default(),
+                env_remove: Default::default(),
                 cwd: None,
                 description: String::new(),
                 inline: false,

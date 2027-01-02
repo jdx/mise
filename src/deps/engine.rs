@@ -1515,6 +1515,9 @@ impl DepsEngine {
             runner = runner.env("MISE_DEPS_AUTO", "false");
         }
 
+        for key in &cmd.env_remove {
+            runner = runner.env_remove(key);
+        }
         // Apply command-specific environment (can override toolset env).
         // Config-file templates have already been rendered with that file's
         // config_root and environment context during provider discovery.
@@ -1610,6 +1613,7 @@ mod tests {
             program: TOOL.to_string(),
             args: vec!["install".to_string()],
             env: BTreeMap::new(),
+            env_remove: Default::default(),
             cwd: Some(dir.to_path_buf()),
             description: format!("{TOOL} install"),
         }

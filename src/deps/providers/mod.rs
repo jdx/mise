@@ -151,6 +151,7 @@ impl ProviderBase {
             program: program.to_string(),
             args: args.iter().map(|arg| arg.to_string()).collect(),
             env: self.config.env.clone(),
+            env_remove: Default::default(),
             cwd: Some(self.config_root()),
             description,
         }

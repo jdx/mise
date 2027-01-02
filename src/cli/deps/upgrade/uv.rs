@@ -1053,6 +1053,7 @@ mod tests {
                 program: "uv".into(),
                 args: vec!["lock".into(), "--upgrade".into()],
                 env: Default::default(),
+                env_remove: Default::default(),
                 cwd: None,
                 description: String::new(),
             },

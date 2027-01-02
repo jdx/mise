@@ -410,6 +410,7 @@ mod tests {
                 program: "cargo".into(),
                 args: vec!["update".into()],
                 env: Default::default(),
+                env_remove: Default::default(),
                 cwd: None,
                 description: String::new(),
             },

@@ -1281,9 +1281,11 @@ fn probe(
     for key in remove {
         probe.env_remove(key);
     }
+    probe.current_dir(dir).envs(env);
+    for key in &cmd.env_remove {
+        probe.env_remove(key);
+    }
     probe
-        .current_dir(dir)
-        .envs(env)
         .envs(&cmd.env)
         .args(args)
         .output()
@@ -1749,22 +1751,22 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             continue;
         }
         // Keep uv on the selected project even if the calling shell or CI
-        // points elsewhere. Older uv releases lack --no-frozen/--no-locked.
+        // points elsewhere.
         let mut env = BTreeMap::new();
+        let mut env_remove = BTreeSet::new();
         if provider == "go" {
             for (key, value) in [("GO111MODULE", "on"), ("GOWORK", "off"), ("GOFLAGS", "")] {
                 env.insert(key.to_owned(), value.to_owned());
             }
         }
         if provider == "uv" {
-            for (key, value) in [
-                ("UV_PROJECT", "."),
-                ("UV_WORKING_DIR", "."),
-                ("UV_FROZEN", "false"),
-                ("UV_LOCKED", "false"),
-            ] {
-                env.insert(key.to_string(), value.to_string());
+            for key in ["UV_PROJECT", "UV_WORKING_DIR"] {
+                env.insert(key.to_string(), ".".to_string());
             }
+            // Setting them to false is not enough: before 0.9.23, uv refuses
+            // --upgrade with any value. Older releases also lack --no-frozen
+            // and --no-locked.
+            env_remove.extend(["UV_FROZEN", "UV_LOCKED"].map(String::from));
         }
         let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (program, description) = if provider == "bundler" {
@@ -1817,6 +1819,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
                 cwd: Some(cwd.clone()),
                 inline: false,
                 env,
+                env_remove,
             },
         };
         lock.check_files()?;
@@ -2200,6 +2203,7 @@ mod tests {
                 program: provider.into(),
                 args: args.iter().map(|arg| arg.to_string()).collect(),
                 env: Default::default(),
+                env_remove: Default::default(),
                 cwd: None,
                 description: args.join(" "),
             },
