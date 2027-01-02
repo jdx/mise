@@ -10,6 +10,10 @@ $config.Run.Path = $PSScriptRoot
 $config.Run.Exit = ($Group -eq 'All')
 $config.Run.PassThru = ($Group -ne 'All')
 $config.TestResult.Enabled = $true
+if ($Group -ne 'All') {
+    # Names each file and block as it starts, so the log of a hung job shows where it stopped.
+    $config.Output.Verbosity = 'Detailed'
+}
 
 $timeoutFile = Join-Path $PSScriptRoot 'task_timeout_ctrl_c.Tests.ps1'
 if ($Group -eq 'Timeout') {
