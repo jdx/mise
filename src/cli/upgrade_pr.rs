@@ -2265,7 +2265,22 @@ where
             repo.disable_auto_merge(&open).await?;
         }
     }
-    git.push(repo, &commit, &target.branch, tip.as_deref())?;
+    // Reuse only mise's own tip, never a fixup or merge above it. Without
+    // a push there is no force-with-lease, so check the tip again before
+    // updating the pull request and use its actual SHA for checks and notes.
+    let commit = if opts.rebase.is_none()
+        && let Some(own) = &own
+        && tip.as_ref() == Some(&own.commit)
+        && git.same_update(&own.commit, &commit)?
+    {
+        if git.remote_tip(repo, &target.branch)? != tip {
+            bail!("{} changed during the upgrade", target.branch);
+        }
+        own.commit.clone()
+    } else {
+        git.push(repo, &commit, &target.branch, tip.as_deref())?;
+        commit
+    };
     let asked = opts.rebase.as_ref().map(|asked| asked.number);
     let known = asked.or(open.map(|pull| pull.number));
     let Some(pull) = repo
@@ -3768,8 +3783,7 @@ impl GitRepo {
         }
         let tree = self.read(with_index(&["write-tree"]), None)?;
         let mut commit = self.cmd();
-        // Unsigned: a signing prompt has no terminal here, and the commit is
-        // replaced by the next run anyway.
+        // Unsigned: a signing prompt has no terminal here.
         commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
         commit.envs(identity.iter().map(|(var, value)| (var, value)));
         self.read(commit, Some(&with_trailers(message, branch, &tree)))
@@ -3905,6 +3919,13 @@ impl GitRepo {
             to,
         ])?;
         Ok(changed.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    /// Ignore commit identities and dates. The NUL protects trailing
+    /// whitespace in the message from `read` trimming the command output.
+    fn same_update(&self, tip: &str, commit: &str) -> Result<bool> {
+        let update = |rev: &str| self.git(&["show", "-s", "--format=%T %P%n%B%x00", rev]);
+        Ok(update(tip)? == update(commit)?)
     }
 
     /// The message of the commit `tip`.
