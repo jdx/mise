@@ -27,6 +27,8 @@ echo "ops@example.com namespaces=\"git\" $(cat "$keys/ops.pub")" >"$keys/allowed
 cat <<EOF >"$bin"
 #!/usr/bin/env bash
 version=1.0.0
+# like mise, every command enters this directory first
+[[ -z "\${MISE_CD:-}" ]] || cd "\$MISE_CD" || exit 1
 case "\$1" in
   --version)
     # a version that cannot be read, for ~/probe-fail-<version>

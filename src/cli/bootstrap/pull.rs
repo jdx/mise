@@ -2190,6 +2190,8 @@ fn bootstrap_mise_version(pin: &Pin, pinned_exe: bool) -> Option<String> {
 fn version_of(bin: &Path) -> Result<String> {
     let output = Command::new(bin)
         .arg("--version")
+        // this process is already in that directory, which may be relative
+        .env_remove("MISE_CD")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
