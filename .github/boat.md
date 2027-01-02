@@ -51,11 +51,13 @@ still cause overages.
 
 - Set `BOAT_ENABLED=true` to opt in. Remove the old `BOAT_WINDOW` variable
   before enabling so branches using the old workflow cannot bypass the check.
-- `BOAT_WAIT_MINUTES` defaults to 15 (1–999). One queued Namespace Linux
-  job at least that old in the active test runs qualifies. Age uses GitHub
-  job creation time, an approximation of runner wait.
-- `BOAT_FAVOR_RELEASE=true` drops the threshold to zero for a queued
-  Namespace Linux job on a release/ branch. Only new PR builds divert.
+- `BOAT_QUEUED_JOBS` defaults to 3 (1–99) and `BOAT_WAIT_MINUTES` to 15
+  (1–999). Boat is only for a real backlog: at least that many jobs in the
+  active test runs must have waited that long for the large Namespace runners
+  that the build would use. One starved job does not count as a backlog. Age
+  uses GitHub job creation time, an approximation of runner wait.
+- `BOAT_FAVOR_RELEASE=true` lets a single job queued for those runners on a
+  release/ branch qualify, without a wait. Only new PR builds divert.
 
 Check the classification queue step for run IDs,
 thresholds, pressure and busy decisions. The scan targets one Boat job at
