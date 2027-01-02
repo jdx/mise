@@ -156,14 +156,13 @@ fn expand_with(
                         crate::merge_settings_table,
                     );
                 }
-                // A skip above an included package still needs its manager-specific names for prune.
-                if included {
-                    crate::merge_packages_below(
-                        &mut bootstrap,
-                        std::mem::take(&mut generated.packages),
-                    );
-                }
-                let both = add_entries(&mut bootstrap, generated);
+                // Within a block any duplicate is an error. Against the file, a package
+                // skip only wins when its selectors match, and inherits names for prune.
+                let packages = std::mem::take(&mut generated.packages);
+                let mut both = add_entries(&mut bootstrap, generated);
+                crate::merge_packages_below(&mut bootstrap, packages, |key| {
+                    both.push(format!("packages.{key:?}"));
+                });
                 // an included block's copy yields quietly, as an included entry does
                 for key in both.into_iter().filter(|_| !included) {
                     warnings.push(format!(
@@ -1007,6 +1006,26 @@ mod tests {
         assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
         assert_eq!(warnings, Vec::<String>::new());
         assert!(errors[0].contains("for_each is required"), "{errors:?}");
+    }
+
+    #[test]
+    fn only_a_matching_skip_overrides_a_repeated_package() {
+        let input = bootstrap(
+            r#"
+            [packages]
+            ssl = { skip = true, os = "windows" }
+            [repeat.libs]
+            for_each = ["ssl"]
+            [repeat.libs.packages]
+            "{{ repeat.item }}" = { names = { apt = "libssl-dev" } }
+        "#,
+        );
+        let (out, warnings, errors) = expand_with(input, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty());
+        let ssl = &out.packages["ssl"];
+        assert_eq!(ssl.is_skip(), cfg!(windows));
+        assert_eq!(warnings.len(), usize::from(cfg!(windows)));
+        assert_eq!(ssl.name_for("apt"), Some("libssl-dev"));
     }
 
     #[test]

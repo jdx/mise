@@ -306,7 +306,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
-        merge_packages_below(self, lower.packages);
+        merge_packages_below(self, lower.packages, |_| {});
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
@@ -1590,6 +1590,7 @@ fn merge_package_configs<'a>(
 fn merge_packages_below(
     config: &mut BootstrapTomlConfig,
     lower: IndexMap<String, PackageTomlConfig>,
+    mut on_collision: impl FnMut(&str),
 ) {
     for (key, value) in lower {
         match config.packages.entry(key) {
@@ -1600,7 +1601,10 @@ fn merge_packages_below(
                 }
                 if own.get().is_skip() && !skip_applies(own.get()) {
                     own.insert(value);
-                } else if own.get().is_skip() && !config.bound_skips.contains(own.key()) {
+                    continue;
+                }
+                on_collision(own.key());
+                if own.get().is_skip() && !config.bound_skips.contains(own.key()) {
                     inherit_skip_names(own.get_mut(), &value);
                     // a lower skip without names says nothing about them
                     if !value.is_skip() {

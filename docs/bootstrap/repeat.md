@@ -164,7 +164,8 @@ files treat a copy exactly like an entry you wrote out by hand:
 - A more local config file replaces a copy the same way it replaces any entry
   with the same key.
 - An entry written outside the block wins over a copy with the same key, and
-  mise warns about the copy.
+  mise warns about the copy. A package with `skip = true` only overrides a
+  copy when its `os` and `env` selectors match.
 - A block in an [included config](/configuration.html#include) with the same
   name as one in the including file is not replaced: both expand, and the
   included block's copies fill in only the keys the including file does not
