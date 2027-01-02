@@ -183,6 +183,7 @@ fn expand_with(
                         (name.clone(), package)
                     })
                     .collect();
+                crate::services_common::drop_skips_for_other_platforms(&mut bootstrap.services);
                 let mut both = add_entries(&mut bootstrap, generated);
                 crate::merge_packages_below(&mut bootstrap, packages, |key| {
                     both.push(format!("packages.{key:?}"));
@@ -601,6 +602,30 @@ mod tests {
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(errors.len(), 1, "{errors:?}");
         errors[0].clone()
+    }
+
+    #[test]
+    fn a_service_skip_for_another_platform_keeps_the_copy() {
+        for (os, skip) in [(std::env::consts::OS, true), ("plan9", false)] {
+            let (out, warnings, errors) = expand_with(
+                bootstrap(&format!(
+                    r#"
+                    [services.web-1]
+                    skip = true
+                    os = "{os}"
+                    [repeat.web]
+                    for_each = 1
+                    [repeat.web.services."web-{{{{ repeat.index }}}}"]
+                    "#
+                )),
+                &ctx(None),
+                Path::new("/home/u/proj/mise.toml"),
+            );
+            assert_eq!(errors, Vec::<String>::new());
+            assert_eq!(warnings.is_empty(), !skip, "{warnings:?}");
+            let skips = out.services.values().map(|service| service.skip);
+            assert_eq!(skips.collect::<Vec<_>>(), [skip], "{:?}", out.services);
+        }
     }
 
     #[test]

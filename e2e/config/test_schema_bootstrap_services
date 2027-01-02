@@ -16,6 +16,7 @@ builtin = "history-watch"
 [bootstrap.services.worker]
 scope = "user"
 command = "worker --foreground"
+os = ["linux", "macos/arm64"]
 description = "background worker"
 restart = "on-failure"
 state = "running"
@@ -25,6 +26,7 @@ working_directory = "~/work"
 environment = { LOG_LEVEL = "info" }
 [bootstrap.services.web]
 scope = "system"
+os = "linux"
 state = "stopped"
 masked = false
 on_change = "reload_or_restart"
@@ -36,6 +38,8 @@ assert_succeed "$tombi_lint services-valid.toml"
 printf '[bootstrap.services.worker]\nscope = "invalid"\n' >services-invalid.toml
 assert_fail "$tombi_lint services-invalid.toml"
 printf '[bootstrap.services.worker]\nrestart = "invalid"\n' >services-invalid.toml
+assert_fail "$tombi_lint services-invalid.toml"
+printf '[bootstrap.services.worker]\nos = []\n' >services-invalid.toml
 assert_fail "$tombi_lint services-invalid.toml"
 # The `not` constraint between builtin and command is checked with ajv in
 # test_schema_ajv; tombi does not enforce `not`.

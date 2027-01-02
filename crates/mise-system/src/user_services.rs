@@ -21,6 +21,7 @@ use crate::services_common::{
     ServiceRestart, ServiceState, ServiceTomlConfig, compose_user_declarations,
 };
 use crate::systemd::{self, SystemdRequest, SystemdState, SystemdTomlConfig};
+use mise_util::platform::os_selectors_include_os;
 
 /// A service definition mise supplies.
 struct Builtin {
@@ -71,6 +72,8 @@ pub struct UserServiceRequest {
     pub state: ServiceState,
     pub enabled: bool,
     pub origin: Option<ResourceOrigin>,
+    /// The platforms the entry is limited to, which include this one.
+    pub os: Vec<String>,
     /// Holds a restart or removal of the running service until this check passes.
     pub restart_when: Option<crate::restart_gate::RestartWhen>,
 }
@@ -194,6 +197,7 @@ impl UserServiceRequest {
             state: config.state,
             enabled: config.enabled,
             origin,
+            os: config.os,
             restart_when,
         })
     }
@@ -322,7 +326,8 @@ fn valid_name(name: &str) -> bool {
 
 /// Every user-scope service, validated, with names that collide with
 /// `[bootstrap.linux.systemd.units]` or `[bootstrap.macos.launchd.agents]`
-/// rejected (both would write the same unit or plist).
+/// rejected (both would write the same unit or plist). A service that `os`
+/// keeps off the other entry's platform cannot collide with it.
 pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> {
     let requests = compose_user_declarations(config)?
         .into_iter()
@@ -336,6 +341,9 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     crate::unit_conflicts::check_services(
         config,
         requests.iter().filter_map(|request| {
+            if !os_selectors_include_os(&request.os, "linux") {
+                return None;
+            }
             let origin = request.origin.as_ref()?;
             Some(crate::unit_conflicts::DeclaredService {
                 name: &request.name,
@@ -356,7 +364,7 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
         }
     }
     for request in &requests {
-        if agents.contains(&request.name) {
+        if agents.contains(&request.name) && os_selectors_include_os(&request.os, "macos") {
             bail!(
                 "user service '{}' is also declared in [bootstrap.macos.launchd.agents]; declare it once",
                 request.name
@@ -997,6 +1005,32 @@ async fn remove_installed(name: &str, dry_run: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::services_common::ServiceScope;
+
+    #[test]
+    fn a_service_kept_off_macos_can_share_the_name_of_an_agent() {
+        let here = std::env::consts::OS;
+        for (os, allowed) in [
+            (r#"["linux", "windows"]"#.to_string(), true),
+            (format!(r#"["macos", "{here}"]"#), false),
+        ] {
+            let config = crate::test_host::config_with_file(
+                Path::new("/project/mise.toml"),
+                &format!(
+                    r#"
+                    [bootstrap.services.watch]
+                    scope = "user"
+                    command = "/bin/watch"
+                    os = {os}
+
+                    [bootstrap.macos.launchd.agents.watch]
+                    program = "/bin/watch"
+                    "#
+                ),
+            );
+            let requests = requests_from_config(config.as_ref());
+            assert_eq!(requests.is_ok(), allowed, "{os}");
+        }
+    }
 
     /// A launchd agent that fails validation is skipped, but its plist may be
     /// installed: a user service of the same name must still be refused.

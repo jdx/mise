@@ -375,6 +375,21 @@ pub fn os_selector_matches(entry: &str) -> bool {
     os_selector_matches_target(entry, OS.as_str(), ARCH.as_str())
 }
 
+/// Whether an entry with these `os` selectors applies to the current platform. An entry without
+/// any applies everywhere.
+pub fn os_selectors_match(selectors: &[String]) -> bool {
+    selectors.is_empty() || selectors.iter().any(|entry| os_selector_matches(entry))
+}
+
+/// Whether an entry with these `os` selectors applies to `target_os` on at least one architecture.
+pub fn os_selectors_include_os(selectors: &[String], target_os: &str) -> bool {
+    selectors.is_empty()
+        || selectors.iter().any(|entry| {
+            let os = entry.split('/').next().unwrap_or(entry);
+            os_selector_matches_target(os, target_os, "")
+        })
+}
+
 /// Like [`os_selector_matches`], for a platform other than the current one.
 /// `os` and `arch` are the target's normalized names (`macos`, `arm64`).
 pub fn os_selector_matches_target(entry: &str, target_os: &str, target_arch: &str) -> bool {
@@ -457,6 +472,26 @@ mod tests {
         assert!(is_os_family_selector("unix"));
         assert!(is_os_family_selector("unix/arm64"));
         assert!(!is_os_family_selector("linux"));
+    }
+
+    #[test]
+    fn test_os_selectors() {
+        let selectors =
+            |entries: &[&str]| entries.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(os_selectors_match(&[]));
+        assert!(os_selectors_match(&selectors(&["plan9", OS.as_str()])));
+        assert!(!os_selectors_match(&selectors(&["plan9"])));
+
+        assert!(os_selectors_include_os(&[], "linux"));
+        assert!(os_selectors_include_os(
+            &selectors(&["linux/arm64"]),
+            "linux"
+        ));
+        assert!(os_selectors_include_os(&selectors(&["unix"]), "macos"));
+        assert!(!os_selectors_include_os(
+            &selectors(&["macos", "windows"]),
+            "linux"
+        ));
     }
 
     #[test]

@@ -304,6 +304,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.tools, lower.tools);
         or(&mut self.health.os_updates, lower.health.os_updates);
         fill(&mut self.health.checks, lower.health.checks);
+        services_common::drop_skips_for_other_platforms(&mut self.services);
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);

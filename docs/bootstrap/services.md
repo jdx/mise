@@ -63,6 +63,8 @@ On Linux, the command becomes the unit's `ExecStart=` line, so systemd expands
 `$` or `%`. launchd on macOS receives the words unchanged, so a command meant
 for both platforms should not rely on `$VAR` or `%` specifiers; write the
 values out, or set the variables the program reads in `environment`.
+Windows has no such specifiers either. Limit a command that needs them to Linux
+with [`os = ["linux"]`](#os).
 
 The service does not get your shell's mise activation, so tools from `[tools]`
 are not on its `PATH`. Use absolute paths, or run the tool through
@@ -180,6 +182,7 @@ again; for [remote bootstrap](/bootstrap/remote.html), pass `--install-mise`.
 | Key                 | Values                                                                                                                        | Default                                       |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | `scope`             | `"user"` or `"system"`                                                                                                        | `"user"` with `builtin`, otherwise `"system"` |
+| `os`                | Platforms the service is for, such as `["linux", "macos/arm64"]`; see [Choose platforms](#os)                                 | every platform                                |
 | `command`           | Command line to run                                                                                                           | Required unless `builtin` is set              |
 | `builtin`           | `"history-watch"` or `"tool-update"`                                                                                          |                                               |
 | `description`       | Text the service manager shows                                                                                                |                                               |
@@ -207,6 +210,8 @@ of the same name, so [give the timer its own name](/bootstrap/systemd.html#how-c
 A user service with `state = "absent"` may share its name with a timer that
 replaces it, or with a unit that is absent too, unless it sets `restart_when`:
 the other entry would remove the service without waiting for that check.
+A service whose [`os`](#os) leaves out Linux may share its name with a systemd
+unit, and one that leaves out macOS with a LaunchAgent.
 
 ### Platform differences
 
@@ -321,6 +326,7 @@ install the package or write the file first.
 | `state`          | `"running"`, `"stopped"`, or `"unchanged"`                                                                                        | `"running"`           |
 | `enabled`        | `true` starts the unit at boot                                                                                                    | `true`                |
 | `masked`         | `true` prevents the unit from starting at all                                                                                     | `false`               |
+| `os`             | Platforms the service is for, such as `["linux"]`; see [Choose platforms](#os)                                                    | every platform        |
 | `on_change`      | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"`                                                                       | `"reload_or_restart"` |
 | `requires_paths` | Absolute paths needed before starting a systemd service. See [Wait for registration](/bootstrap/services.html#requires-paths)     | `[]`                  |
 | `restart_when`   | A check that must pass before mise reloads, restarts, or stops the active unit; see [Restart only when it is safe](#restart-when) |                       |
@@ -450,6 +456,33 @@ most services.
 
 mise does not install or remove Windows services, and leaves drivers alone.
 
+## Choose platforms {#os}
+
+Set `os` on a user, built-in, or system service to manage it only on matching
+machines. It takes one selector or a list, with the same names as
+[OS-specific tools](/dev-tools/tool-options.html#os-specific-tools), such as
+`linux`, `macos`, `windows`, `unix`, and `macos/arm64`:
+
+```toml
+[bootstrap.services.ssh-agent]
+scope = "user"
+os = ["linux"]
+command = "ssh-agent -D -a %t/ssh-agent.socket"
+```
+
+On other machines mise leaves the service alone, as with
+[`skip = true`](/bootstrap.html#skip). Status, plan, and dry run do not list it,
+and a managed file does not `notify` it. Naming it in
+`mise bootstrap services apply` is an error.
+
+If mise already installed a user service on a machine that `os` now leaves out,
+it stays installed and keeps running. Remove it there with
+[`mise bootstrap services remove <name>`](#remove-and-disable).
+
+mise 2027.1.1 and earlier warn about the unknown key and apply the service on
+every platform. Set [`min_version`](/configuration.html#minimum-mise-version) in
+a config that such a version might read.
+
 ## Wait for registration {#requires-paths}
 
 A CI runner may need a separate registration step after installation. On Linux,
@@ -570,10 +603,12 @@ apply makes it, even though the file no longer changes.
 Services merge by name across the
 [config hierarchy](/configuration.html#configuration-hierarchy). A more local
 config replaces the whole declaration for that name; mise does not merge keys
-across files.
+across files. That also holds where the more local entry's [`os`](#os) does not
+match: the service is then left out, and the inherited entry does not apply.
 
 To leave an inherited service alone instead of replacing it, set
-[`skip = true`](/bootstrap.html#skip).
+[`skip = true`](/bootstrap.html#skip). Add `os` to skip it on some platforms
+only.
 
 ## Preview and apply
 
@@ -595,7 +630,8 @@ other declared service is left as it is, whether or not it differs from the
 config. A name that `[bootstrap.services]` does not declare fails before
 anything changes. On macOS, where system services are not supported, naming
 your user services applies them from a config that also declares units for
-Linux; `apply` with no name refuses that config. When two
+Linux; `apply` with no name refuses that config unless those units set
+[`os = ["linux"]`](#os). When two
 entries name one unit, such as `docker` and `docker.service`, or a user
 service and an entry for the `dev.mise.<name>` unit it runs as, name both.
 
@@ -614,11 +650,12 @@ with a warning, and `mise bootstrap services apply` fails for it.
 
 On macOS, `mise bootstrap`, `mise bootstrap status`, and `mise bootstrap plan`
 ignore system services, while `mise bootstrap services status` and `apply` fail
-when one is declared. To run a program at boot on macOS, declare a
+when one is declared without an [`os`](#os) that leaves out macOS. To run a
+program at boot on macOS, declare a
 [LaunchDaemon](/bootstrap/launchd.html#launchdaemons).
 
-A name that means something else on each platform, such as `docker`, belongs in
-a config that only those machines load, such as a
+A name that means something else on each platform, such as `docker`, needs
+[`os`](#os), or a config that only those machines load, such as a
 [machine module](/bootstrap/modules.html).
 
 ## See also

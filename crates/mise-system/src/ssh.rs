@@ -629,13 +629,6 @@ fn origin_for(cf: &dyn crate::host::ConfigFileView) -> ResourceOrigin {
     }
 }
 
-fn os_matches(selectors: &[String]) -> bool {
-    selectors.is_empty()
-        || selectors
-            .iter()
-            .any(|entry| mise_util::platform::os_selector_matches(entry))
-}
-
 /// Each user's declaration, with the directory its key files are relative to.
 type KeyDeclarations = IndexMap<String, (AuthorizedKeysTomlConfig, PathBuf, ResourceOrigin)>;
 type HostDeclarations = IndexMap<String, (SshHostTomlConfig, ResourceOrigin)>;
@@ -753,14 +746,14 @@ fn root_declarations(config_files: &crate::host::ConfigMap) -> Declarations {
         // The selectors have done their job once an entry applies, so they
         // must not make two roots' matching entries read as different.
         for (user, mut entry) in bootstrap.ssh.authorized_keys {
-            if os_matches(&entry.os) {
+            if mise_util::platform::os_selectors_match(&entry.os) {
                 entry.os.clear();
                 keys.entry(user)
                     .or_insert_with(|| (entry, base.clone(), origin.clone()));
             }
         }
         for (pattern, mut entry) in bootstrap.ssh.config {
-            if os_matches(&entry.os) {
+            if mise_util::platform::os_selectors_match(&entry.os) {
                 entry.os.clear();
                 hosts
                     .entry(pattern)
@@ -768,7 +761,7 @@ fn root_declarations(config_files: &crate::host::ConfigMap) -> Declarations {
             }
         }
         for (user, mut entry) in bootstrap.ssh.hardware_keys {
-            if os_matches(&entry.os) {
+            if mise_util::platform::os_selectors_match(&entry.os) {
                 entry.os.clear();
                 hardware_keys
                     .entry(user)

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
 use jdx_err::{Result, bail};
+use mise_util::platform::os_selectors_match;
 
 use crate::host::{Config, ConfigMap};
 use crate::resources::{ResourceId, ResourceOrigin};
@@ -233,7 +234,13 @@ pub(crate) fn raw_declarations(
         .bootstrap_config_maps()
         .into_iter()
         .flat_map(|files| services_from_config_files(&files))
-        .filter(|(_, (service, _))| !service.skip)
+        .filter(|(name, (service, _))| {
+            let supported = os_selectors_match(&service.os);
+            if !supported {
+                debug!("[bootstrap.services]: skipping '{name}', not enabled for this platform");
+            }
+            supported && !service.skip
+        })
         .collect::<Vec<_>>();
     // Select names first. A conflicting declaration of a selected name
     // must still be checked even if it has a different scope or no paths.
@@ -246,7 +253,7 @@ pub(crate) fn raw_declarations(
             continue;
         }
         if let Some(existing) = composed.get(&name) {
-            if existing.0 == declaration.0 {
+            if existing.0.is_same_as(&declaration.0) {
                 continue;
             }
             bail!(
@@ -260,13 +267,13 @@ pub(crate) fn raw_declarations(
     Ok(composed)
 }
 
-/// Names that `skip = true` leaves out and no other config map declares.
+/// Names that `skip = true` or `os` leaves out and no other config map declares.
 pub(crate) fn skipped_service_names(config: &Config) -> std::collections::HashSet<String> {
     let mut skipped = std::collections::HashSet::new();
     let mut declared = std::collections::HashSet::new();
     for config_files in config.bootstrap_config_maps() {
         for (name, (service, _)) in services_from_config_files(&config_files) {
-            if service.skip {
+            if service.skip || !os_selectors_match(&service.os) {
                 skipped.insert(name);
             } else {
                 declared.insert(name);
@@ -275,6 +282,12 @@ pub(crate) fn skipped_service_names(config: &Config) -> std::collections::HashSe
     }
     skipped.retain(|name| !declared.contains(name));
     skipped
+}
+
+/// Remove each `skip = true` whose `os` leaves out this machine, so that it does not hide the
+/// entry below it. Packages do the same. Any other entry replaces the one below it everywhere.
+pub(crate) fn drop_skips_for_other_platforms(services: &mut IndexMap<String, ServiceTomlConfig>) {
+    services.retain(|_, service| !service.skip || os_selectors_match(&service.os));
 }
 
 fn services_from_config_files(
@@ -289,7 +302,9 @@ fn services_from_config_files(
                 environment: crate::host::environments_for_config_path(path),
                 source: None,
             };
-            for (name, service) in bootstrap.services {
+            let mut services = bootstrap.services;
+            drop_skips_for_other_platforms(&mut services);
+            for (name, service) in services {
                 merged
                     .entry(name)
                     .or_insert_with(|| (service, origin.clone()));
@@ -339,6 +354,85 @@ pub fn validate_notifications(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod os_tests {
+    use mise_config::bootstrap::BootstrapTomlConfig;
+
+    use super::*;
+    use crate::BootstrapMerge;
+    use crate::test_host::config_with_files;
+    use crate::user_services;
+
+    const HERE: &str = std::env::consts::OS;
+    const LOCAL: &str = "/project/mise.toml";
+    const GLOBAL: &str = "/home/config.toml";
+
+    fn service(os: &str, command: &str) -> String {
+        format!(
+            "[bootstrap.services.agent]\nscope = \"user\"\ncommand = \"{command}\"\nos = [\"{os}\"]"
+        )
+    }
+
+    /// The command of each user service that applies here; the first file is the most local.
+    fn commands(files: &[(&str, &str)]) -> Vec<String> {
+        let files = files
+            .iter()
+            .map(|(path, body)| (Path::new(*path), *body))
+            .collect::<Vec<_>>();
+        user_services::requests_from_config(config_with_files(&files).as_ref())
+            .unwrap()
+            .into_iter()
+            .filter_map(|request| request.command)
+            .collect()
+    }
+
+    #[test]
+    fn a_service_applies_only_where_os_matches() {
+        assert_eq!(commands(&[(LOCAL, &service(HERE, "/bin/a"))]), ["/bin/a"]);
+        assert!(commands(&[(LOCAL, &service("plan9", "/bin/a"))]).is_empty());
+        // one for another platform is not validated
+        let other = "[bootstrap.services.\"a b\"]\nbuiltin = \"nope\"\nos = \"plan9\"";
+        assert!(commands(&[(LOCAL, other)]).is_empty());
+    }
+
+    #[test]
+    fn a_system_service_applies_only_where_os_matches() {
+        for (os, applies) in [(HERE, true), ("plan9", false)] {
+            let body = format!("[bootstrap.services.web]\nos = \"{os}\"");
+            let config = config_with_files(&[(Path::new(LOCAL), &body)]);
+            let found = compose_system_declarations(config.as_ref()).unwrap();
+            assert_eq!(found.contains_key("web"), applies);
+            assert_eq!(
+                skipped_service_names(config.as_ref()).contains("web"),
+                !applies
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_for_another_platform_replaces_the_lower_one_but_its_skip_does_not() {
+        let lower = service(HERE, "/bin/lower");
+        let higher = service("plan9", "/bin/higher");
+        let skip = |os: &str| format!("[bootstrap.services.agent]\nskip = true\nos = \"{os}\"");
+        assert!(commands(&[(LOCAL, &higher), (GLOBAL, &lower)]).is_empty());
+        assert!(commands(&[(LOCAL, &skip(HERE)), (GLOBAL, &lower)]).is_empty());
+        assert_eq!(
+            commands(&[(LOCAL, &skip("plan9")), (GLOBAL, &lower)]),
+            ["/bin/lower"]
+        );
+    }
+
+    #[test]
+    fn a_skip_for_another_platform_keeps_the_service_of_an_included_file() {
+        let parse = |toml: &str| toml::from_str::<BootstrapTomlConfig>(toml).unwrap();
+        for (os, skip) in [(HERE, true), ("plan9", false)] {
+            let mut own = parse(&format!("[services.web]\nskip = true\nos = \"{os}\""));
+            own.merge_below(parse("[services.web]\nstate = \"stopped\""));
+            assert_eq!(own.services["web"].skip, skip);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -88,7 +88,9 @@ pub(crate) fn check_units(config: &Config, requests: &[SystemdRequest]) -> Resul
         Some(
             all.iter()
                 .filter(|(name, (service, _))| {
-                    names.contains(name.as_str()) && defines_user_service(service)
+                    names.contains(name.as_str())
+                        && defines_user_service(service)
+                        && mise_util::platform::os_selectors_include_os(&service.os, "linux")
                 })
                 .map(|(name, _)| name.clone())
                 .collect(),
@@ -384,6 +386,19 @@ mod tests {
         ));
         // a skipped service writes nothing
         assert_allowed(&format!("{SERVICE}\nskip = true\n{TIMER}"));
+    }
+
+    /// The two entries never apply to the same machine, so neither can write over the other.
+    #[test]
+    fn a_service_kept_off_linux_can_share_the_name_of_a_unit() {
+        assert_allowed(&format!(
+            "{SERVICE}\nos = [\"macos\", \"windows\"]\n{TIMER}"
+        ));
+        // where it applies to Linux too, every platform reports the conflict that Linux has
+        let here = std::env::consts::OS;
+        conflict_in(&format!(
+            "{SERVICE}\nos = [\"linux/riscv64\", \"{here}\"]\n{TIMER}"
+        ));
     }
 
     /// A system service runs in another manager, and a user entry without a
