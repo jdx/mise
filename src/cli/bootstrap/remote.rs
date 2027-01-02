@@ -1004,22 +1004,20 @@ impl BootstrapRemote {
                 rolled.outcomes
             }),
             None => {
-                use mise_ui::activity::Activity;
-                let fleet = Activity::start("Fleet", Some(run_names.len()));
+                let fleet =
+                    system::remote_fleet::FleetProgress::new(run_names.len(), remaining.parallel);
                 let result =
                     system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
-                        Activity::track(fleet.as_ref(), &run_names[index], apply(index), |result| {
+                        fleet.track(&run_names[index], None, Box::pin(apply(index)), |result| {
                             result.is_ok()
                         })
                     })
                     .await;
-                if let Some(fleet) = fleet {
-                    fleet.finish(result.as_ref().is_ok_and(|hosts| {
-                        hosts
-                            .iter()
-                            .all(|host| host.result == system::remote_fleet::HostResult::Ok)
-                    }));
-                }
+                fleet.finish(result.as_ref().is_ok_and(|hosts| {
+                    hosts
+                        .iter()
+                        .all(|host| host.result == system::remote_fleet::HostResult::Ok)
+                }));
                 result
             }
         };
@@ -1060,7 +1058,22 @@ impl BootstrapRemote {
             .collect::<Vec<_>>();
         let printed = if several {
             let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
-            for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
+            info!("Fleet · {}", system::remote_fleet::totals(&outcomes));
+            let displayed = &outcomes;
+            #[cfg(unix)]
+            let selected;
+            #[cfg(unix)]
+            let displayed = if outcomes.len() > 8
+                && mise_ui::terminal_host::enabled()
+                && !crate::config::Settings::get().verbose
+            {
+                info!("Showing the two slowest successes and all failed or skipped hosts");
+                selected = system::remote_fleet::highlights(&outcomes);
+                &selected
+            } else {
+                displayed
+            };
+            for row in system::remote_fleet::summary_rows(displayed, |changes| {
                 changes.map(|changes| changes.to_string())
             }) {
                 table.add_row(row.to_vec());

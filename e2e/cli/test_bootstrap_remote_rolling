@@ -80,6 +80,8 @@ assert_contains "cat stopped.jsonl" '"label":"Health check"'
 python3 - <<'END'
 import json
 events = list(map(json.loads, open("stopped.jsonl")))
+assert any("batch 1/2 · 1/1 active · 1 pending" in e.get("message", "") for e in events)
+assert any("0/1 active · 1 pending · 1 failed" in e.get("message", "") for e in events)
 host = next(e for e in events if e.get("label") == "mini-1")
 hook = next(e for e in events if e.get("label") == "final hooks")
 assert hook["parent"] == host["id"] and hook["id"].startswith("ssh.")

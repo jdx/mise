@@ -68,6 +68,16 @@ host: sudo uses the password mise collected, or fails at once, and
 without those options gives each host the terminal in turn, as a single host
 gets it, with no prefixes.
 
+During a remote apply the live display shows occupied slots, the concurrency
+limit, pending hosts and failures. For a rolling apply it also shows the
+current batch. A host holds its slot through the health check.
+
+The final summary separates changed and unchanged hosts. If a host didn't
+report a change count, mise lists it separately. For more than eight hosts
+the live terminal table keeps the two slowest successes and every failed,
+unhealthy or skipped host. Use `--verbose` or redirect output to keep the
+full table.
+
 ### Watch a fleet {#watch-a-fleet}
 
 To check what the machines in an inventory are doing between deployments,
