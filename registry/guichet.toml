@@ -1,0 +1,15 @@
+backends = [
+  { full = "packslip:github.com/jdx/guichet", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ], options = { workflow = "release.yml@refs/heads/main" } },
+  { full = "github:jdx/guichet", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
+bins = ["guichet"]
+description = "One work list for everything on GitHub that needs you"
+os = ["linux", "macos"]
+test = { cmd = "guichet --version", expected = "guichet {{version}}" }
+version_order = "semver"
