@@ -200,20 +200,20 @@ receive the options of its `[env]` directive with their TOML types kept; see
 
 ## Module index
 
-| Module                         | Functions                                                                                   |
-| ------------------------------ | ------------------------------------------------------------------------------------------- |
-| [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`                  |
-| [`json`](#json-module)         | `encode`, `decode`                                                                          |
-| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`, `mkdir`, `remove` |
-| [`checksum`](#checksum-module) | `digest`, `verify`                                                                          |
-| [`archiver`](#archiver-module) | `decompress`                                                                                |
-| [`cmd`](#command-module)       | `exec`, `stream`                                                                            |
-| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains`               |
-| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                                       |
-| [`html`](#html-module)         | `parse`                                                                                     |
-| [`env`](#environment-module)   | `setenv`                                                                                    |
-| [`mise.cache`](#cache-module)  | `watch_files`, `disable`                                                                    |
-| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                                   |
+| Module                         | Functions                                                                                            |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| [`http`](#http-module)         | `request`, `try_request`, `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file` |
+| [`json`](#json-module)         | `encode`, `decode`                                                                                   |
+| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`, `mkdir`, `remove`          |
+| [`checksum`](#checksum-module) | `digest`, `verify`                                                                                   |
+| [`archiver`](#archiver-module) | `decompress`                                                                                         |
+| [`cmd`](#command-module)       | `exec`, `stream`                                                                                     |
+| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains`                        |
+| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                                                |
+| [`html`](#html-module)         | `parse`                                                                                              |
+| [`env`](#environment-module)   | `setenv`                                                                                             |
+| [`mise.cache`](#cache-module)  | `watch_files`, `disable`                                                                             |
+| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                                            |
 
 ## Errors
 
@@ -236,7 +236,7 @@ raise your own message with `error(message, 0)`.
 and `cmd` functions, which wait for a request or a command. `xpcall` cannot: an
 `http` or `cmd` call inside it fails with
 `attempt to yield across metamethod/C-call boundary`. When a request may fail
-and you have a fallback, `http.try_get`, `http.try_head` and
+and you have a fallback, `http.try_request`, `http.try_get`, `http.try_head` and
 `http.try_download_file` return the error instead of raising it.
 
 ```lua
@@ -250,17 +250,19 @@ end
 
 ## `http` {#http-module}
 
-| Function                                     | Returns                                               | On failure                                                                      |
-| -------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `http.get({ url, headers })`                 | `{ status_code, headers, body }`                      | Raises on a network error. Any HTTP status is returned, so check `status_code`. |
-| `http.head({ url, headers })`                | `{ status_code, headers }`, with no body              | Same as `get`                                                                   |
-| `http.download_file({ url, headers }, path)` | nothing                                               | Raises on a network error or an HTTP error status                               |
-| `http.try_get(...)`, `http.try_head(...)`    | `response, nil`, or `nil, message` on a network error | Does not raise                                                                  |
-| `http.try_download_file(...)`                | `true, nil`, or `nil, message`                        | Does not raise                                                                  |
+| Function                                                | Returns                                               | On failure                                                                      |
+| ------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `http.request({ method, url, headers, body, timeout })` | `{ status_code, headers, body }`                      | Raises on request errors. Check `status_code` for HTTP errors.                  |
+| `http.try_request(...)`                                 | `response, nil` or `nil, message`                     | Does not raise                                                                  |
+| `http.get({ url, headers })`                            | `{ status_code, headers, body }`                      | Raises on a network error. Any HTTP status is returned, so check `status_code`. |
+| `http.head({ url, headers })`                           | `{ status_code, headers }`, with no body              | Same as `get`                                                                   |
+| `http.download_file({ url, headers }, path)`            | nothing                                               | Raises on a network error or an HTTP error status                               |
+| `http.try_get(...)`, `http.try_head(...)`               | `response, nil`, or `nil, message` on a network error | Does not raise                                                                  |
+| `http.try_download_file(...)`                           | `true, nil`, or `nil, message`                        | Does not raise                                                                  |
 
 `headers` is optional. Response header names are in lower case, such as
 `resp.headers["content-length"]`. `download_file` creates the directories above
-`path` if they are missing. `get` and `try_get` hold the whole body in memory
+`path` if they are missing. `get`, `request` and their `try_` variants hold the whole body in memory
 and fail when it is larger than 128 MiB, so fetch large files with
 `download_file`.
 
@@ -289,11 +291,11 @@ if err ~= nil then
 end
 ```
 
-Requests retry transient failures (connection errors, timeouts, and HTTP 408,
+Read and download requests retry transient failures (connection errors, timeouts, and HTTP 408,
 429 and 5xx responses) up to `MISE_HTTP_RETRIES` times, 3 by default. The
 plugin HTTP client reads only that environment variable, not an
 [`http_retries`](/configuration/settings.html#http_retries) value from a config
-file. Requests follow mise's [`url_replacements`](/url-replacements.html), and
+file. These requests follow mise's [`url_replacements`](/url-replacements.html), and
 credentials from [`netrc`](/configuration/settings.html#netrc) are added for the
 destination host. When a replacement sends the request to another origin, mise
 drops the headers you passed whose names mark them as credentials and keeps
@@ -308,8 +310,8 @@ request to `api.github.com`, or to a GitHub Enterprise Cloud
 token mise holds for one host, such as a native OAuth token or a
 `github_tokens.toml` entry, is not sent to another. A token variable you set
 yourself, such as `GITHUB_TOKEN`, applies to every host.
-A plugin that calls `api.github.com` therefore needs no token handling, and no
-plugin needs a retry loop of its own. Do not attach a GitHub token to
+A plugin that reads from `api.github.com` therefore needs no token handling.
+Do not attach a GitHub token to
 `github.com` release-download URLs: GitHub then redirects to a host that
 rejects the request.
 
@@ -318,6 +320,36 @@ rejects the request.
 downloads, verifies and extracts the file. A backend plugin that downloads in
 `BackendInstall` must check the digest itself with
 [`checksum.verify`](#checksum-module).
+
+### Sending a request body
+
+Use `http.request` or `http.try_request` with `POST`, `PUT` or `DELETE`.
+Pass the optional `body` as a Lua string, including binary data. Set the
+content type in `headers`. The optional `timeout` is a positive number of
+seconds for the whole request, including reading the response. The usual
+connection and read timeouts still apply.
+
+```lua
+local http = require("http")
+local json = require("json")
+local resp, err = http.try_request({
+    method = "POST",
+    url = "http://127.0.0.1:8080/settings",
+    headers = { ["Content-Type"] = "application/json" },
+    body = json.encode({ enabled = true }),
+    timeout = 10,
+})
+if err then error(err, 0) end
+if resp.status_code ~= 200 then
+    error("POST returned " .. resp.status_code)
+end
+```
+
+These functions send once and return redirects as HTTP responses. A server
+may have applied a change even if the request timed out. Check its state
+before retrying. Supply any authorization headers explicitly. mise adds
+neither GitHub tokens nor netrc credentials to writes, and refuses URL
+replacements that change the scheme, host or port.
 
 ## `json` {#json-module}
 
