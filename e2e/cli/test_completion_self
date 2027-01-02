@@ -109,3 +109,13 @@ mise = "mise completion {shell}"
 TOML
 assert_contains "mise -C custom hook-env -s bash --force" "__mise_complete_mise"
 assert "mise -C custom completion bash --tool mise" "complete -W custom mise"
+
+# A global completion file also takes precedence without a managed tool.
+mkdir -p "$MISE_CONFIG_DIR"
+echo 'complete -W global mise' >mise.bash
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[completions]
+mise = { file = "$PWD/mise.bash", shells = ["bash"] }
+EOF
+assert_contains 'mise hook-env -s bash --force' '__mise_complete_mise'
+assert 'mise completion bash --tool mise' 'complete -W global mise'
