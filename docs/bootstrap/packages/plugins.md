@@ -145,6 +145,9 @@ locked mode, `apply` refuses a plugin that has no lock entry.
 `plugin:<name>`, and `mise upgrade` moves them and updates `mise.lock`. With
 `--bump`, `mise upgrade` also raises `version` in the config, at the precision
 it was written: `0.3` becomes `0.4`.
+To check or move only named plugins, use the names from the list, for example
+`mise outdated plugin:editor` or `mise upgrade --bump plugin:editor`.
+You can name several plugins together. Run tool upgrades separately.
 Runs that open a pull request (`mise upgrade --pr`) leave plugins alone, and a
 `version` is not raised to a tag with fewer numbers than it has.
 

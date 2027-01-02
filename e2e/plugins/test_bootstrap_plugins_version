@@ -68,7 +68,20 @@ assert_contains "mise outdated 2>&1" "tagged-v0.3.1"
 assert_contains "mise upgrade --dry-run 2>&1" "Would upgrade plugin tagged from tagged-v0.3.0 to tagged-v0.3.1"
 assert "$head_sha" "$(sha_of 0.3.0)"
 
-mise upgrade
+# The unrelated plugin has an installed checkout but no reachable remote.
+cp -R "$plugin" "$MISE_DATA_DIR/plugins/other"
+echo "other = { url = \"file://$TMPDIR/unreachable\", version = \"0.3\" }" >>mise.toml
+assert_contains "mise outdated plugin:tagged" "plugin:tagged"
+assert_fail_contains "mise upgrade --dry-run-code plugin:tagged 2>&1" "Would upgrade plugin tagged"
+assert_contains "mise upgrade --dry-run --bump plugin:tagged" "tagged-v0.4.0"
+assert_fail_contains "mise outdated plugin:missing 2>&1" "not configured"
+assert_fail_contains "mise upgrade plugin:missing 2>&1" "not configured"
+assert_fail_contains "mise upgrade plugin:tagged plugin:missing 2>&1" "not configured"
+assert_fail_contains "mise outdated --inactive plugin:tagged 2>&1" "--inactive"
+assert_fail_contains "mise upgrade node plugin:tagged 2>&1" "separately"
+assert "$head_sha" "$(sha_of 0.3.0)"
+mise upgrade plugin:tagged
+sed -i.bak '/^other =/d' mise.toml
 assert "$head_sha" "$(sha_of 0.3.1)"
 assert_contains "cat mise.lock" "$(sha_of 0.3.1)"
 assert_not_contains "mise outdated 2>&1" "plugin:tagged"
@@ -118,3 +131,55 @@ assert "$head_sha" "$(sha_of 0.4.1)"
 
 mise upgrade
 assert "$head_sha" "$(sha_of 0.4.2)"
+
+# A pin created before the project joined a monorepo moves to its shared lock.
+mkdir child
+sed 's/^lockfile = false/lockfile = true/' mise.toml >child/mise.toml
+cd child
+mise bootstrap plugins apply
+assert_contains "cat mise.lock" "tagged-v0.4.2"
+sed -i.bak '/^lockfile = true/d' mise.toml
+cat >../mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["child"]
+lockfile = true
+TOML
+release 0.4.3
+mise upgrade --dry-run plugin:tagged
+assert_succeed "test ! -e ../mise.lock"
+# Native package locks stay with their owner. Do not change the checkout
+# when its active pin cannot be updated.
+cp mise.lock original.lock
+echo '[native-packages.linux-x64]' >>mise.lock
+assert_fail_contains "mise upgrade plugin:tagged 2>&1" "cannot update the existing pin"
+assert "$head_sha" "$(sha_of 0.4.2)"
+assert_contains "cat mise.lock" "native-packages"
+echo 'lockfile_version = 4' >../mise.lock
+assert_fail_contains "mise upgrade plugin:tagged 2>&1" "mise lock --upgrade"
+assert "$head_sha" "$(sha_of 0.4.2)"
+assert "cat ../mise.lock" "lockfile_version = 4"
+rm ../mise.lock
+mv original.lock mise.lock
+MISE_LOCKFILE_MODE=generate mise upgrade plugin:tagged
+assert_contains "cat ../mise.lock" "tagged-v0.4.3"
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.3)"
+
+# A qualified backend name can select an aliased tool too.
+cat >>mise.toml <<'TOML'
+[tool_alias]
+editor = "plugin:tagged"
+[tools]
+editor = "1"
+TOML
+assert_fail_contains "mise upgrade plugin:tagged 2>&1" "names both a tool and a bootstrap plugin"
+
+# A backend literally named plugin must not swallow the selector's suffix.
+mkdir -p "$MISE_DATA_DIR/plugins/plugin/bin"
+touch "$MISE_DATA_DIR/plugins/plugin/bin/list-all"
+cat >mise.toml <<'TOML'
+[tools]
+plugin = "1"
+TOML
+assert_fail_contains "MISE_OFFLINE=1 mise outdated --no-global plugin:missing 2>&1" "not configured"

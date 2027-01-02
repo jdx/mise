@@ -29,6 +29,11 @@ fn names_backend_of(named: &BackendArg, configured: &BackendArg) -> bool {
             .chain(ba.is_provided_by_plugin().then(|| ba.short.clone()))
             .collect()
     };
+    // An asdf backend called "plugin" drops the suffix when resolving
+    // plugin:<name>. Never turn that selector into a request for "plugin".
+    if named.short.starts_with("plugin:") {
+        return configured.full_without_opts() == named.short;
+    }
     !identities(named).is_disjoint(&identities(configured))
 }
 
@@ -96,10 +101,21 @@ impl ConfiguredArgs {
 
     /// Says which tools were not looked at, so that finding no update for them does
     /// not read as their being up to date.
-    pub(super) fn warn_unmatched<'a>(&self, configured: impl IntoIterator<Item = &'a BackendArg>) {
+    pub(super) fn check_unmatched<'a>(
+        &self,
+        configured: impl IntoIterator<Item = &'a BackendArg>,
+    ) -> Result<()> {
         let configured = configured.into_iter().collect_vec();
         let mut warned = HashSet::new();
         for arg in &self.unmatched {
+            // Only reject a plugin selector after both plugin and tool
+            // matching (including tasks and inactive installations) failed.
+            if arg.short.starts_with("plugin:") {
+                bail!(
+                    "{} is not configured as a tool or bootstrap plugin in this scope",
+                    arg.short
+                );
+            }
             if !warned.insert(&arg.ba.short) {
                 continue;
             }
@@ -119,6 +135,7 @@ impl ConfiguredArgs {
                 arg.ba
             );
         }
+        Ok(())
     }
 }
 
