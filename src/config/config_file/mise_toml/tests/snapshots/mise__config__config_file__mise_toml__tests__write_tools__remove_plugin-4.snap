@@ -2,4 +2,4 @@
 source: src/config/config_file/mise_toml/tests/write_tools.rs
 expression: cf
 ---
-MiseToml(/tmp/.mise.toml): ToolRequestSet: <empty>
+MiseToml([DIR]/.mise.toml): ToolRequestSet: <empty>

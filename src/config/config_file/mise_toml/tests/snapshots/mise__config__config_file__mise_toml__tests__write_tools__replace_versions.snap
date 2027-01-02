@@ -25,7 +25,7 @@ Toolset {
                         },
                     },
                     source: MiseToml(
-                        "/tmp/.mise.toml",
+                        "[DIR]/.mise.toml",
                     ),
                     lockfile_scope: Default,
                 },
@@ -46,20 +46,20 @@ Toolset {
                         },
                     },
                     source: MiseToml(
-                        "/tmp/.mise.toml",
+                        "[DIR]/.mise.toml",
                     ),
                     lockfile_scope: Default,
                 },
             ],
             source: MiseToml(
-                "/tmp/.mise.toml",
+                "[DIR]/.mise.toml",
             ),
             not_in_lockfile: None,
         },
     },
     source: Some(
         MiseToml(
-            "/tmp/.mise.toml",
+            "[DIR]/.mise.toml",
         ),
     ),
     tera_ctx: OnceCell {
