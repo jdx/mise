@@ -47,7 +47,7 @@ pub struct DotfileTableDecl {
     /// encrypt tracked file contents before storing them in Git; the live file remains plaintext
     #[serde(default)]
     pub encrypt: bool,
-    /// allow this directly tracked credential-named file to be saved in plaintext history and any connected origin
+    /// track modes only: accept that credential-named files are saved in plaintext history and any connected origin. Applies to a directly tracked file, or to the files the "include" list of a directory selects, which are then saved without a warning. A directory without "include" keeps the builtin credential filtering
     #[serde(default)]
     pub allow_plaintext: bool,
     /// source file or directory
@@ -211,7 +211,7 @@ pub struct DotfileGroupEntryTableDecl {
     /// encrypt tracked file contents before storing them in Git; the live file remains plaintext
     #[serde(default)]
     pub encrypt: bool,
-    /// allow this directly tracked credential-named file to be saved in plaintext history and any connected origin
+    /// track modes only: accept that credential-named files are saved in plaintext history and any connected origin. Applies to a directly tracked file, or to the files the "include" list of a directory selects, which are then saved without a warning. A directory without "include" keeps the builtin credential filtering
     #[serde(default)]
     pub allow_plaintext: bool,
     /// source file or directory

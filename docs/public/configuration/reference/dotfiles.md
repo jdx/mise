@@ -9,7 +9,7 @@ dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target
 
 - `dotfiles.<target>` (`string | table`): a dotfile: the source path of a whole-file entry, or a table describing a whole-file entry or an edit.
 - `dotfiles.<target>.encrypt` (`boolean`): encrypt tracked file contents before storing them in Git; the live file remains plaintext. Default: `false`.
-- `dotfiles.<target>.allow_plaintext` (`boolean`): allow this directly tracked credential-named file to be saved in plaintext history and any connected origin. Default: `false`.
+- `dotfiles.<target>.allow_plaintext` (`boolean`): track modes only: accept that credential-named files are saved in plaintext history and any connected origin. Applies to a directly tracked file, or to the files the "include" list of a directory selects, which are then saved without a warning. A directory without "include" keeps the builtin credential filtering. Default: `false`.
 - `dotfiles.<target>.source` (`string`): source file or directory.
 - `dotfiles.<target>.content` (`string`): literal inline file content; alternative to source.
 - `dotfiles.<target>.mode` (`string`): how to apply a whole-file source to the target; omitted uses dotfiles.default_mode. "absent" removes a file or symlink at the target and takes no source. "track" saves the file's history where it is, and "track-local" saves it in this machine's local-only history, which is never shared. "fnox" writes the file fnox stores for the target (`fnox set --file`) with mode 0600 and takes no source. Choices: `"symlink"`, `"symlink-each"`, `"copy"`, `"template"`, `"absent"`, `"track"`, `"track-local"`, `"fnox"`.

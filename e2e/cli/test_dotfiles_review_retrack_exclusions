@@ -73,3 +73,23 @@ assert_succeed 'b dot save'
 assert_fail "git --git-dir=$repository cat-file -e HEAD:home/.codex/sessions/session.json"
 assert_succeed 'b dot sync'
 assert_fail "git --git-dir=$origin cat-file -e main:home/.codex/sessions/session.json"
+
+# A plaintext approval for what the list selects is inherited with it, so
+# the preview does not warn about a file the save takes without a warning.
+# The second machine published last, so take its version first.
+assert_succeed 'mise dot sync --fetch-only'
+assert_succeed 'mise dot pull --take-remote-all --yes'
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[dotfiles]
+"~/.codex" = { mode = "track", include = ["config.toml", "*-token.md"], allow_plaintext = true }
+TOML
+echo 'how to rotate it' >~/.codex/rotate-token.md
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+assert_succeed 'b dot sync --fetch-only'
+assert_succeed 'b dot pull --take-remote-all --yes'
+assert_not_contains "cat $second/.config/mise/config.toml" 'allow_plaintext'
+assert_contains "b dot track --dry-run $second/.codex 2>&1" 'plaintext: ~/.codex/rotate-token.md'
+assert_not_contains "b dot track --dry-run $second/.codex 2>&1" 'may be shared with an origin'
+# Moving the path to local-only history does not take that approval along.
+assert_contains "b dot track --local --dry-run $second/.codex 2>&1" 'may be shared with an origin'

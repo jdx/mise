@@ -210,7 +210,8 @@ impl TrackedEntry {
         // What the file is encrypted with is a separate question, decided
         // by `encrypt`. So a credential-like file selected for plaintext
         // capture is captured, and said out loud everywhere selection is
-        // shown.
+        // shown. `allow_plaintext` only ends the repeated warning for it
+        // (see the walk); on a directory without a list it lifts nothing.
         if reason == CREDENTIAL_REASON
             && (self.selected_by_pattern(path)
                 || (self.policy.allow_plaintext && self.path == path))
@@ -942,13 +943,15 @@ impl TrackedSet {
                 if capture_exclusion(path, policy).is_some() {
                     let display = display_path(path);
                     // one an include list swept in is also said out loud on
-                    // every capture: nobody was asked about it. A file the
-                    // user approved by name (`allow_plaintext`) was asked
-                    // about once, so it is not warned about again.
+                    // every capture, until the entry's `allow_plaintext`
+                    // says the user accepts plaintext for what the list
+                    // selects. A file approved by name has said so too.
                     let reason = if owner.selected_by_pattern(path) {
-                        walk.capture_warnings.push(format!(
-                            "{display}: selected by an include list; saved in plaintext; this credential-like file may be shared with an origin; `encrypt = true` saves it encrypted instead"
-                        ));
+                        if !owner.policy.allow_plaintext {
+                            walk.capture_warnings.push(format!(
+                                "{display}: selected by an include list; saved in plaintext; this credential-like file may be shared with an origin; `encrypt = true` saves it encrypted instead; `allow_plaintext = true` on the entry accepts plaintext and stops this warning"
+                            ));
+                        }
                         "selected by an include list; saved in plaintext"
                     } else {
                         "explicitly allowed for plaintext tracking"
@@ -4936,6 +4939,65 @@ mod tests {
             "{:?}",
             walk.capture_warnings
         );
+    }
+
+    /// `allow_plaintext` beside an include list accepts plaintext for what
+    /// the list selects: captured and listed as before, without the warning.
+    /// It lifts no other rule, and without a list it lifts nothing.
+    #[test]
+    fn allow_plaintext_approves_what_an_include_list_selects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("notes");
+        std::fs::create_dir_all(root.join("howto")).unwrap();
+        for name in [
+            "howto/rotate-token.md",
+            "howto/secrets.local.toml",
+            "other-token.md",
+        ] {
+            std::fs::write(root.join(name), "synthetic").unwrap();
+        }
+        let walk_with = |include: Option<&[&str]>, allow_plaintext: bool, encrypt: bool| {
+            let mut entry = entry(&root);
+            entry.include = include.map(|p| p.iter().map(|p| (*p).to_string()).collect());
+            entry.policy.allow_plaintext = allow_plaintext;
+            entry.policy.encrypt = encrypt;
+            let mut set = TrackedSet::default();
+            set.push(entry);
+            set.walk().unwrap()
+        };
+        let note = root.join("howto/rotate-token.md");
+        let list = Some(&["howto/**"][..]);
+
+        // not approved: warned about, and the warning names the option
+        let walk = walk_with(list, false, false);
+        assert!(walk.files.contains_key(&note));
+        assert_eq!(walk.capture_warnings.len(), 1);
+        assert!(walk.capture_warnings[0].contains("`allow_plaintext = true`"));
+        let listed = walk.plaintext;
+
+        // approved: the same files and the same listing, no warning
+        let walk = walk_with(list, true, false);
+        assert_eq!(walk.files.keys().collect::<Vec<_>>(), [&note]);
+        assert_eq!(walk.plaintext, listed);
+        assert!(walk.capture_warnings.is_empty());
+        assert!(
+            walk.omitted
+                .iter()
+                .any(|o| o.path.ends_with("secrets.local.toml")),
+            "machine-local configuration stays out"
+        );
+
+        // encryption wins over the approval: nothing is in plaintext
+        let walk = walk_with(list, true, true);
+        assert!(walk.files[&note].1.encrypt);
+        assert!(walk.plaintext.is_empty());
+
+        // without a list, or with an empty one, it approves nothing
+        for include in [None, Some(&[][..])] {
+            let walk = walk_with(include, true, false);
+            assert!(walk.files.is_empty(), "{include:?}: {:?}", walk.files);
+            assert!(walk.plaintext.is_empty(), "{include:?}");
+        }
     }
 
     /// A template for a credential store ships placeholder values, so a

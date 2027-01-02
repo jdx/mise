@@ -8333,7 +8333,7 @@
               },
               "allow_plaintext": {
                 "type": "boolean",
-                "description": "allow this directly tracked credential-named file to be saved in plaintext history and any connected origin",
+                "description": "track modes only: accept that credential-named files are saved in plaintext history and any connected origin. Applies to a directly tracked file, or to the files the \"include\" list of a directory selects, which are then saved without a warning. A directory without \"include\" keeps the builtin credential filtering",
                 "default": false
               },
               "source": {
@@ -9143,7 +9143,7 @@
                     },
                     "allow_plaintext": {
                       "type": "boolean",
-                      "description": "allow this directly tracked credential-named file to be saved in plaintext history and any connected origin",
+                      "description": "track modes only: accept that credential-named files are saved in plaintext history and any connected origin. Applies to a directly tracked file, or to the files the \"include\" list of a directory selects, which are then saved without a warning. A directory without \"include\" keeps the builtin credential filtering",
                       "default": false
                     },
                     "source": {

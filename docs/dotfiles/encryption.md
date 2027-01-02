@@ -55,7 +55,8 @@ The rendered output is not encrypted. Set its
 mise encrypts file contents before it stores them in Git. File names and
 public metadata stay visible, and the files you edit or restore stay
 unencrypted. Missing recipients stop encryption; missing identities stop
-decryption. mise never falls back to saving plaintext.
+decryption. mise never falls back to saving plaintext. If an entry sets both
+`encrypt = true` and `allow_plaintext = true`, its files are encrypted.
 
 mise encrypts each saved version to every recipient in the list. A machine
 without a matching identity can save new encrypted versions locally, but
