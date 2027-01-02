@@ -191,8 +191,9 @@ TOML
   # Exercise the same account subprocess protocol root uses, without
   # requiring root or a real account's service manager.
   tar -C fleet -cf config.tar mise.toml
-  part="__MISE_BOOTSTRAP_AS_USER='$(id -un)' mise bootstrap __as-user --part services --run held <'$PWD/config.tar'"
-  assert_succeed "$part && exit 1 || test \$? -eq 77"
+  part="__MISE_BOOTSTRAP_ACCOUNT_REPORT=1 __MISE_BOOTSTRAP_AS_USER='$(id -un)' mise bootstrap __as-user --part services --run held <'$PWD/config.tar'"
+  assert_succeed "$part >account.json"
+  assert "jq '.pending | length' account.json" "1"
   assert_fail "grep -q 'sleep 9' $UNITS/dev.mise.agent.service"
   touch "$IDLE"
   assert_succeed "$run"
@@ -200,7 +201,8 @@ TOML
   assert_fail "test -e $UNITS/dev.mise.worker.timer"
   assert_not_contains "$status" "pending restarts"
   assert_contains "$run 2>&1" "up to date"
-  assert_succeed "$part"
+  assert_succeed "$part >account.json"
+  assert "jq '.pending | length' account.json" "0"
 
   # A bootstrap started by a hook inherits the outer pull's environment.
   mkdir outer

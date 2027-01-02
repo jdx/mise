@@ -26,10 +26,8 @@ pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 /// checkout does not, once a dotfile has edited it.
 const WAITING_EXIT_CODE: i32 = 76;
 
-/// An account's part succeeded but left a busy service on its old definition.
-/// Only signal the part, never send user-controlled output to root's record.
-pub(super) const RESTART_PENDING: i32 = 77;
-pub(super) const RESTART_UNCHECKED: i32 = 78;
+/// The parent reserved stdout for a service part's restart report.
+const REPORT_ENV: &str = "__MISE_BOOTSTRAP_ACCOUNT_REPORT";
 
 /// Set for the second dotfiles or services part of a root run, which applies
 /// what waits for the account's tools (`requires_tools`). The first one leaves
@@ -477,6 +475,18 @@ impl BootstrapAsUser {
                 command.env(AFTER_TOOLS_ENV, "1");
             }
         }
+        // Keep the result directory on the account's side of the privilege
+        // boundary. Only the serialized report goes back to the parent.
+        let report = if self.part.is_some() && std::env::var_os(REPORT_ENV).is_some() {
+            let dir = tempfile::tempdir()?;
+            command
+                .env_remove(REPORT_ENV)
+                .env(super::restart_report::DIR, dir.path())
+                .stdout(std::io::stderr());
+            Some(dir)
+        } else {
+            None
+        };
         let status = command
             .current_dir(&workdir)
             .stdin(Stdio::null())
@@ -499,14 +509,16 @@ impl BootstrapAsUser {
                 Err(crate::request_exit(1))
             };
         };
-        if let Some(code @ (RESTART_PENDING | RESTART_UNCHECKED)) = status.code() {
-            return Err(crate::request_exit(code));
-        }
         if status.code() == Some(DEFERRED_EXIT_CODE) {
             return Err(crate::request_exit(DEFERRED_EXIT_CODE));
         }
         if !status.success() {
             bail!("mise bootstrap --only {part} failed with {status}");
+        }
+        if let Some(dir) = report {
+            let result = super::restart_report::Report::read(dir.path())?
+                .ok_or_else(|| jdx_err::err!("missing restart report for {part}"))?;
+            serde_json::to_writer(std::io::stdout(), &result)?;
         }
         if *part == bootstrap_part_name(&BootstrapPart::Dotfiles)
             && !self.after_tools
@@ -556,7 +568,7 @@ pub(super) fn run_service_part(
     let Some(reason) = crate::system::user_services::unavailable_reason_for(user) else {
         return run_part(user, part, flags);
     };
-    super::restart_report::unchecked(&format!(
+    super::restart_report::unavailable(&format!(
         "user {}: {}",
         user.name,
         bootstrap_part_name(&part)
@@ -590,20 +602,8 @@ pub(super) fn run_part_deferring(
     flags: PartFlags,
 ) -> Result<Option<jdx_err::Report>> {
     let name = bootstrap_part_name(&part);
-    let can_restart = matches!(
-        part,
-        BootstrapPart::Systemd | BootstrapPart::Launchd | BootstrapPart::Services
-    );
     match run_part_status(user, part, flags)? {
         0 => Ok(None),
-        RESTART_PENDING if can_restart => {
-            super::restart_report::pending(&format!("user {}: {name}", user.name));
-            Ok(None)
-        }
-        RESTART_UNCHECKED if can_restart => {
-            super::restart_report::unchecked(&format!("user {}: {name}", user.name));
-            Ok(None)
-        }
         DEFERRED_EXIT_CODE => Ok(Some(jdx_err::err!(
             "bootstrap {name} as {} left settings unapplied; see the errors above",
             user.name
@@ -636,11 +636,30 @@ fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) 
         .chain(flags.args())
         .map(str::to_string)
         .collect::<Vec<_>>();
-    run_status(user, &name, &args, |command| {
+    let report = if matches!(
+        part,
+        BootstrapPart::Systemd | BootstrapPart::Launchd | BootstrapPart::Services
+    ) && std::env::var_os(super::restart_report::DIR).is_some()
+    {
+        Some(tempfile::tempfile()?)
+    } else {
+        None
+    };
+    let output = report.as_ref().map(std::fs::File::try_clone).transpose()?;
+    let code = run_status(user, &name, &args, |command| {
+        if let Some(output) = output {
+            command.env(REPORT_ENV, "1").stdout(output);
+        }
         if restart_gate::forced() {
             command.env(restart_gate::FORCE_ENV, "1");
         }
-    })
+    })?;
+    if code == 0
+        && let Some(report) = report
+    {
+        super::restart_report::receive(&format!("user {}: {name}", user.name), report)?;
+    }
+    Ok(code)
 }
 
 /// Starts `mise bootstrap __as-user` with `args` as `user`, sends it the
@@ -696,16 +715,9 @@ fn run_status(
     let written = writer
         .join()
         .unwrap_or_else(|_| Err(jdx_err::err!("copying the configuration panicked")));
-    let code = status.code().filter(|code| {
-        [
-            0,
-            DEFERRED_EXIT_CODE,
-            WAITING_EXIT_CODE,
-            RESTART_PENDING,
-            RESTART_UNCHECKED,
-        ]
-        .contains(code)
-    });
+    let code = status
+        .code()
+        .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE].contains(code));
     let Some(code) = code else {
         bail!("bootstrap {name} as {} failed with {status}", user.name);
     };
