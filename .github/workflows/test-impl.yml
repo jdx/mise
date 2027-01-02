@@ -70,6 +70,7 @@ jobs:
     outputs:
       boat: ${{ steps.self-hosted-queue.outputs.boat }}
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
+      elm: ${{ steps.self-hosted-queue.outputs.elm }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
       skip-freebsd: ${{ steps.capacity.outputs.skip-freebsd }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
@@ -241,7 +242,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.ELM_BUILDS == 'true' || vars.BOAT_ENABLED == 'true')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -258,6 +259,7 @@ jobs:
           BOAT_QUEUED: ${{ vars.BOAT_QUEUED_JOBS || '3' }}
           FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
+          ELM: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && vars.ELM_BUILDS == 'true' }}
         run: |
           set +e
           set -o pipefail
@@ -268,6 +270,8 @@ jobs:
           occupied=0
           pending=0
           incomplete=0
+          elm_occupied=0
+          elm_pending=0
           # Counts cover only the job lists inspected for Bamboo. A pending
           # job or a truncated list blocks admission without occupying two slots.
           log_bamboo() {
@@ -319,7 +323,7 @@ jobs:
           # both Linux slots are idle. Expand the scan only when we can
           # cover every run within 40 job-list requests (two-minute limit).
           active=$(grep -c . <<<"$all_runs")
-          if [ "$BAMBOO" = true ] && [ "$active" -le 40 ]; then
+          if [[ "$BAMBOO" == true || "$ELM" == true ]] && [ "$active" -le 40 ]; then
             MAX_RUNS=40
           fi
           runs=$(head -n "$MAX_RUNS" <<<"$all_runs")
@@ -370,18 +374,28 @@ jobs:
                 fi
               fi
             fi
-            if [[ "$BAMBOO" == true && "$runs" == "$all_runs" ]]; then
+            if [[ ("$BAMBOO" == true || "$ELM" == true) && "$runs" == "$all_runs" ]]; then
               counts=$(jq -er '
-                [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1")))] as $local_jobs |
-                ($local_jobs | map(select(.status == "in_progress")) | length) as $running |
-                [$running, (($local_jobs | length) - $running), (if (.total_count // 0) > (.jobs | length) then 1 else 0 end)] | @tsv' <<<"$jobs") ||
+                def slots($label):
+                  [.jobs[] | select(.status != "completed" and ((.labels // []) | index($label)))] |
+                  (map(select(.status == "in_progress")) | length) as $running |
+                  $running, length - $running;
+                [slots("jdx-linux-trusted-v1"), slots("jdx-linux-rented-v1"),
+                  (if (.total_count // 0) > (.jobs | length) then 1 else 0 end)] | @tsv' <<<"$jobs") ||
                 keep_self_hosted "Could not read Linux jobs" parse_error
-              read -r running waiting truncated <<<"$counts"
+              read -r running waiting elm_running elm_waiting truncated <<<"$counts"
               scanned=$((scanned + 1))
               occupied=$((occupied + running))
               pending=$((pending + waiting))
               incomplete=$((incomplete + truncated))
-              (( occupied >= 2 || pending || incomplete )) || all_past=false
+              elm_occupied=$((elm_occupied + elm_running))
+              elm_pending=$((elm_pending + elm_waiting))
+              if [[ "$BAMBOO" == true ]] && (( occupied < 2 && !pending && !incomplete )); then
+                all_past=false
+              fi
+              if [[ "$ELM" == true ]] && (( elm_occupied < 2 && !elm_pending && !incomplete )); then
+                all_past=false
+              fi
             fi
             for label in "${labels[@]}"; do
               created=$(jq -r --arg label "$label" \
@@ -426,10 +440,16 @@ jobs:
           if $selected; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
           fi
-          # Bamboo can still refuse the build, so offer Boat as well.
-          # build-ubuntu.yml only tries it if Bamboo does not build.
+          # A host can still refuse the build, so offer the next ones as well.
+          # build-ubuntu.yml tries Bamboo, elm, Boat and Namespace in turn.
+          if [[ "$ELM" == true && -n "$runs" && "$runs" == "$all_runs" ]] &&
+            (( !incomplete && !elm_pending && elm_occupied < 2 )); then
+            echo "This Linux build may use elm if Bamboo does not take it"
+            echo "elm=true" >> "$GITHUB_OUTPUT"
+            selected=true
+          fi
           if $boat && $pressure; then
-            echo "This Linux build may use Boat if Bamboo does not take it"
+            echo "This Linux build may use Boat if no machine of ours takes it"
             echo "boat=true" >> "$GITHUB_OUTPUT"
           elif [[ "$BOAT_ENABLED" == true ]] && ! $selected; then
             echo "Keeping Linux build on Namespace"
@@ -521,6 +541,7 @@ jobs:
       trusted: ${{ inputs.trusted }}
       boat: ${{ inputs.trusted && needs.classify-changes.outputs.boat == 'true' }}
       bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
+      elm: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.elm == 'true' }}
       namespace-scheduling: ${{ inputs.namespace-scheduling }}
 
   build-windows:

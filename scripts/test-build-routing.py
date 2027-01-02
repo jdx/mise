@@ -54,8 +54,10 @@ def run(outcomes, cancelled=False, **settings):
     context = {
         "inputs.trusted": True,
         "inputs.bamboo": True,
+        "inputs.elm": False,
         "inputs.boat": True,
         "vars.BAMBOO_BUILDS": "true",
+        "vars.ELM_BUILDS": "true",
         "vars.BOAT_ENABLED": "true",
         "github.event_name": "pull_request",
         "github.head_ref": "feature",
@@ -120,6 +122,51 @@ class BuildRouting(unittest.TestCase):
         # A real build failure must not get a second try elsewhere.
         for outputs in ({"admitted": "true"}, {}):
             self.expect(["local-build"], {"local-build": ("failure", outputs)})
+
+    def test_elm_builds(self):
+        elm = {"inputs.elm": True}
+        self.expect(
+            ["local-build", "elm-build"],
+            {"local-build": REFUSED, "elm-build": ADMITTED},
+            **elm,
+        )
+        self.expect(
+            ["elm-build"],
+            {"elm-build": ADMITTED},
+            **{"inputs.elm": True, "inputs.bamboo": False},
+        )
+        # Bamboo took it, so elm stays free.
+        self.expect(["local-build"], {"local-build": ADMITTED}, **elm)
+
+    def test_elm_refuses(self):
+        outcomes = {
+            "local-build": REFUSED,
+            "elm-build": REFUSED,
+            "boat-budget": AFFORDABLE,
+            "boat": BUILT,
+        }
+        ran = ["local-build", "elm-build", "boat-budget", "boat"]
+        self.expect(ran, outcomes, **{"inputs.elm": True})
+        self.expect(
+            ["local-build", "elm-build", "hosted"],
+            outcomes,
+            **{"inputs.elm": True, "inputs.boat": False},
+        )
+
+    def test_elm_fails(self):
+        for outputs in ({"admitted": "true"}, {}):
+            self.expect(
+                ["local-build", "elm-build"],
+                {"local-build": REFUSED, "elm-build": ("failure", outputs)},
+                **{"inputs.elm": True},
+            )
+
+    def test_elm_drained(self):
+        self.expect(
+            ["local-build", "hosted"],
+            {"local-build": REFUSED},
+            **{"inputs.elm": True, "vars.ELM_BUILDS": "", "inputs.boat": False},
+        )
 
     def test_no_boat_budget(self):
         self.expect(

@@ -43,7 +43,7 @@ check() (
 	expected=$1
 	shift
 	export classifier_label=ubuntu-latest run_count=2 GITHUB_HEAD_REF=feature
-	export BOAT_ENABLED=true BOAT_WAIT=15 BOAT_QUEUED=3 FAVOR_RELEASE=false BAMBOO=false
+	export BOAT_ENABLED=true BOAT_WAIT=15 BOAT_QUEUED=3 FAVOR_RELEASE=false BAMBOO=false ELM=false
 	export release=false total=2 classifier=completed label=$namespace age=900 extra=ubuntu-latest queued=3
 	for setting in "$@"; do export "${setting?}"; done
 	: >"$GITHUB_OUTPUT"
@@ -98,17 +98,30 @@ check bamboo=true BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=release/1 summa
 check '' BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=release/1 classifier=in_progress classifier_label=$linux extra=$linux summary='release_excluded active=2 scanned=2 complete=true occupied=2'
 check '' BAMBOO=true BOAT_ENABLED=false GITHUB_HEAD_REF=Release/1 run_count=41 summary=release_excluded
 
+# elm counts its own two slots, whatever Bamboo is doing.
+rented=jdx-linux-rented-v1
+check $'elm=true\nboat=true' ELM=true
+check elm=true ELM=true BOAT_ENABLED=false run_count=40
+check '' ELM=true BOAT_ENABLED=false run_count=41
+check $'bamboo=true\nelm=true\nboat=true' BAMBOO=true ELM=true
+check elm=true BAMBOO=true ELM=true BOAT_ENABLED=false classifier=in_progress classifier_label=$linux extra=$linux
+check bamboo=true BAMBOO=true ELM=true BOAT_ENABLED=false classifier=in_progress classifier_label=$rented extra=$rented
+check elm=true ELM=true BOAT_ENABLED=false extra=$rented
+check '' ELM=true BOAT_ENABLED=false label=$rented queued=1
+check '' ELM=true BOAT_ENABLED=false total=101
+check '' ELM=true BOAT_ENABLED=false extra=error
+
 # A successful local job may have declined before checkout.
 capacity=$(sed -n '/- id: capacity/,/^      - uses:/p' workflows/build-ubuntu.yml |
 	sed '1,/run: |/d; /- uses:/d; s|/capacity/until|"$permit"|')
 permit=$(mktemp)
-export permit
+export permit RUNNER_NAME=elm-ci-1
 trap 'rm -f "$GITHUB_OUTPUT" "$permit"' EXIT
 : >"$GITHUB_OUTPUT"
 echo 1000000000 >"$permit"
-[[ $(bash -e -c "$capacity") == *"Bamboo permit result=refused "* && ! -s "$GITHUB_OUTPUT" ]]
+[[ $(bash -e -c "$capacity") == *"Permit host=elm result=refused "* && ! -s "$GITHUB_OUTPUT" ]]
 echo "$(($(date +%s) + 60))" >"$permit"
-[[ $(bash -e -c "$capacity") == "Bamboo permit result=admitted" ]]
+[[ $(bash -e -c "$capacity") == "Permit host=elm result=admitted" ]]
 grep -qx admitted=true "$GITHUB_OUTPUT"
 # Run the limits step as written, without credentials or network access.
 limits=$(sed -n '/^      - id: limits$/,/^  boat:$/p' workflows/build-ubuntu.yml |
