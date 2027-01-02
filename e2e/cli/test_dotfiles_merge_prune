@@ -49,8 +49,8 @@ assert_not_contains "mise dotfiles apply --dry-run" 'remove plugins."edited@mark
 assert_contains "cat ~/app/config.toml" 'old@market'
 
 output=$(mise dotfiles apply --yes 2>&1)
-assert_contains "echo '$output'" 'removed plugins."old@market".enabled'
-assert_contains "echo '$output'" 'plugins."edited@market".enabled left the source'
+assert_contains_text "$output" 'removed plugins."old@market".enabled'
+assert_contains_text "$output" 'plugins."edited@market".enabled left the source'
 assert_not_contains "cat ~/app/config.toml" 'old@market'
 assert_contains "cat ~/app/config.toml" '[plugins."edited@market"]
 enabled = false'
@@ -197,8 +197,8 @@ assert_fail "test -e ~/ran"
 # so it stays when the application goes back to the old value
 sed -i.bak 's/^k = 1/k = 2/' ~/app/config.toml
 output=$(mise dotfiles apply --yes '~/app/config.toml/shared' 2>&1)
-assert_contains "echo '$output'" "k left the source"
-assert_contains "echo '$output'" "j left the source"
+assert_contains_text "$output" "k left the source"
+assert_contains_text "$output" "j left the source"
 assert_fail "test -e ~/ran"
 sed -i.bak 's/^k = 2/k = 1/' ~/app/config.toml
 assert_contains "mise dotfiles status" "no longer in the source: j"

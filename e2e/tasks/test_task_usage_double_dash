@@ -28,8 +28,8 @@ run = 'echo "bundletool=$usage_bundletool"'
 EOF
 
 output=$(mise run extract bundle -- --mode=universal 2>&1)
-assert_contains "echo \"$output\"" "dependency=--mode=universal"
-assert_contains "echo \"$output\"" "bundletool=--mode=universal"
+assert_contains_text "$output" "dependency=--mode=universal"
+assert_contains_text "$output" "bundletool=--mode=universal"
 
 cat <<'EOF' >mise.toml
 [tasks.preserve]

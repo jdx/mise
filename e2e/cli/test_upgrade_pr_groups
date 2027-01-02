@@ -736,8 +736,8 @@ git add -A
 git commit -qm "release ages"
 git push -q -f "$REMOTE" HEAD:main
 out=$(mise upgrade --pr --group tools 2>&1)
-assert_contains "echo '$out'" "asdf:sameage@1.1.0 has no release date"
-assert_not_contains "echo '$out'" "asdf:dummy@1.1.0 has no release date"
+assert_contains_text "$out" "asdf:sameage@1.1.0 has no release date"
+assert_not_contains_text "$out" "asdf:dummy@1.1.0 has no release date"
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.lock" 'version = "1.1.0"'
 assert_empty "git status --porcelain"
 
@@ -956,7 +956,7 @@ sed -i 's/^automerge = false/automerge = true/' mise.toml
 git commit -qam "automerge again"
 git push -q -f "$REMOTE" HEAD:main
 out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
-assert_contains "echo '$out'" "stays open"
+assert_contains_text "$out" "stays open"
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
 AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >../rebar.out 2>&1
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"

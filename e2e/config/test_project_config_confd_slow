@@ -54,8 +54,8 @@ assert "mise run --skip-tools confd" "config:loaded"
 # All fragments in .mise/conf.d share the .mise/mise.lock destination.
 export MISE_LOCKFILE=1
 output=$(mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" ".mise/mise.lock"
-assert_not_contains "echo '$output'" ".mise/conf.d/mise.lock"
+assert_contains_text "$output" ".mise/mise.lock"
+assert_not_contains_text "$output" ".mise/conf.d/mise.lock"
 
 # Drop-ins are never implicit write targets.
 mkdir -p write-target/.mise/conf.d

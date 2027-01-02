@@ -62,7 +62,7 @@ damage() {
 install
 built 2
 first=$(values)
-assert_contains "echo '$first'" "one "
+assert_contains_text "$first" "one "
 
 # Edits that change no derivation.
 echo second >notes
@@ -81,7 +81,7 @@ install
 built 1
 assert_contains "cat ../log" "is damaged"
 second=$(values)
-assert_not_contains "echo '$second'" "bad"
+assert_not_contains_text "$second" "bad"
 [[ $(sed -n 1p <<<"$second") != $(sed -n 1p <<<"$first") ]] || fail "a changed file was used"
 assert "sed -n 2p <<<'$second'" "$(sed -n 2p <<<"$first")"
 files two | while read -r file; do
@@ -100,7 +100,7 @@ rm flake.nix.bak
 install
 built 1
 fourth=$(values)
-assert_contains "echo '$fourth'" "new "
+assert_contains_text "$fourth" "new "
 assert "sed -n 2p <<<'$fourth'" "$(sed -n 2p <<<"$third")"
 
 # Everything on request, also without an edit.

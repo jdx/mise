@@ -23,8 +23,8 @@ mise install
 # which would break the interpreter path uv writes into launcher shebangs.
 ltui_path="$(mise where "$ltui")"
 jtui_path="$(mise where "$jtui")"
-assert_not_contains "echo '$ltui_path'" "#"
-assert_not_contains "echo '$jtui_path'" "#"
+assert_not_contains_text "$ltui_path" "#"
+assert_not_contains_text "$jtui_path" "#"
 assert_fail "test '$ltui_path' = '$jtui_path'"
 
 assert_contains "mise x -- ltui --version" "ltui 0.16.1"

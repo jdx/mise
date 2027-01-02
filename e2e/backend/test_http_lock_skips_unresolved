@@ -21,7 +21,7 @@ touch mise.lock
 output="$(mise lock --platform linux-x64,macos-arm64)"
 
 # The unresolvable platform is reported as skipped, not as a success.
-assert_contains "echo '$output'" "1 skipped"
+assert_contains_text "$output" "1 skipped"
 
 # The resolvable platform is written; the skipped one is listed as having no
 # build, with no artifact entry.

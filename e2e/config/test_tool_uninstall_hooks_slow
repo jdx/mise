@@ -88,8 +88,8 @@ EOF2
 assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
 (cd project && mise trust --untrust)
 output="$(mise uninstall dummy@1.0.0 2>&1)"
-assert_contains "echo '$output'" "is not trusted"
-assert_not_contains "echo '$output'" "FROM-PROJECT"
+assert_contains_text "$output" "is not trusted"
+assert_not_contains_text "$output" "FROM-PROJECT"
 
 # and safe mode, which loads configs without trust, records nothing
 echo '[tools]' >project/mise.toml

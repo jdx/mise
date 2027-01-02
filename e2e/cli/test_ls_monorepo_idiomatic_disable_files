@@ -33,5 +33,5 @@ echo "1.2.3" >packages/app2/.tiny-version
 
 echo "=== ls --monorepo applies a config_root-only idiomatic_version_file_disable_files override ==="
 output=$(mise ls --monorepo tiny 2>&1)
-assert_not_contains "echo '$output'" "9.9.9"
-assert_contains "echo '$output'" "1.2.3"
+assert_not_contains_text "$output" "9.9.9"
+assert_contains_text "$output" "1.2.3"

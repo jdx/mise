@@ -154,7 +154,7 @@ EOF
 assert "mise ls dummy" "dummy  1.0.0  ~/workdir/mise.toml  1"
 # Upgrade should install 1.1.0 and update the lockfile
 output="$(mise up --prune 2>&1)"
-assert_contains "echo '$output'" "  dummy 1.0.0 → 1.1.0"
+assert_contains_text "$output" "  dummy 1.0.0 → 1.1.0"
 assert "mise ls dummy" "dummy  1.1.0  ~/workdir/mise.toml  1"
 # Verify the lockfile was updated to 1.1.0
 assert_contains "cat mise.lock" "1.1.0"
@@ -173,8 +173,8 @@ mise install dummy@1.0.0 tiny@1.0.0
 
 # Upgrade only dummy, should not see any warnings about tiny
 output=$(mise upgrade dummy --bump --prune 2>&1)
-assert_not_contains "echo '$output'" "Error getting latest version for tiny"
-assert_not_contains "echo '$output'" "WARN.*tiny"
+assert_not_contains_text "$output" "Error getting latest version for tiny"
+assert_not_contains_text "$output" "WARN.*tiny"
 assert_contains "mise ls --installed dummy" "2.0.0"
 # dummy 1.0.0 should have been uninstalled since we upgraded it
 assert_not_contains "mise ls --installed dummy" "1.0.0"

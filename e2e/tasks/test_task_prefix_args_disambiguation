@@ -14,16 +14,16 @@ EOF
 
 # When the same task runs twice with different args, prefixes should include args
 output="$(mise run greet alice ::: greet bob 2>&1)"
-assert_contains "echo \"$output\"" "[greet alice]"
-assert_contains "echo \"$output\"" "[greet bob]"
+assert_contains_text "$output" "[greet alice]"
+assert_contains_text "$output" "[greet bob]"
 
 # When a task runs only once, prefix should NOT include args
 output="$(mise run greet alice 2>&1)"
-assert_not_contains "echo \"$output\"" "[greet alice]"
-assert_contains "echo \"$output\"" "[greet]"
+assert_not_contains_text "$output" "[greet alice]"
+assert_contains_text "$output" "[greet]"
 
 # Different tasks should not trigger disambiguation
 output="$(mise run greet alice ::: build 2>&1)"
-assert_not_contains "echo \"$output\"" "[greet alice]"
-assert_contains "echo \"$output\"" "[greet]"
-assert_contains "echo \"$output\"" "[build]"
+assert_not_contains_text "$output" "[greet alice]"
+assert_contains_text "$output" "[greet]"
+assert_contains_text "$output" "[build]"

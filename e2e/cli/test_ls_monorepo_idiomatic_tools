@@ -42,9 +42,9 @@ EOF
 
 echo "=== ls --monorepo resolves an idiomatic version file enabled only by a config_root's own [settings] ==="
 output=$(mise ls --monorepo tiny 2>&1)
-assert_contains "echo '$output'" "1.0.1"
-assert_contains "echo '$output'" ".tiny-version"
-assert_contains "echo '$output'" "2.0.1"
+assert_contains_text "$output" "1.0.1"
+assert_contains_text "$output" ".tiny-version"
+assert_contains_text "$output" "2.0.1"
 
 # Subproject identical to app1 (own [settings] enabling tiny), used to verify safe mode
 # ignores it -- an untrusted repo's own [settings] block must not influence resolution.
@@ -57,10 +57,10 @@ EOF
 
 echo "=== ls --monorepo in safe mode ignores a config_root's own [settings] override ==="
 safe_output=$(MISE_SAFE=1 mise ls --monorepo tiny 2>&1)
-assert_not_contains "echo '$safe_output'" "3.0.1"
-assert_not_contains "echo '$safe_output'" "app3"
+assert_not_contains_text "$safe_output" "3.0.1"
+assert_not_contains_text "$safe_output" "app3"
 # app1's explicit [tools]-free case still isn't picked up either in safe mode, since it
 # relies on the same per-root [settings] override.
-assert_not_contains "echo '$safe_output'" "1.0.1"
+assert_not_contains_text "$safe_output" "1.0.1"
 # app2's explicit [tools] declaration is unaffected by safe mode.
-assert_contains "echo '$safe_output'" "2.0.1"
+assert_contains_text "$safe_output" "2.0.1"

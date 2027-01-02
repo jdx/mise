@@ -43,8 +43,8 @@ if [[ $count -ne 1 ]]; then
 fi
 
 # Verify all tasks actually ran
-assert_contains "echo \"$output\"" "lint done"
-assert_contains "echo \"$output\"" "security check done"
+assert_contains_text "$output" "lint done"
+assert_contains_text "$output" "security check done"
 
 # Standalone call should still trigger setup as a dependency
 assert_contains "mise run -f check:security" ">>> SETUP RUNNING <<<"

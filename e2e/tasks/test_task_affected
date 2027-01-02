@@ -122,11 +122,11 @@ assert "test ! -e affected.log"
 # With --skip-deps, a task runs alone, so it lists no dependencies.
 assert_contains "mise run --affected --affected-json --skip-deps build | jq -c '[.tasks[].dependencies]'" "[[],[]]"
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "Affected projects (HEAD~1...HEAD):"
-assert_contains "echo \"$output\"" "changed path: crates/core/src/lib.rs"
-assert_contains "echo \"$output\"" "depends on affected project: cargo:core"
-assert_contains "echo \"$output\"" "Affected tasks:"
-assert_contains "echo \"$output\"" "affected project: cargo:app"
+assert_contains_text "$output" "Affected projects (HEAD~1...HEAD):"
+assert_contains_text "$output" "changed path: crates/core/src/lib.rs"
+assert_contains_text "$output" "depends on affected project: cargo:core"
+assert_contains_text "$output" "Affected tasks:"
+assert_contains_text "$output" "affected project: cargo:app"
 assert "sort affected.log" $'app\ncore\nother-prepare'
 
 : >affected.log
@@ -161,7 +161,7 @@ git add pnpm-lock.yaml
 git commit -qm change-unrelated-pnpm-lockfile
 : >affected.log
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "workspace-global path: pnpm-lock.yaml"
+assert_contains_text "$output" "workspace-global path: pnpm-lock.yaml"
 assert "sort affected.log" $'app\ncore\nother\nother-prepare'
 
 mkdir node-case
@@ -221,8 +221,8 @@ git add pnpm-lock.yaml
 git commit -qm lockfile-change
 
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "lockfile change: pnpm-lock.yaml"
-assert_contains "echo \"$output\"" "depends on affected project: node:lib"
+assert_contains_text "$output" "lockfile change: pnpm-lock.yaml"
+assert_contains_text "$output" "depends on affected project: node:lib"
 assert "sort affected.log" $'app\nlib'
 
 # pnpm 11 and later can put a document that locks pnpm itself in front of the
@@ -300,7 +300,7 @@ git reset -q --hard
 # A lockfile edited in the working tree is attributed to the projects it changes.
 sed -i 's/2\.0\.0/3.0.0/g' pnpm-lock.yaml
 output=$(mise run --affected --affected-uncommitted --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "lockfile change: pnpm-lock.yaml"
+assert_contains_text "$output" "lockfile change: pnpm-lock.yaml"
 git checkout -q pnpm-lock.yaml
 
 # A committed lockfile change still counts when the working tree reverts it.

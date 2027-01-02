@@ -89,61 +89,61 @@ echo "=== Test 1: Root task with default env ==="
 unset MISE_ENV
 output=$(mise run //:root-task)
 echo "$output"
-assert_contains "echo '$output'" "ENV_VAR=root_default"
+assert_contains_text "$output" "ENV_VAR=root_default"
 
 # Test 2: Root task with MISE_ENV=dev should load mise.dev.toml
 echo "=== Test 2: Root task with MISE_ENV=dev ==="
 output=$(MISE_ENV=dev mise run //:root-task)
 echo "$output"
-assert_contains "echo '$output'" "ENV_VAR=root_dev"
-assert_contains "echo '$output'" "DEV_VAR=root_dev_only"
+assert_contains_text "$output" "ENV_VAR=root_dev"
+assert_contains_text "$output" "DEV_VAR=root_dev_only"
 
 # Test 3: Frontend task with default MISE_ENV should use frontend default
 echo "=== Test 3: Frontend task with default env ==="
 unset MISE_ENV
 output=$(mise run '//projects/frontend:build')
 echo "$output"
-assert_contains "echo '$output'" "ENV_VAR=frontend_default"
-assert_contains "echo '$output'" "FRONTEND_VAR=frontend_value"
-assert_contains "echo '$output'" "ROOT_VAR=root_value"
-assert_not_contains "echo '$output'" "dev-conf-d"
-assert_not_contains "echo '$output'" "prod-conf-d"
+assert_contains_text "$output" "ENV_VAR=frontend_default"
+assert_contains_text "$output" "FRONTEND_VAR=frontend_value"
+assert_contains_text "$output" "ROOT_VAR=root_value"
+assert_not_contains_text "$output" "dev-conf-d"
+assert_not_contains_text "$output" "prod-conf-d"
 
 # Test 4: Frontend task with MISE_ENV=dev should load mise.dev.toml
 echo "=== Test 4: Frontend task with MISE_ENV=dev ==="
 output=$(MISE_ENV=dev mise run '//projects/frontend:build')
 echo "$output"
 # Should load frontend/mise.dev.toml which overrides ENV_VAR
-assert_contains "echo '$output'" "ENV_VAR=frontend_dev"
+assert_contains_text "$output" "ENV_VAR=frontend_dev"
 # Should load DEV_VAR from frontend/mise.dev.toml
-assert_contains "echo '$output'" "DEV_VAR=frontend_dev_only"
+assert_contains_text "$output" "DEV_VAR=frontend_dev_only"
 # Should still have ROOT_VAR from root config
-assert_contains "echo '$output'" "ROOT_VAR=root_value"
+assert_contains_text "$output" "ROOT_VAR=root_value"
 # Should have FRONTEND_VAR from base frontend config
-assert_contains "echo '$output'" "FRONTEND_VAR=frontend_value"
-assert_contains "echo '$output'" "DEV_CONF_D=dev-conf-d"
-assert_not_contains "echo '$output'" "prod-conf-d"
+assert_contains_text "$output" "FRONTEND_VAR=frontend_value"
+assert_contains_text "$output" "DEV_CONF_D=dev-conf-d"
+assert_not_contains_text "$output" "prod-conf-d"
 
 # Test 5: Frontend task with MISE_ENV=prod should load mise.prod.toml
 echo "=== Test 5: Frontend task with MISE_ENV=prod ==="
 output=$(MISE_ENV=prod mise run '//projects/frontend:build')
 echo "$output"
 # Should load frontend/mise.prod.toml which overrides ENV_VAR
-assert_contains "echo '$output'" "ENV_VAR=frontend_prod"
+assert_contains_text "$output" "ENV_VAR=frontend_prod"
 # Should load PROD_VAR from frontend/mise.prod.toml
-assert_contains "echo '$output'" "PROD_VAR=frontend_prod_only"
-assert_contains "echo '$output'" "PROD_CONF_D=prod-conf-d"
-assert_not_contains "echo '$output'" "dev-conf-d"
+assert_contains_text "$output" "PROD_VAR=frontend_prod_only"
+assert_contains_text "$output" "PROD_CONF_D=prod-conf-d"
+assert_not_contains_text "$output" "dev-conf-d"
 
 # Test 6: Backend task with MISE_ENV=dev should load backend's dev config
 echo "=== Test 6: Backend task with MISE_ENV=dev ==="
 output=$(MISE_ENV=dev mise run '//projects/backend:build')
 echo "$output"
 # Should load backend/mise.dev.toml
-assert_contains "echo '$output'" "ENV_VAR=backend_dev"
-assert_contains "echo '$output'" "DEV_VAR=backend_dev_only"
-assert_contains "echo '$output'" "BACKEND_VAR=backend_value"
-assert_contains "echo '$output'" "ROOT_VAR=root_value"
+assert_contains_text "$output" "ENV_VAR=backend_dev"
+assert_contains_text "$output" "DEV_VAR=backend_dev_only"
+assert_contains_text "$output" "BACKEND_VAR=backend_value"
+assert_contains_text "$output" "ROOT_VAR=root_value"
 
 # Test 7: Verify that parent MISE_ENV configs are also loaded
 # Frontend should inherit root's dev config for DEV_VAR if not overridden
@@ -160,10 +160,10 @@ echo "=== Test 7: Minimal project inherits root MISE_ENV config ==="
 output=$(MISE_ENV=dev mise run '//projects/minimal:build')
 echo "$output"
 # Should have its own var
-assert_contains "echo '$output'" "MINIMAL_VAR=minimal"
+assert_contains_text "$output" "MINIMAL_VAR=minimal"
 # Should inherit DEV_VAR from root's mise.dev.toml
-assert_contains "echo '$output'" "DEV_VAR=root_dev_only"
+assert_contains_text "$output" "DEV_VAR=root_dev_only"
 # Should inherit ENV_VAR from root's mise.dev.toml
-assert_contains "echo '$output'" "ENV_VAR=root_dev"
+assert_contains_text "$output" "ENV_VAR=root_dev"
 
 echo "=== All tests passed! ==="

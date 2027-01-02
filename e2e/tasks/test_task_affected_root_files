@@ -76,8 +76,8 @@ change() {
 # Ignored paths select nothing, at the root or inside a project.
 change README.md packages/web/README.md .github/renovate.json
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "Affected projects (HEAD~1...HEAD): none"
-assert_not_contains "echo \"$output\"" "README.md"
+assert_contains_text "$output" "Affected projects (HEAD~1...HEAD): none"
+assert_not_contains_text "$output" "README.md"
 assert "test ! -s affected.log"
 
 # A path in global_inputs still selects every project, even when it is ignored.
@@ -88,8 +88,8 @@ assert "sort affected.log" $'a\nb\nweb'
 # The root Cargo.toml selects only the Cargo projects.
 change Cargo.toml
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "workspace manifest: Cargo.toml"
-assert_not_contains "echo \"$output\"" "node:web"
+assert_contains_text "$output" "workspace manifest: Cargo.toml"
+assert_not_contains_text "$output" "node:web"
 assert "sort affected.log" $'a\nb'
 assert_json "mise run --affected --affected-json build" '{
   "base": "HEAD~1",
@@ -120,5 +120,5 @@ assert "cat affected.log" "web"
 # Any other file outside every project still selects every project.
 change Makefile
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "workspace-global path: Makefile"
+assert_contains_text "$output" "workspace-global path: Makefile"
 assert "sort affected.log" $'a\nb\nweb'

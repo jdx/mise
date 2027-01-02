@@ -521,11 +521,12 @@ prepare
 for order in "show ::: show-ci ::: show-qa ::: //none:show" "//none:show ::: show-qa ::: show-ci ::: show"; do
   # shellcheck disable=SC2086
   output=$(MISE_STATE_DIR="$PWD/../task-state" mise run --jobs=1 $order)
-  assert_contains "echo '$output'" "show=flake"
-  assert_contains "echo '$output'" "show-ci=ci"
-  assert_contains "echo '$output'" "show-qa=none"
-  assert_contains "echo '$output'" "none=none"
-  assert_not_contains "echo '$output' | grep none=" "$MISE_NIX_ROOT"
+  assert_contains_text "$output" "show=flake"
+  assert_contains_text "$output" "show-ci=ci"
+  assert_contains_text "$output" "show-qa=none"
+  assert_contains_text "$output" "none=none"
+  none_lines="$(grep none= <<<"$output")"
+  assert_not_contains_text "$none_lines" "$MISE_NIX_ROOT"
 done
 rm -r none mise.ci.toml mise.qa.toml
 printf '[flake]\nshell = "ci"\n\n[env]\nMIXED = "mise"\n' >mise.toml

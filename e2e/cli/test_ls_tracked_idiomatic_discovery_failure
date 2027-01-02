@@ -20,7 +20,7 @@ idiomatic_version_file_enable_tools = ["failing"]
 EOF
 
 output=$(mise -C other ls --all-sources 2>&1)
-assert_contains "echo '$output'" "error loading tracked config file"
-assert_contains "echo '$output'" "intentional metadata discovery failure"
-assert_contains "echo '$output'" "project/package.json"
-assert_not_contains "echo '$output'" "skipping disabled idiomatic tracked config"
+assert_contains_text "$output" "error loading tracked config file"
+assert_contains_text "$output" "intentional metadata discovery failure"
+assert_contains_text "$output" "project/package.json"
+assert_not_contains_text "$output" "skipping disabled idiomatic tracked config"

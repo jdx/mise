@@ -378,6 +378,16 @@ Most helpers take the command as a string:
 | `assert_fail_contains`, `assert_fail_matches`               | `cmd` fails and its output contains `text` or matches `regex`        |
 | `assert_directory_exists`, `assert_directory_not_exists`    | The directory does or does not exist                                 |
 
+To check output that the test captured already, pass it to `assert_text`,
+`assert_contains_text` or `assert_not_contains_text`. Don't pass it back through
+a shell with `assert_contains "echo '$output'"`: a quote in the output ends the
+string, and the rest runs as a command.
+
+```bash
+output="$(mise install 2>&1)"
+assert_contains_text "$output" "installed"
+```
+
 #### Requests to GitHub {#e2e-github-requests}
 
 GitHub limits API requests, and a test run shares that limit with everything

@@ -65,10 +65,10 @@ assert_json "mise run --affected --affected-json 'test:*'" '{
 assert "test ! -e affected.log"
 
 output=$(mise run --affected --affected-explain --force --jobs 1 'test:*')
-assert_contains "echo \"$output\"" "Affected tasks (HEAD~1...HEAD, uncommitted, untracked):"
-assert_contains "echo \"$output\"" "changed source: src/lib.rs"
-assert_contains "echo \"$output\"" "no sources declared"
-assert_contains "echo \"$output\"" "Unaffected tasks:"
+assert_contains_text "$output" "Affected tasks (HEAD~1...HEAD, uncommitted, untracked):"
+assert_contains_text "$output" "changed source: src/lib.rs"
+assert_contains_text "$output" "no sources declared"
+assert_contains_text "$output" "Unaffected tasks:"
 assert "sort affected.log" $'smoke\nunit'
 
 # A negated source pattern keeps its files out.
@@ -142,8 +142,8 @@ assert "sort affected.log" $'ci\ndocs'
 git checkout -q src/lib.rs
 echo changed >>docs/index.md
 output=$(mise run --affected --affected-uncommitted --affected-explain --dry-run 'test:docs')
-assert_contains "echo \"$output\"" "Affected tasks (uncommitted):"
-assert_not_contains "echo \"$output\"" "HEAD~1...HEAD"
+assert_contains_text "$output" "Affected tasks (uncommitted):"
+assert_not_contains_text "$output" "HEAD~1...HEAD"
 git checkout -q docs/index.md
 
 # A task directory reached through a symlink matches the paths Git reports,
@@ -236,8 +236,8 @@ git -C nested commit -qm initial
 echo changed >>src/lib.rs
 echo changed >>nested/lib/a.txt
 output=$(cd nested && mise run --affected --affected-uncommitted --affected-explain --dry-run 'test:unit' ::: inner)
-assert_contains "echo \"$output\"" "changed source: src/lib.rs"
-assert_contains "echo \"$output\"" "changed source: lib/a.txt"
+assert_contains_text "$output" "changed source: src/lib.rs"
+assert_contains_text "$output" "changed source: lib/a.txt"
 git checkout -q src/lib.rs
 
 # A submodule compares the commits its gitlink records, since the parent's
@@ -288,8 +288,8 @@ assert_contains "mise run --affected --affected-committed --affected-explain --d
 git -C sub checkout -q "$sub_new"
 echo new >sub/lib/new.txt
 output=$(mise run --affected --affected-explain --dry-run sub)
-assert_contains "echo \"$output\"" "changed source: sub/lib/a.txt"
-assert_not_contains "echo \"$output\"" "lib/new.txt"
+assert_contains_text "$output" "changed source: sub/lib/a.txt"
+assert_not_contains_text "$output" "lib/new.txt"
 rm sub/lib/new.txt
 git submodule update -q
 

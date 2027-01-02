@@ -23,7 +23,7 @@ assert_contains "MISE_EXPERIMENTAL=true MISE_AGE_KEY=\"$AGE_SECRET_KEY\" mise en
 
 # Test mise env shows decrypted value in list format
 ENV_OUTPUT=$(MISE_EXPERIMENTAL=true MISE_AGE_KEY="$AGE_SECRET_KEY" mise env)
-assert_contains "echo '$ENV_OUTPUT'" "SMALL_SECRET=my-secret-value"
+assert_contains_text "$ENV_OUTPUT" "SMALL_SECRET=my-secret-value"
 
 # Test encrypting a large value (should compress, uses complex TOML format)
 LARGE_VALUE=$(python3 -c 'print("x" * 2000)')
@@ -41,8 +41,8 @@ assert_contains "MISE_EXPERIMENTAL=true MISE_AGE_KEY=\"$AGE_SECRET_KEY\" mise en
 # Test mise env with multiple encrypted variables
 MISE_EXPERIMENTAL=true mise set ANOTHER_SECRET="another-value" --age-encrypt --age-recipient "$AGE_PUBLIC_KEY"
 ENV_BASH=$(MISE_EXPERIMENTAL=true MISE_AGE_KEY="$AGE_SECRET_KEY" mise env -s bash)
-assert_contains "echo '$ENV_BASH'" "export SMALL_SECRET=my-secret-value"
-assert_contains "echo '$ENV_BASH'" "export ANOTHER_SECRET=another-value"
+assert_contains_text "$ENV_BASH" "export SMALL_SECRET=my-secret-value"
+assert_contains_text "$ENV_BASH" "export ANOTHER_SECRET=another-value"
 
 # Test with multiple recipients
 rm -f age2.txt
@@ -98,7 +98,7 @@ if [ -f ~/.ssh/id_ed25519.pub ]; then
   if command -v age >/dev/null 2>&1; then
     # Only test if age CLI is available
     RESULT=$(MISE_EXPERIMENTAL=true mise set SSH_SECRET)
-    assert_contains "echo $RESULT" "ssh-encrypted-secret"
+    assert_contains_text "$RESULT" "ssh-encrypted-secret"
 
     # Test SSH key decryption in mise env
     assert_contains "MISE_EXPERIMENTAL=true mise env | grep SSH_SECRET" "SSH_SECRET=ssh-encrypted-secret"
@@ -148,17 +148,17 @@ MISE_EXPERIMENTAL=true mise set ENCRYPTED_VAR="encrypted-value" --age-encrypt --
 
 # Test mise env shows both correctly
 ENV_ALL=$(MISE_EXPERIMENTAL=true mise env)
-assert_contains "echo '$ENV_ALL'" "PLAIN_VAR=plain-value"
-assert_contains "echo '$ENV_ALL'" "ENCRYPTED_VAR=encrypted-value"
+assert_contains_text "$ENV_ALL" "PLAIN_VAR=plain-value"
+assert_contains_text "$ENV_ALL" "ENCRYPTED_VAR=encrypted-value"
 
 # Test shell-specific output formats
 ENV_BASH=$(MISE_EXPERIMENTAL=true mise env -s bash)
-assert_contains "echo '$ENV_BASH'" "export PLAIN_VAR=plain-value"
-assert_contains "echo '$ENV_BASH'" "export ENCRYPTED_VAR=encrypted-value"
+assert_contains_text "$ENV_BASH" "export PLAIN_VAR=plain-value"
+assert_contains_text "$ENV_BASH" "export ENCRYPTED_VAR=encrypted-value"
 
 ENV_FISH=$(MISE_EXPERIMENTAL=true mise env -s fish)
-assert_contains "echo '$ENV_FISH'" "set -gx PLAIN_VAR plain-value"
-assert_contains "echo '$ENV_FISH'" "set -gx ENCRYPTED_VAR encrypted-value"
+assert_contains_text "$ENV_FISH" "set -gx PLAIN_VAR plain-value"
+assert_contains_text "$ENV_FISH" "set -gx ENCRYPTED_VAR encrypted-value"
 
 # Test --prompt flag with age encryption
 rm -f mise.toml

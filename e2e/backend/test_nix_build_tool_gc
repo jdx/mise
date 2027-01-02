@@ -29,11 +29,11 @@ mkdir -p "$records/.removing-aaaaaaaaaaaaaaaa-store/pkg"
 gc >/dev/null 2>&1 --dry-run # It may note which store objects are unused.
 before=$(list)
 out=$(gc --dry-run)
-assert_contains "echo '$out'" "[dryrun] what only the build of /nix/store/"
-assert_contains "echo '$out'" "[dryrun] folders that an interrupted cleanup left: 1"
+assert_contains_text "$out" "[dryrun] what only the build of /nix/store/"
+assert_contains_text "$out" "[dryrun] folders that an interrupted cleanup left: 1"
 [[ $(list) == "$before" ]] || fail "the dry run changed something: $(diff <(echo "$before") <(list))"
 out=$(gc)
-assert_contains "echo '$out'" "removing what only the build of /nix/store/"
+assert_contains_text "$out" "removing what only the build of /nix/store/"
 [[ $(inputs) == 0 ]] || fail "the inputs are still there"
 [[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
 assert_contains "MISE_AUTO_INSTALL=0 mise x -- sample" "sample 5.0"
@@ -50,7 +50,7 @@ inode=$(stat -c %i "$nix_tmp/saved")
 gc >/dev/null
 mv "$nix_tmp/saved" "$records/.removing-$(basename "$work")-store-$inode"
 assert_succeed "mise install --force"
-assert_not_contains "echo '$(gc)'" "cannot clean up local Nix builds"
+assert_not_contains_text "$(gc)" "cannot clean up local Nix builds"
 [[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
 assert_contains "MISE_AUTO_INSTALL=0 mise x -- sample" "sample 7.0"
 assert_succeed "mise uninstall nix:sample@7.0"
@@ -82,7 +82,7 @@ mv "$nix_tmp/away" "$nix_tmp/disk"
 assert_contains "$installed/bin/sample" "sample 9.0"
 assert_succeed "mise uninstall nix:sample@9.0"
 used 8
-assert_contains "echo '$(gc)'" "mise-e2e-sample-9.0, as nothing used it for 7 days"
+assert_contains_text "$(gc)" "mise-e2e-sample-9.0, as nothing used it for 7 days"
 unset MISE_INSTALL_LAYOUT MISE_INSTALL_STORE_DIR
 
 # The first versions with built tools didn't record that folder. No other version is installed.
@@ -100,7 +100,7 @@ assert_contains "MISE_AUTO_INSTALL=0 mise x -- sample" "sample 8.0"
 assert_succeed "mise uninstall nix:sample@8.0"
 [[ ! -e $MISE_DATA_DIR/installs/nix-sample ]] || rm -r "$MISE_DATA_DIR/installs/nix-sample"
 used 8
-assert_contains "echo '$(gc)'" "mise-e2e-sample-8.0, as nothing used it for 7 days"
+assert_contains_text "$(gc)" "mise-e2e-sample-8.0, as nothing used it for 7 days"
 want 4.0
 assert_succeed "mise install"
 want 5.0
@@ -111,14 +111,14 @@ gc >/dev/null # What only building them needed.
 assert_succeed "mise uninstall nix:sample@5.0"
 kept=$(outputs)
 used 6
-assert_not_contains "echo '$(gc)'" "sample-"
+assert_not_contains_text "$(gc)" "sample-"
 [[ $(outputs) == "$kept" ]] || fail "$(outputs) instead of $kept"
 used 8
 before=$(list)
-assert_contains "echo '$(gc --dry-run)'" "mise-e2e-sample-5.0, as nothing used it for 7 days"
+assert_contains_text "$(gc --dry-run)" "mise-e2e-sample-5.0, as nothing used it for 7 days"
 [[ $(list) == "$before" ]] || fail "the dry run changed something: $(diff <(echo "$before") <(list))"
-assert_contains "echo '$(gc)'" "mise-e2e-sample-5.0, as nothing used it for 7 days"
-assert_not_contains "echo '$(outputs)'" "5.0"
+assert_contains_text "$(gc)" "mise-e2e-sample-5.0, as nothing used it for 7 days"
+assert_not_contains_text "$(outputs)" "5.0"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"
 assert_fail "MISE_OFFLINE=1 mise install"
 assert_succeed "mise install"
@@ -148,7 +148,7 @@ unused_for 6
 gc >/dev/null
 [[ $(inputs) != 0 ]] || fail "the inputs were removed too early"
 unused_for 8
-assert_contains "echo '$(gc)'" "mise-e2e-sample-6.0, as no installed tool uses it"
+assert_contains_text "$(gc)" "mise-e2e-sample-6.0, as no installed tool uses it"
 [[ $(inputs) == 0 ]] || fail "the inputs of an uninstalled tool are still there"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"
 
@@ -162,7 +162,7 @@ if [[ $EUID != 0 ]]; then
   assert_fail_contains "mise nix store gc --dry-run" "$bad"
   out=$(gc)
   chmod 700 "$bad"
-  assert_contains "echo '$out'" "removing what only the build of /nix/store/"
+  assert_contains_text "$out" "removing what only the build of /nix/store/"
   [[ $good != *"Nix objects"* || $out == *"Nix objects"* ]] || fail "no store cleanup: $out"
   [[ $(inputs) == 0 ]] || fail "the inputs of another tool are still there"
 fi
@@ -171,9 +171,9 @@ fi
 want 9.0
 assert_succeed "mise install"
 assert_succeed "mise uninstall nix:sample@9.0"
-assert_not_contains "echo '$(gc)'" "sample-9.0, as"
-assert_contains "echo '$(gc --now --dry-run)'" "mise-e2e-sample-9.0, as no --out-link or installed tool needs it"
-assert_contains "echo '$(outputs)'" "9.0"
+assert_not_contains_text "$(gc)" "sample-9.0, as"
+assert_contains_text "$(gc --now --dry-run)" "mise-e2e-sample-9.0, as no --out-link or installed tool needs it"
+assert_contains_text "$(outputs)" "9.0"
 gc --now >/dev/null
-assert_not_contains "echo '$(outputs)'" "9.0"
+assert_not_contains_text "$(outputs)" "9.0"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"

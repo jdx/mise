@@ -98,8 +98,8 @@ assert "cat ~/runners/runner-3/.env" "edited"
 
 # A local run has no inventory vars, so the default gives one copy.
 status=$(mise bootstrap files status 2>&1)
-assert_contains "echo '$status'" "runners/runner/.env"
-assert_not_contains "echo '$status'" "runners/runner-2"
+assert_contains_text "$status" "runners/runner/.env"
+assert_not_contains_text "$status" "runners/runner-2"
 
 # for_each that is not a count or a list warns and declares nothing.
 cd .. || exit 1

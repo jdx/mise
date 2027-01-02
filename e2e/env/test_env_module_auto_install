@@ -26,4 +26,4 @@ assert "echo $EXIT_CODE" "0"
 assert_directory_exists "$AUTO_PLUGIN_DIR"
 
 # Verify the env variable was set correctly by the plugin
-assert_contains "echo $OUTPUT" "MISE_SAMPLE_ENV_KEY=foobar"
+assert_contains_text "$OUTPUT" "MISE_SAMPLE_ENV_KEY=foobar"
