@@ -499,6 +499,9 @@ impl BootstrapAsUser {
                 "MISE_GLOBAL_CONFIG_FILE",
                 ceiling.join("no-global-config.toml"),
             )
+            // without that config, the dotfiles the account tracks look
+            // untracked, and a checkpoint would record them as removed
+            .env("MISE_HISTORY_ENABLED", "false")
             .status()
             .wrap_err("running mise bootstrap")?;
         let Some(part) = &self.part else {
