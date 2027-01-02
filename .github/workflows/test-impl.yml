@@ -37,7 +37,8 @@ on:
         required: false
       FORGEJO_TOKEN:
         required: false
-      MISE_GH_TOKEN:
+      # No permissions, only a higher rate limit. Never the release token.
+      MISE_CI_GH_TOKEN:
         required: false
 
 permissions:
@@ -51,8 +52,8 @@ env:
   MISE_EXPERIMENTAL: 1
   MISE_LOCKFILE: 1
   RUST_BACKTRACE: 1
-  MISE_GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  MISE_GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
   FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
 
 jobs:
