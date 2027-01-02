@@ -228,7 +228,7 @@ mod tests {
                         .success()
                 );
                 let upstream = isolated_git(&checkout)
-                    .args(["rev-parse", "--symbolic-full-name", "@{upstream}"])
+                    .args(["for-each-ref", "--format=%(upstream)", "refs/heads/live"])
                     .stdout(Stdio::piped())
                     .output()
                     .await?;
