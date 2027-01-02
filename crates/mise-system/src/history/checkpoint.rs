@@ -2653,6 +2653,10 @@ mod tests {
         for (directory, mode) in [(&home, 0o700), (&private, 0o700), (&public, 0o755)] {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
         }
+        // a umask such as 002 would leave other bits, which are recorded
+        for file in [&settings, &notes] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let policy = FilePolicy::for_mode(FileMode::Track);
         let mut walk = Walk {
             entries: vec![
@@ -2686,6 +2690,7 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         let config = config_dir.join("config.toml");
         std::fs::write(&config, "").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
         for directory in [home.join(".config"), config_dir.clone()] {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -2717,6 +2722,7 @@ mod tests {
         let parent_path = normalize(parent.path());
         let settings = parent_path.join("settings.json");
         std::fs::write(&settings, "{}")?;
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o644))?;
         std::fs::set_permissions(&parent_path, std::fs::Permissions::from_mode(0o700))?;
         let entry = TrackedEntry::new(
             settings.clone(),
@@ -2787,6 +2793,9 @@ mod tests {
         let second = manual.join("second");
         std::fs::write(&first, "saved")?;
         std::fs::write(&second, "saved")?;
+        for file in [&first, &second] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
+        }
         std::fs::set_permissions(&parent_path, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&manual, std::fs::Permissions::from_mode(0o700))?;
         let mut policy = FilePolicy::for_mode(FileMode::Track);

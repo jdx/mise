@@ -7377,7 +7377,13 @@ mod tests {
         let (real, top) = (temp.path().join("real"), temp.path().join("top"));
         fs::create_dir_all(real.join("directory")).unwrap();
         fs::write(real.join("file"), "content").unwrap();
-        fs::set_permissions(real.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
+        for (path, mode) in [
+            (real.clone(), 0o755),
+            (real.join("directory"), 0o755),
+            (real.join("file"), 0o644),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
         std::os::unix::fs::symlink(&real, &top).unwrap();
 
         let path = |name: &str| top.join(name).to_string_lossy().into_owned();
