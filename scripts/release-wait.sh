@@ -9,12 +9,17 @@ repo="${GITHUB_REPOSITORY:?}"
 pause="${RELEASE_WAIT_SECONDS:-120}"
 checks=(test-ci registry-ci release)
 
+export GH_API_RETRY_SECONDS="${GH_API_RETRY_SECONDS:-10}"
+# shellcheck source=scripts/gh-api-retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gh-api-retry.sh"
+
 fail() {
 	echo "::error::$1"
 	exit 1
 }
 
-# One failed request must not end hours of waiting. What it printed is dropped,
+# One failed request must not end hours of waiting, and neither must an exhausted
+# quota, which can take an hour to come back. What it printed is dropped,
 # because gh also prints the body of an error.
 retry() {
 	local attempt answer
@@ -23,7 +28,7 @@ retry() {
 			printf '%s\n' "$answer"
 			return
 		fi
-		[[ $attempt == 5 ]] || sleep "${RELEASE_WAIT_RETRY_SECONDS:-30}"
+		[[ $attempt == 5 ]] || wait_before_retry "$attempt"
 	done
 	return 1
 }

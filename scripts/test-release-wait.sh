@@ -13,6 +13,7 @@ cat >"$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$2" in
+rate_limit) cat "$ANSWERS/quota" && exit ;;
 *check_name=*) name="${2#*check_name=}" && file="$ANSWERS/${name%%&*}" ;;
 */releases*) file="$ANSWERS/releases" ;;
 */actions/workflows/release.yml/runs*) file="$ANSWERS/runs" ;;
@@ -31,10 +32,11 @@ chmod +x "$work/bin/gh"
 
 run() {
 	ANSWERS="$work/answers" PATH="$work/bin:$PATH" GITHUB_REPOSITORY=example/none \
-		RELEASE_WAIT_SECONDS=0 RELEASE_WAIT_RETRY_SECONDS=0 "$wait_script" "$@" >"$work/out" 2>&1
+		RELEASE_WAIT_SECONDS=0 GH_API_RETRY_SECONDS=0 "$wait_script" "$@" >"$work/out" 2>&1
 }
 answers() {
 	rm -rf "$work/answers" && mkdir "$work/answers"
+	echo "100 0" >"$work/answers/quota"
 	for name in test-ci registry-ci release; do runs success >"$work/answers/$name"; done
 }
 # Check runs with these conclusions. "running" has none yet.
@@ -79,6 +81,17 @@ fails "release failed" checks "$commit"
 answers
 runs cancelled success >"$work/answers/release"
 passes checks "$commit"
+
+# An exhausted quota is waited out.
+answers
+{ echo error && runs success; } >"$work/answers/release"
+echo "0 110" >"$work/answers/quota"
+echo 'echo 100' >"$work/bin/date"
+echo 'echo "slept $1" >&2' >"$work/bin/sleep"
+chmod +x "$work/bin/date" "$work/bin/sleep"
+passes checks "$commit"
+rm "$work/bin/date" "$work/bin/sleep"
+grep -q "slept 15" "$work/out"
 
 answers
 echo error >"$work/answers/test-ci"

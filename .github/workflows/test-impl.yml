@@ -946,6 +946,9 @@ jobs:
           - run: bash scripts/test-release-preview.sh
           - run: mise run test:release-prebuilt
           - run: bash scripts/test-release-wait.sh
+          - run: bash scripts/test-release-windows-run.sh
+            # Release PRs check out a frozen head that may predate this script.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-release-windows-run.sh') != '' }}
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           - run: mise x -- node --test .github/test-ci-routing.mjs
