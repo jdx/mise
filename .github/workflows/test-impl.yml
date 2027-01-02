@@ -1255,7 +1255,7 @@ jobs:
 
   test-ci:
     permissions: {}
-    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 1
     needs:
       - classify-changes
