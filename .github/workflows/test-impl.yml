@@ -1116,7 +1116,7 @@ jobs:
           retry_wait_seconds: 30
           max_attempts: 2
           shell: pwsh
-          command: pwsh e2e-win\run.ps1
+          command: pwsh e2e-win\ci.ps1
 
   test-ci:
     permissions: {}
