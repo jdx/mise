@@ -69,6 +69,10 @@ Concurrent scans can race before GitHub shows the jobs. A run waiting for
 Bamboo's or elm's answer does not count as a Boat job yet, which widens that race.
 There is no atomic reservation.
 
+`LINUX_SLOTS` (1–9, default 2) is the number of registered runners on each of
+Bamboo and elm. Raise it only after registering more. Lint also tries Bamboo
+after the build, then uses GitHub or Namespace.
+
 For a pilot, compare one to three ordinary trusted PR builds to similar
 Namespace builds. Record queue delay, cold compile time, artifact availability,
 downstream results and dashboard cost. Check rustup setup, the mbx action,

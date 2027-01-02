@@ -34,9 +34,9 @@ class Overflow(unittest.TestCase):
             "jobs/2": self.job.copy(),
         }
 
-    def choose(self, number=10, now=601):
+    def choose(self, number=10, now=601, **options):
         with redirect_stdout(StringIO()):
-            return route(number, now, self.pages.__getitem__)
+            return route(number, now, self.pages.__getitem__, **options)
 
     def test_boundary_and_recovery(self):
         self.assertEqual(self.choose(now=600), {})
@@ -94,6 +94,27 @@ class Overflow(unittest.TestCase):
         self.assertTrue(callers)
         for caller in callers:
             self.assertLessEqual({f"{caller} / lint", f"{caller} / e2e"}, CHECKS)
+
+    def test_bamboo(self):
+        build = dict(
+            self.job,
+            id=3,
+            name="maintainer / build-ubuntu / local-build",
+            labels=["jdx-linux-trusted-v1"],
+        )
+        self.jobs.update(total_count=2, jobs=[self.job, build])
+        overflow = {"lint": 0, "e2e": 5}
+        for status in ("queued", "in_progress"):
+            build["status"] = status
+            self.assertEqual(self.choose(bamboo_slots=1), overflow)
+            self.assertEqual(
+                self.choose(bamboo_slots=2), {"bamboo": True, **overflow}
+            )
+            # Bamboo is worth trying without a wait on Namespace too.
+            self.assertEqual(self.choose(now=600, bamboo_slots=2), {"bamboo": True})
+        build["status"] = "completed"
+        self.assertEqual(self.choose(bamboo_slots=1), {"bamboo": True, **overflow})
+        self.assertEqual(self.choose(bamboo_slots=0), overflow)
 
     def test_unrelated(self):
         for name in (
