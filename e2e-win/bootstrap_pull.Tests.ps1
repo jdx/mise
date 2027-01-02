@@ -228,8 +228,10 @@ static class StandIn {
             $LASTEXITCODE | Should -Be 0 -Because $ran
             $exe = Join-Path $target 'mise\mise.exe'
             & $exe --version | Should -Match 'windows'
-            # a second run keeps it
-            $ran = Invoke-Commands $script
+            # a second run keeps it, whatever version the window has set
+            $version = $env:MISE_VERSION
+            $env:MISE_VERSION = 'v0.0.1'
+            try { $ran = Invoke-Commands $script } finally { $env:MISE_VERSION = $version }
             $LASTEXITCODE | Should -Be 0 -Because $ran
 
             icacls $exe /grant '*S-1-5-32-545:M' | Out-Null

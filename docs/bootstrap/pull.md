@@ -326,6 +326,7 @@ foreach ($path in $dir, "$dir\mise.exe") {
 $tmp = "$dir\tmp-$([guid]::NewGuid())"
 [void][IO.Directory]::CreateDirectory($tmp, $acl)
 $env:TEMP = $env:TMP = $tmp
+$env:MISE_VERSION = $null # the newest, also where the commands above set one
 $env:MISE_INSTALL_PATH = "$dir\mise.exe"
 $env:MISE_INSTALL_MODIFY_PATH = '0'
 $env:MISE_INSTALL_HELP = '0'
