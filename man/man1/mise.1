@@ -288,7 +288,7 @@ Write mise activation into the configured shell startup files
 Show the state of the configured shell activation
 .TP
 \fBbootstrap offer\fR
-Help a computer running mise bootstrap setup fetch its project once
+Help a computer running mise bootstrap setup fetch a project or enroll for updates
 .TP
 \fBbootstrap packages\fR
 Manage packages from `[bootstrap.packages]`
@@ -358,6 +358,9 @@ Show whether declared package manager plugins are installed and whether their gi
 .TP
 \fBbootstrap pull\fR
 Keep this host converged with a configuration repository as root or SYSTEM
+.TP
+\fBbootstrap pull key\fR
+Create or show the public half of a repository\-specific GitHub deploy key
 .TP
 \fBbootstrap pull install\fR
 Pin a repository and its signers, and install the service that applies it
@@ -2902,7 +2905,7 @@ Exit with status 1 if any activation differs
 mise bootstrap mise\-shell\-activate status \-\-missing
 .RE
 .SH "MISE BOOTSTRAP OFFER"
-Help a computer running mise bootstrap setup fetch its project once
+Help a computer running mise bootstrap setup fetch a project or enroll for updates
 
 On Linux and macOS. Approve a single read\-only GitHub repository or select a local directory to send. The GitHub credential stays here.
 .PP
@@ -2922,6 +2925,9 @@ Use this iroh relay instead of the public relays (implies \-\-internet)
 .TP
 \fB\-\-rendezvous\fR \fI<WSS_URL>\fR
 Use a short invitation and try direct via Cloudflare STUN before relaying
+.TP
+\fB\-\-signer\fR \fI<FILE>\fR
+SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)
 .TP
 \fB\-\-exclude\fR \fI<GLOB>\fR
 Exclude an additional glob from a local project snapshot
@@ -3702,6 +3708,24 @@ See https://mise.jdx.dev/bootstrap/pull.html.
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE BOOTSTRAP PULL KEY"
+Create or show the public half of a repository\-specific GitHub deploy key
+
+Run as root before installing the service. Register the printed key as read\-only in the repository's Settings > Deploy keys. Repeating this command prints the same key. The private key stays in the pull directory.
+.PP
+\fBUsage:\fR mise bootstrap pull key [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-repo\fR \fI<OWNER/REPO>\fR
+GitHub repository name without the .git suffix
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Pull directory
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP PULL INSTALL"
 Pin a repository and its signers, and install the service that applies it
 
@@ -3734,6 +3758,17 @@ head. Different `\-\-env` or `\-\-user` values apply the current commit again.
 The repository to apply: an HTTPS or SSH URL, or a local path
 
 Required the first time; installing again keeps the pinned one.
+.TP
+\fB\-\-deploy\-key\fR
+Use the identity created by mise bootstrap pull key for this GitHub SSH URL
+.TP
+\fB\-\-deploy\-key\-id\fR \fI<DEPLOY_KEY_ID>\fR
+GitHub deploy key ID to show in status and removal instructions
+.TP
+\fB\-\-review\fR
+Preview a new installation and ask before enabling the service on Linux or macOS
+
+Requires \-\-deploy\-key and conflicts with \-\-no\-service. Verifies commit signatures unless explicitly disabled.
 .TP
 \fB\-\-ref\fR \fI<REF>\fR
 The branch to follow, or a full ref such as `refs/tags/live`
@@ -3912,6 +3947,9 @@ stays on the host either way.
 .TP
 \fB\-\-dir\fR \fI<DIR>\fR
 Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-deploy\-key\fR \fI<OWNER/REPO>\fR
+Remove only an unused local deploy key, leaving the service alone
 .TP
 \fB\-\-purge\fR
 Also delete the pull directory: the pin, state, log and checkout
@@ -4858,7 +4896,7 @@ mise bootstrap settings status git \-\-missing
 .SH "MISE BOOTSTRAP SETUP"
 Receive and review a project from a computer running mise bootstrap offer
 
-On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. One\-time access is the default. Use \-\-pull to review and install automatic updates as root.
 .PP
 \fBUsage:\fR mise bootstrap setup [OPTIONS]
 .PP
@@ -4869,13 +4907,27 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
 Fetch this GitHub repository, skipping the source questions
 .TP
 \fB\-\-branch\fR \fI<REF>\fR
-Fetch this branch or tag instead of the default branch
+Fetch a branch or tag
+
+One\-time setup follows the repository default branch. Recurring pulls default to main and treat short names as branches. For a tag with \-\-pull, use the full ref, such as refs/tags/live.
 .TP
 \fB\-\-local\fR
 Receive a local snapshot, skipping the source questions
 .TP
 \fB\-\-plan\fR
 Print both computers' commands as JSON without pairing. Use with \-\-repo or \-\-local.
+.TP
+\fB\-\-pull\fR
+Enroll in recurring GitHub updates using a root\-owned mise executable
+.TP
+\fB\-\-interval\fR \fI<DURATION>\fR
+Check for updates this often (default 30m, minimum 1m)
+.TP
+\fB\-\-user\fR \fI<NAME>\fR
+Account to act for during updates (defaults to the current user)
+.TP
+\fB\-\-skip\-signature\-verification\fR
+Let everyone who can update the ref run code as root
 .TP
 \fB\-\-internet\fR
 Use iroh's public relays to connect across networks with a pasted invitation

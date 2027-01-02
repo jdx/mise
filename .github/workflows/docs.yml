@@ -59,7 +59,7 @@ jobs:
       actions: read
     uses: $/.github/workflows/docs-impl.yml
     with:
-      trusted: true
+      runner-policy: maintainer
       rerender-showreel: ${{ inputs.rerender-showreel || false }}
       deploy: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main') }}
     # Ordinary pull requests use the read-only job token.
@@ -87,7 +87,7 @@ jobs:
       actions: read
     uses: $/.github/workflows/docs-impl.yml
     with:
-      trusted: false
+      runner-policy: hosted
 
   docs:
     name: docs

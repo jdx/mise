@@ -43,7 +43,7 @@ echo secret >"$second/.secret"
 assert_succeed "b dot save"
 assert_succeed "b dot sync"
 second_blob="$(git --git-dir="$origin" rev-parse main:home/.secret)"
-assert_not_contains "echo $second_blob" "$first_blob"
+assert_not_contains_text "$second_blob" "$first_blob"
 
 # the first machine still caches its own ciphertext for this content
 assert_succeed "mise dot sync"

@@ -32,8 +32,8 @@ assert_contains \
   "restored outputs from cache"
 assert "wc -l < runs.txt | tr -d ' '" "2"
 output=$(PROFILE=seed mise run --task-cache read-only build 2>&1)
-assert_contains "echo \"$output\"" "restored outputs from cache"
-assert_not_contains "echo \"$output\"" "sources up-to-date, skipping"
+assert_contains_text "$output" "restored outputs from cache"
+assert_not_contains_text "$output" "sources up-to-date, skipping"
 assert "wc -l < runs.txt | tr -d ' '" "2"
 
 # Read-only misses execute without publishing a new artifact. Naked task

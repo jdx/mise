@@ -20,9 +20,9 @@ show_all_files = true
 TOML
 
 output=$(mise bootstrap macos defaults status --json)
-assert_contains "echo '$output'" '"com.apple.screencapture"'
-assert_contains "echo '$output'" '"AppleShowAllFiles"'
-assert_contains "echo '$output'" '"tilesize"'
+assert_contains_text "$output" '"com.apple.screencapture"'
+assert_contains_text "$output" '"AppleShowAllFiles"'
+assert_contains_text "$output" '"tilesize"'
 # the new spelling's autohide = true wins over the deprecated autohide = false
 assert "echo '$output' | jq -c '[.macos_defaults.entries[] | select(.key == \"autohide\") | .value]'" '[true]'
 

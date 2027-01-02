@@ -35,7 +35,7 @@ touch "$shared"
 # Nor is the record that a mise of another version leaves used.
 forget() { rm "$MISE_NIX_ROOT"/runtime/shells/*.command.json; }
 old=$(JDIX_TEST_OLD_FHS_START=1 bash -c "$script")
-assert_not_contains "echo '$old'" "/r/"
+assert_not_contains_text "$old" "/r/"
 if [[ $(bash -c "$adapted '$old'") == 0 ]]; then
   export MISE_OFFLINE=1
   forget
@@ -52,7 +52,7 @@ if [[ $(bash -c "$adapted '$old'") == 0 ]]; then
   rm "$shared"
   forget
   new=$(bash -c "$script")
-  assert_contains "echo '$new'" "/r/"
+  assert_contains_text "$new" "/r/"
   assert "$adapted '$new'" "1"
   assert "$adapted '$old' || true" "0"
   assert "$script" "$new"

@@ -90,6 +90,6 @@ assert "env -i HOME='$PWD/empty' PATH='$PWD/empty' CLAUDE_ENV_FILE='$CLAUDE_ENV_
 skill="$plugin/skills/mise/SKILL.md"
 assert "grep '^description:' '$skill'" "$(grep '^description:' "$ROOT/skills/mise/SKILL.md")"
 list="$(grep -o 'mise --cd / skills[^`]*' "$skill" | head -1)"
-assert "echo '$list'" "mise --cd / skills ls --json"
+assert_text "$list" "mise --cd / skills ls --json"
 path="$(cd project && MISE_TRUSTED_CONFIG_PATHS='' $list | jq -r '.[] | select(.name == "mise").path')"
 assert "test -s '$path/SKILL.md' && test -s '$path/docs/index.md' && echo ok" "ok"

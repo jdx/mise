@@ -212,11 +212,18 @@ pub use mise_config::dotfiles::DotfilesTomlConfig;
 /// merge.
 pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
     let lower = std::mem::take(base);
-    insert_dotted_keys(base, None, lower);
-    insert_dotted_keys(base, None, higher);
+    let mut insert = |key, value| {
+        base.insert(key, value);
+    };
+    for_each_setting(None, lower, &mut insert);
+    for_each_setting(None, higher, &mut insert);
 }
 
-fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::Table) {
+fn for_each_setting(
+    prefix: Option<&str>,
+    table: toml::Table,
+    insert: &mut impl FnMut(String, toml::Value),
+) {
     for (key, value) in table {
         let key = match prefix {
             Some(prefix) => format!("{prefix}.{key}"),
@@ -224,13 +231,30 @@ fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::
         };
         match value {
             toml::Value::Table(table) if !table.is_empty() => {
-                insert_dotted_keys(out, Some(&key), table)
+                for_each_setting(Some(&key), table, insert)
             }
             value => {
-                out.insert(key, value);
+                insert(key, value);
             }
         }
     }
+}
+
+/// Fold every spelling of a plugin name into one section over the lower-priority values.
+fn merge_plugin_settings(
+    settings: &mut IndexMap<String, toml::Table>,
+    id: String,
+    mut merged: toml::Table,
+    merge: fn(&mut toml::Table, toml::Table),
+) {
+    settings.retain(|name, table| {
+        if plugin_identity(name) != id {
+            return true;
+        }
+        merge(&mut merged, std::mem::take(table));
+        false
+    });
+    settings.insert(id, merged);
 }
 
 fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
@@ -282,28 +306,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
-        for (key, value) in lower.packages {
-            match self.packages.entry(key) {
-                indexmap::map::Entry::Occupied(mut own) => {
-                    // an entry whose selectors do not match is as if it were not there
-                    if value.is_skip() && !skip_applies(&value) {
-                        continue;
-                    }
-                    if own.get().is_skip() && !skip_applies(own.get()) {
-                        own.insert(value);
-                    } else if own.get().is_skip() && !self.bound_skips.contains(own.key()) {
-                        inherit_skip_names(own.get_mut(), &value);
-                        // a lower skip without names says nothing about them
-                        if !value.is_skip() {
-                            self.bound_skips.insert(own.key().clone());
-                        }
-                    }
-                }
-                indexmap::map::Entry::Vacant(slot) => {
-                    slot.insert(value);
-                }
-            }
-        }
+        merge_packages_below(self, lower.packages, |_| {});
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
@@ -345,18 +348,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
             };
             let mut merged = toml::Table::new();
             merge_settings_table(&mut merged, shared);
-            let own: Vec<String> = self
-                .settings
-                .keys()
-                .filter(|name| plugin_identity(name) == id)
-                .cloned()
-                .collect();
-            for name in own {
-                if let Some(own) = self.settings.shift_remove(&name) {
-                    merge_settings_table(&mut merged, own);
-                }
-            }
-            self.settings.insert(id, merged);
+            merge_plugin_settings(&mut self.settings, id, merged, merge_settings_table);
         }
         // hooks add up across files, the shared commands running first
         for (phase, shared) in lower.hooks {
@@ -1595,6 +1587,38 @@ fn merge_package_configs<'a>(
     merged
 }
 
+fn merge_packages_below(
+    config: &mut BootstrapTomlConfig,
+    lower: IndexMap<String, PackageTomlConfig>,
+    mut on_collision: impl FnMut(&str),
+) {
+    for (key, value) in lower {
+        match config.packages.entry(key) {
+            indexmap::map::Entry::Occupied(mut own) => {
+                // an entry whose selectors do not match is as if it were not there
+                if value.is_skip() && !skip_applies(&value) {
+                    continue;
+                }
+                if own.get().is_skip() && !skip_applies(own.get()) {
+                    own.insert(value);
+                    continue;
+                }
+                on_collision(own.key());
+                if own.get().is_skip() && !config.bound_skips.contains(own.key()) {
+                    inherit_skip_names(own.get_mut(), &value);
+                    // a lower skip without names says nothing about them
+                    if !value.is_skip() {
+                        config.bound_skips.insert(own.key().clone());
+                    }
+                }
+            }
+            indexmap::map::Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+        }
+    }
+}
+
 /// A skip still names the package the entry it replaces did.
 fn inherit_skip_names(skip: &mut PackageTomlConfig, lower: &PackageTomlConfig) {
     if let PackageTomlConfig::Options(skip) = skip
@@ -1651,7 +1675,7 @@ fn skipped_identities_for_target(
 }
 
 /// Whether a `skip = true` entry's `os` and `env` selectors select this run.
-fn skip_applies(package: &PackageTomlConfig) -> bool {
+pub fn skip_applies(package: &PackageTomlConfig) -> bool {
     let env_applies = match package {
         PackageTomlConfig::Options(options) if !options.env.is_empty() => {
             package.is_env_supported(crate::host::mise_env_with_auto())
@@ -3876,15 +3900,19 @@ fn is_same_package_name(manager: &str, a: &str, b: &str) -> bool {
     a == b || (manager == "winget" && a.eq_ignore_ascii_case(b))
 }
 
+/// Hashable form of the comparison in `is_same_package`.
+fn package_identity(key: &str) -> String {
+    match key.split_once(':') {
+        Some(("winget", name)) => format!("winget:{}", name.to_ascii_lowercase()),
+        Some((manager, name)) => format!("{}:{name}", manager.replace('_', "-")),
+        None => key.to_owned(),
+    }
+}
+
 /// Whether two `<manager>:<package>` keys name the same package, as `brew_cask:firefox` and
 /// `brew-cask:firefox` do. WinGet IDs are case-insensitive.
 pub fn is_same_package(a: &str, b: &str) -> bool {
-    match (a.split_once(':'), b.split_once(':')) {
-        (Some((a_mgr, a_name)), Some((b_mgr, b_name))) => {
-            is_same_manager(a_mgr, b_mgr) && is_same_package_name(a_mgr, a_name, b_name)
-        }
-        _ => a == b,
-    }
+    a == b || package_identity(a) == package_identity(b)
 }
 
 fn resolve_managers(

@@ -49,8 +49,8 @@ expect "variables that differ between shells" reused one SHLVL=7 TRACEPARENT=x
 
 # Only tools and [env] are printed, and only the owner can read what is kept.
 out="$(cd project && mise hook-env -s bash --env-only)"
-assert_contains "echo '${out//\'/}'" "PROBE"
-assert_not_contains "echo '${out//\'/}'" "probe_alias"
+assert_contains_text "$out" "PROBE"
+assert_not_contains_text "$out" "probe_alias"
 assert "test -e hooks || echo none" "none"
 assert "set -o pipefail; ls -ld sessions sessions/* | cut -c5-10 | sort -u" "------"
 

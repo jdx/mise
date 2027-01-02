@@ -37,7 +37,7 @@ cat >plain/mise.toml <<'EOF2'
 EOF2
 mise -C plain install
 plain_dir="$(mise -C plain where npm:cowsay)"
-assert_not_contains "echo '$plain_dir/'" "$install_dir/"
+assert_not_contains_text "$plain_dir/" "$install_dir/"
 assert_fail "mise x -- node resolve.js '$plain_dir' semver"
 assert "mise where npm:cowsay" "$install_dir"
 

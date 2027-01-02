@@ -116,6 +116,31 @@ fn warn_once(message: String) {
     }
 }
 
+/// Expand the declaring file first, then its includes in priority order.
+fn ranked_blocks(repeat: &IndexMap<String, RepeatTomlConfig>) -> Vec<(&String, &RepeatTomlConfig)> {
+    let mut blocks: Vec<_> = repeat
+        .iter()
+        .flat_map(|(name, block)| {
+            block
+                .included
+                .iter()
+                .chain(std::iter::once(block))
+                .map(move |block| (name, block))
+        })
+        .collect();
+    blocks.sort_by_key(|(_, block)| block.rank);
+    blocks
+}
+
+/// Keep the spelling already declared in the file for manager aliases and WinGet IDs.
+fn package_spellings(bootstrap: &BootstrapTomlConfig) -> std::collections::HashMap<String, String> {
+    bootstrap
+        .packages
+        .keys()
+        .map(|key| (crate::package_identity(key), key.clone()))
+        .collect()
+}
+
 /// [`expand`] against an explicit context, returning the warnings and the errors of the blocks
 /// that could not be expanded instead of printing them. A block with an error adds nothing.
 fn expand_with(
@@ -126,27 +151,42 @@ fn expand_with(
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
     let mut errors = vec![];
-    // blocks expand in the order of the files that declared them, the file's own first, so a
-    // higher-priority file's copies win
-    let mut blocks = vec![];
-    for (name, mut block) in std::mem::take(&mut bootstrap.repeat) {
-        for included in std::mem::take(&mut block.included) {
-            blocks.push((name.clone(), included));
-        }
-        blocks.push((name, block));
-    }
-    blocks.sort_by_key(|(_, block)| block.rank);
-    for (name, block) in blocks {
+    let mut spellings = None;
+    let repeat = std::mem::take(&mut bootstrap.repeat);
+    for (name, block) in ranked_blocks(&repeat) {
         let included = block.rank > 0;
         let mut unknown = vec![];
-        match expand_block(&name, &block, ctx, config_path, &mut unknown) {
-            Ok(generated) => {
+        match expand_block(name, block, ctx, config_path, &mut unknown) {
+            Ok(mut generated) => {
                 for field in unknown {
                     warnings.push(format!(
                         "unknown field in {display}: bootstrap.repeat.{name}.{field}"
                     ));
                 }
-                let both = add_entries(&mut bootstrap, generated);
+                // Settings plugins compare dotted keys and accept aliases for the plugin name.
+                // Normalize only the static tables to which this block contributes.
+                for plugin in generated.settings.keys() {
+                    crate::merge_plugin_settings(
+                        &mut bootstrap.settings,
+                        plugin.clone(),
+                        toml::Table::new(),
+                        crate::merge_settings_table,
+                    );
+                }
+                // Within a block any duplicate is an error. Against the file, a package
+                // skip only wins when its selectors match, and inherits names for prune.
+                let packages = std::mem::take(&mut generated.packages)
+                    .into_iter()
+                    .map(|(key, package)| {
+                        let names = spellings.get_or_insert_with(|| package_spellings(&bootstrap));
+                        let name = names.entry(crate::package_identity(&key)).or_insert(key);
+                        (name.clone(), package)
+                    })
+                    .collect();
+                let mut both = add_entries(&mut bootstrap, generated);
+                crate::merge_packages_below(&mut bootstrap, packages, |key| {
+                    both.push(format!("packages.{key:?}"));
+                });
                 // an included block's copy yields quietly, as an included entry does
                 for key in both.into_iter().filter(|_| !included) {
                     warnings.push(format!(
@@ -159,6 +199,41 @@ fn expand_with(
         }
     }
     (bootstrap, warnings, errors)
+}
+
+/// Packages owned by repeat blocks in an edit target. Writers cannot edit a single
+/// generated entry without shadowing the block and losing its options.
+pub fn package_blocks(
+    bootstrap: &BootstrapTomlConfig,
+    path: &Path,
+    ctx: &Context,
+) -> Result<IndexMap<String, String>> {
+    let mut owners = IndexMap::new();
+    if bootstrap.repeat.is_empty() {
+        return Ok(owners);
+    }
+    let ctx = context(path, Some(ctx));
+    let spellings = package_spellings(bootstrap);
+    for (name, block) in ranked_blocks(&bootstrap.repeat) {
+        if block.packages.is_empty() {
+            continue;
+        }
+        let generated = expand_block(name, block, &ctx, path, &mut vec![])
+            .map_err(|err| err!("[bootstrap.repeat.{name}] in {}: {err}", path.display()))?;
+        for (key, package) in generated.packages {
+            if package.is_skip() && !crate::skip_applies(&package) {
+                continue;
+            }
+            if spellings
+                .get(&crate::package_identity(&key))
+                .map(|name| &bootstrap.packages[name])
+                .is_none_or(|own| own.is_skip() && !crate::skip_applies(own))
+            {
+                owners.entry(key).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    Ok(owners)
 }
 
 /// Render and parse one copy of the block per item, all of them together.
@@ -176,6 +251,7 @@ fn expand_block(
     let items = items(for_each, &mut tera, ctx, config_path)?;
     let body = block.body();
     let mut out = BootstrapTomlConfig::default();
+    let mut package_ids = HashSet::new();
     for (index, item) in items.into_iter().enumerate() {
         let repeat = serde_json::json!({ "name": name, "item": item, "index": index });
         let mut item_ctx = ctx.clone();
@@ -191,6 +267,14 @@ fn expand_block(
                 }
             })
             .map_err(|err| err!("item {item}: {err}"))?;
+        for name in parsed.settings.keys() {
+            let plugin = crate::plugin_identity(name);
+            if matches!(plugin.as_str(), "git" | "host" | "macos") {
+                bail!(
+                    "item {item}: repeat only supports settings plugins; declare built-in settings in [bootstrap.settings.{plugin}] outside the block"
+                );
+            }
+        }
         // a templated file's content renders when it is applied, in its own context; a file
         // without templates keeps none, so it still matches the same file declared elsewhere
         for file in parsed.files.values_mut().filter(|file| file.template) {
@@ -234,7 +318,12 @@ fn expand_block(
             .repos
             .values_mut()
             .for_each(|repo| repo.rendered = true);
-        if let Some(key) = add_entries(&mut out, parsed).first() {
+        let duplicate = parsed
+            .packages
+            .keys()
+            .find(|key| !package_ids.insert(crate::package_identity(key)))
+            .map(|key| format!("packages.{key:?}"));
+        if let Some(key) = duplicate.or_else(|| add_entries(&mut out, parsed).into_iter().next()) {
             bail!(
                 "item {item} declares {key} again; use {{{{ repeat.item }}}} or \
                  {{{{ repeat.index }}}} in the key, or declare it outside the block"
@@ -310,7 +399,7 @@ fn render_body(
     config_path: &Path,
 ) -> Result<()> {
     let files = body.remove("files");
-    render_table(body, tera, ctx, config_path)?;
+    render_table(body, Scope::Body, tera, ctx, config_path)?;
     let Some(toml::Value::Table(files)) = files else {
         return Ok(());
     };
@@ -322,7 +411,7 @@ fn render_body(
                 .into_iter()
                 .filter_map(|field| entry.remove(field).map(|value| (field, value)))
                 .collect();
-            render_table(entry, tera, ctx, config_path)?;
+            render_table(entry, Scope::Other, tera, ctx, config_path)?;
             for (field, value) in kept {
                 if entry.insert(field.into(), value).is_some() {
                     bail!("two keys of {key:?} render to {field:?}");
@@ -337,8 +426,16 @@ fn render_body(
     Ok(())
 }
 
+enum Scope {
+    Body,
+    Packages,
+    MacosApp,
+    Other,
+}
+
 fn render_table(
     table: &mut toml::Table,
+    scope: Scope,
     tera: &mut TeraEngine,
     ctx: &Context,
     config_path: &Path,
@@ -346,7 +443,25 @@ fn render_table(
     let mut rendered = toml::Table::new();
     for (key, mut value) in std::mem::take(table) {
         let new_key = render_str(&key, tera, ctx, config_path)?;
-        render_value(&mut value, tera, ctx, config_path)?;
+        match (&scope, new_key.as_str(), &mut value) {
+            (Scope::Body, "packages", toml::Value::Table(packages)) => {
+                render_table(packages, Scope::Packages, tera, ctx, config_path)?;
+            }
+            (Scope::Packages, name, toml::Value::Table(options))
+                if name
+                    .split_once(':')
+                    .is_none_or(|(manager, _)| crate::is_same_manager(manager, "macos-app")) =>
+            {
+                render_table(options, Scope::MacosApp, tera, ctx, config_path)?;
+            }
+            (Scope::MacosApp, "url", toml::Value::String(url)) if url.contains("{{version}}") => {
+                // The package manager substitutes this placeholder after expansion.
+                let mut url_ctx = ctx.clone();
+                url_ctx.insert("version", "{{version}}");
+                *url = render_str(url, tera, &url_ctx, config_path)?;
+            }
+            _ => render_value(&mut value, tera, ctx, config_path)?,
+        }
         if rendered.insert(new_key.clone(), value).is_some() {
             bail!("two keys render to {new_key:?}");
         }
@@ -368,7 +483,7 @@ fn render_value(
                 render_value(value, tera, ctx, config_path)?;
             }
         }
-        toml::Value::Table(table) => render_table(table, tera, ctx, config_path)?,
+        toml::Value::Table(table) => render_table(table, Scope::Other, tera, ctx, config_path)?,
         _ => {}
     }
     Ok(())
@@ -403,6 +518,18 @@ fn add_entries(own: &mut BootstrapTomlConfig, new: BootstrapTomlConfig) -> Vec<S
         }
     }
     let mut both = vec![];
+    own.packages.extend(new.packages);
+    for (name, table) in new.settings {
+        let plugin = crate::plugin_identity(&name);
+        let settings = own.settings.entry(plugin.clone()).or_default();
+        crate::for_each_setting(None, table, &mut |key, value| {
+            if settings.contains_key(&key) {
+                both.push(format!("settings.{plugin}.{key:?}"));
+            } else {
+                settings.insert(key, value);
+            }
+        });
+    }
     add("files", &mut own.files, new.files, &mut both);
     add(
         "directories",
@@ -474,6 +601,115 @@ mod tests {
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(errors.len(), 1, "{errors:?}");
         errors[0].clone()
+    }
+
+    #[test]
+    fn settings_and_packages_expand_like_static_entries() {
+        let out = expand_ok(
+            r#"
+            [repeat.console-services]
+            for_each = ["ps5upload", "poords4"]
+            [repeat.console-services.settings.ps5-config.pldmgr.slot]
+            "{{ repeat.item }}" = "{{ repeat.item }}"
+            [repeat.console-services.settings.ps5-config.service]
+            "{{ repeat.item }}" = "{{ repeat.item }}"
+            [repeat.console-apps]
+            for_each = ["pokopia", "pitstop", "rommps"]
+            [repeat.console-apps.packages]
+            "ps5:{{ repeat.item }}" = "latest"
+            "other:{{ repeat.item }}" = { version = "{{ repeat.name }}-{{ repeat.index }}" }
+        "#,
+            &ctx(None),
+        );
+        let settings = &out.settings["ps5-config"];
+        assert_eq!(settings.len(), 4);
+        for name in ["ps5upload", "poords4"] {
+            for prefix in ["pldmgr.slot", "service"] {
+                assert_eq!(settings[&format!("{prefix}.{name}")].as_str(), Some(name));
+            }
+        }
+        for (i, name) in ["pokopia", "pitstop", "rommps"].iter().enumerate() {
+            assert_eq!(out.packages[&format!("ps5:{name}")].version(), "latest");
+            assert_eq!(
+                out.packages[&format!("other:{name}")].version(),
+                format!("console-apps-{i}")
+            );
+        }
+    }
+
+    #[test]
+    fn macos_app_url_keeps_its_version_placeholder() {
+        let out = expand_ok(
+            r#"
+            [repeat.apps]
+            for_each = ["macos-app:notes", "macos_app:mail", "calendar"]
+            [repeat.apps.packages."{{ repeat.item }}"]
+            version = "1.0"
+            url = "https://example.org/{{ repeat.name }}/{{version}}.zip"
+        "#,
+            &ctx(None),
+        );
+        for key in ["macos-app:notes", "macos_app:mail", "calendar"] {
+            let mise_config::packages::PackageTomlConfig::Options(options) = &out.packages[key]
+            else {
+                panic!("expected package options");
+            };
+            assert_eq!(
+                options.url.as_deref(),
+                Some("https://example.org/apps/{{version}}.zip")
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_settings_and_packages_must_be_unique() {
+        for entry in [
+            r#"settings.desk.home."{{ repeat.item }}" = true"#,
+            r#"packages."fake:{{ repeat.item }}" = "latest""#,
+        ] {
+            let input = format!(
+                r#"[repeat.apps]
+                for_each = ["one", "one"]
+                {entry}"#
+            );
+            assert!(expand_err(&input, &ctx(None)).contains("again"));
+        }
+        for name in ["git", "host", "Macos"] {
+            let input = format!(
+                r#"[repeat.apps]
+                for_each = ["{name}"]
+                settings."{{{{ repeat.item }}}}".key = true"#
+            );
+            assert!(expand_err(&input, &ctx(None)).contains("built-in settings"));
+        }
+    }
+
+    #[test]
+    fn explicit_settings_and_packages_win_by_key() {
+        let input = bootstrap(
+            r#"
+            [settings.my_desk]
+            "home.one" = false
+            [packages]
+            "fake:one" = "1"
+            [repeat.apps]
+            for_each = ["one", "two"]
+            [repeat.apps.settings.my-desk.home]
+            "{{ repeat.item }}" = true
+            [repeat.apps.packages]
+            "fake:{{ repeat.item }}" = "latest"
+        "#,
+        );
+        let (out, warnings, errors) = expand_with(input, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("home.one")));
+        assert!(warnings.iter().any(|w| w.contains("fake:one")));
+        let settings = &out.settings["my-desk"];
+        assert_eq!(settings["home.one"].as_bool(), Some(false));
+        assert_eq!(settings["home.two"].as_bool(), Some(true));
+        assert_eq!(out.packages["fake:one"].version(), "1");
+        assert_eq!(out.packages["fake:two"].version(), "latest");
     }
 
     const RUNNERS: &str = r#"
@@ -835,6 +1071,81 @@ mod tests {
         assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
         assert_eq!(warnings, Vec::<String>::new());
         assert!(errors[0].contains("for_each is required"), "{errors:?}");
+    }
+
+    #[test]
+    fn package_aliases_collide_before_status_and_apply() {
+        let input = bootstrap(
+            r#"
+            [packages]
+            "winget:Git.Git" = "2"
+            "flatpak_user:Maps" = "2"
+            [repeat.apps]
+            for_each = ["1"]
+            [repeat.apps.packages]
+            "winget:git.git" = "{{ repeat.item }}"
+            "flatpak-user:Maps" = "{{ repeat.item }}"
+        "#,
+        );
+        let path = Path::new("mise.toml");
+        assert!(package_blocks(&input, path, &ctx(None)).unwrap().is_empty());
+        let (out, warnings, errors) = expand_with(input, &ctx(None), path);
+        assert!(errors.is_empty());
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(out.packages.len(), 2);
+        assert_eq!(out.packages["winget:Git.Git"].version(), "2");
+        assert_eq!(out.packages["flatpak_user:Maps"].version(), "2");
+
+        let err = expand_err(
+            r#"
+            [repeat.apps]
+            for_each = ["Git.Git", "git.git"]
+            [repeat.apps.packages]
+            "winget:{{ repeat.item }}" = "latest"
+        "#,
+            &ctx(None),
+        );
+        assert!(err.contains("again"));
+    }
+
+    #[test]
+    fn only_a_matching_skip_overrides_a_repeated_package() {
+        let input = bootstrap(
+            r#"
+            [packages]
+            ssl = { skip = true, os = "windows" }
+            [repeat.libs]
+            for_each = ["ssl"]
+            [repeat.libs.packages]
+            "{{ repeat.item }}" = { names = { apt = "libssl-dev" } }
+        "#,
+        );
+        let (out, warnings, errors) = expand_with(input, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty());
+        let ssl = &out.packages["ssl"];
+        assert_eq!(ssl.is_skip(), cfg!(windows));
+        assert_eq!(warnings.len(), usize::from(cfg!(windows)));
+        assert_eq!(ssl.name_for("apt"), Some("libssl-dev"));
+    }
+
+    #[test]
+    fn skip_inherits_names_from_an_included_repeat() {
+        use crate::BootstrapMerge;
+        let mut own = bootstrap("packages.ssl = { skip = true }");
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.libs]
+            for_each = ["ssl"]
+            [repeat.libs.packages]
+            "{{ repeat.item }}" = { names = { apt = "lib{{ repeat.item }}-dev" } }
+        "#,
+        ));
+        let (out, warnings, errors) = expand_with(own, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty() && warnings.is_empty());
+        let ssl = &out.packages["ssl"];
+        assert!(ssl.is_skip());
+        assert_eq!(ssl.name_for("apt"), Some("libssl-dev"));
+        assert!(out.bound_skips.contains("ssl"));
     }
 
     #[test]

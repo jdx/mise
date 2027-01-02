@@ -22,7 +22,7 @@ printf '  eval "$(mise activate zsh)"\n' >~/zsh/.zshrc
 printf 'mise activate fish --shims | source\n' >~/.config/fish/conf.d/mise.fish
 cp ~/.bashrc ~/bashrc.before
 dry=$(implode --dry-run)
-assert_contains "echo '$dry'" "rm -rf $HOME/bin2/mise"
+assert_contains_text "$dry" "rm -rf $HOME/bin2/mise"
 for line in '~/.bashrc:2: eval "$(~/bin2/mise activate bash)"' '~/zsh/.zshrc:1: eval "$(mise activate zsh)"' \
   '~/.config/fish/conf.d/mise.fish:1: mise activate fish --shims | source'; do
   [[ $dry == *"  $line"* ]] || fail "expected $line in: $dry"

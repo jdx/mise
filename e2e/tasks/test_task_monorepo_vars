@@ -43,8 +43,8 @@ echo "=== Test 1: Root task sees root vars ==="
 unset MISE_ENV
 output=$(mise run //:root-greet)
 echo "$output"
-assert_contains "echo '$output'" "ROOT_VAR=root_value"
-assert_contains "echo '$output'" "SHARED_VAR=from_root"
+assert_contains_text "$output" "ROOT_VAR=root_value"
+assert_contains_text "$output" "SHARED_VAR=from_root"
 
 # Test 2: Subdirectory task sees its own vars, inherits root vars, and overrides shared vars
 echo "=== Test 2: Subdirectory task var resolution ==="
@@ -52,19 +52,19 @@ unset MISE_ENV
 output=$(mise run '//infra/stacks/gcp:greet')
 echo "$output"
 # Core bug fix: subdirectory vars are loaded
-assert_contains "echo '$output'" "GCP_VAR=gcp_value"
+assert_contains_text "$output" "GCP_VAR=gcp_value"
 # Subdirectory vars override root vars of the same name
-assert_contains "echo '$output'" "SHARED_VAR=from_gcp"
+assert_contains_text "$output" "SHARED_VAR=from_gcp"
 # Subdirectory task still inherits root vars it doesn't override
-assert_contains "echo '$output'" "ROOT_VAR=root_value"
+assert_contains_text "$output" "ROOT_VAR=root_value"
 
 # Test 3: Subdirectory task with MISE_ENV sees env-specific vars
 echo "=== Test 3: MISE_ENV-specific vars in subdirectory ==="
 output=$(MISE_ENV=dev mise run '//infra/stacks/gcp:greet-dev')
 echo "$output"
-assert_contains "echo '$output'" "DEV_VAR=dev_value"
+assert_contains_text "$output" "DEV_VAR=dev_value"
 # MISE_ENV vars should override base vars
-assert_contains "echo '$output'" "SHARED_VAR=from_gcp_dev"
+assert_contains_text "$output" "SHARED_VAR=from_gcp_dev"
 
 # Test 4: Per-task vars override subdirectory config vars
 echo "=== Test 4: Per-task vars override subdirectory config vars ==="
@@ -87,9 +87,9 @@ unset MISE_ENV
 output=$(mise run '//infra/stacks/gcp:greet-override')
 echo "$output"
 # Per-task var overrides config-level var
-assert_contains "echo '$output'" "SHARED_VAR=task_override"
+assert_contains_text "$output" "SHARED_VAR=task_override"
 # Config-level var not overridden at task level is still accessible
-assert_contains "echo '$output'" "GCP_VAR=gcp_value"
+assert_contains_text "$output" "GCP_VAR=gcp_value"
 
 echo "=== All tests passed! ==="
 

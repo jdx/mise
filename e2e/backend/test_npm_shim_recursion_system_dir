@@ -65,4 +65,4 @@ mise cache clear
 # that to be confused with a recursion regression. The `assert_contains`
 # on the actual output still verifies mise made it past resolution.
 output="$(run_with_timeout 15 mise ls --json -c || true)"
-assert_contains "echo '$output'" '"node"'
+assert_contains_text "$output" '"node"'

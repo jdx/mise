@@ -39,7 +39,7 @@ missing=$(awk '
     if (platform != "" && !has_tree) print platform
   }
 ' mise.lock)
-assert_empty "printf '%s' \"$missing\""
+assert_text "$missing" ""
 
 trees=$(grep '^tree = ' mise.lock | sort)
 sed -i.bak '/^tree = /d' mise.lock

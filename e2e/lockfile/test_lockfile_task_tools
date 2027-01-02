@@ -52,8 +52,8 @@ if ! output=$(mise lock --dry-run --platform "$PLATFORM" 2>&1); then
   echo "$output" >&2
   fail "task-only lock dry-run failed"
 fi
-assert_contains "echo '$output'" "http:task-only@1.0.0"
-assert_not_contains "echo '$output'" "No tools configured to lock"
+assert_contains_text "$output" "http:task-only@1.0.0"
+assert_not_contains_text "$output" "No tools configured to lock"
 assert "test ! -e mise.lock"
 assert "test ! -e task-ran"
 assert "test ! -e '$MISE_DATA_DIR/installs/http-task-only/1.0.0'"

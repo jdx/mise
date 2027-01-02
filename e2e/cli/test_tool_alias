@@ -18,7 +18,7 @@ EOF
 mise i tiny@old
 output=$(mise ls tiny 2>&1)
 # Should have installed 1.1.0
-assert_contains "echo '$output'" "1.1.0"
+assert_contains_text "$output" "1.1.0"
 
 # Test 3: Both alias and tool_alias can coexist, tool_alias takes precedence
 cat >mise.toml <<'EOF'

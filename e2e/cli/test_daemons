@@ -216,8 +216,8 @@ TOML
 : >"$DAEMON_LOG"
 mise daemons start two-cluster
 started=$(grep 'args=start ' "$DAEMON_LOG")
-assert_contains "echo '$started'" '/postgres'
-assert_contains "echo '$started'" '/core2'
+assert_contains_text "$started" '/postgres'
+assert_contains_text "$started" '/core2'
 generated="$(daemon_state_dir)/pitchfork.toml"
 assert_contains "cat '$generated'" '[groups.two-cluster]'
 assert_contains "cat '$generated'" '[groups.default]'
@@ -225,8 +225,8 @@ assert_contains "cat '$generated'" '[groups.default]'
 : >"$DAEMON_LOG"
 mise daemons start
 started=$(grep 'args=start ' "$DAEMON_LOG")
-assert_contains "echo '$started'" '/postgres'
-assert_not_contains "echo '$started'" '/core2'
+assert_contains_text "$started" '/postgres'
+assert_not_contains_text "$started" '/core2'
 # --group accepts a declared group and rejects anything else.
 : >"$DAEMON_LOG"
 mise daemons stop --group two-cluster
@@ -258,20 +258,20 @@ TOML
 mise daemons start
 started=$(grep 'args=start ' "$DAEMON_LOG")
 # The parent honors its own default group.
-assert_contains "echo '$started'" '/parent-a'
-assert_not_contains "echo '$started'" '/parent-b'
+assert_contains_text "$started" '/parent-a'
+assert_not_contains_text "$started" '/parent-b'
 # The child declares none, so all of its daemons still start.
-assert_contains "echo '$started'" '/child-a'
+assert_contains_text "$started" '/child-a'
 # restart uses the default group the same way; stop still covers everything.
 : >"$DAEMON_LOG"
 mise daemons restart
 restarted=$(grep 'args=restart ' "$DAEMON_LOG")
-assert_contains "echo '$restarted'" '/parent-a'
-assert_not_contains "echo '$restarted'" '/parent-b'
+assert_contains_text "$restarted" '/parent-a'
+assert_not_contains_text "$restarted" '/parent-b'
 : >"$DAEMON_LOG"
 mise daemons stop
 stopped=$(grep 'args=stop ' "$DAEMON_LOG")
-assert_contains "echo '$stopped'" '/parent-b'
+assert_contains_text "$stopped" '/parent-b'
 # A child redefining a daemon name takes it over: one process starts, under the
 # child's namespace, and the parent keeps running the daemons it still owns.
 mkdir -p "$group_base/override/child"
@@ -295,11 +295,11 @@ TOML
 mise daemons start
 parent_start=$(grep 'args=start ' "$DAEMON_LOG" | grep -v 'override/child ')
 # The parent starts what it still owns, and not the name the child took over.
-assert_contains "echo '$parent_start'" '/api'
-assert_not_contains "echo '$parent_start'" '/postgres'
+assert_contains_text "$parent_start" '/api'
+assert_not_contains_text "$parent_start" '/postgres'
 # The child runs the one postgres, under its own namespace.
 child_start=$(grep 'args=start ' "$DAEMON_LOG" | grep 'override/child ')
-assert_contains "echo '$child_start'" '/postgres'
+assert_contains_text "$child_start" '/postgres'
 # The generated parent configuration no longer defines the name it lost.
 parent_conf="$(daemon_state_dir "$group_base/override")/pitchfork.toml"
 assert_not_contains "cat '$parent_conf'" 'parent postgres'

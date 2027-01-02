@@ -25,11 +25,11 @@ TOML
 
 # Without a rust install the dependency check must still fail.
 output="$(mise install cargo:mise-fake-crate 2>&1 || true)"
-assert_contains "echo '$output'" "requires configured install dependency"
+assert_contains_text "$output" "requires configured install dependency"
 
 mkdir -p "$MISE_DATA_DIR/installs/rust/1.99.1"
 for offline in 0 1; do
   output="$(MISE_OFFLINE=$offline mise install cargo:mise-fake-crate 2>&1 || true)"
-  assert_not_contains "echo '$output'" "requires configured install dependency"
-  assert_contains "echo '$output'" "fake cargo ran"
+  assert_not_contains_text "$output" "requires configured install dependency"
+  assert_contains_text "$output" "fake cargo ran"
 done

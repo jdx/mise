@@ -42,8 +42,8 @@ printf 'one\n' >input.txt
 # Each cell runs with its own version, labelled in the output, and the shared
 # dependency runs once.
 output="$(mise run --output prefix test 2>&1)"
-assert_contains "echo \"$output\"" "[test tiny@1] rtx-tiny: v1.1.0"
-assert_contains "echo \"$output\"" "[test tiny@2] rtx-tiny: v2.1.0"
+assert_contains_text "$output" "[test tiny@1] rtx-tiny: v1.1.0"
+assert_contains_text "$output" "[test tiny@2] rtx-tiny: v2.1.0"
 assert "sort runs.txt" "tiny@1
 tiny@2"
 assert "wc -l < setup.txt | tr -d ' '" "1"
@@ -52,9 +52,9 @@ assert "wc -l < setup.txt | tr -d ' '" "1"
 # from the cache and neither runs again.
 rm -rf "$MISE_STATE_DIR/task-artifacts" "$MISE_STATE_DIR/task-sources"
 output="$(mise run --output prefix test 2>&1)"
-assert_contains "echo \"$output\"" "[test tiny@1] rtx-tiny: v1.1.0"
-assert_contains "echo \"$output\"" "[test tiny@2] rtx-tiny: v2.1.0"
-assert_contains "echo \"$output\"" "restored result from cache"
+assert_contains_text "$output" "[test tiny@1] rtx-tiny: v1.1.0"
+assert_contains_text "$output" "[test tiny@2] rtx-tiny: v2.1.0"
+assert_contains_text "$output" "restored result from cache"
 assert "wc -l < runs.txt | tr -d ' '" "2"
 assert "find \"$MISE_CACHE_DIR/task-artifacts/v2\" -type f -name '*.json' | wc -l | tr -d ' '" "2"
 

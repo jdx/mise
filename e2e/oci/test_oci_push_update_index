@@ -50,7 +50,7 @@ esac
 assert_contains "mise oci push --update-index --from scratch --no-mise $REGISTRY/e2e/devenv:latest" \
   "updated image index: sha256:"
 manifest="$(mise x crane@latest -- crane manifest --insecure "$REGISTRY/e2e/devenv:latest")"
-assert_contains "echo '$manifest'" '"application/vnd.oci.image.index.v1+json"'
+assert_contains_text "$manifest" '"application/vnd.oci.image.index.v1+json"'
 assert "echo '$manifest' | jq '.manifests | length'" "1"
 assert "echo '$manifest' | jq -r '.manifests[0].platform.architecture'" "$host_arch"
 assert "echo '$manifest' | jq -r '.manifests[0].platform.os'" "linux"
@@ -77,7 +77,7 @@ assert_contains "mise oci push --from scratch --no-mise $REGISTRY/e2e/devenv:sin
 assert_contains "mise oci push --update-index --from scratch --no-mise $REGISTRY/e2e/devenv:single" \
   "updated image index: sha256:"
 single="$(mise x crane@latest -- crane manifest --insecure "$REGISTRY/e2e/devenv:single")"
-assert_contains "echo '$single'" '"application/vnd.oci.image.index.v1+json"'
+assert_contains_text "$single" '"application/vnd.oci.image.index.v1+json"'
 # Same platform, so the wrapped old entry and the new push collapse to one.
 assert "echo '$single' | jq '.manifests | length'" "1"
 assert_succeed "mise x crane@latest -- crane validate --insecure --remote $REGISTRY/e2e/devenv:single"

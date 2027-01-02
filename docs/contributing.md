@@ -378,6 +378,16 @@ Most helpers take the command as a string:
 | `assert_fail_contains`, `assert_fail_matches`               | `cmd` fails and its output contains `text` or matches `regex`        |
 | `assert_directory_exists`, `assert_directory_not_exists`    | The directory does or does not exist                                 |
 
+To check output that the test captured already, pass it to `assert_text`,
+`assert_contains_text` or `assert_not_contains_text`. Don't pass it back through
+a shell with `assert_contains "echo '$output'"`: a quote in the output ends the
+string, and the rest runs as a command.
+
+```bash
+output="$(mise install 2>&1)"
+assert_contains_text "$output" "installed"
+```
+
 #### Requests to GitHub {#e2e-github-requests}
 
 GitHub limits API requests, and a test run shares that limit with everything
@@ -820,6 +830,12 @@ then the release is merged back into `main` with a merge commit.
 - **A check failed:** merge the fix into `main`. The next start replaces the release.
 - **Replace a release whose checks passed:** run `start-release.yml` with `replace`,
   before it is confirmed.
+- **The build of a tag failed or was cancelled:** first look for a `release.yml`
+  run for the same tag that is newer or was started again. If one is
+  running, wait for it. Only if there is none and the release isn't published,
+  repeat the failed jobs of the newest run. Once the release is published, repeat
+  only the `Merge back` job of `release-plz.yml`, if the release isn't merged back
+  yet. Don't move the tag.
 - **A published release conflicts with `main`:** merge `main` into the release branch,
   resolve the conflicts and push. Then run `release-plz.yml` for that branch. Don't
   rebase: the tagged commit has to stay in the history.

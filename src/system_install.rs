@@ -713,6 +713,26 @@ mod tests {
 
     #[test]
     fn archive_boundary() -> Result<()> {
+        // `apply_from_stdin` sets this umask before anything is published, and the
+        // directories created below are refused under a looser one such as 002. A
+        // umask belongs to the whole process, so the test runs in one of its own.
+        const CHILD_ENV: &str = "MISE_TEST_ARCHIVE_BOUNDARY_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg("system_install::tests::archive_boundary")
+                .env(CHILD_ENV, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+
         assert!(safe_link(Path::new("bin/tool"), Path::new("../lib/tool")).is_ok());
         assert!(safe_link(Path::new("tool"), Path::new("../outside")).is_err());
         assert!(safe_link(Path::new("bin/tool"), Path::new("/etc/passwd")).is_err());

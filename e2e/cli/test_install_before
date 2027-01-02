@@ -9,7 +9,7 @@ rm -f mise.toml .tool-versions
 
 # Test: install --minimum-release-age with dry-run should show the tool
 output=$(mise install tiny@latest --minimum-release-age 2020-01-01 --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 
 # Test: install --minimum-release-age should install a version
 mise install tiny@latest --minimum-release-age 2025-01-01
@@ -18,7 +18,7 @@ assert_contains "mise ls --installed tiny" "3.1.0"
 # Test: use --minimum-release-age with dry-run
 mise uninstall tiny --all 2>/dev/null || true
 output=$(mise use tiny@latest --minimum-release-age 2025-01-01 --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 rm -f mise.toml
 
 # Test: MISE_MINIMUM_RELEASE_AGE environment variable works
@@ -36,7 +36,7 @@ EOF
 mise uninstall tiny --all 2>/dev/null || true
 mise install tiny@1.0.0
 output=$(mise upgrade --minimum-release-age 2025-01-01 --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 
 rm -f mise.toml
 cat <<EOF >mise.toml
@@ -46,9 +46,9 @@ EOF
 mise uninstall jq --all 2>/dev/null || true
 mise install jq@1.6
 output=$(mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1)
-assert_contains "echo '$output'" "newer jq release"
+assert_contains_text "$output" "newer jq release"
 # The warning includes the effective minimum_release_age value
-assert_contains "echo '$output'" "ignored by minimum_release_age (2019-01-01)"
+assert_contains_text "$output" "ignored by minimum_release_age (2019-01-01)"
 
 # Test: upgrade --minimum-release-age should not warn about a hidden release
 # when that release is already installed.
@@ -56,7 +56,7 @@ latest_jq=$(mise latest jq --minimum-release-age 0s)
 mise uninstall jq --all 2>/dev/null || true
 mise install "jq@$latest_jq"
 output=$(mise upgrade jq --minimum-release-age 2019-01-01 --dry-run 2>&1)
-assert_not_contains "echo '$output'" "newer jq release"
+assert_not_contains_text "$output" "newer jq release"
 
 # Test: upgrade --minimum-release-age keeps a lockfile version that is newer
 # than the cutoff allows, even when it is not installed. The cutoff holds back
@@ -68,26 +68,26 @@ version = "1.7.1"
 backend = "aqua:jqlang/jq"
 EOF
 output=$(MISE_LOCKFILE=1 mise upgrade jq --minimum-release-age 2023-01-01 --dry-run 2>&1)
-assert_not_contains "echo '$output'" "jq@1.6"
+assert_not_contains_text "$output" "jq@1.6"
 # Printed only when every tool was checked, so a failed lookup can't pass.
-assert_contains "echo '$output'" "All tools are up to date"
+assert_contains_text "$output" "All tools are up to date"
 rm -f mise.lock
 # With nothing locked, the cutoff still picks what a first install gets.
 output=$(MISE_LOCKFILE=1 mise upgrade jq --minimum-release-age 2023-01-01 --dry-run 2>&1)
-assert_contains "echo '$output'" "Would install jq@1.6"
+assert_contains_text "$output" "Would install jq@1.6"
 
 # Test: install --minimum-release-age with relative duration "90d"
 mise uninstall tiny --all 2>/dev/null || true
 output=$(mise install tiny@latest --minimum-release-age 90d --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 
 # Test: install --minimum-release-age with relative duration "1y"
 output=$(mise install tiny@latest --minimum-release-age 1y --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 
 # Test: install --minimum-release-age with relative duration "6m"
 output=$(mise install tiny@latest --minimum-release-age 6m --dry-run 2>&1)
-assert_contains "echo '$output'" "tiny"
+assert_contains_text "$output" "tiny"
 
 # Test: MISE_MINIMUM_RELEASE_AGE with relative duration
 mise uninstall tiny --all 2>/dev/null || true

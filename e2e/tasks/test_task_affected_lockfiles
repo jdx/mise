@@ -136,7 +136,7 @@ git commit -qm initial
 sed -i 's/8\.0\.0/8.1.0/' uv.lock
 git commit -qam bump-pytest
 output=$(mise run --affected --affected-explain --jobs 1 build)
-assert_contains "echo \"$output\"" "lockfile change: uv.lock"
+assert_contains_text "$output" "lockfile change: uv.lock"
 assert "cat affected.log" "py/web"
 
 # The root has no [project], so uv installs its dependency groups for every

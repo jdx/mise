@@ -37,8 +37,8 @@ EOF
 echo "1" >.dummy-version
 
 output=$(mise lock --dry-run --platform "$PLATFORM" 2>&1)
-assert_contains "echo '$output'" "dummy@1.1.0"
-assert_contains "echo '$output'" "dummy@2.0.0"
+assert_contains_text "$output" "dummy@1.1.0"
+assert_contains_text "$output" "dummy@2.0.0"
 
 rm -f mise.toml .dummy-version
 
@@ -60,8 +60,8 @@ EOF
 echo "1" >.dummy-version
 
 output=$(mise lock --dry-run --platform "$PLATFORM" 2>&1)
-assert_contains "echo '$output'" ".mise/mise.lock"
-assert_not_contains "echo '$output'" "for ~/workdir/mise.lock"
+assert_contains_text "$output" ".mise/mise.lock"
+assert_not_contains_text "$output" "for ~/workdir/mise.lock"
 
 rm -rf mise.toml .mise .dummy-version
 

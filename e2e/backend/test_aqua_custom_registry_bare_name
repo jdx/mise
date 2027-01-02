@@ -28,5 +28,5 @@ EOF_MISE
 
 output=$(mise ls 2>&1)
 printf '%s\n' "$output"
-assert_contains "echo '$output'" "my-bare-tool"
-assert_not_contains "echo '$output'" "invalid aqua tool"
+assert_contains_text "$output" "my-bare-tool"
+assert_not_contains_text "$output" "invalid aqua tool"

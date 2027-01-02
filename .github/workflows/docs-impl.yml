@@ -12,9 +12,10 @@ on:
             (startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/')) && ';job.priority=2' ||
             github.event_name == 'push' && github.ref == 'refs/heads/main' && ';job.priority=3' || ''
           }}
-      trusted:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
       rerender-showreel:
         description: Record and render the landing-page showreel even if the cache has it
         required: false
@@ -62,7 +63,7 @@ jobs:
           github_token: ${{ github.token }}
       - run: mise run --skip-tools docs:examples
 
-  # The landing-page showreel, for the trusted runs that are not pull
+  # The landing-page showreel, for the maintainer runs that are not pull
   # requests (main, releases, dispatch). On a cache miss it records the
   # captures in containers (machine 2 privileged, for systemd) that run
   # freshly resolved third-party tools, so it runs on a machine of its own
@@ -72,7 +73,7 @@ jobs:
   #
   # The render is kept on a Namespace cache volume of its own. A volume
   # holds the contents of whichever job last finished with it, so it must
-  # not share one with every other trusted job, which would drop the render
+  # not share one with every other maintainer job, which would drop the render
   # whenever a job that started before it ended after it. It is rendered
   # again only when its inputs change: the capture set's key (what the reel
   # shows, from `showreel-capture --resolve-only`) and the files the render
@@ -85,8 +86,8 @@ jobs:
   # With no render either way, the docs job below fails the run rather than
   # build the site without one.
   showreel:
-    if: github.repository == 'jdx/mise' && inputs.trusted && github.event_name != 'pull_request'
-    runs-on: ${{ inputs.trusted && format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-docs-showreel{0}', inputs.namespace-scheduling) || 'ubuntu-latest' }}
+    if: github.repository == 'jdx/mise' && inputs.runner-policy == 'maintainer' && github.event_name != 'pull_request'
+    runs-on: ${{ format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-docs-showreel{0}', inputs.namespace-scheduling) }}
     env:
       # The mise the captures are recorded with, for the lookup's key and the
       # render alike: a release uses the mise it publishes (mise.jdx.dev/VERSION
@@ -95,7 +96,7 @@ jobs:
     # A lookup is seconds; a recording and render can take much longer (the
     # render step's timeout is below).
     timeout-minutes: 210
-    # Every trusted showreel job mounts the same Namespace volume, and the
+    # Every maintainer showreel job mounts the same Namespace volume, and the
     # volume keeps whichever job finishes last, so these jobs run one at a
     # time across main, releases and dispatches (the run's own group only
     # orders deploys, or runs on one ref). A job never cancels a running one;
@@ -283,10 +284,10 @@ jobs:
   docs:
     needs: [examples, showreel]
     # Require working downloads before publishing. Accept any showreel
-    # result here so a trusted run outside
+    # result here so a maintainer run outside
     # pull requests can fail with the reason when it has no render.
     if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' && needs.examples.result == 'success' }}
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     # The build and deploy take about two minutes, but the rate-limit step below can
     # sleep until the hourly reset first, and this job publishes the site.
     timeout-minutes: 120
@@ -351,13 +352,13 @@ jobs:
           name: showreel
           path: ${{ runner.temp }}/showreel
       - name: Stop without a showreel
-        if: inputs.trusted && github.event_name != 'pull_request' && needs.showreel.result != 'success'
+        if: inputs.runner-policy == 'maintainer' && github.event_name != 'pull_request' && needs.showreel.result != 'success'
         env:
           RESULT: ${{ needs.showreel.result }}
         run: |
           echo "::error title=Showreel::The showreel job did not succeed ($RESULT), so the site is not built without the reel"
           exit 1
-      # The showreel job runs only for trusted runs outside pull requests, so
+      # The showreel job runs only for maintainer runs outside pull requests, so
       # a render is required here.
       - name: Put the showreel in place
         if: needs.showreel.result == 'success'
@@ -389,4 +390,4 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_SECRET_ACCESS_KEY }}
-          DRY_RUN: ${{ !inputs.trusted || !inputs.deploy }}
+          DRY_RUN: ${{ inputs.runner-policy != 'maintainer' || !inputs.deploy }}

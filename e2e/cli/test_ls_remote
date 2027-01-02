@@ -65,16 +65,16 @@ rm -f mise.toml
 
 # Test --json flag outputs valid JSON with version field
 json_output=$(mise ls-remote dummy --json)
-assert_contains "echo '$json_output'" '"version"'
+assert_contains_text "$json_output" '"version"'
 
 # Test -J short flag works the same as --json
 json_output_short=$(mise ls-remote dummy -J)
-assert_contains "echo '$json_output_short'" '"version"'
+assert_contains_text "$json_output_short" '"version"'
 
 # Test JSON output for GitHub backend includes created_at
 # Using a real GitHub tool to verify created_at timestamps are included
 if github_json=$(mise ls-remote github:jdx/mise --json 2>/dev/null | head -1); then
-  assert_contains "echo '$github_json'" '"created_at"'
+  assert_contains_text "$github_json" '"created_at"'
 fi
 
 # Test JSON output for NPM backend includes created_at, served by the fake

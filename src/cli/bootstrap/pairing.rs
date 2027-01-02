@@ -1,4 +1,4 @@
-//! One-shot setup between two terminals.
+//! Paired setup between two terminals.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use jdx_err::{Result, bail};
 
@@ -6,13 +6,18 @@ use jdx_err::{Result, bail};
 ///
 /// On Linux and macOS. Both screens must be visible to the operator. The
 /// first approval lets mise load the project, which can already run code.
-/// The second applies the preview. Nothing is enrolled for future pulls.
+/// The second applies the preview. One-time access is the default.
+/// Use --pull to review and install automatic updates as root.
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Setup {
     /// Fetch this GitHub repository, skipping the source questions
     #[usage(long, value_name = "OWNER/REPO", conflicts = "local")]
     repo: Option<String>,
-    /// Fetch this branch or tag instead of the default branch
+    /// Fetch a branch or tag
+    ///
+    /// One-time setup follows the repository default branch. Recurring pulls
+    /// default to main and treat short names as branches. For a tag with
+    /// --pull, use the full ref, such as refs/tags/live.
     #[usage(long, requires = "repo", value_name = "REF")]
     branch: Option<String>,
     /// Receive a local snapshot, skipping the source questions
@@ -21,6 +26,18 @@ pub(super) struct Setup {
     /// Print both computers' commands as JSON without pairing. Use with --repo or --local.
     #[usage(long)]
     plan: bool,
+    /// Enroll in recurring GitHub updates using a root-owned mise executable
+    #[usage(long, conflicts = "local", requires = "repo")]
+    pull: bool,
+    /// Check for updates this often (default 30m, minimum 1m)
+    #[usage(long, requires = "pull", value_name = "DURATION")]
+    interval: Option<String>,
+    /// Account to act for during updates (defaults to the current user)
+    #[usage(long, requires = "pull", value_name = "NAME")]
+    user: Option<String>,
+    /// Let everyone who can update the ref run code as root
+    #[usage(long, requires = "pull")]
+    skip_signature_verification: bool,
     /// Use iroh's public relays to connect across networks with a pasted invitation
     #[usage(long, conflicts = "direct")]
     internet: bool,
@@ -41,7 +58,7 @@ pub(super) struct Setup {
     pub(super) dry_run: bool,
 }
 
-/// Help a computer running mise bootstrap setup fetch its project once
+/// Help a computer running mise bootstrap setup fetch a project or enroll for updates
 ///
 /// On Linux and macOS. Approve a single read-only GitHub repository or
 /// select a local directory to send. The GitHub credential stays here.
@@ -59,6 +76,9 @@ pub(super) struct Offer {
     /// Use a short invitation and try direct via Cloudflare STUN before relaying
     #[usage(long, conflicts = "direct", value_name = "WSS_URL")]
     rendezvous: Option<String>,
+    /// SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)
+    #[usage(long, value_name = "FILE")]
+    signer: Option<std::path::PathBuf>,
     /// Exclude an additional glob from a local project snapshot
     #[usage(long, value_name = "GLOB")]
     exclude: Vec<String>,

@@ -46,10 +46,38 @@ pub(super) struct BootstrapPull {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapPullCommands {
+    Key(BootstrapPullKey),
     Install(Box<BootstrapPullInstall>),
     Run(BootstrapPullRun),
     Status(BootstrapPullStatus),
     Uninstall(BootstrapPullUninstall),
+}
+
+/// Create or show the public half of a repository-specific GitHub deploy key
+///
+/// Run as root before installing the service. Register the printed key as
+/// read-only in the repository's Settings > Deploy keys. Repeating this
+/// command prints the same key. The private key stays in the pull directory.
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapPullKey {
+    /// GitHub repository name without the .git suffix
+    #[usage(long, value_name = "OWNER/REPO")]
+    repo: String,
+    /// Pull directory
+    #[usage(long)]
+    dir: Option<PathBuf>,
+}
+
+impl BootstrapPullKey {
+    fn run(self) -> Result<()> {
+        let paths = paths(self.dir.as_deref())?;
+        let url = pull::deploy::github_url(&self.repo)?;
+        pull::create_dir(&paths)?;
+        let _lock = wait_for_runs(&paths, None)?;
+        let key = pull::deploy::DeployKey::generate(&paths, &url)?;
+        miseprintln!("{}", key.public_key);
+        Ok(())
+    }
 }
 
 /// Pin a repository and its signers, and install the service that applies it
@@ -95,6 +123,21 @@ struct BootstrapPullInstall {
     /// Required the first time; installing again keeps the pinned one.
     #[usage(long, value_name = "GIT_URL")]
     repo: Option<String>,
+
+    /// Use the identity created by mise bootstrap pull key for this GitHub SSH URL
+    #[usage(long)]
+    deploy_key: bool,
+
+    /// GitHub deploy key ID to show in status and removal instructions
+    #[usage(long, requires = "deploy_key")]
+    deploy_key_id: Option<u64>,
+
+    /// Preview a new installation and ask before enabling the service on Linux or macOS
+    ///
+    /// Requires --deploy-key and conflicts with --no-service.
+    /// Verifies commit signatures unless explicitly disabled.
+    #[usage(long, requires = "deploy_key", conflicts = "no_service")]
+    review: bool,
 
     /// The branch to follow, or a full ref such as `refs/tags/live`
     ///
@@ -290,6 +333,10 @@ struct BootstrapPullUninstall {
     #[usage(long, value_name = "DIR")]
     dir: Option<PathBuf>,
 
+    /// Remove only an unused local deploy key, leaving the service alone
+    #[usage(long, value_name = "OWNER/REPO", conflicts = "purge")]
+    deploy_key: Option<String>,
+
     /// Also delete the pull directory: the pin, state, log and checkout
     #[usage(long)]
     purge: bool,
@@ -299,6 +346,7 @@ impl BootstrapPull {
     /// `mise bootstrap --dry-run` before this command
     pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
         match &mut self.command {
+            BootstrapPullCommands::Key(_) => no_dry_run("bootstrap pull key")?,
             BootstrapPullCommands::Install(cmd) => cmd.dry_run = true,
             BootstrapPullCommands::Run(_) => no_dry_run("bootstrap pull run")?,
             BootstrapPullCommands::Uninstall(_) => no_dry_run("bootstrap pull uninstall")?,
@@ -309,6 +357,7 @@ impl BootstrapPull {
 
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapPullCommands::Key(cmd) => cmd.run(),
             BootstrapPullCommands::Install(cmd) => cmd.run(),
             BootstrapPullCommands::Run(cmd) => cmd.run(),
             BootstrapPullCommands::Status(cmd) => cmd.run(),
@@ -327,6 +376,14 @@ fn paths(dir: Option<&Path>) -> Result<Paths> {
     Ok(Paths::new(dir))
 }
 
+#[cfg(unix)]
+// The systemd units or launchd plist are shared by every --dir. Keep
+// this lock across the review, pin write and service manager calls, even
+// when the per-directory lock is released for the service's first run.
+fn lock_service() -> Result<fslock::LockFile> {
+    pull::try_service_lock()?.ok_or_else(|| err!("another pull service change is in progress"))
+}
+
 impl BootstrapPullInstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
@@ -339,9 +396,24 @@ impl BootstrapPullInstall {
         if privileged {
             pull::windows::check_existing(&paths)?;
         }
+        #[cfg(windows)]
+        if self.review {
+            bail!("--review requires Linux or macOS");
+        }
+        #[cfg(unix)]
+        let _service = (privileged && !self.no_service && !self.dry_run)
+            .then(lock_service)
+            .transpose()?;
         // the pin as found, trusted or not, so a change while waiting for a
         // run is caught even when this install replaces a pin it did not keep
         let snapshot = read_pin_bytes(&paths);
+        #[cfg(unix)]
+        if self.review && (paths.pin().try_exists()? || !pull::installed_service_files().is_empty())
+        {
+            bail!(
+                "automatic updates are already configured; use mise bootstrap pull install to change them"
+            );
+        }
         let previous = load_previous_pin(
             &paths,
             self.repo.is_some() && self.allowed_signers.is_some(),
@@ -402,9 +474,20 @@ impl BootstrapPullInstall {
                 .wrap_err_with(|| format!("checking {}", path.display()))?;
             Some((content, path, entries))
         };
-        let pin = self
+        let mut pin = self
             .update(signers.as_ref().map(|(s, _, _)| s.as_str()))?
             .apply(previous.as_ref(), || Ok(std::env::current_exe()?))?;
+        if self.deploy_key {
+            let mut key = pull::deploy::DeployKey::load(&paths, &pin.repository)
+                .wrap_err("run mise bootstrap pull key --repo OWNER/REPO first")?;
+            key.github_id = self.deploy_key_id.or_else(|| {
+                pin.deploy_key
+                    .as_ref()
+                    .filter(|old| old.public_key == key.public_key)
+                    .and_then(|old| old.github_id)
+            });
+            pin.deploy_key = Some(key);
+        }
         pin.validate()?;
         // a run cannot act for an account this host does not have
         if let Some(user) = &pin.user {
@@ -447,6 +530,9 @@ impl BootstrapPullInstall {
             )?;
         }
 
+        if pin.deploy_key.is_some() {
+            check_install_flag(&pin.mise_bin, "--deploy-key", "a managed deploy key")?;
+        }
         let pin_toml = toml::to_string(&pin)?;
         let changes = previous
             .as_ref()
@@ -492,13 +578,28 @@ impl BootstrapPullInstall {
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
-        // what this pin kept must be what is pinned now, not what another
-        // install replaced while this one waited
+        // Recheck both the pin and the key under the lock. Removing or
+        // replacing an unused key leaves the pin snapshot unchanged.
+        if let Some(key) = &pin.deploy_key
+            && pull::deploy::DeployKey::load(&paths, &pin.repository)?.public_key != key.public_key
+        {
+            bail!("the deploy key does not match the pinned public key");
+        }
         if read_pin_bytes(&paths) != snapshot {
             bail!(
                 "{} changed while waiting for the run in progress; run install again",
                 paths.pin().display()
             );
+        }
+        #[cfg(unix)]
+        if self.review {
+            if paths.checkout().try_exists()?
+                || paths.state().try_exists()?
+                || !pull::installed_service_files().is_empty()
+            {
+                bail!("pull state already exists; use mise bootstrap pull install to change it");
+            }
+            review_install(&pin, &paths, signers.as_ref().map(|(s, _, _)| s.as_str()))?;
         }
         let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
         // A skipped apply leaves a null signer in state.json even after
@@ -526,7 +627,14 @@ impl BootstrapPullInstall {
             format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
             0o644,
         )?;
-        pull::remove_stale_signers(&paths, &pin)?;
+        let after_pin = |result: Result<()>| {
+            if self.review {
+                result.wrap_err_with(|| review_recovery(&pin, &paths))
+            } else {
+                result
+            }
+        };
+        after_pin(pull::remove_stale_signers(&paths, &pin))?;
         // only once the new pin is in place: if writing it failed, the old
         // repository keeps its last good commit and its rewind check. If
         // this fails instead, the checkout's origin no longer matches the
@@ -543,11 +651,11 @@ impl BootstrapPullInstall {
             );
             // the state goes first, so whatever is left behind is a checkout
             // whose origin the next install sees is not the pinned one
-            remove_path(&paths.state())?;
+            after_pin(remove_path(&paths.state()))?;
             // the old repository's record would report a commit this host
             // no longer follows
-            remove_path(&paths.last_applied())?;
-            remove_path(&paths.checkout())?;
+            after_pin(remove_path(&paths.last_applied()))?;
+            after_pin(remove_path(&paths.checkout()))?;
         }
         match &changes {
             Some(changes) if changes.is_empty() => {
@@ -580,8 +688,15 @@ impl BootstrapPullInstall {
             );
             return Ok(());
         }
-        install_service(&pin, &paths)?;
-        miseprintln!("Check on it with `mise bootstrap pull status`");
+        after_pin(install_service(&pin, &paths))?;
+        if self.review {
+            miseprintln!(
+                "Check on it with {}",
+                review_command(&pin, &paths, "status")
+            );
+        } else {
+            miseprintln!("Check on it with `mise bootstrap pull status`");
+        }
         Ok(())
     }
 }
@@ -728,11 +843,15 @@ impl PinUpdate {
                     self_update: false,
                     self_update_interval_secs: None,
                     allowed_signers_sha256: self.allowed_signers_sha256.clone(),
+                    deploy_key: None,
                     skip_signature_verification: self.skip_signature_verification,
                 }
             }
         };
         if let Some(repository) = self.repository {
+            if pin.repository != repository {
+                pin.deploy_key = None;
+            }
             pin.repository = repository;
         }
         if let Some(git_ref) = self.git_ref {
@@ -803,6 +922,11 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     [
         ("repository", old.repository.clone(), new.repository.clone()),
         ("ref", old.git_ref.clone(), new.git_ref.clone()),
+        (
+            "deploy_key",
+            format!("{:?}", old.deploy_key),
+            format!("{:?}", new.deploy_key),
+        ),
         ("env", env(&old.env), env(&new.env)),
         (
             "interval",
@@ -842,7 +966,88 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     .collect()
 }
 
-/// An interval in its largest whole unit, as `--interval` takes it.
+fn review_command(pin: &Pin, paths: &Paths, action: &str) -> String {
+    format!(
+        "sudo {} bootstrap pull {action} --dir {}",
+        shell_words::quote(&pin.mise_bin.to_string_lossy()),
+        shell_words::quote(&paths.dir.to_string_lossy())
+    )
+}
+
+fn review_recovery(pin: &Pin, paths: &Paths) -> String {
+    let status = review_command(pin, paths, "status");
+    let purge = review_command(pin, paths, "uninstall --purge");
+    format!(
+        "the new pin was written but installation did not finish. Inspect the installation with\n  {status}\nTo discard this installation before retrying setup, delete all pull state in that directory with\n  {purge}"
+    )
+}
+
+// A preview can execute arbitrary project code. Fetch and verify in a
+// disposable checkout before loading anything. The service independently
+// verifies the current tip at its first run, including if the ref advanced.
+#[cfg(unix)]
+fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()> {
+    let staging = tempfile::tempdir_in(&paths.dir)?;
+    let preview = Paths::new(staging.path().to_owned());
+    pull::init_checkout(&preview, pin)?;
+    let commit = pull::fetch_with_identity(&preview, pin, paths)?;
+    if let Some(content) = signers {
+        pull::write_file(&preview.allowed_signers(pin), content, 0o600)?;
+        match pull::verify(&preview, pin, &commit)? {
+            pull::Signature::Good { principal } => miseprintln!(
+                "Verified {commit} signed by {}",
+                super::review::printable(&principal)
+            ),
+            _ => {
+                bail!("the current commit is not signed by a trusted SSH key; no service installed")
+            }
+        }
+    } else {
+        miseprintln!("{DISABLED}. Anyone who can update this ref can run code as root.");
+    }
+    miseprintln!(
+        "Repository   {} ({})",
+        pin.repository,
+        super::review::printable(&pin.full_ref())
+    );
+    miseprintln!("Account      {}", pin.user.as_deref().unwrap_or("root"));
+    miseprintln!(
+        "Environment  {}",
+        super::review::printable(
+            &pin.env
+                .as_ref()
+                .map(|names| names.join(", "))
+                .unwrap_or_else(|| "host defaults".to_owned())
+        )
+    );
+    miseprintln!("Schedule     every {}", format_interval(pin.interval_secs));
+    miseprintln!("Commit       {commit}");
+    if !crate::ui::prompt::confirm_on_terminal(
+        "Load this commit for preview? This can run code as root.",
+        false,
+    )?
+    .is_yes()
+    {
+        bail!("preview cancelled");
+    }
+    pull::check_out(&preview, &commit)?;
+    let mut command = Command::new(&pin.mise_bin);
+    command.args(["bootstrap", "--dry-run"]);
+    preview_environment(&mut command, pin, &preview)?;
+    if !command.status()?.success() {
+        bail!("preview failed; no service installed");
+    }
+    if !crate::ui::prompt::confirm_on_terminal(
+        "Install automatic updates? This runs bootstrap now and on future updates as root.",
+        false,
+    )?
+    .is_yes()
+    {
+        bail!("installation cancelled");
+    }
+    Ok(())
+}
+
 /// The self-update interval a pin checks on, which is the default when it
 /// records none, for `pin_changes`.
 fn self_update_interval(pin: &Pin) -> String {
@@ -855,6 +1060,7 @@ fn self_update_interval(pin: &Pin) -> String {
     )
 }
 
+/// An interval in its largest whole unit, as `--interval` takes it.
 fn format_interval(secs: u64) -> String {
     if secs > 0 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
@@ -1155,6 +1361,19 @@ fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
 impl BootstrapPullUninstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
+        if let Some(name) = &self.deploy_key {
+            let url = pull::deploy::github_url(name)?;
+            if !paths.dir.is_dir() {
+                bail!("no pull directory in {}", paths.dir.display());
+            }
+            pull::create_dir(&paths)?;
+            let _lock = wait_for_runs(&paths, Some(UNINSTALL_WAIT))?;
+            let notice = pull::deploy::DeployKey::remove_unused(&paths, &url)?;
+            miseprintln!("Removed the local deploy key. {notice}");
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let _service = pull::is_privileged()?.then(lock_service).transpose()?;
         // --purge deletes a whole directory, so it must be one that install
         // wrote, not a mistyped --dir
         if self.purge && paths.dir.exists() && !paths.pin().is_file() {
@@ -1174,6 +1393,12 @@ impl BootstrapPullUninstall {
         let _lock = Self::wait_for_idle(&paths)?;
         #[cfg(unix)]
         let _lock = Self::uninstall_service(&paths)?;
+        if let Ok(pin) = Pin::load(&paths)
+            && let Some(key) = pin.deploy_key
+            && let Ok(notice) = key.notice(&pin.repository)
+        {
+            miseprintln!("Removing the service does not revoke GitHub access. {notice}");
+        }
         if self.purge && paths.dir.exists() {
             remove_path(&paths.dir)?;
             info!("bootstrap pull: removed {}", paths.dir.display());
@@ -2018,7 +2243,6 @@ fn run_bootstrap(
         run_id,
         spawned,
     } = how;
-    let checkout = dunce::canonicalize(paths.checkout())?;
     // a self-update replaces the executable it runs, which must be the one
     // the service runs, even when someone runs `pull run` with another mise.
     // After a scheduled update, that executable is the new mise.
@@ -2028,12 +2252,52 @@ fn run_bootstrap(
         std::env::current_exe()?
     };
     let mut command = Command::new(exe);
-    command
-        .env(crate::config::conf_d::PULL, "1")
-        .args(["bootstrap", "--yes"]);
+    command.args(["bootstrap", "--yes"]);
     if self_update {
         command.arg("--self-update");
     }
+    let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
+    bootstrap_environment(&mut command, pin, paths, &path)?;
+    if let Some(name) = &pin.user {
+        let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
+        log.line(&format!("acting for {name} (uid {})", user.uid));
+    }
+    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    let result = tempfile::tempdir_in(&paths.dir)?;
+    command.env(super::restart_report::DIR, result.path());
+    #[cfg(unix)]
+    if let Some(progress) = &log.progress {
+        progress.attach(&mut command);
+    }
+    run_logged(command, paths, log, "mise bootstrap", spawned)?;
+    log.line("bootstrap finished");
+    super::restart_report::Report::read(result.path())
+}
+
+#[cfg(unix)]
+fn preview_environment(command: &mut Command, pin: &Pin, paths: &Paths) -> Result<()> {
+    // Start from the launchd or systemd definition. Inheriting the installer's
+    // XDG or mise settings can load different config or expose credentials.
+    let home = if cfg!(target_os = "macos") {
+        "/var/root"
+    } else {
+        "/root"
+    };
+    command.env_clear().env("HOME", home);
+    bootstrap_environment(command, pin, paths, pull::SERVICE_PATH.as_ref())?;
+    limit_config_search(command, paths)
+}
+
+fn bootstrap_environment(
+    command: &mut Command,
+    pin: &Pin,
+    paths: &Paths,
+    path: &std::ffi::OsStr,
+) -> Result<()> {
+    let checkout = dunce::canonicalize(paths.checkout())?;
+    command
+        .env(crate::config::conf_d::PULL, "1")
+        .env("PATH", path);
     // whatever the service's environment says, root acts for the pinned
     // account or for itself
     for key in [
@@ -2050,22 +2314,11 @@ fn run_bootstrap(
         let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
         command.envs(user.sudo_env());
         let bin = pull::write_sudo_shim(paths)?;
-        let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
-        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(path)))?;
         command.env("PATH", path);
-        log.line(&format!("acting for {name} (uid {})", user.uid));
     }
-    in_checkout(&mut command, pin, &checkout);
-    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
-    let result = tempfile::tempdir_in(&paths.dir)?;
-    command.env(super::restart_report::DIR, result.path());
-    #[cfg(unix)]
-    if let Some(progress) = &log.progress {
-        progress.attach(&mut command);
-    }
-    run_logged(command, paths, log, "mise bootstrap", spawned)?;
-    log.line("bootstrap finished");
-    super::restart_report::Report::read(result.path())
+    in_checkout(command, pin, &checkout);
+    Ok(())
 }
 
 /// Runs `command` from the verified checkout, trusted, with the pinned
@@ -2080,6 +2333,21 @@ fn in_checkout(command: &mut Command, pin: &Pin, checkout: &Path) {
     };
 }
 
+fn limit_config_search(command: &mut Command, paths: &Paths) -> Result<()> {
+    // config search walks up from the canonical checkout, so the ceiling must
+    // be canonical too: macOS's /var is a link to /private/var
+    let ceiling = dunce::canonicalize(&paths.dir)?;
+    if command.get_current_dir().is_none() {
+        command.current_dir(&ceiling);
+    }
+    command
+        .env("MISE_CEILING_PATHS", &ceiling)
+        .env_remove("MISE_CD")
+        .env_remove("MISE_PROFILE")
+        .env_remove("MISE_ENVIRONMENT");
+    Ok(())
+}
+
 /// Runs a mise command for the run with nobody to answer a prompt: stdin is
 /// closed, the output goes to the log, and config search stops at the pull
 /// directory. The run's timeout stops it like the bootstrap. `spawned` is set
@@ -2091,25 +2359,12 @@ fn run_logged(
     what: &str,
     spawned: &mut bool,
 ) -> Result<()> {
-    // config search walks up from the canonical checkout, so the ceiling must
-    // be canonical too: macOS's /var is a link to /private/var
-    let ceiling = dunce::canonicalize(&paths.dir)?;
-    if command.get_current_dir().is_none() {
-        command.current_dir(&ceiling);
-    }
+    limit_config_search(&mut command, paths)?;
     command
         .stdin(Stdio::null())
         .stdout(log.file.try_clone()?)
         .stderr(log.file.try_clone()?)
-        // config search stops at the pull directory: a mise.toml above it is
-        // not part of what was verified
-        .env("MISE_CEILING_PATHS", &ceiling)
-        .env("MISE_YES", "1")
-        // a MISE_CD from the service's environment would move the command
-        // out of the verified checkout
-        .env_remove("MISE_CD")
-        .env_remove("MISE_PROFILE")
-        .env_remove("MISE_ENVIRONMENT");
+        .env("MISE_YES", "1");
     let mut child = command
         .spawn()
         .wrap_err_with(|| format!("running {what}"))?;
@@ -2167,6 +2422,9 @@ impl BootstrapPullStatus {
             miseprintln!("progress:    {}", progress.describe());
         }
         miseprintln!("repository:  {} ({})", pin.repository, pin.full_ref());
+        if let Some(key) = &pin.deploy_key {
+            miseprintln!("{}", key.notice(&pin.repository)?);
+        }
         miseprintln!(
             "{}",
             if pin.skip_signature_verification {
@@ -2316,6 +2574,71 @@ mod tests {
         assert!(finished.output.contains("second"));
     }
 
+    #[test]
+    fn review_recovery_targets_the_selected_directory() {
+        let paths = Paths::new("/srv/pull config".into());
+        let mut pin = pinned();
+        pin.mise_bin = "/opt/mise tools/mise".into();
+        let message = review_recovery(&pin, &paths);
+        assert_eq!(
+            message
+                .matches("sudo '/opt/mise tools/mise' bootstrap")
+                .count(),
+            2
+        );
+        assert!(message.contains("pull status --dir '/srv/pull config'"));
+        assert!(message.contains("pull uninstall --purge --dir '/srv/pull config'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_and_service_stay_in_the_verified_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_owned());
+        std::fs::create_dir(paths.checkout())?;
+        let mut command = Command::new("mise");
+        let mut pin = pinned();
+        pin.user = None;
+        command
+            .env("HOME", "/installer")
+            .env("XDG_CONFIG_HOME", "/installer/xdg")
+            .env("MISE_CONFIG_DIR", "/installer/mise")
+            .env("MISE_ENV", "installer");
+        preview_environment(&mut command, &pin, &paths)?;
+        let env = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        use std::ffi::OsStr;
+        assert_eq!(
+            env[OsStr::new("PATH")],
+            Some(OsStr::new(pull::SERVICE_PATH))
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            Some(dunce::canonicalize(paths.checkout())?.as_path())
+        );
+        assert_eq!(
+            env[OsStr::new("MISE_CEILING_PATHS")],
+            Some(dunce::canonicalize(dir.path())?.as_os_str())
+        );
+        #[cfg(target_os = "macos")]
+        let home = "/var/root";
+        #[cfg(not(target_os = "macos"))]
+        let home = "/root";
+        assert_eq!(env[OsStr::new("HOME")], Some(OsStr::new(home)));
+        assert_eq!(env[OsStr::new("MISE_ENV")], Some(OsStr::new("mac-ci")));
+        for name in [
+            "MISE_CD",
+            "MISE_PROFILE",
+            "MISE_ENVIRONMENT",
+            "XDG_CONFIG_HOME",
+            "MISE_CONFIG_DIR",
+        ] {
+            assert_eq!(env.get(OsStr::new(name)).copied().flatten(), None);
+        }
+        Ok(())
+    }
+
     fn pinned() -> Pin {
         Pin {
             repository: "git@github.com:example/fleet.git".to_string(),
@@ -2326,6 +2649,7 @@ mod tests {
             user: Some("admin".to_string()),
             self_update: false,
             self_update_interval_secs: None,
+            deploy_key: None,
             skip_signature_verification: false,
             allowed_signers_sha256: "a".repeat(64),
         }

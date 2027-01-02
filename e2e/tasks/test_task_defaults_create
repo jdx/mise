@@ -133,7 +133,7 @@ create = true
 run = 'echo "${PWD##*/}"'
 TOML
 output=$(mise tasks ls --all --name-only 2>&1)
-assert "echo '$output'" "//:where
+assert_text "$output" "//:where
 //other:where
 //stacks/media/tv:where
 //stacks/media/video:where

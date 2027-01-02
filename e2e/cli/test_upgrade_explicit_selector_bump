@@ -9,7 +9,7 @@ mise install dummy@1.0.0
 mise install dummy@2.0.0
 
 output=$(mise up --bump dummy@latest --dry-run)
-assert_contains "echo '$output'" "Would bump dummy@latest"
+assert_contains_text "$output" "Would bump dummy@latest"
 assert_contains "cat mise.toml" 'dummy = "1.0.0"'
 
 mise up --bump dummy@latest --prune
@@ -24,7 +24,7 @@ assert_contains "cat mise.lock" 'version = "2.0.0"'
 
 # Pinning saves the resolved version, including when already installed.
 output=$(MISE_PIN=1 mise up --bump dummy@latest --dry-run)
-assert_contains "echo '$output'" "Would bump dummy@2.0.0"
+assert_contains_text "$output" "Would bump dummy@2.0.0"
 MISE_PIN=1 mise up --bump dummy@latest --prune
 assert_contains "cat mise.toml" 'dummy = "2.0.0"'
 
@@ -36,7 +36,7 @@ EOF
 mise install dummy@3.1.0
 
 output=$(mise up --bump dummy@3 --dry-run)
-assert_contains "echo '$output'" "Would bump dummy@3"
+assert_contains_text "$output" "Would bump dummy@3"
 assert_contains "cat mise.toml" 'dummy = "1.0.0"'
 
 # An already-installed explicit selector is still persisted when another tool

@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
+mod enroll;
 mod wizard;
 use wizard::{ask, confirm};
 mod relay;
@@ -38,9 +39,17 @@ fn child_args(args: &[String]) -> Vec<&str> {
             .split_once('=')
             .map_or((arg, false), |(name, _)| (name, true));
         match name {
-            "setup" | "--local" | "--plan" | "--direct" | "--internet" | "--anonymous"
+            "setup"
+            | "--local"
+            | "--plan"
+            | "--direct"
+            | "--internet"
+            | "--anonymous"
+            | "--pull"
+            | "--skip-signature-verification"
             | "--dry-run" => {}
-            "--repo" | "--branch" | "--relay" | "--rendezvous" | "--cd" | "-C" => {
+            "--interval" | "--user" | "--repo" | "--branch" | "--relay" | "--rendezvous"
+            | "--cd" | "-C" => {
                 if !inline {
                     args.next();
                 }
@@ -70,6 +79,11 @@ fn preserve_setup_globals_only() {
         "--no-hooks",
         "bootstrap",
         "setup",
+        "--pull",
+        "--interval",
+        "1m",
+        "--skip-signature-verification",
+        "--user=operator",
         "--internet=true",
         "--repo",
         "one/two",
@@ -85,12 +99,19 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
+enum Receipt {
+    Snapshot(String),
+    Clone,
+    Install(Box<(transport::Stream, enroll::Installation)>),
+}
+
 impl Setup {
     pub(in crate::cli::bootstrap) async fn run(mut self) -> Result<()> {
         if !self.plan {
             terminal()?;
         }
         self.choose_source()?;
+        self.validate_pull()?;
         let network = transport::Network::new(
             self.internet,
             self.direct,
@@ -99,6 +120,12 @@ impl Setup {
         )?;
         if self.plan {
             return self.print_plan();
+        }
+        if self.pull {
+            Self::privileged()?;
+            if let Some(user) = &self.user {
+                crate::system::bootstrap_user::BootstrapUser::lookup(user)?;
+            }
         }
         let request = self.repo.as_deref().unwrap_or_default();
         let git_ref = self.branch.as_deref();
@@ -110,9 +137,22 @@ impl Setup {
         let checkout = staging.path().join("project");
 
         let received = timeout(WINDOW, self.receive(&network, request, &checkout, git_ref)).await;
-
+        let digest = match received {
+            // Pairing has ended. Never time out a sudo process while it is
+            // waiting for approval or running a privileged preview.
+            Ok(Ok(Receipt::Install(pair))) => {
+                let (stream, installation) = *pair;
+                let result = self.install(stream, request, installation).await;
+                network.close().await;
+                return result;
+            }
+            Ok(Ok(Receipt::Snapshot(digest))) => Ok(Some(digest)),
+            Ok(Ok(Receipt::Clone)) => Ok(None),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(err!("setup session expired")),
+        };
         network.close().await;
-        let digest = received.wrap_err("setup session expired")??;
+        let digest = digest?;
         safe_eprintln!(
             "Received project in {}",
             review::printable(&checkout.display().to_string())
@@ -131,7 +171,8 @@ impl Setup {
             }
         } else {
             let url = format!("https://github.com/{request}.git");
-            source::checkout_unapproved(&url, git_ref, &checkout)?;
+            let checkout_ref = git_ref.map(|name| name.strip_prefix("refs/heads/").unwrap_or(name));
+            source::checkout_unapproved(&url, checkout_ref, &checkout)?;
             let head = source::git_stdout(&checkout, ["rev-parse", "HEAD"])
                 .ok_or_else(|| err!("missing HEAD"))?;
             role = Some(
@@ -179,10 +220,16 @@ impl Setup {
         request: &str,
         checkout: &Path,
         git_ref: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Receipt> {
         let (connection, mut tls) = transport::pair(network, true, self.anonymous).await?;
-        tls.write_u16(request.len().try_into()?).await?;
-        tls.write_all(request.as_bytes()).await?;
+        if self.pull {
+            if let Some(installation) = self.enroll(&mut tls, request, network.deadline).await? {
+                return Ok(Receipt::Install(Box::new((tls, installation))));
+            }
+        } else {
+            tls.write_u16(request.len().try_into()?).await?;
+            tls.write_all(request.as_bytes()).await?;
+        }
         tls.flush().await?;
         if request.is_empty() {
             let n = tls.read_u32().await? as usize;
@@ -198,7 +245,7 @@ impl Setup {
             let (_, send) = tls.into_inner();
             let _ = send.stopped().await;
 
-            Ok(Some(snapshot::digest(&data)))
+            Ok(Receipt::Snapshot(snapshot::digest(&data)))
         } else {
             if tls
                 .read_u8()
@@ -212,7 +259,7 @@ impl Setup {
             // Give the offering peer time to observe the end of the HTTP/2 stream.
             let _ = timeout(Duration::from_secs(3), connection.closed()).await;
 
-            Ok(None)
+            Ok(Receipt::Clone)
         }
     }
 }
@@ -226,13 +273,20 @@ impl Offer {
             self.relay.as_deref(),
             self.rendezvous.as_deref(),
         )?;
-        let offered = timeout(WINDOW, self.offer(&network)).await;
-
+        let offered = match timeout(WINDOW, self.offer(&network)).await {
+            Ok(Ok(Some((stream, proposal)))) => proposal.register(stream).await,
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(err!("offer expired")),
+        };
         network.close().await;
-        offered.wrap_err("offer expired")?
+        offered
     }
 
-    async fn offer(&self, network: &transport::Network<'_>) -> Result<()> {
+    async fn offer(
+        &self,
+        network: &transport::Network<'_>,
+    ) -> Result<Option<(transport::Stream, enroll::Proposal)>> {
         let (connection, mut tls) = transport::pair(network, false, false).await?;
         let size = tls.read_u16().await?;
         if size == 0 {
@@ -251,15 +305,23 @@ impl Offer {
             }
             safe_eprintln!("Snapshot received.");
         } else {
-            if size > 200 {
-                bail!("invalid repository");
-            }
-            let mut name = vec![0; size.into()];
-            tls.read_exact(&mut name).await?;
-            let repo = repository(std::str::from_utf8(&name)?)?;
-            if repo.ends_with(".git") {
-                bail!("use OWNER/REPO without .git");
-            }
+            let repo = if size == enroll::PULL {
+                match self.enroll(&mut tls, network.deadline).await? {
+                    enroll::Choice::Once(repo) => repo,
+                    enroll::Choice::Ongoing(proposal) => return Ok(Some((tls, proposal))),
+                }
+            } else {
+                if size > 200 {
+                    bail!("invalid repository");
+                }
+                let mut name = vec![0; size.into()];
+                tls.read_exact(&mut name).await?;
+                let repo = repository(std::str::from_utf8(&name)?)?;
+                if repo.ends_with(".git") {
+                    bail!("use OWNER/REPO without .git");
+                }
+                repo
+            };
             safe_eprintln!(
                 "Allow read-only Git access to {repo} until the clone ends or this 10-minute session expires."
             );
@@ -272,6 +334,6 @@ impl Offer {
             serve_git(tls, &repo).await?;
         }
 
-        Ok(())
+        Ok(None)
     }
 }

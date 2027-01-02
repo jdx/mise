@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::last_applied::StepCounts;
 
+pub mod deploy;
+
 #[cfg(windows)]
 #[path = "windows_pull.rs"]
 pub mod windows;
@@ -124,6 +126,8 @@ impl Paths {
 pub struct Pin {
     /// The repository URL, fetched by URL on every run.
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_key: Option<deploy::DeployKey>,
     /// A branch name, or a full ref such as `refs/tags/live`.
     #[serde(rename = "ref")]
     pub git_ref: String,
@@ -204,6 +208,9 @@ impl Pin {
         crate::remote_repository::validate_origin(&self.repository)?;
         local_repository_path(&self.repository)?;
         validate_ref(&self.git_ref)?;
+        if self.deploy_key.is_some() {
+            deploy::github_name(&self.repository)?;
+        }
         if self.skip_signature_verification {
             if !self.allowed_signers_sha256.is_empty() {
                 bail!("skip_signature_verification conflicts with allowed_signers_sha256");
@@ -1168,16 +1175,32 @@ pub fn check_root_only_file(path: &Path) -> Result<()> {
     check_root_only_path(path)
 }
 
+/// Service definitions are host-wide, even for a custom pull directory.
+/// Only root takes this lock. Keep it outside directories purge can remove.
+#[cfg(unix)]
+pub fn try_service_lock() -> Result<Option<fslock::LockFile>> {
+    // macOS allows the daemon group to write /var/run.
+    let dir = if cfg!(target_os = "macos") {
+        Path::new("/var/db")
+    } else {
+        Path::new("/var/run")
+    };
+    #[cfg(unix)]
+    check_root_only_path(dir)?;
+    let mut lock = open_lock(&dir.join("mise-bootstrap-pull.lock"))?;
+    Ok(lock.try_lock()?.then_some(lock))
+}
+
 /// Holds the run lock until dropped. Returns `None` when another run holds it.
 pub fn try_lock(paths: &Paths) -> Result<Option<fslock::LockFile>> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     Ok(lock.try_lock()?.then_some(lock))
 }
 
 /// Waits for the run lock, so no run is fetching or applying while the
 /// caller changes the pull directory.
 pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let mut lock = open_lock(paths)?;
+    let mut lock = open_lock(&paths.lock())?;
     lock.lock()?;
     Ok(lock)
 }
@@ -1185,8 +1208,7 @@ pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
 /// Opens the lock file, which only its owner can open. `flock` needs no
 /// write access, so a lock file other users could read would let any of
 /// them hold the lock and stop every run.
-fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
-    let path = paths.lock();
+fn open_lock(path: &Path) -> Result<fslock::LockFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1195,13 +1217,13 @@ fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
             .append(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&path)
+            .open(path)
             .wrap_err_with(|| format!("opening {}", path.display()))?;
         // a lock file an earlier version created may be readable by others
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .wrap_err_with(|| format!("restricting {}", path.display()))?;
     }
-    fslock::LockFile::open(&path).wrap_err_with(|| format!("opening {}", path.display()))
+    fslock::LockFile::open(path).wrap_err_with(|| format!("opening {}", path.display()))
 }
 
 /// Opens the log for appending, rotating it to `pull.log.1` first once it
@@ -1449,12 +1471,30 @@ pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
 
 /// Fetches the pinned ref from the pinned URL and returns the commit it names.
 pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
+    fetch_with_identity(paths, pin, paths)
+}
+
+/// Use the installed identity with a temporary checkout during enrollment.
+pub fn fetch_with_identity(paths: &Paths, pin: &Pin, identity: &Paths) -> Result<String> {
     let mut command = git(&paths.checkout())?;
     #[cfg(windows)]
     if is_privileged()?
         && let Some(source) = local_repository_path(&pin.repository)?
     {
         windows::trust_repository(&mut command, &source)?;
+    }
+    if let Some(key) = &pin.deploy_key {
+        // Resolve insteadOf rules without contacting a remote. A rewrite
+        // could bypass SSH or fetch a different repository using this key.
+        let mut resolve = git(&paths.checkout())?;
+        resolve.args(["ls-remote", "--get-url", "--", &pin.repository]);
+        let resolved = resolve.output().wrap_err("resolving deploy key URL")?;
+        if !resolved.status.success()
+            || resolved.stdout != format!("{}\n", pin.repository).as_bytes()
+        {
+            bail!("Git must not rewrite the pinned deploy key URL");
+        }
+        key.configure(identity, &pin.repository, &mut command)?;
     }
     command.args([
         "fetch",
@@ -2232,6 +2272,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
@@ -2382,6 +2423,7 @@ mod tests {
             self_update: true,
             self_update_interval_secs: Some(3600),
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let text = toml::to_string(&pin).unwrap();
@@ -2433,8 +2475,22 @@ mod tests {
             self_update: true,
             self_update_interval_secs: interval_secs,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         }
+    }
+
+    #[test]
+    fn managed_keys_only_on_supported_platforms() {
+        let mut pin = self_update_pin(None);
+        pin.repository = "git@github.com:example/fleet.git".into();
+        pin.validate().unwrap();
+        pin.deploy_key = Some(deploy::DeployKey {
+            public_key: "ssh-ed25519 example".into(),
+            github_id: None,
+        });
+        assert_eq!(pin.validate().is_ok(), cfg!(unix));
+        assert_eq!(deploy::github_url("example/fleet").is_ok(), cfg!(unix));
     }
 
     #[test]
@@ -2652,6 +2708,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());

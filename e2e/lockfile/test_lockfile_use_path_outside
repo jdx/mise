@@ -77,8 +77,8 @@ mkdir ../nolock
 printf '[settings]\nlockfile = false\n' >../nolock/mise.toml
 cd ../nolock || exit 1
 out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "lockfiles are disabled here"
-assert_not_contains "echo '$out'" "-E prod"
+assert_contains_text "$out" "lockfiles are disabled here"
+assert_not_contains_text "$out" "-E prod"
 cd ../elsewhere || exit 1
 # The environment's own config shares that lockfile, and its tools would be
 # dropped without the environment.
@@ -87,8 +87,8 @@ printf '[tools]\ntiny = "1.0.0"\n' >../shared/.mise/conf.d/mise.prod.toml
 printf '[tools]\ndummy = "1.0.0"\n' >../shared/.mise/config.prod.toml
 touch ../shared/.mise/mise.prod.lock
 out="$(mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "the prod environment is not active"
-assert_contains "echo '$out'" "-E prod lock"
+assert_contains_text "$out" "the prod environment is not active"
+assert_contains_text "$out" "-E prod lock"
 assert_not_contains "cat ../shared/.mise/mise.prod.lock" 'version = "1.1.0"'
 # Unless loading ignores that config.
 MISE_IGNORED_CONFIG_PATHS="$(cd ../shared && pwd)/.mise/config.prod.toml" \
@@ -97,8 +97,8 @@ assert_contains "cat ../shared/.mise/mise.prod.lock" 'version = "2.1.0"'
 # The project's own `.miserc.toml` turns it on, which only a run there reads.
 printf 'env_conf_d = true\n' >../frag/.miserc.toml
 out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1)"
-assert_contains "echo '$out'" "the prod environment is not active"
-assert_contains "echo '$out'" "-E prod lock"
+assert_contains_text "$out" "the prod environment is not active"
+assert_contains_text "$out" "-E prod lock"
 assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
 # Its template sees the project as `cwd`, as a run there would.
 printf 'env_conf_d = {%% if cwd == config_root %%}false{%% else %%}true{%% endif %%}\n' >../frag/.miserc.toml
@@ -113,7 +113,7 @@ touch ../differs/.config/mise/mise.lock
 printf 'env_conf_d = true\n' >../confon/.miserc.toml
 cd ../confon || exit 1
 out="$(mise use --path ../differs/.config/mise/config.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "is set differently there"
+assert_contains_text "$out" "is set differently there"
 assert_not_contains "cat ../differs/.config/mise/mise.lock" "version"
 cd ../elsewhere || exit 1
 assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@2.0.0"
@@ -136,13 +136,13 @@ assert_succeed "mise -C ../kept lock"
 printf 'ignored_config_paths = ["../kept/.mise.toml"]\n' >../ignorer/.miserc.toml
 cd ../ignorer || exit 1
 out="$(mise use --path ../kept/mise.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "is ignored here but not there"
+assert_contains_text "$out" "is ignored here but not there"
 assert_contains "cat ../kept/mise.lock" "[[tools.dummy]]"
 cd ../elsewhere || exit 1
 printf 'ignored_config_paths = [".mise.toml"]\n' >../selfignore/.miserc.toml
 touch ../selfignore/mise.lock
 out="$(mise use --path ../selfignore/mise.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "is ignored there but not here"
+assert_contains_text "$out" "is ignored there but not here"
 assert_not_contains "cat ../selfignore/mise.lock" "version"
 
 # A task's tool with options needs trust. An edit from outside neither asks for it
@@ -201,7 +201,7 @@ printf 'ignored_config_paths = ["../monoanc/mise.toml"]\n' >../ignoreroot/.miser
 for d in ignoreanc ignoreroot; do
   cd "../$d" || exit 1
   out="$(mise use --path ../monoanc/packages/group/a/mise.toml tiny@1.1.0 2>&1)"
-  assert_contains "echo '$out'" "is ignored here but not there"
+  assert_contains_text "$out" "is ignored here but not there"
   assert_contains "cat ../monoanc/mise.lock" "[[tools.dummy]]"
   assert_not_contains "cat ../monoanc/mise.lock" 'version = "1.1.0"'
 done
@@ -362,8 +362,8 @@ assert_succeed "mise -C monoenv/packages/a -E prod install"
 assert_contains "cat monoenv/mise.prod.lock" "[[tools.dummy]]"
 cd elsewhere || exit 1
 out="$(mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "the prod environment is not active"
-assert_contains "echo '$out'" "monoenv/packages/a -E prod lock"
+assert_contains_text "$out" "the prod environment is not active"
+assert_contains_text "$out" "monoenv/packages/a -E prod lock"
 assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
 assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
 # The command named there updates it and keeps the other package's tools.
@@ -372,7 +372,7 @@ assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
 assert_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
 # A ceiling on that package hides its config from this run, not from the lockfile.
 out="$(MISE_CEILING_PATHS="$(cd ../monoenv/packages/b && pwd)" mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@2.1.0 2>&1)"
-assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains_text "$out" "the prod environment is not active"
 assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
 assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "2.1.0"'
 
@@ -393,8 +393,8 @@ printf '[tools]\ntiny = "1.0.0"\n' >../unreadable/mise.toml
 printf '[tools\n' >../unreadable/mise.local.toml
 touch ../unreadable/mise.lock
 out="$(mise use --path ../unreadable/mise.toml tiny@1.1.0 2>&1)"
-assert_contains "echo '$out'" "could not be read"
-assert_contains "echo '$out'" "unreadable lock"
+assert_contains_text "$out" "could not be read"
+assert_contains_text "$out" "unreadable lock"
 # Nothing to say about a project that turns them off too.
 assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
 

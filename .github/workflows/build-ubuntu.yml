@@ -5,9 +5,10 @@ on:
       BOAT_LIMITS_KEY:
         required: false
     inputs:
-      trusted:
-        type: boolean
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
+        type: string
       namespace-scheduling:
         type: string
         required: true
@@ -17,6 +18,9 @@ on:
       bamboo:
         type: boolean
         required: true
+      elm:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,20 +46,21 @@ env:
 jobs:
   local-build:
     # A partial rerun may reuse a classification made before a drain.
-    if: inputs.trusted && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
+    if: inputs.runner-policy == 'maintainer' && inputs.bamboo && vars.BAMBOO_BUILDS == 'true' && github.event_name == 'pull_request'
     runs-on: jdx-linux-trusted-v1
     timeout-minutes: 60
     outputs:
       admitted: ${{ steps.capacity.outputs.admitted }}
-    steps:
+    steps: &permit-steps
       - id: capacity
         run: |
+          host=${RUNNER_NAME%%-*}
           until=$(cat /capacity/until 2>/dev/null || true)
           if [[ "$until" =~ ^[0-9]{10}$ ]] && (( until > $(date +%s) )); then
-            echo "Bamboo permit result=admitted"
+            echo "Permit host=$host result=admitted"
             echo "admitted=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Bamboo permit result=refused No fresh capacity permit. Using Namespace."
+            echo "Permit host=$host result=refused No fresh capacity permit. Trying the next eligible runner."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.capacity.outputs.admitted == 'true'
@@ -92,9 +97,31 @@ jobs:
           name: mise-ubuntu-latest
           path: target/ci-artifacts/mise
 
+  # Our rented server. It also runs other projects' code, so never send it a
+  # release or a job with secrets.
+  elm-build:
+    needs: local-build
+    if: >-
+      !cancelled() && inputs.runner-policy == 'maintainer' && inputs.elm && vars.ELM_BUILDS == 'true' && github.event_name == 'pull_request' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
+    runs-on: jdx-linux-rented-v1
+    timeout-minutes: 60
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+    steps: *permit-steps
+
   # Never run checkout, build steps or third-party actions with this key.
   boat-budget:
-    if: inputs.boat && inputs.trusted && !inputs.bamboo && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Our machines go first. Continue if they were not chosen or refused the build.
+    needs: [local-build, elm-build]
+    if: >-
+      !cancelled() && inputs.boat && inputs.runner-policy == 'maintainer' && github.event_name == 'pull_request' &&
+      !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' &&
+      (needs.local-build.result == 'skipped' ||
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -139,7 +166,8 @@ jobs:
 
   boat:
     needs: boat-budget
-    if: needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true'
+    # Without a status function, a skipped local-build would skip this job too.
+    if: ${{ !cancelled() && needs.boat-budget.outputs.allowed == 'true' && github.run_attempt == 1 && vars.BOAT_ENABLED == 'true' }}
     runs-on: boat-large
     timeout-minutes: 60
     # hosted below enforces failures after the runner starts.
@@ -161,7 +189,7 @@ jobs:
           persist-credentials: false
           # A release is tested as the commit that gets published, not merged with main.
           ref: ${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.head.sha || '' }}
-      # Boat builds cold with local mbx. Other trusted runs keep the store
+      # Boat builds cold with local mbx. Other maintainer runs keep the store
       # and Cargo downloads on a Namespace volume. Only main pushes save it.
       # Other runs read the copy main saved.
       - name: Cache mbx objects and Cargo downloads on Namespace
@@ -174,15 +202,11 @@ jobs:
             ~/.cargo/git
             ~/.cargo/.global-cache
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      # Trusted runs reuse the objects on the volume and upload nothing to
-      # GitHub's cache, which this repository already fills. That is why the
-      # empty-volume fallback is off: with it, a push to main that starts on an
-      # empty volume would save its objects there. Untrusted runs get the
-      # github backend, which has nothing to restore unless an untrusted push
-      # to main saved an entry, so they usually build cold.
+      # These steps also run on GitHub-hosted runners via *build-steps.
+      # Keep Boat and Namespace local even when their volumes are empty.
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          backend: ${{ inputs.runner-policy == 'maintainer' && 'local' || 'github' }}
           cache-generation: build-ubuntu-v2
           empty-volume-fallback: false
       # mise is not installed yet, so call mbx directly: a plain `cargo` here
@@ -204,14 +228,16 @@ jobs:
           path: target/ci-artifacts/mise
 
   hosted:
-    needs: [local-build, boat]
+    needs: [local-build, elm-build, boat]
     if: >-
       !cancelled() && needs.boat.result != 'cancelled' && needs.boat.outputs.uploaded != 'success' &&
       (needs.local-build.result == 'skipped' ||
-        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true'))
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
+        (needs.local-build.result == 'success' && needs.local-build.outputs.admitted != 'true')) &&
+      (needs.elm-build.result == 'skipped' ||
+        (needs.elm-build.result == 'success' && needs.elm-build.outputs.admitted != 'true'))
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     env:
       PREVIOUS_START: ${{ needs.boat.outputs.started }}
-      NAMESPACE_CACHE: ${{ inputs.trusted }}
+      NAMESPACE_CACHE: ${{ inputs.runner-policy == 'maintainer' }}
     steps: *build-steps

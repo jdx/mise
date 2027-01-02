@@ -20,7 +20,7 @@ use tokio::{
 
 const SERVICE: &str = "_mise-setup._udp.local.";
 const ALPN: &[u8] = b"mise/bootstrap/1";
-type Stream = tokio::io::Join<RecvStream, SendStream>;
+pub(super) type Stream = tokio::io::Join<RecvStream, SendStream>;
 
 pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
     const ADJ: [&str; 64] = [

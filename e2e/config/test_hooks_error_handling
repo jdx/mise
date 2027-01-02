@@ -14,10 +14,10 @@ EOF
 # Preinstall fails but postinstall should still run and install should succeed
 rm -rf ~/.local/share/mise/installs/dummy
 output=$(mise i 2>&1)
-assert_contains "echo '$output'" "hook in"
-assert_contains "echo '$output'" "failed:"
+assert_contains_text "$output" "hook in"
+assert_contains_text "$output" "failed:"
 # postinstall should still fire even though preinstall failed
-assert_contains "echo '$output'" "POST"
+assert_contains_text "$output" "POST"
 
 # Test 2: Invalid hook script (nonexistent command) should warn
 rm -rf ~/.local/share/mise/installs/dummy
@@ -30,5 +30,5 @@ EOF
 
 # Should warn about hook error but not crash
 output=$(mise i 2>&1)
-assert_contains "echo '$output'" "hook in"
-assert_contains "echo '$output'" "failed:"
+assert_contains_text "$output" "hook in"
+assert_contains_text "$output" "failed:"

@@ -13,11 +13,11 @@ module=github.com/google/shlex
 refuses() {
   local output
   output=$(eval "$1 mise install" 2>&1) && fail "it did not stop with $1"
-  assert_contains "cat <<<'${output//\'/}'" "$2"
-  assert_not_contains "cat <<<'${output//\'/}'" "getting 1 Go module"
+  assert_contains_text "$output" "$2"
+  assert_not_contains_text "$output" "getting 1 Go module"
   [[ ! -e $slot/bin ]] || fail "it was installed with $1"
 }
-refuses GOPROXY=off "GOPROXY names off first"
+refuses GOPROXY=off "GOPROXY names 'off' first"
 refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first"
 refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@"
 refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@"
@@ -55,9 +55,9 @@ unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
 port=$(cat proxy/port)
 export https_proxy="http://me:hunter2@127.0.0.1:$port"
 output=$(mise install 2>&1) && fail "it did not need the proxy"
-assert_contains "cat <<<'${output//\'/}'" \
-  "cant reach proxy.golang.org through the proxy http://127.0.0.1:$port: the proxy did not connect to it"
-assert_not_contains "cat <<<'${output//\'/}'" "hunter2"
+assert_contains_text "$output" \
+  "can't reach proxy.golang.org through the proxy http://127.0.0.1:$port: the proxy did not connect to it"
+assert_not_contains_text "$output" "hunter2"
 [[ ! -e $slot/bin ]] || fail "it was installed"
 assert_contains "cat proxy/requests" "proxy.golang.org me"
 # Not for a host in no_proxy, and with the names in upper case.

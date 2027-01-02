@@ -32,12 +32,12 @@ cat >scope-root/app/.config/mise.toml <<'EOF'
 EOF
 
 output=$(cd scope-root/app && env MISE_ENV=test mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "mikefarah/yq"
-assert_contains "echo '$output'" "BurntSushi/ripgrep"
-assert_contains "echo '$output'" "sharkdp/fd"
-assert_contains "echo '$output'" "jqlang/jq"
-assert_contains "echo '$output'" ".config/mise.lock"
-assert_not_contains "echo '$output'" "cli/cli"
+assert_contains_text "$output" "mikefarah/yq"
+assert_contains_text "$output" "BurntSushi/ripgrep"
+assert_contains_text "$output" "sharkdp/fd"
+assert_contains_text "$output" "jqlang/jq"
+assert_contains_text "$output" ".config/mise.lock"
+assert_not_contains_text "$output" "cli/cli"
 
 echo "=== Testing [monorepo] lockfile = true uses full-view lock scope ==="
 mkdir -p monorepo-root/packages/api
@@ -59,12 +59,12 @@ cat >monorepo-root/packages/api/mise.toml <<'EOF'
 EOF
 
 output=$(cd monorepo-root/packages/api && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "mikefarah/yq"
-assert_contains "echo '$output'" "cli/cli"
+assert_contains_text "$output" "mikefarah/yq"
+assert_contains_text "$output" "cli/cli"
 
 output=$(cd monorepo-root && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "cli/cli"
-assert_contains "echo '$output'" "mikefarah/yq"
+assert_contains_text "$output" "cli/cli"
+assert_contains_text "$output" "mikefarah/yq"
 
 echo "=== Testing unset [monorepo].lockfile keeps active config root scope during rollout ==="
 mkdir -p monorepo-unset/packages/api
@@ -85,12 +85,12 @@ cat >monorepo-unset/packages/api/mise.toml <<'EOF'
 EOF
 
 output=$(cd monorepo-unset/packages/api && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "mikefarah/yq"
-assert_not_contains "echo '$output'" "cli/cli"
+assert_contains_text "$output" "mikefarah/yq"
+assert_not_contains_text "$output" "cli/cli"
 
 output=$(cd monorepo-unset && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "cli/cli"
-assert_not_contains "echo '$output'" "mikefarah/yq"
+assert_contains_text "$output" "cli/cli"
+assert_not_contains_text "$output" "mikefarah/yq"
 
 echo "=== Testing [monorepo] lockfile = false keeps active config root scope ==="
 mkdir -p monorepo-optout/packages/api
@@ -112,12 +112,12 @@ cat >monorepo-optout/packages/api/mise.toml <<'EOF'
 EOF
 
 output=$(cd monorepo-optout/packages/api && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "mikefarah/yq"
-assert_not_contains "echo '$output'" "cli/cli"
+assert_contains_text "$output" "mikefarah/yq"
+assert_not_contains_text "$output" "cli/cli"
 
 output=$(cd monorepo-optout && env MISE_EXPERIMENTAL=1 mise lock --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "cli/cli"
-assert_not_contains "echo '$output'" "mikefarah/yq"
+assert_contains_text "$output" "cli/cli"
+assert_not_contains_text "$output" "mikefarah/yq"
 
 echo "=== Testing mise lock --global only targets the global config ==="
 cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
@@ -132,15 +132,15 @@ EOF
 export MISE_SYSTEM_CONFIG_FILE="$PWD/system-config/config.toml"
 
 output=$(cd scope-root/app && mise lock --global --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "cli/cli"
-assert_contains "echo '$output'" "sharkdp/bat"
-assert_not_contains "echo '$output'" "mikefarah/yq"
-assert_not_contains "echo '$output'" "jqlang/jq"
+assert_contains_text "$output" "cli/cli"
+assert_contains_text "$output" "sharkdp/bat"
+assert_not_contains_text "$output" "mikefarah/yq"
+assert_not_contains_text "$output" "jqlang/jq"
 
 mkdir -p global-only
 output=$(cd global-only && mise lock --global --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "cli/cli"
-assert_contains "echo '$output'" "sharkdp/bat"
+assert_contains_text "$output" "cli/cli"
+assert_contains_text "$output" "sharkdp/bat"
 
 echo "=== Testing scoped explicit locks do not bump parent configs ==="
 rm -rf bump-root
@@ -157,13 +157,13 @@ cat >bump-root/app/mise.toml <<'EOF'
 EOF
 
 output=$(cd bump-root/app && mise lock "aqua:mikefarah/yq@4.44.6" --platform linux-x64 --dry-run 2>&1)
-assert_contains "echo '$output'" "Would update aqua:mikefarah/yq from 3 to 4"
-assert_contains "echo '$output'" "app/mise.toml"
-assert_not_contains "echo '$output'" "cli/cli"
+assert_contains_text "$output" "Would update aqua:mikefarah/yq from 3 to 4"
+assert_contains_text "$output" "app/mise.toml"
+assert_not_contains_text "$output" "cli/cli"
 
 output=$(cd bump-root/app && mise lock "aqua:cli/cli@2.65.0" --platform linux-x64 --dry-run 2>&1)
-assert_not_contains "echo '$output'" "Would update"
-assert_not_contains "echo '$output'" "cli/cli"
+assert_not_contains_text "$output" "Would update"
+assert_not_contains_text "$output" "cli/cli"
 
 echo "=== Cleanup ==="
 rm -rf scope-root monorepo-root monorepo-unset monorepo-optout bump-root global-only system-config "$MISE_CONFIG_DIR/config.toml"

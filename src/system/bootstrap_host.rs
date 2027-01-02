@@ -122,6 +122,43 @@ pub fn view_map_of(config: &Config, map: &config::ConfigMap) -> host::ConfigMap 
         .collect()
 }
 
+/// Find generated keys in the same view bootstrap reads, including fragments.
+/// An inactive edit target contributes its own vars without running commands.
+pub async fn package_blocks_for_edit(
+    config: &Config,
+    file: &MiseToml,
+) -> Result<indexmap::IndexMap<String, String>> {
+    let path = file.get_path();
+    if let Some(loaded) = config.config_files.get(path)
+        && loaded.loaded_text() == file.loaded_text()
+    {
+        return loaded_package_blocks(config, loaded.as_ref());
+    }
+    let merged = config::apply_includes(Arc::new(file.clone()), None).await?;
+    let Some(bootstrap) = merged.bootstrap_config() else {
+        return Ok(Default::default());
+    };
+    if bootstrap.repeat.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut files = config.config_files.clone();
+    files.shift_remove(path);
+    files.shift_insert(0, path.to_owned(), merged);
+    let simulated = config.with_bootstrap_dry_run_config_files(files, &Default::default())?;
+    super::repeat::package_blocks(&bootstrap, path, simulated.bootstrap_tera_ctx(path))
+}
+
+pub fn loaded_package_blocks(
+    config: &Config,
+    file: &dyn ConfigFile,
+) -> Result<indexmap::IndexMap<String, String>> {
+    let Some(bootstrap) = file.bootstrap_config() else {
+        return Ok(Default::default());
+    };
+    let path = file.get_path();
+    super::repeat::package_blocks(&bootstrap, path, config.bootstrap_tera_ctx(path))
+}
+
 #[async_trait(?Send)]
 impl BootstrapConfig for Config {
     fn config_files(&self) -> host::ConfigMap {
