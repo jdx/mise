@@ -83,6 +83,10 @@ async fn check(
     if let Some(reason) = unmet_requirement(cask) {
         return Some(reason);
     }
+    // The install refuses these whatever the dependencies say.
+    if cask_artifacts(cask).is_ok_and(|artifacts| artifacts.app_target_paths_for(cask).is_err()) {
+        return None;
+    }
     let mut seen = BTreeSet::from([cask.token.clone()]);
     let mut pending = cask.depends_on.cask.clone();
     while let Some(name) = pending.pop() {
