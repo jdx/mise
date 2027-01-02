@@ -1692,6 +1692,13 @@ impl BootstrapPullRun {
         // the lock comes first, so `install` cannot change the pin mid-run
         let mut lock = lock_run(&paths, handed_over.is_some())?;
         if lock.is_none() {
+            // the run this one continues has not applied its commit
+            if handed_over.is_some() {
+                bail!(
+                    "another process holds {}, so this run could not go on after updating mise; the next run applies the commit",
+                    paths.lock().display()
+                );
+            }
             info!("bootstrap pull: another run is in progress");
             return Ok(());
         }

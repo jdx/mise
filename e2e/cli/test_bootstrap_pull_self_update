@@ -318,6 +318,13 @@ assert "cat ~/pull-out" "v1"
 assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 7.0.0 (self-updated from 6.0.0)"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 
+# a handed-over run that cannot get the lock has not done its work, unlike a
+# run that finds another one in progress
+if command -v flock >/dev/null; then
+  assert_contains "flock '$dir/pull.lock' $pull_run 2>&1" "another run is in progress"
+  assert_fail "__MISE_BOOTSTRAP_PULL_HANDED_OVER=$(date +%s) flock '$dir/pull.lock' $pull_run" "could not go on after updating mise"
+fi
+
 # a failed update fails the run, is retried on the next one, then backs off
 touch ~/self-update-fail
 check_due
