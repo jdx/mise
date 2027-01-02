@@ -1480,7 +1480,10 @@ mod tests {
         });
         assert_eq!(total.into_inner(), 20);
         let ended = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            tools.share(&key, || panic!("the evaluator panicked"))
+            // Exercise the unwind guard without printing a backtrace for an expected panic.
+            tools.share(&key, || {
+                std::panic::resume_unwind(Box::new("the evaluator panicked"))
+            })
         }));
         assert!(ended.is_err());
         assert!(tools.state().running.is_empty());
