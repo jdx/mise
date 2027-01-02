@@ -1628,13 +1628,15 @@ const RUN_FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// a run is handed over at most once.
 const HANDED_OVER_ENV: &str = "__MISE_BOOTSTRAP_PULL_HANDED_OVER";
 
-/// When the run that handed over to this one started. A value older than any
-/// run can be is left over from something else and ignored.
+/// When the run that handed over to this one started. One that has just used
+/// up its time still counts, so that it stops rather than starting afresh. A
+/// value older than that is left over from something else and ignored.
 fn handed_over_since(value: Option<&str>, now: u64) -> Option<u64> {
+    const GRACE_SECS: u64 = 10 * 60;
     value?
         .parse()
         .ok()
-        .filter(|started| now.saturating_sub(*started) < RUN_LIMIT.as_secs())
+        .filter(|started| now.saturating_sub(*started) < RUN_LIMIT.as_secs() + GRACE_SECS)
 }
 
 /// Takes the run lock, or returns `None` when another run holds it. A run that
@@ -1688,10 +1690,11 @@ impl BootstrapPullRun {
             pull::now_secs(),
         );
         // the lock comes first, so `install` cannot change the pin mid-run
-        let Some(lock) = lock_run(&paths, handed_over.is_some())? else {
+        let mut lock = lock_run(&paths, handed_over.is_some())?;
+        if lock.is_none() {
             info!("bootstrap pull: another run is in progress");
             return Ok(());
-        };
+        }
         let pin = Pin::load(&paths)?;
         pin.validate()?;
         #[cfg(windows)]
@@ -1747,7 +1750,7 @@ impl BootstrapPullRun {
                 {
                     log.progress = None;
                 }
-                match self.hand_over(&pin, &paths, started, lock) {
+                match self.hand_over(&pin, &paths, started, &mut lock) {
                     // the new mise has recorded how the run ended
                     Ok(result) => return result,
                     Err(error) => {
@@ -1812,14 +1815,15 @@ impl BootstrapPullRun {
     /// this is called, so the next scheduled run picks it up if this one stops.
     ///
     /// On Unix the new mise replaces this process, which keeps the process the
-    /// service manager watches, and this returns only when that failed, with
-    /// the lock still held. Elsewhere it returns how the new mise exited.
+    /// service manager watches, and this returns only when that failed.
+    /// Elsewhere it returns how the new mise exited. `lock` is let go only once
+    /// the new mise has started, so the caller can still record a failure.
     fn hand_over(
         &self,
         pin: &Pin,
         paths: &Paths,
         started: u64,
-        lock: fslock::LockFile,
+        lock: &mut Option<fslock::LockFile>,
     ) -> Result<Result<()>> {
         let mut command = Command::new(&pin.mise_bin);
         command
@@ -1836,14 +1840,13 @@ impl BootstrapPullRun {
             // `exec` runs no destructors
             crate::http::release_invocation_downloads();
             // the lock's descriptor closes on exec, which releases it
-            let error = command.exec();
-            drop(lock);
-            Err(error).wrap_err_with(starting)
+            debug_assert!(lock.is_some());
+            Err(command.exec()).wrap_err_with(starting)
         }
         #[cfg(not(unix))]
         {
             let mut child = command.spawn().wrap_err_with(starting)?;
-            drop(lock);
+            drop(lock.take());
             let status = child.wait()?;
             Ok(if status.success() {
                 Ok(())
@@ -2211,7 +2214,6 @@ fn update_mise(
     let updated = (|| {
         // this commit was verified this run
         pull::check_out(paths, commit)?;
-        let checkout = dunce::canonicalize(paths.checkout())?;
         let before = version_of(&pin.mise_bin)?;
         let mut command = Command::new(&pin.mise_bin);
         command.args(["self-update", "--yes"]);
@@ -2220,7 +2222,10 @@ fn update_mise(
             // outside an apply
             command.arg("--no-plugins");
         }
-        in_checkout(&mut command, pin, &checkout);
+        // the bootstrap's environment: config that reads the pinned account
+        // from it would otherwise not load, and its settings with it
+        let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
+        bootstrap_environment(&mut command, pin, paths, &path)?;
         // The re-apply is on disk before the update can replace mise: a run
         // stopped after the swap, by a restart or the service stopping,
         // must still leave the commit to apply with the new mise, which a
@@ -2731,6 +2736,10 @@ mod tests {
         assert_eq!(since(Some("")), None);
         assert_eq!(since(Some("1")), None);
         assert_eq!(since(Some("1799999000")), Some(1_799_999_000));
+        // a run that is just out of time is stopped, not started afresh
+        let limit = RUN_LIMIT.as_secs();
+        assert_eq!(since(Some(&(now - limit).to_string())), Some(now - limit));
+        assert_eq!(since(Some(&(now - limit - 3600).to_string())), None);
         // a clock set back during the run must not start a second update
         assert_eq!(since(Some("1800000060")), Some(1_800_000_060));
     }

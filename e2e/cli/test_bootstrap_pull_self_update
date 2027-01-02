@@ -38,7 +38,7 @@ case "\$1" in
   self-update)
     echo self-update >>"\$HOME/self-update-calls"
     echo "\$*" >"\$HOME/self-update-args"
-    echo "\$PWD \${MISE_ENV:-none} \${MISE_TRUSTED_CONFIG_PATHS:-none}" >"\$HOME/self-update-env"
+    echo "\$PWD \${MISE_ENV:-none} \${MISE_TRUSTED_CONFIG_PATHS:-none} \${__MISE_SIGNED_PULL:-none}" >"\$HOME/self-update-env"
     if [[ -e "\$HOME/self-update-fail" ]]; then
       echo "no release for you" >&2
       exit 1
@@ -142,9 +142,10 @@ assert_succeed "$pull_run"
 assert "cat ~/self-update-calls" "self-update"
 assert_fail "test -e ~/pull-out"
 # from the verified checkout, trusted, with the pinned environments, so the
-# repository's settings such as self_update.minimum_release_age apply
+# repository's settings such as self_update.minimum_release_age apply, and the
+# rest of the bootstrap's environment, so config that reads it loads
 checkout=$(cd "$dir/checkout" && pwd -P)
-assert "cat ~/self-update-env" "$checkout ci $checkout"
+assert "cat ~/self-update-env" "$checkout ci $checkout 1"
 # and it updates mise alone, never plugins
 assert "cat ~/self-update-args" "self-update --yes --no-plugins"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
