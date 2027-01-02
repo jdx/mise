@@ -74,6 +74,8 @@ echo "other = { url = \"file://$TMPDIR/unreachable\", version = \"0.3\" }" >>mis
 assert_contains "mise outdated plugin:tagged" "plugin:tagged"
 assert_fail_contains "mise upgrade --dry-run-code plugin:tagged 2>&1" "Would upgrade plugin tagged"
 assert_contains "mise upgrade --dry-run --bump plugin:tagged" "tagged-v0.4.0"
+assert_fail_contains "mise outdated plugin:missing 2>&1" "not configured"
+assert_fail_contains "mise upgrade plugin:missing 2>&1" "not configured"
 assert_fail_contains "mise upgrade plugin:tagged plugin:missing 2>&1" "not configured"
 assert_fail_contains "mise outdated --inactive plugin:tagged 2>&1" "--inactive"
 assert_fail_contains "mise upgrade node plugin:tagged 2>&1" "separately"

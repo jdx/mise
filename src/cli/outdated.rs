@@ -207,7 +207,7 @@ impl Outdated {
             let effective = builder().build_unresolved(&config)?;
             let configured = || effective.versions.keys().map(|ba| ba.as_ref());
             let named = ConfiguredArgs::new(configured(), &self.tool, self.inactive)?;
-            named.warn_unmatched(configured());
+            named.check_unmatched(configured())?;
             all_named_configured = named.all_matched();
             self.tool = named.tools;
         }
