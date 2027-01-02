@@ -45,6 +45,15 @@ echo 'dummy = "2.0.0"' >>mise.toml
 assert_contains "dummy 2>/dev/null" "This is Dummy 2.0.0!"
 assert "wrapped-tool --version" "tool --version"
 
+# A normal reshim must repair even a dangling link after a pin change.
+mv "$payload" "$MISE_DATA_DIR/bootstrap/mise-2027.1.1"
+payload="$MISE_DATA_DIR/bootstrap/mise-2027.1.1"
+sed 's/mise-2026.12.23/mise-2027.1.1/' bin/mise >bin/updated
+chmod +x bin/updated
+mv bin/updated bin/mise
+mise reshim
+assert "wrapped-tool --version" "tool --version"
+
 # A stable symlink to the versioned binary should survive upgrades.
 ln -sf "$payload" bin/mise
 mise reshim

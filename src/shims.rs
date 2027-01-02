@@ -1094,6 +1094,15 @@ fn resolved_symlink_target(path: &Path) -> Result<Option<PathBuf>> {
 
 fn symlink_target_names_mise(path: &Path) -> Result<bool> {
     Ok(resolved_symlink_target(path)?.is_some_and(|target| {
+        // After an install-script pin change the previous binary may already be gone.
+        // Only recognize versioned targets in mise's own bootstrap directory, never
+        // arbitrary links to commands such as mise-wrapper.sh in a shared bin dir.
+        #[cfg(target_os = "linux")]
+        if target.parent() == Some(dirs::DATA.join("bootstrap").as_path())
+            && is_bootstrap_binary(&target)
+        {
+            return true;
+        }
         target
             .file_name()
             .and_then(|name| name.to_str())
@@ -1793,11 +1802,8 @@ pub fn mise_bin_for_shims() -> PathBuf {
     // can rebuild these links without passing through the wrapper again.
     #[cfg(target_os = "linux")]
     if let Ok(exe) = env::current_exe()
-        && exe
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("mise-"))
-        && is_install_script(&launcher).unwrap_or(false)
+        && is_bootstrap_binary(&exe)
+        && is_install_script(&launcher, &exe).unwrap_or(false)
     {
         return exe;
     }
@@ -1805,7 +1811,15 @@ pub fn mise_bin_for_shims() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn is_install_script(path: &Path) -> std::io::Result<bool> {
+fn is_bootstrap_binary(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix("mise-"))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_install_script(path: &Path, exe: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
 
     let script = file::open_regular_file(path)?;
@@ -1825,7 +1839,13 @@ fn is_install_script(path: &Path) -> std::io::Result<bool> {
         .rsplit(|&c| c == b'\n')
         .next()
         .unwrap_or_default();
-    Ok(last.starts_with(br#"exec -a "$0" "#) && last.ends_with(br#" "$@""#))
+    // Vendored wrappers may spell out the cached executable directly.
+    Ok(last
+        .strip_prefix(br#"exec -a "$0" "#)
+        .and_then(|line| line.strip_suffix(br#" "$@""#))
+        .is_some_and(|bin| {
+            bin == br#""$MISE_INSTALL_PATH""# || bin == exe.as_os_str().as_encoded_bytes()
+        }))
 }
 
 fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
