@@ -2,4 +2,10 @@
 #MISE description="Test the selection of prebuilt release binaries"
 set -euo pipefail
 
-exec bash scripts/test-release-prebuilt.sh
+bash scripts/test-release-prebuilt.sh
+# tomllib needs Python 3.11; use a mise-installed one where the system's is older.
+python=(python3)
+if ! python3 -I -c 'import tomllib' 2>/dev/null; then
+	python=(mise x python@3.13 -- python3)
+fi
+exec "${python[@]}" -B scripts/test-check-release-commit.py
