@@ -28,7 +28,8 @@ mise and you need to see both screens.
    the new computer's name in the list.
 3. **Compare the entire name on both screens** (for example,
    `quiet-river-482103`). Cancel if they differ. Each computer derives this
-   name independently from the encrypted connection. Confirm on both screens.
+   name independently from the encrypted connection and a random value from each
+   side, so nobody in between can search for a matching name. Confirm on both screens.
 4. On the offering computer, approve the repository or choose a directory
    and review the exact file list. On the new computer, review the source
    before allowing mise to load it. Even a preview can run project code.

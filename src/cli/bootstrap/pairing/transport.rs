@@ -1,5 +1,6 @@
-//! Discovery supplies a route only. Compare the TLS exporter on both terminals
-//! before revealing the repository, including when the peer came from mDNS.
+//! Discovery supplies a route only. Compare a name bound to the TLS exporter on
+//! both terminals before revealing the repository, including when the peer came
+//! from mDNS.
 use super::{ask, confirm, relay, wizard::Cancel};
 use crate::ui::theme::get_theme;
 use demand::{DemandOption, Select};
@@ -9,17 +10,18 @@ use iroh::{
 };
 use jdx_err::{Result, WrapErr, bail, err};
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use sha2::{Digest, Sha256};
 use std::{
     net::{SocketAddr, SocketAddrV6},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
 const SERVICE: &str = "_mise-setup._udp.local.";
-const ALPN: &[u8] = b"mise/bootstrap/1";
+const ALPN: &[u8] = b"mise/bootstrap/2";
 pub(super) type Stream = tokio::io::Join<RecvStream, SendStream>;
 
 pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
@@ -47,6 +49,53 @@ pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
         ADJ[usize::from(a % 64)],
         NOUN[usize::from(b % 64)]
     )
+}
+
+fn hash(label: &[u8], parts: [&[u8; 32]; 3]) -> [u8; 32] {
+    let mut hash = Sha256::new_with_prefix(label);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+
+/// The name that both screens show for the connection with this exporter.
+///
+/// The name is short, so a machine in the middle could try handshakes until its
+/// two connections give the same one. Each side therefore adds a nonce, and offer
+/// commits to its own before it sees setup's. Whoever is in the middle has to fix
+/// its nonce on each connection before it can know the name, which leaves one
+/// guess for each pairing. Never reveal offer's nonce before setup's arrives.
+async fn comparison(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    setup: bool,
+    exporter: &[u8; 32],
+) -> Result<String> {
+    const COMMIT: &[u8] = b"mise-bootstrap-v2 commitment";
+    const NAME: &[u8] = b"mise-bootstrap-v2 comparison";
+    let own: [u8; 32] = rand::random();
+    let commitment = |nonce| hash(COMMIT, [exporter, nonce, &[0; 32]]);
+    let mut peer = [0; 32];
+    let (offer_nonce, setup_nonce) = if setup {
+        let mut committed = [0; 32];
+        stream.read_exact(&mut committed).await?;
+        stream.write_all(&own).await?;
+        stream.flush().await?;
+        stream.read_exact(&mut peer).await?;
+        if commitment(&peer) != committed {
+            bail!("could not verify connection: the other computer changed its commitment");
+        }
+        (peer, own)
+    } else {
+        stream.write_all(&commitment(&own)).await?;
+        stream.flush().await?;
+        stream.read_exact(&mut peer).await?;
+        stream.write_all(&own).await?;
+        stream.flush().await?;
+        (own, peer)
+    };
+    let [a, b, c, d, e, ..] = hash(NAME, [exporter, &offer_nonce, &setup_nonce]);
+    Ok(name([a, b, c, d, e]))
 }
 
 pub(super) struct Network<'a> {
@@ -220,9 +269,22 @@ pub(super) async fn pair(
             discover(&endpoint, network.deadline).await?
         }
     };
-    let mut key = [0; 5];
-    conn.export_keying_material(&mut key, b"EXPORTER-mise-bootstrap-v1", b"")
+    let mut exporter = [0; 32];
+    conn.export_keying_material(&mut exporter, b"EXPORTER-mise-bootstrap-v2", b"")
         .map_err(|_| err!("could not verify connection"))?;
+    let (mut stream, comparison) = timeout(Duration::from_secs(15), async {
+        // Offer writes first, which is what makes the stream appear at setup.
+        let (send, recv) = if setup {
+            conn.accept_bi().await?
+        } else {
+            conn.open_bi().await?
+        };
+        let mut stream = tokio::io::join(recv, send);
+        let comparison = comparison(&mut stream, setup, &exporter).await?;
+        Ok::<_, jdx_err::Report>((stream, comparison))
+    })
+    .await
+    .wrap_err("the other computer did not finish verifying the connection")??;
     if network.internet() && (network.server.is_none() || !direct(&conn)) {
         let _ = timeout(Duration::from_secs(4), async {
             while !direct(&conn) {
@@ -235,17 +297,11 @@ pub(super) async fn pair(
             if direct(&conn) { "Direct" } else { "Relayed" }
         );
     }
-    safe_eprintln!("Compare on both screens    {}", name(key));
+    safe_eprintln!("Compare on both screens    {}", comparison);
     tokio::select! {
         _ = conn.closed() => bail!("other computer disconnected"),
         answer = confirm("Do both screens show exactly the same comparison name?", network.deadline) => answer?,
     }
-    let (send, recv) = if setup {
-        conn.accept_bi().await?
-    } else {
-        conn.open_bi().await?
-    };
-    let mut stream = tokio::io::join(recv, send);
     stream.write_u8(1).await?;
     if stream.read_u8().await? != 1 {
         bail!("pairing declined");
@@ -453,4 +509,65 @@ async fn discover(endpoint: &Endpoint, deadline: std::time::Instant) -> Result<C
             .await
             .wrap_err("could not connect; try --internet on both computers")??,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn names(offer: [u8; 32], setup: [u8; 32]) -> (String, String) {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let (a, b) = tokio::join!(
+            comparison(&mut a, false, &offer),
+            comparison(&mut b, true, &setup)
+        );
+        (a.unwrap(), b.unwrap())
+    }
+
+    #[tokio::test]
+    async fn both_sides_show_a_fresh_name() {
+        let (offer, setup) = names([7; 32], [7; 32]).await;
+        assert_eq!(offer, setup);
+        // The nonces count, not only the exporter.
+        assert_ne!(offer, names([7; 32], [7; 32]).await.0);
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_a_nonce_chosen_after_its_own() {
+        let (mut peer, mut stream) = tokio::io::duplex(256);
+        let attack = async {
+            let committed = hash(
+                b"mise-bootstrap-v2 commitment",
+                [&[7; 32], &[1; 32], &[0; 32]],
+            );
+            peer.write_all(&committed).await.unwrap();
+            peer.read_exact(&mut [0; 32]).await.unwrap();
+            peer.write_all(&[2; 32]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(comparison(&mut stream, true, &[7; 32]), attack);
+        assert!(result.unwrap_err().to_string().contains("commitment"));
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_a_commitment_from_another_connection() {
+        let (mut offer, mut setup) = tokio::io::duplex(256);
+        let (_, result) = tokio::join!(
+            comparison(&mut offer, false, &[7; 32]),
+            comparison(&mut setup, true, &[8; 32])
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn offer_keeps_its_nonce_until_setup_sends_one() {
+        let (mut peer, mut stream) = tokio::io::duplex(256);
+        let offer = tokio::spawn(async move { comparison(&mut stream, false, &[7; 32]).await });
+        peer.read_exact(&mut [0; 32]).await.unwrap();
+        let mut early = [0; 1];
+        let wait = Duration::from_millis(50);
+        assert!(timeout(wait, peer.read_exact(&mut early)).await.is_err());
+        peer.write_all(&[1; 32]).await.unwrap();
+        peer.read_exact(&mut [0; 32]).await.unwrap();
+        offer.await.unwrap().unwrap();
+    }
 }
