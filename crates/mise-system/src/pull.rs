@@ -1456,6 +1456,11 @@ pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
 
 /// Fetches the pinned ref from the pinned URL and returns the commit it names.
 pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
+    fetch_with_identity(paths, pin, paths)
+}
+
+/// Use the installed identity with a temporary checkout during enrollment.
+pub fn fetch_with_identity(paths: &Paths, pin: &Pin, identity: &Paths) -> Result<String> {
     let mut command = git(&paths.checkout())?;
     #[cfg(windows)]
     if is_privileged()?
@@ -1474,7 +1479,7 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
         {
             bail!("Git must not rewrite the pinned deploy key URL");
         }
-        key.configure(paths, &pin.repository, &mut command)?;
+        key.configure(identity, &pin.repository, &mut command)?;
     }
     command.args([
         "fetch",

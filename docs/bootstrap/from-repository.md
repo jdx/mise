@@ -34,7 +34,7 @@ mise and you need to see both screens.
    before allowing mise to load it. Even a preview can run project code.
    Review the changes and decide whether to apply them.
 
-A GitHub session uses the offering computer's [GitHub relay](/bootstrap/github-relay.html)
+A one-time GitHub session uses the offering computer's [GitHub relay](/bootstrap/github-relay.html)
 to allow read-only Git access to **one repository**, including its history.
 The new computer makes a shallow clone. The token stays on the offering computer.
 Access ends with the clone, disconnect or the ten-minute session limit.
@@ -47,9 +47,50 @@ Use `mise bootstrap offer --exclude 'private*'` to omit additional files.
 Snapshots support only regular files. Each snapshot can contain up to 10,000 files and 10,000 directories, with a total size limit of 64 MiB.
 Compare the SHA-256 digest on both computers before loading it.
 
-Applying keeps the project under `$MISE_DATA_DIR/bootstrap-projects`.
-A declined source or dry run discards the temporary copy. Pairing installs
-no service and grants no future access.
+Applying a one-time setup keeps the project under `$MISE_DATA_DIR/bootstrap-projects`.
+A declined source or dry run discards the temporary copy. The default **Set up once**
+option installs no service and grants no future access.
+
+### Keep this computer updated
+
+Choose **Keep updated automatically** after entering a GitHub repository, or
+start with the repository, branch and schedule on the new computer.
+
+```sh
+mise bootstrap setup --pull --repo example/workstation --branch main --interval 30m
+```
+
+Use a [root-owned mise executable](/bootstrap/pull.html#set-up-a-host) on Linux
+with systemd or on macOS. This is for a new installation. Change an existing
+service with `mise bootstrap pull install`. Pull mode follows `main` by default.
+Use a full ref for tags. By default the service acts for the current user.
+Use `--user NAME` for another account. Parts of bootstrap still run as root.
+
+On the other computer, run `mise bootstrap offer`. Compare the name on both
+screens. Then review two separate permissions.
+
+1. **Read future changes.** The offering computer can allow a single clone
+   instead. For ongoing access, the new computer uses sudo to generate a
+   [deploy key](/bootstrap/pull.html#use-a-dedicated-github-deploy-key).
+   The offering computer adds its public half to GitHub with read-only access.
+   If registration fails, a repository administrator can add the displayed
+   key manually. The new computer fetches directly from GitHub over SSH even
+   when the other computer is offline. The GitHub token stays on the offering computer.
+2. **Run future changes as root.** Compare the SSH signing key fingerprint on
+   both screens. The offering computer proposes its global Git signing public
+   key. To choose another, use `mise bootstrap offer --signer ./ops.pub`.
+   The new computer checks the signature before loading the project. Review
+   the account, environment, ref and schedule before allowing a preview, which
+   can run code as root. Approve installation separately. The service fetches
+   and checks the current tip again when it starts.
+
+With `--skip-signature-verification`, anyone who can advance the ref can run
+code as root. This requires a separate confirmation on the new machine.
+
+If installation stops, the offering computer tries to remove the deploy key
+it just registered. After a lost connection or manual registration, check
+**Settings → Deploy keys** on GitHub and remove any unused key. A retry uses
+the existing local key. Run `mise bootstrap pull status` to check the service.
 
 ### Prepare setup with an agent
 
@@ -61,6 +102,10 @@ LAN discovery unless you specify a connection mode.
 ```sh
 mise bootstrap setup --plan --repo example/workstation --branch main --dry-run
 ```
+
+Use `mise bootstrap setup --plan --repo example/workstation --pull` to
+prepare automatic updates without generating a key, contacting GitHub or
+installing a service. Use `--plan` instead of `--dry-run` for this mode.
 
 The JSON contains `setup` and `offer` argument arrays for the two computers.
 Show the user both commands, quoting each argument for their shell. Run

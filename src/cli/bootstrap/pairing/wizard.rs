@@ -6,7 +6,7 @@ use demand::{Confirm, DemandOption, Input, Navigation, PromptHandle, Select, Wiz
 use jdx_err::{Result, bail};
 use std::{io, time::Instant};
 
-fn repo_name(value: &str) -> Result<String> {
+pub(super) fn repo_name(value: &str) -> Result<String> {
     let repo = repository(value.trim())?;
     if repo.len() > 200 || repo.ends_with(".git") {
         bail!("use OWNER/REPO without .git");
@@ -66,7 +66,7 @@ impl Setup {
                         .theme(theme)
                         .option(
                             DemandOption::with_label("Fetch a GitHub repository", false)
-                                .description("Use the other computer's GitHub access once"),
+                                .description("Set up once or keep this computer updated"),
                         )
                         .option(
                             DemandOption::with_label("Receive a local project", true)
@@ -74,6 +74,7 @@ impl Setup {
                         )
                         .run()?;
                     if s.local {
+                        s.pull = false;
                         s.repo = None;
                         s.branch = None;
                     }
@@ -107,6 +108,61 @@ impl Setup {
                         .default_value(s.branch.as_deref().unwrap_or_default())
                         .placeholder("default branch")
                         .run_parsed(branch)?;
+                    Ok(if manual && s.dry_run {
+                        Navigation::Done
+                    } else {
+                        Navigation::Next
+                    })
+                },
+            )
+            .section_if(
+                "Updates",
+                |s| !s.local && !s.dry_run,
+                |s, theme| {
+                    s.pull = Select::new("How should this computer stay configured?")
+                        .theme(theme)
+                        .option(DemandOption::with_label("Set up once", false))
+                        .option(
+                            DemandOption::with_label("Keep updated automatically", true)
+                                .description("Fetch updates and apply them as root"),
+                        )
+                        .run()?;
+                    Ok(if manual && !s.pull {
+                        Navigation::Done
+                    } else {
+                        Navigation::Next
+                    })
+                },
+            )
+            .section_if(
+                "Schedule",
+                |s| !s.local && s.pull,
+                |s, theme| {
+                    s.interval = Some(
+                        Input::new("Check for updates every")
+                            .theme(theme)
+                            .default_value(s.interval.as_deref().unwrap_or("30m"))
+                            .run_parsed(interval)?,
+                    );
+                    Ok(Navigation::Next)
+                },
+            )
+            .section_if(
+                "Verification",
+                |s| !s.local && s.pull,
+                |s, theme| {
+                    s.skip_signature_verification =
+                        Select::new("Which updates should this computer accept?")
+                            .theme(theme)
+                            .option(DemandOption::with_label(
+                                "Only commits signed by a trusted SSH key",
+                                false,
+                            ))
+                            .option(
+                                DemandOption::with_label("Any commit on this ref", true)
+                                    .description("Anyone who can update it can run code as root"),
+                            )
+                            .run()?;
                     Ok(if manual {
                         Navigation::Done
                     } else {
@@ -167,7 +223,7 @@ impl Setup {
         if let Some(url) = &self.rendezvous {
             offer.extend(["--rendezvous", url]);
         }
-        let plan = serde_json::json!({
+        let mut plan = serde_json::json!({
             "setup": setup,
             "offer": offer,
             "requires_terminal": true,
@@ -178,9 +234,80 @@ impl Setup {
             ],
             "ask_to_apply": !self.dry_run,
         });
+        if self.pull {
+            plan["pull"] = serde_json::json!({
+                "ref":self.branch.as_deref().unwrap_or("main"),
+                "interval":self.interval.as_deref().unwrap_or("30m"),
+                "user":self.user,
+                "verify_signatures":!self.skip_signature_verification,
+                "runs_as_root":true
+            });
+            plan["approvals"] = serde_json::json!([
+                "Compare the full name on both computers",
+                "Allow ongoing read-only repository access on the offering computer",
+                if self.skip_signature_verification {
+                    "Confirm that anyone who can update the ref can execute code as root"
+                } else {
+                    "Compare and approve the SSH signing key fingerprint"
+                },
+                "Prepare a deploy key locally and review the source before running a preview as root",
+                "Approve the schedule and install the service as root"
+            ]);
+        }
         miseprintln!("{}", serde_json::to_string_pretty(&plan)?);
         Ok(())
     }
+}
+
+fn interval(value: &str) -> Result<String> {
+    let seconds = mise_util::duration::parse_duration(value)?.as_secs();
+    if seconds < 60 {
+        bail!("the interval must be at least one minute");
+    }
+    Ok(value.to_owned())
+}
+
+impl Setup {
+    pub(super) fn validate_pull(&mut self) -> Result<()> {
+        if !self.pull {
+            return Ok(());
+        }
+        if self.local || self.dry_run {
+            bail!(
+                "--pull requires GitHub and cannot be used with --dry-run; use --plan to preview enrollment"
+            );
+        }
+        crate::system::pull::validate_ref(self.branch.as_deref().unwrap_or("main"))?;
+        interval(self.interval.as_deref().unwrap_or("30m"))?;
+        if self.user.is_none() && !crate::system::sudo::is_root() {
+            self.user = Some(
+                nix::unistd::User::from_uid(nix::unistd::geteuid())?
+                    .ok_or_else(|| jdx_err::err!("cannot determine current account"))?
+                    .name,
+            );
+        }
+        if let Some(user) = &self.user {
+            crate::system::bootstrap_user::validate_name(user)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn ongoing(deadline: Instant) -> Result<bool> {
+    prompt(deadline, move |tx| {
+        let theme = get_theme();
+        let mut select = Select::new("Allow this computer to download future updates?")
+            .theme(&theme)
+            .deadline(deadline)
+            .option(DemandOption::with_label("Allow this setup only", false))
+            .option(DemandOption::with_label(
+                "Allow ongoing read-only access",
+                true,
+            ));
+        let _ = tx.send(Cancel(select.handle()));
+        select.run()
+    })
+    .await
 }
 
 // The guard travels through the channel. Dropping the future before the

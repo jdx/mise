@@ -132,6 +132,10 @@ struct BootstrapPullInstall {
     #[usage(long, requires = "deploy_key")]
     deploy_key_id: Option<u64>,
 
+    /// Verify and preview a new installation, then ask before installing its service
+    #[usage(long, requires = "deploy_key", conflicts = "no_service")]
+    review: bool,
+
     /// The branch to follow, or a full ref such as `refs/tags/live`
     ///
     /// `main` the first time; installing again keeps the pinned one.
@@ -384,6 +388,12 @@ impl BootstrapPullInstall {
         // the pin as found, trusted or not, so a change while waiting for a
         // run is caught even when this install replaces a pin it did not keep
         let snapshot = read_pin_bytes(&paths);
+        if self.review && (paths.pin().try_exists()? || !pull::installed_service_files().is_empty())
+        {
+            bail!(
+                "automatic updates are already configured; use mise bootstrap pull install to change them"
+            );
+        }
         let previous = load_previous_pin(
             &paths,
             self.repo.is_some() && self.allowed_signers.is_some(),
@@ -560,6 +570,15 @@ impl BootstrapPullInstall {
                 "{} changed while waiting for the run in progress; run install again",
                 paths.pin().display()
             );
+        }
+        if self.review {
+            if paths.checkout().try_exists()?
+                || paths.state().try_exists()?
+                || !pull::installed_service_files().is_empty()
+            {
+                bail!("pull state already exists; use mise bootstrap pull install to change it");
+            }
+            review_install(&pin, &paths, signers.as_ref().map(|(s, _, _)| s.as_str()))?;
         }
         let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
         // A skipped apply leaves a null signer in state.json even after
@@ -915,6 +934,71 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
 /// An interval in its largest whole unit, as `--interval` takes it.
 /// The self-update interval a pin checks on, which is the default when it
 /// records none, for `pin_changes`.
+// A preview can execute arbitrary project code. Fetch and verify in a
+// disposable checkout before loading anything. The service independently
+// verifies the current tip at its first run, including if the ref advanced.
+fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()> {
+    let staging = tempfile::tempdir_in(&paths.dir)?;
+    let preview = Paths::new(staging.path().to_owned());
+    pull::init_checkout(&preview, pin)?;
+    let commit = pull::fetch_with_identity(&preview, pin, paths)?;
+    if let Some(content) = signers {
+        pull::write_file(&preview.allowed_signers(pin), content, 0o600)?;
+        match pull::verify(&preview, pin, &commit)? {
+            pull::Signature::Good { principal } => miseprintln!(
+                "Verified {commit} signed by {}",
+                super::review::printable(&principal)
+            ),
+            _ => {
+                bail!("the current commit is not signed by a trusted SSH key; no service installed")
+            }
+        }
+    } else {
+        miseprintln!("{DISABLED}. Anyone who can update this ref can run code as root.");
+    }
+    miseprintln!(
+        "Repository   {} ({})",
+        pin.repository,
+        super::review::printable(&pin.full_ref())
+    );
+    miseprintln!("Account      {}", pin.user.as_deref().unwrap_or("root"));
+    miseprintln!(
+        "Environment  {}",
+        super::review::printable(
+            &pin.env
+                .as_ref()
+                .map(|names| names.join(", "))
+                .unwrap_or_else(|| "host defaults".to_owned())
+        )
+    );
+    miseprintln!("Schedule     every {}", format_interval(pin.interval_secs));
+    miseprintln!("Commit       {commit}");
+    if !crate::ui::prompt::confirm_on_terminal(
+        "Load this commit for preview? This can run code as root.",
+        false,
+    )?
+    .is_yes()
+    {
+        bail!("preview cancelled");
+    }
+    pull::check_out(&preview, &commit)?;
+    let mut command = Command::new(&pin.mise_bin);
+    command.args(["bootstrap", "--dry-run"]);
+    bootstrap_environment(&mut command, pin, &preview)?;
+    if !command.status()?.success() {
+        bail!("preview failed; no service installed");
+    }
+    if !crate::ui::prompt::confirm_on_terminal(
+        "Install automatic updates? This runs bootstrap now and on future updates as root.",
+        false,
+    )?
+    .is_yes()
+    {
+        bail!("installation cancelled");
+    }
+    Ok(())
+}
+
 fn self_update_interval(pin: &Pin) -> String {
     if !pin.self_update {
         return "(none)".to_string();
@@ -2105,7 +2189,6 @@ fn run_bootstrap(
         run_id,
         spawned,
     } = how;
-    let checkout = dunce::canonicalize(paths.checkout())?;
     // a self-update replaces the executable it runs, which must be the one
     // the service runs, even when someone runs `pull run` with another mise.
     // After a scheduled update, that executable is the new mise.
@@ -2115,12 +2198,30 @@ fn run_bootstrap(
         std::env::current_exe()?
     };
     let mut command = Command::new(exe);
-    command
-        .env(crate::config::conf_d::PULL, "1")
-        .args(["bootstrap", "--yes"]);
+    command.args(["bootstrap", "--yes"]);
     if self_update {
         command.arg("--self-update");
     }
+    bootstrap_environment(&mut command, pin, paths)?;
+    if let Some(name) = &pin.user {
+        let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
+        log.line(&format!("acting for {name} (uid {})", user.uid));
+    }
+    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    let result = tempfile::tempdir_in(&paths.dir)?;
+    command.env(super::restart_report::DIR, result.path());
+    #[cfg(unix)]
+    if let Some(progress) = &log.progress {
+        progress.attach(&mut command);
+    }
+    run_logged(command, paths, log, "mise bootstrap", spawned)?;
+    log.line("bootstrap finished");
+    super::restart_report::Report::read(result.path())
+}
+
+fn bootstrap_environment(command: &mut Command, pin: &Pin, paths: &Paths) -> Result<()> {
+    let checkout = dunce::canonicalize(paths.checkout())?;
+    command.env(crate::config::conf_d::PULL, "1");
     // whatever the service's environment says, root acts for the pinned
     // account or for itself
     for key in [
@@ -2140,19 +2241,9 @@ fn run_bootstrap(
         let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
         command.env("PATH", path);
-        log.line(&format!("acting for {name} (uid {})", user.uid));
     }
-    in_checkout(&mut command, pin, &checkout);
-    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
-    let result = tempfile::tempdir_in(&paths.dir)?;
-    command.env(super::restart_report::DIR, result.path());
-    #[cfg(unix)]
-    if let Some(progress) = &log.progress {
-        progress.attach(&mut command);
-    }
-    run_logged(command, paths, log, "mise bootstrap", spawned)?;
-    log.line("bootstrap finished");
-    super::restart_report::Report::read(result.path())
+    in_checkout(command, pin, &checkout);
+    Ok(())
 }
 
 /// Runs `command` from the verified checkout, trusted, with the pinned
