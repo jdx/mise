@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+
+# Exercise live releases separately so a mirror outage can legitimately fall back.
+unset GITHUB_TOKEN GH_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
+export MISE_GITHUB_GH_CLI_TOKENS=false
+mise ls-remote github:jdx/communique >/dev/null
+# terraform's GitHub releases have no assets.
+mise latest aqua:hashicorp/terraform
+# fnox's packslip declares a skill that lives in its repository: listed by
+# mise-versions, fetched from raw.githubusercontent.com.
+mise use fnox@1.39.0
+assert_contains "mise skills ls" "fnox"
+# ant is `version_source: github_tag` with no registry entry: its versions
+# are git tags.
+mise latest aqua:apache/ant
+# Attestations come from mise-versions too. foundry's are filtered by
+# predicate type (SPDX), which mise-versions leaves to the client.
+mise install aqua:goreleaser/goreleaser@2.14.1
+mise install aqua:foundry-rs/foundry@1.8.5
+# kubectl's aqua package reads kubernetes/kubernetes, whose releases have no
+# assets: `latest` comes from mise-versions' whole release list.
+mise latest aqua:kubernetes/kubectl

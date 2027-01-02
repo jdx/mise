@@ -43,15 +43,32 @@ impl CmdLineRunner<'_> {
 
     /// [`Self::output_isolated`] that also returns what the command wrote before mise had to
     /// stop it. Fails only when the command did not start.
-    pub async fn capture_isolated(mut self, limit: usize) -> Result<IsolatedCapture> {
+    pub async fn capture_isolated(self, limit: usize) -> Result<IsolatedCapture> {
+        self.isolated(Some(limit)).await
+    }
+
+    /// Run with the same deadline and child-tree cleanup as capture, but discard
+    /// output at spawn. A descendant holding a pipe cannot hide the parent's exit.
+    pub async fn status_isolated(self) -> Result<std::process::ExitStatus> {
+        self.isolated(None).await?.status
+    }
+
+    async fn isolated(mut self, limit: Option<usize>) -> Result<IsolatedCapture> {
         let _read_lock = super::raw_read_lock().await;
         // Set on the runner so it also bounds the wait for a busy executable.
         let timeout = *self.timeout.get_or_insert(Duration::from_secs(5));
         self.kill_on_drop = true;
         // Through the runner, which applies them at spawn over any set earlier.
         self.stdio.stdin = Some(Stdio::null());
-        self.stdio.stdout = Some(Stdio::piped());
-        self.stdio.stderr = Some(Stdio::piped());
+        let stream = || {
+            if limit.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        self.stdio.stdout = Some(stream());
+        self.stdio.stderr = Some(stream());
         #[cfg(unix)]
         {
             self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
@@ -79,23 +96,25 @@ impl CmdLineRunner<'_> {
             }
         })?;
         let _running = self.register_guard(pid);
-        let stdout_pipe = child.stdout.take().expect("piped stdout");
-        let stderr_pipe = child.stderr.take().expect("piped stderr");
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        // One budget for both pipes: judging them only once both reach EOF
-        // would let each hold the whole limit first, so a command could
-        // allocate twice what was asked before anyone objected.
-        let budget = AtomicUsize::new(limit);
         let result = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
-            tokio::try_join!(
+            let Some(limit) = limit else {
+                return child.wait().await;
+            };
+            let stdout_pipe = child.stdout.take().expect("piped stdout");
+            let stderr_pipe = child.stderr.take().expect("piped stderr");
+            // One shared budget prevents each pipe from allocating the full limit.
+            let budget = AtomicUsize::new(limit);
+            let (status, (), ()) = tokio::try_join!(
                 child.wait(),
                 capture(stdout_pipe, &mut stdout, &budget, limit),
                 capture(stderr_pipe, &mut stderr, &budget, limit)
-            )
+            )?;
+            Ok(status)
         })
         .await;
         let status = match result {
-            Ok(Ok((status, (), ()))) => Ok(status),
+            Ok(Ok(status)) => Ok(status),
             Ok(Err(err)) => {
                 end(&mut child, tree).await;
                 Err(err.into())

@@ -387,6 +387,42 @@ async fn run_packages(
     Ok(())
 }
 
+/// Warns when WinGet installed a package and still does not list it as
+/// requested: the next apply would install it again, without saying why.
+async fn warn_about_repeated_install(
+    pkg: &PackageRequest,
+    manager_options: &ManagerPackageOptions,
+) {
+    let options = winget_options(manager_options, &pkg.name);
+    match query_package(pkg, options).await {
+        Ok(status) => {
+            if let Some(message) = repeated_install(&status, options) {
+                warn!("{message}");
+            }
+        }
+        // The install itself worked, so this must not fail the run.
+        Err(err) => debug!("winget: could not check '{}' again: {err}", pkg.name),
+    }
+}
+
+/// Why the next apply would install a package again that was just installed.
+fn repeated_install(status: &PackageStatus, options: Option<&WingetOptions>) -> Option<String> {
+    let name = &status.request.name;
+    let seen = match &status.state {
+        PackageState::Missing => match options.and_then(|options| options.scope.as_deref()) {
+            Some(scope) => format!("does not list it in the {scope} scope"),
+            None => "does not list it".to_string(),
+        },
+        PackageState::VersionMismatch { installed } => {
+            format!("lists version {installed} instead of the pinned one")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "winget installed '{name}' but {seen}, so mise will install it again next time; see https://mise.jdx.dev/bootstrap/packages/winget.html#packages-installed-on-every-run"
+    ))
+}
+
 #[async_trait(?Send)]
 impl SystemPackageManager for WingetManager {
     fn name(&self) -> &str {
@@ -462,7 +498,15 @@ impl SystemPackageManager for WingetManager {
         if opts.update && !pkgs.is_empty() {
             self.refresh(opts.dry_run).await?;
         }
-        run_packages("install", pkgs, opts.dry_run, manager_options, &[]).await
+        for pkg in pkgs {
+            let one = std::slice::from_ref(pkg);
+            run_packages("install", one, opts.dry_run, manager_options, &[]).await?;
+            // Right after each install: a later one can fail and end the run.
+            if !opts.dry_run {
+                warn_about_repeated_install(pkg, manager_options).await;
+            }
+        }
+        Ok(())
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -526,6 +570,35 @@ mod tests {
     fn parses_id_column_when_source_name_matches_the_id() {
         let output = "Example Example.Tool 1.2.3 Example.Tool\n";
         assert_eq!(parse_list_rows(output, "Example.Tool"), vec!["1.2.3"]);
+    }
+
+    #[test]
+    fn explains_why_a_package_would_be_installed_again() {
+        let message = |state, scope: Option<&str>| {
+            let status = PackageStatus {
+                request: req("NASM.NASM", Some("3.02")),
+                state,
+                display_name: None,
+            };
+            let options = WingetOptions {
+                scope: scope.map(str::to_string),
+                ..Default::default()
+            };
+            repeated_install(&status, Some(&options))
+        };
+        let missing = message(PackageState::Missing, None).unwrap();
+        assert!(missing.starts_with("winget installed 'NASM.NASM' but does not list it, so"));
+        let scoped = message(PackageState::Missing, Some("machine")).unwrap();
+        assert!(scoped.contains("does not list it in the machine scope, so"));
+        let other = PackageState::VersionMismatch {
+            installed: "3.2".to_string(),
+        };
+        let other = message(other, None).unwrap();
+        assert!(other.contains("lists version 3.2 instead of the pinned one, so"));
+        let installed = PackageState::Installed {
+            version: "3.02".to_string(),
+        };
+        assert_eq!(message(installed, None), None);
     }
 
     #[test]

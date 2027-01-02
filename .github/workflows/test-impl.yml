@@ -66,8 +66,10 @@ jobs:
     env:
       RELEASE_BRANCH_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
     outputs:
+      boat: ${{ steps.self-hosted-queue.outputs.boat }}
       bamboo: ${{ steps.self-hosted-queue.outputs.bamboo }}
       full-ci: ${{ steps.classify.outputs.full-ci }}
+      skip-freebsd: ${{ steps.capacity.outputs.skip-freebsd }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
@@ -139,6 +141,29 @@ jobs:
 
           if [ "$changed" -eq 1 ]; then
             echo "full-ci=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check Linux capacity window
+        id: capacity
+        if: inputs.trusted && steps.classify.outputs.full-ci == 'true'
+        env:
+          STARTED: ${{ vars.MISE_CI_CAPACITY_STARTED }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REPOSITORY" == jdx/mise &&
+             "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$GITHUB_BASE_REF" == main ]] || exit 0
+          case "$GITHUB_HEAD_REF" in
+            '' | main | mise | release | release/*) exit 0 ;;
+          esac
+          # Only a Unix timestamp within the past hour can waive the optional check.
+          if [[ "$STARTED" =~ ^[1-9][0-9]{9}$ ]]; then
+            now=$(date +%s)
+            end=$((STARTED + 3600))
+            if (( STARTED <= now && now < end )); then
+              until_utc=$(date -u -d "@$end" '+%F %T UTC')
+              echo "Skipping optional check-freebsd to free Linux capacity. Window ends at $until_utc. All required checks still run." >> "$GITHUB_STEP_SUMMARY"
+              echo "skip-freebsd=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       # The RustSec advisory DB changes on its own, so `cargo deny check
@@ -214,7 +239,7 @@ jobs:
       # Only API data is used here; nothing from the checkout runs with this token.
       - name: Check self-hosted queue depth
         id: self-hosted-queue
-        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true') || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
+        if: ${{ inputs.check-job == '' && ((inputs.trusted && github.event_name == 'pull_request' && (vars.BAMBOO_BUILDS == 'true' || vars.BOAT_WINDOW != '')) || steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -225,6 +250,9 @@ jobs:
           # Fall back to hosted runners when the oldest queued job has waited longer than this.
           MAX_WAIT_MINUTES: "15"
           MAX_RUNS: "8"
+          BOAT_WINDOW: ${{ inputs.trusted && startsWith(github.workflow_ref, 'jdx/mise/.github/workflows/test.yml@') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'release/') && github.run_attempt == 1 && (github.triggering_actor == 'jdx' || github.triggering_actor == 'mise-en-dev') && vars.BOAT_WINDOW || '' }}
+          BOAT_WAIT: ${{ vars.BOAT_WAIT_MINUTES || '15' }}
+          FAVOR_RELEASE: ${{ vars.BOAT_FAVOR_RELEASE == 'true' }}
           BAMBOO: ${{ inputs.trusted && github.event_name == 'pull_request' && vars.BAMBOO_BUILDS == 'true' }}
         run: |
           set +e
@@ -244,12 +272,29 @@ jobs:
           [ "$WINDOWS_SELF_HOSTED" = true ] && labels+=(jdx-win-trusted-v1)
           [ "$MACOS_SELF_HOSTED" = true ] && labels+=(jdx-mac-trusted-v1)
 
+          # A finite slice of test.yml run numbers needs no mutable usage
+          # ledger. Every run consumes its number, even if it stays on Namespace.
+          boat=false
+          pressure=false
+          if [[ -n "$BOAT_WINDOW" ]]; then
+            if [[ "$BOAT_WINDOW" =~ ^([0-9]{4}-[0-9]{2}):([1-9][0-9]{0,8}):([1-9][0-9]?|100)$ ]]; then
+              month=${BASH_REMATCH[1]}
+              first=${BASH_REMATCH[2]}
+              count=${BASH_REMATCH[3]}
+              if [[ "$month" == "$(date -u +%Y-%m)" && "$BOAT_WAIT" =~ ^[1-9][0-9]{0,2}$ ]] &&
+                (( GITHUB_RUN_NUMBER >= first && GITHUB_RUN_NUMBER < first + count )); then
+                boat=true
+              fi
+            fi
+            echo "Boat window eligible=$boat for test run $GITHUB_RUN_NUMBER"
+          fi
+
           listed=""
           # The API lists the newest runs first, so the oldest are on the last
           # page: read them all.
           for status in in_progress queued; do
             page=$(gh api --paginate "repos/$REPO/actions/workflows/test.yml/runs?status=$status&per_page=100" \
-              --jq '.workflow_runs[] | [.created_at, .id] | @tsv') ||
+              --jq '.workflow_runs[] | [.created_at, .id, ((.head_branch // "") | startswith("release/"))] | @tsv') ||
               keep_self_hosted "Could not list the $status test runs"
             listed+="$page"$'\n'
           done
@@ -267,6 +312,10 @@ jobs:
           # may already be using a slot. Never infer free slots from a sample.
           if [ "$runs" != "$all_runs" ]; then
             BAMBOO=false
+            boat=false
+            echo "Partial queue scan: no Linux overflow"
+          elif ! grep -Fxq "$GITHUB_RUN_ID" <<<"$runs"; then
+            boat=false
           fi
 
           # A run created earlier can queue its self-hosted jobs later, so the
@@ -280,6 +329,28 @@ jobs:
             jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
               keep_self_hosted "Could not read the jobs of run $id"
             all_past=true
+            if $boat; then
+              # Inspect the whole sample before inferring a free slot.
+              all_past=false
+              wait=$((BOAT_WAIT * 60))
+              if [[ "$FAVOR_RELEASE" == true ]] && grep -q $'\t'"$id"$'\ttrue$' <<<"$listed"; then
+                wait=0
+              fi
+              state=$(jq -er --argjson cutoff "$((now - wait))" --argjson current "$GITHUB_RUN_ID" '
+                if .total_count != (.jobs | length) then "busy"
+                elif any(.jobs[]; .status != "completed" and
+                    (any(.labels[]; startswith("boat")) or
+                     (.run_id < $current and (.name | endswith("/ classify-changes"))))) then "busy"
+                elif any(.jobs[]; .status == "queued" and
+                    any(.labels[]; startswith("namespace-profile-endev-linux-amd64")) and
+                    (.created_at | fromdateiso8601) <= $cutoff) then "pressure"
+                else "idle" end' <<<"$jobs") || state=busy
+              echo "Boat scan run $id: $state (threshold ${wait}s)"
+              case "$state" in
+                busy) boat=false ;;
+                pressure) pressure=true ;;
+              esac
+            fi
             if [ "$BAMBOO" = true ]; then
               busy=$(jq -er 'if (.total_count // 0) > (.jobs | length) then 2 else
                   [.jobs[] | select(.status != "completed" and ((.labels // []) | index("jdx-linux-trusted-v1"))) | if .status == "in_progress" then 1 else 2 end] | add // 0 end' <<<"$jobs") ||
@@ -311,6 +382,11 @@ jobs:
 
           if [ "$BAMBOO" = true ] && [ "$bamboo_busy" -lt 2 ] && [ -n "$runs" ]; then
             echo "bamboo=true" >> "$GITHUB_OUTPUT"
+          elif $boat && $pressure; then
+            echo "Sending this Linux build to boat-large"
+            echo "boat=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$BOAT_WINDOW" ]]; then
+            echo "Keeping Linux build on Namespace"
           fi
           for label in "${labels[@]}"; do
             if [ -z "${oldest[$label]}" ]; then
@@ -334,6 +410,7 @@ jobs:
     uses: $/.github/workflows/build-ubuntu.yml
     with:
       trusted: ${{ inputs.trusted }}
+      boat: ${{ inputs.trusted && needs.classify-changes.outputs.boat == 'true' }}
       bamboo: ${{ inputs.trusted && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.classify-changes.outputs.bamboo == 'true' }}
       namespace-scheduling: ${{ inputs.namespace-scheduling }}
 
@@ -642,6 +719,7 @@ jobs:
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
             run: ./scripts/check-agent-plugin-versions.sh HEAD^1 origin/current-base
+          - run: bash scripts/test-ci-freebsd.sh
           - run: bash scripts/test-release-preview.sh
           - run: bash scripts/test-release-wait.sh
           - run: bash scripts/test-release-dry-run.sh
@@ -793,7 +871,7 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || format('namespace-profile-endev-linux-amd64;overrides.cache-tag=cache{0}', inputs.namespace-scheduling) }}
     timeout-minutes: 60
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.full-ci == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'true' && needs.classify-changes.outputs.skip-freebsd != 'true'
     env:
       MBX_DISABLE: "1"
     steps:

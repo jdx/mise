@@ -18,6 +18,23 @@ use crate::{
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
+/// Machine health checks, keyed by name
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct BootstrapHealth {
+    /// Warn about available updates in the local APT or macOS update list
+    pub os_updates: Option<bool>,
+    #[serde(flatten)]
+    pub checks: IndexMap<String, HealthCheck>,
+}
+
+/// A command to run when checking machine health
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    /// Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail.
+    pub run: String,
+}
+
 /// machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell)
 // `[bootstrap]` as parsed from a single mise.toml.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -26,6 +43,9 @@ pub struct BootstrapTomlConfig {
     // that a lower include, which that declaration replaces, cannot name them.
     #[serde(skip)]
     pub bound_skips: std::collections::HashSet<String>,
+    /// Checks run only by `mise bootstrap health`
+    #[serde(default)]
+    pub health: BootstrapHealth,
     /// Managed system files keyed by absolute target path
     #[serde(default)]
     pub files: IndexMap<String, managed_files::ManagedFileTomlConfig>,
