@@ -1007,8 +1007,7 @@ fn review_install(pin: &Pin, paths: &Paths, signers: Option<&str>) -> Result<()>
     pull::check_out(&preview, &commit)?;
     let mut command = Command::new(&pin.mise_bin);
     command.args(["bootstrap", "--dry-run"]);
-    bootstrap_environment(&mut command, pin, &preview, pull::SERVICE_PATH.as_ref())?;
-    limit_config_search(&mut command, &preview)?;
+    preview_environment(&mut command, pin, &preview)?;
     if !command.status()?.success() {
         bail!("preview failed; no service installed");
     }
@@ -2249,6 +2248,20 @@ fn run_bootstrap(
     super::restart_report::Report::read(result.path())
 }
 
+#[cfg(unix)]
+fn preview_environment(command: &mut Command, pin: &Pin, paths: &Paths) -> Result<()> {
+    // Start from the launchd or systemd definition. Inheriting the installer's
+    // XDG or mise settings can load different config or expose credentials.
+    let home = if cfg!(target_os = "macos") {
+        "/var/root"
+    } else {
+        "/root"
+    };
+    command.env_clear().env("HOME", home);
+    bootstrap_environment(command, pin, paths, pull::SERVICE_PATH.as_ref())?;
+    limit_config_search(command, paths)
+}
+
 fn bootstrap_environment(
     command: &mut Command,
     pin: &Pin,
@@ -2544,8 +2557,12 @@ mod tests {
         let mut command = Command::new("mise");
         let mut pin = pinned();
         pin.user = None;
-        bootstrap_environment(&mut command, &pin, &paths, pull::SERVICE_PATH.as_ref())?;
-        limit_config_search(&mut command, &paths)?;
+        command
+            .env("HOME", "/installer")
+            .env("XDG_CONFIG_HOME", "/installer/xdg")
+            .env("MISE_CONFIG_DIR", "/installer/mise")
+            .env("MISE_ENV", "installer");
+        preview_environment(&mut command, &pin, &paths)?;
         let env = command
             .get_envs()
             .collect::<std::collections::HashMap<_, _>>();
@@ -2562,8 +2579,20 @@ mod tests {
             env[OsStr::new("MISE_CEILING_PATHS")],
             Some(dunce::canonicalize(dir.path())?.as_os_str())
         );
-        for name in ["MISE_CD", "MISE_PROFILE", "MISE_ENVIRONMENT"] {
-            assert_eq!(env[OsStr::new(name)], None);
+        #[cfg(target_os = "macos")]
+        let home = "/var/root";
+        #[cfg(not(target_os = "macos"))]
+        let home = "/root";
+        assert_eq!(env[OsStr::new("HOME")], Some(OsStr::new(home)));
+        assert_eq!(env[OsStr::new("MISE_ENV")], Some(OsStr::new("mac-ci")));
+        for name in [
+            "MISE_CD",
+            "MISE_PROFILE",
+            "MISE_ENVIRONMENT",
+            "XDG_CONFIG_HOME",
+            "MISE_CONFIG_DIR",
+        ] {
+            assert_eq!(env.get(OsStr::new(name)).copied().flatten(), None);
         }
         Ok(())
     }
