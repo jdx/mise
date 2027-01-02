@@ -351,6 +351,11 @@ async fn converge_bootstrap_plugin(
     }
     let upgrade = upgrade.map(|(release, _)| release);
     let pin = PluginPin::new(config, name, declared)?;
+    if upgrade.is_some()
+        && let Some(pin) = &pin
+    {
+        pin.ensure_replaceable(config)?;
+    }
     let (source, release) = match upgrade {
         Some(release) => (
             versioned::pinned_url(&declared.url, &release.commit),

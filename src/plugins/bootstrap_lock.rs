@@ -132,6 +132,25 @@ impl PluginPin {
         Ok(())
     }
 
+    fn can_write(&self, config: &Config) -> bool {
+        !Settings::get().locked
+            && (lockfile::lockfile_exists(&self.lockfile)
+                || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
+    }
+
+    /// A mixed legacy lockfile can still supply a pin when its native
+    /// packages prevent migration and no shared lockfile exists yet.
+    pub fn ensure_replaceable(&self, config: &Config) -> Result<()> {
+        if self.locked.is_some() && !self.can_write(config) {
+            bail!(
+                "cannot update the existing pin for plugin {} in {}",
+                self.name,
+                display_path(&self.lockfile)
+            );
+        }
+        Ok(())
+    }
+
     /// Writes what `[skills]` would: an existing lockfile, or a project's that
     /// `lockfile = true` asks for, and nothing under `--locked`.
     async fn write(
@@ -140,10 +159,10 @@ impl PluginPin {
         release: Option<&Release>,
         replace: bool,
     ) -> Result<Written> {
-        if Settings::get().locked
-            || !(crate::lockfile::lockfile_exists(&self.lockfile)
-                || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
-        {
+        if replace {
+            self.ensure_replaceable(config)?;
+        }
+        if !self.can_write(config) {
             return Ok(Written::NotKept);
         }
         // Projects share a plugin of the same name, so another `apply` may
