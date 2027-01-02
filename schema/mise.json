@@ -11345,6 +11345,29 @@
                   "additionalProperties": true
                 }
               },
+              "settings": {
+                "type": "object",
+                "description": "[bootstrap.settings] plugin tables, one set per item, with templates in keys and strings",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "packages": {
+                "type": "object",
+                "description": "[bootstrap.packages] entries keyed by package name, with templates in keys and strings",
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  ]
+                }
+              },
               "macos": {
                 "type": "object",
                 "description": "macOS launchd agents and daemons, one set per item",

@@ -212,11 +212,18 @@ pub use mise_config::dotfiles::DotfilesTomlConfig;
 /// merge.
 pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
     let lower = std::mem::take(base);
-    insert_dotted_keys(base, None, lower);
-    insert_dotted_keys(base, None, higher);
+    let mut insert = |key, value| {
+        base.insert(key, value);
+    };
+    for_each_setting(None, lower, &mut insert);
+    for_each_setting(None, higher, &mut insert);
 }
 
-fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::Table) {
+fn for_each_setting(
+    prefix: Option<&str>,
+    table: toml::Table,
+    insert: &mut impl FnMut(String, toml::Value),
+) {
     for (key, value) in table {
         let key = match prefix {
             Some(prefix) => format!("{prefix}.{key}"),
@@ -224,13 +231,30 @@ fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::
         };
         match value {
             toml::Value::Table(table) if !table.is_empty() => {
-                insert_dotted_keys(out, Some(&key), table)
+                for_each_setting(Some(&key), table, insert)
             }
             value => {
-                out.insert(key, value);
+                insert(key, value);
             }
         }
     }
+}
+
+/// Fold every spelling of a plugin name into one section over the lower-priority values.
+fn merge_plugin_settings(
+    settings: &mut IndexMap<String, toml::Table>,
+    id: String,
+    mut merged: toml::Table,
+    merge: fn(&mut toml::Table, toml::Table),
+) {
+    settings.retain(|name, table| {
+        if plugin_identity(name) != id {
+            return true;
+        }
+        merge(&mut merged, std::mem::take(table));
+        false
+    });
+    settings.insert(id, merged);
 }
 
 fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
@@ -345,18 +369,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
             };
             let mut merged = toml::Table::new();
             merge_settings_table(&mut merged, shared);
-            let own: Vec<String> = self
-                .settings
-                .keys()
-                .filter(|name| plugin_identity(name) == id)
-                .cloned()
-                .collect();
-            for name in own {
-                if let Some(own) = self.settings.shift_remove(&name) {
-                    merge_settings_table(&mut merged, own);
-                }
-            }
-            self.settings.insert(id, merged);
+            merge_plugin_settings(&mut self.settings, id, merged, merge_settings_table);
         }
         // hooks add up across files, the shared commands running first
         for (phase, shared) in lower.hooks {

@@ -118,10 +118,39 @@ the same keys as the section itself:
 | `users`, `groups`                  | [`[bootstrap.users]`, `[bootstrap.groups]`](/bootstrap/accounts.html)   |
 | `tools`                            | [`[bootstrap.tools]`](/bootstrap/account-tools.html)                    |
 | `services`                         | [`[bootstrap.services]`](/bootstrap/services.html)                      |
+| `settings.<plugin>`                | [Settings plugins](/bootstrap/settings-plugins.html)                    |
+| `packages`                         | [`[bootstrap.packages]`](/bootstrap/packages/)                          |
 | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                        |
 | `repos`                            | [`[bootstrap.repos]`](/bootstrap/repos.html)                            |
 | `macos.launchd.agents`, `.daemons` | [`[bootstrap.macos.launchd]`](/bootstrap/launchd.html)                  |
 | `linux.systemd.units`              | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)            |
+
+## Settings plugins and packages
+
+One list can supply both a package manager and a settings plugin. For example,
+with the `ps5` package manager and the `ps5-config` settings plugin installed
+and experimental features enabled:
+
+```toml
+[bootstrap.repeat.console]
+for_each = ["ps5upload", "poords4"]
+
+[bootstrap.repeat.console.packages]
+"ps5:{{ repeat.item }}" = "latest"
+
+[bootstrap.repeat.console.settings.ps5-config.pldmgr.slot]
+"{{ repeat.item }}" = "{{ repeat.item }}"
+
+[bootstrap.repeat.console.settings.ps5-config.service]
+"{{ repeat.item }}" = "{{ repeat.item }}"
+```
+
+Each item declares a package and two settings. The plugin receives keys such as
+`pldmgr.slot.ps5upload` and `service.ps5upload`. Copies can share a table as
+long as each full dotted key is unique. Package keys must also be unique,
+whether the value is a version string or a table of options.
+
+Keep the built-in `git`, `host`, and `macos` settings outside repeat blocks.
 
 ## How copies behave
 

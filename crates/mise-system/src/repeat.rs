@@ -146,6 +146,16 @@ fn expand_with(
                         "unknown field in {display}: bootstrap.repeat.{name}.{field}"
                     ));
                 }
+                // Settings plugins compare dotted keys and accept aliases for the plugin name.
+                // Normalize only the static tables to which this block contributes.
+                for plugin in generated.settings.keys() {
+                    crate::merge_plugin_settings(
+                        &mut bootstrap.settings,
+                        plugin.clone(),
+                        toml::Table::new(),
+                        crate::merge_settings_table,
+                    );
+                }
                 let both = add_entries(&mut bootstrap, generated);
                 // an included block's copy yields quietly, as an included entry does
                 for key in both.into_iter().filter(|_| !included) {
@@ -191,6 +201,14 @@ fn expand_block(
                 }
             })
             .map_err(|err| err!("item {item}: {err}"))?;
+        for name in parsed.settings.keys() {
+            let plugin = crate::plugin_identity(name);
+            if matches!(plugin.as_str(), "git" | "host" | "macos") {
+                bail!(
+                    "item {item}: repeat only supports settings plugins; declare built-in settings in [bootstrap.settings.{plugin}] outside the block"
+                );
+            }
+        }
         // a templated file's content renders when it is applied, in its own context; a file
         // without templates keeps none, so it still matches the same file declared elsewhere
         for file in parsed.files.values_mut().filter(|file| file.template) {
@@ -403,6 +421,18 @@ fn add_entries(own: &mut BootstrapTomlConfig, new: BootstrapTomlConfig) -> Vec<S
         }
     }
     let mut both = vec![];
+    add("packages", &mut own.packages, new.packages, &mut both);
+    for (name, table) in new.settings {
+        let plugin = crate::plugin_identity(&name);
+        let settings = own.settings.entry(plugin.clone()).or_default();
+        crate::for_each_setting(None, table, &mut |key, value| {
+            if settings.contains_key(&key) {
+                both.push(format!("settings.{plugin}.{key:?}"));
+            } else {
+                settings.insert(key, value);
+            }
+        });
+    }
     add("files", &mut own.files, new.files, &mut both);
     add(
         "directories",
@@ -474,6 +504,91 @@ mod tests {
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(errors.len(), 1, "{errors:?}");
         errors[0].clone()
+    }
+
+    #[test]
+    fn settings_and_packages_expand_like_static_entries() {
+        let out = expand_ok(
+            r#"
+            [repeat.console-services]
+            for_each = ["ps5upload", "poords4"]
+            [repeat.console-services.settings.ps5-config.pldmgr.slot]
+            "{{ repeat.item }}" = "{{ repeat.item }}"
+            [repeat.console-services.settings.ps5-config.service]
+            "{{ repeat.item }}" = "{{ repeat.item }}"
+            [repeat.console-apps]
+            for_each = ["pokopia", "pitstop", "rommps"]
+            [repeat.console-apps.packages]
+            "ps5:{{ repeat.item }}" = "latest"
+            "other:{{ repeat.item }}" = { version = "{{ repeat.name }}-{{ repeat.index }}" }
+        "#,
+            &ctx(None),
+        );
+        let settings = &out.settings["ps5-config"];
+        assert_eq!(settings.len(), 4);
+        for name in ["ps5upload", "poords4"] {
+            for prefix in ["pldmgr.slot", "service"] {
+                assert_eq!(settings[&format!("{prefix}.{name}")].as_str(), Some(name));
+            }
+        }
+        for (i, name) in ["pokopia", "pitstop", "rommps"].iter().enumerate() {
+            assert_eq!(out.packages[&format!("ps5:{name}")].version(), "latest");
+            assert_eq!(
+                out.packages[&format!("other:{name}")].version(),
+                format!("console-apps-{i}")
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_settings_and_packages_must_be_unique() {
+        for entry in [
+            r#"settings.desk.home."{{ repeat.item }}" = true"#,
+            r#"packages."fake:{{ repeat.item }}" = "latest""#,
+        ] {
+            let input = format!(
+                r#"[repeat.apps]
+                for_each = ["one", "one"]
+                {entry}"#
+            );
+            assert!(expand_err(&input, &ctx(None)).contains("again"));
+        }
+        for name in ["git", "host", "Macos"] {
+            let input = format!(
+                r#"[repeat.apps]
+                for_each = ["{name}"]
+                settings."{{{{ repeat.item }}}}".key = true"#
+            );
+            assert!(expand_err(&input, &ctx(None)).contains("built-in settings"));
+        }
+    }
+
+    #[test]
+    fn explicit_settings_and_packages_win_by_key() {
+        let input = bootstrap(
+            r#"
+            [settings.my_desk]
+            "home.one" = false
+            [packages]
+            "fake:one" = "1"
+            [repeat.apps]
+            for_each = ["one", "two"]
+            [repeat.apps.settings.my-desk.home]
+            "{{ repeat.item }}" = true
+            [repeat.apps.packages]
+            "fake:{{ repeat.item }}" = "latest"
+        "#,
+        );
+        let (out, warnings, errors) = expand_with(input, &ctx(None), Path::new("mise.toml"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("home.one")));
+        assert!(warnings.iter().any(|w| w.contains("fake:one")));
+        let settings = &out.settings["my-desk"];
+        assert_eq!(settings["home.one"].as_bool(), Some(false));
+        assert_eq!(settings["home.two"].as_bool(), Some(true));
+        assert_eq!(out.packages["fake:one"].version(), "1");
+        assert_eq!(out.packages["fake:two"].version(), "latest");
     }
 
     const RUNNERS: &str = r#"
