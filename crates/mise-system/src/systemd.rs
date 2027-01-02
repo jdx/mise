@@ -119,6 +119,23 @@ impl SystemdStatus {
     }
 }
 
+/// Any timer key makes an entry a timer.
+pub(crate) fn declared_kind(config: &SystemdTomlConfig) -> SystemdUnitKind {
+    let is_timer = config.on_boot_sec.is_some()
+        || config.on_unit_active_sec.is_some()
+        || config.on_unit_inactive_sec.is_some()
+        || config.on_calendar.is_some()
+        || config.randomized_delay_sec.is_some()
+        || config.accuracy_sec.is_some()
+        || config.persistent.is_some()
+        || config.unit.is_some();
+    if is_timer {
+        SystemdUnitKind::Timer
+    } else {
+        SystemdUnitKind::Service
+    }
+}
+
 pub(crate) fn validate_required_paths(name: &str, paths: &[String]) -> Result<()> {
     for path in paths {
         if !path.starts_with('/') || path.contains('\0') {
@@ -212,19 +229,7 @@ impl SystemdRequest {
         if !valid_name(&name) {
             bail!("unit name '{name}' must contain only letters, numbers, '.', '_', '-', or '@'");
         }
-        let is_timer = config.on_boot_sec.is_some()
-            || config.on_unit_active_sec.is_some()
-            || config.on_unit_inactive_sec.is_some()
-            || config.on_calendar.is_some()
-            || config.randomized_delay_sec.is_some()
-            || config.accuracy_sec.is_some()
-            || config.persistent.is_some()
-            || config.unit.is_some();
-        let kind = if is_timer {
-            SystemdUnitKind::Timer
-        } else {
-            SystemdUnitKind::Service
-        };
+        let kind = declared_kind(&config);
         let absent = config.state == SystemdUnitState::Absent;
         let exec_start = config.exec_start.map(|s| s.trim().to_string());
         // An absent entry only names the units to remove: neither the keys a

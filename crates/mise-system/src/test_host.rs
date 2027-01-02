@@ -153,9 +153,16 @@ struct TestConfig {
 
 /// A config of one file at `path` with `body`, for tests of code that reads a whole config.
 pub(crate) fn config_with_file(path: &Path, body: &str) -> Arc<dyn BootstrapConfig> {
-    let file: Arc<dyn ConfigFileView> = Arc::new(DeclaredFile::parse(body, path).unwrap());
+    config_with_files(&[(path, body)])
+}
+
+/// A config of several files, the most local one first.
+pub(crate) fn config_with_files(files: &[(&Path, &str)]) -> Arc<dyn BootstrapConfig> {
     let mut config_files = ConfigMap::default();
-    config_files.insert(path.to_path_buf(), file);
+    for (path, body) in files {
+        let file: Arc<dyn ConfigFileView> = Arc::new(DeclaredFile::parse(body, path).unwrap());
+        config_files.insert(path.to_path_buf(), file);
+    }
     Arc::new(TestConfig { config_files })
 }
 

@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# A user service and a `[bootstrap.linux.systemd.units]` entry of the same name
+# share `dev.mise.<name>`, so applying one would remove the other. Every command
+# that reads either section reports that before it changes a unit. A fake
+# `systemctl` stands in for the user manager.
+
+if [[ "$(uname)" != "Linux" ]]; then
+  exit 0
+fi
+
+mkdir -p fakebin runtime/systemd/private fake-systemd/active fake-systemd/enabled
+export XDG_RUNTIME_DIR="$PWD/runtime"
+export PATH="$PWD/fakebin:$PATH"
+STATE="$PWD/fake-systemd"
+UNITS="$HOME/.config/systemd/user"
+
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+[[ \$1 == --user ]] && shift
+echo "\$*" >>"$STATE/log"
+case "\$1" in
+is-active) [[ -e "$STATE/active/\$3" ]] || exit 3 ;;
+is-enabled)
+  if [[ -e "$STATE/enabled/\$2" ]]; then
+    echo enabled
+  else
+    echo disabled
+    exit 1
+  fi
+  ;;
+enable) touch "$STATE/enabled/\$2" ;;
+disable) rm -f "$STATE/enabled/\$2" ;;
+restart) touch "$STATE/active/\$2" ;;
+stop) rm -f "$STATE/active/\$2" ;;
+esac
+exit 0
+SH
+chmod +x fakebin/systemctl
+
+write_service() {
+  cat <<'TOML' >"$1"
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/true"
+TOML
+}
+
+write_timer() {
+  cat <<'TOML' >"$1"
+[bootstrap.linux.systemd.units.agent]
+on_boot_sec = "5m"
+unit = "other"
+TOML
+}
+
+assert_conflict() {
+  local cmd
+  for cmd in \
+    "linux systemd-units apply --yes" \
+    "linux systemd-units apply --dry-run" \
+    "linux systemd-units status" \
+    "services apply --yes" \
+    "services apply agent --yes" \
+    "services apply --dry-run" \
+    "services status" \
+    "status" \
+    "plan" \
+    "--only systemd --yes" \
+    "--only services --yes" \
+    "--only systemd,services --dry-run --yes"; do
+    assert_fail "mise bootstrap $cmd" "user service 'agent' is also declared in [bootstrap.linux.systemd.units]"
+  done
+  # both entries, the file of each, and a name that works
+  local output
+  output="$(mise bootstrap linux systemd-units apply --yes 2>&1 || true)"
+  assert_contains "echo '$output'" "[bootstrap.services.agent]"
+  assert_contains "echo '$output'" "$1"
+  assert_contains "echo '$output'" "$2"
+  assert_contains "echo '$output'" "such as [bootstrap.linux.systemd.units.agent-timer]"
+}
+
+GLOBAL="$HOME/.config/mise/conf.d/agent.toml"
+mkdir -p "$(dirname "$GLOBAL")"
+
+# The service is installed first, then a timer of its name is declared in
+# another file: the service stays.
+write_service "$GLOBAL"
+assert_succeed "mise bootstrap services apply --yes"
+assert_succeed "test -f $UNITS/dev.mise.agent.service"
+write_timer mise.toml
+rm -f "$STATE/log"
+assert_conflict "$GLOBAL" "$PWD/mise.toml"
+assert_fail "test -e $STATE/log"
+assert_succeed "test -f $UNITS/dev.mise.agent.service"
+assert_fail "test -e $UNITS/dev.mise.agent.timer"
+
+# Declaring only the timer is an intentional change of kind: it replaces the
+# service.
+rm "$GLOBAL"
+assert_contains "mise bootstrap linux systemd-units apply --dry-run" "rm $UNITS/dev.mise.agent.service"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "test -f $UNITS/dev.mise.agent.timer"
+assert_fail "test -e $UNITS/dev.mise.agent.service"
+
+# The other order, with the files swapped: the installed timer stays.
+write_timer "$GLOBAL"
+write_service mise.toml
+rm -f "$STATE/log"
+assert_conflict "$PWD/mise.toml" "$GLOBAL"
+assert_fail "test -e $STATE/log"
+assert_succeed "test -f $UNITS/dev.mise.agent.timer"
+assert_fail "test -e $UNITS/dev.mise.agent.service"
+
+# Declaring only the service changes it back.
+rm "$GLOBAL"
+assert_succeed "mise bootstrap services apply --yes"
+assert_succeed "test -f $UNITS/dev.mise.agent.service"
+assert_fail "test -e $UNITS/dev.mise.agent.timer"
+
+# With the suggested name both stay installed, whichever is applied last.
+cat <<'TOML' >>mise.toml
+
+[bootstrap.linux.systemd.units.agent-timer]
+on_boot_sec = "5m"
+unit = "other"
+TOML
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_succeed "mise bootstrap services apply --yes"
+assert_succeed "test -f $UNITS/dev.mise.agent.service"
+assert_succeed "test -f $UNITS/dev.mise.agent-timer.timer"
+assert_succeed "mise bootstrap services status --missing"
+assert_succeed "mise bootstrap linux systemd-units status --missing"
+
+# A system service runs in another manager, so its name is no conflict.
+cat <<'TOML' >mise.toml
+[bootstrap.services.agent]
+state = "running"
+
+[bootstrap.linux.systemd.units.agent]
+on_boot_sec = "5m"
+unit = "other"
+TOML
+assert_succeed "mise bootstrap linux systemd-units apply --dry-run"

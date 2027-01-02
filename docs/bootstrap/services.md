@@ -201,8 +201,11 @@ managed files reaches system services only.
 
 Names may contain only letters, numbers, `.`, `_`, and `-`. A name cannot also
 appear in `[bootstrap.linux.systemd.units]` or
-`[bootstrap.macos.launchd.agents]`, because both would write the same
-definition.
+`[bootstrap.macos.launchd.agents]`, because both would manage the same
+definition. That includes a systemd timer: applying a service removes a timer
+of the same name, so [give the timer its own name](/bootstrap/systemd.html#how-configs-combine).
+A user service with `state = "absent"` may share its name with a timer that
+replaces it, or with a unit that is absent too.
 
 ### Platform differences
 

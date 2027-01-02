@@ -152,6 +152,7 @@ pub mod target_filter;
 pub(crate) mod templating;
 pub mod tool_path;
 pub mod unapply;
+mod unit_conflicts;
 pub mod user_services;
 #[cfg(windows)]
 mod windows_accounts;
@@ -2507,8 +2508,10 @@ fn merge_trackpad_defaults(
 ///
 /// Unit names union global -> local; a more local config replaces the full
 /// unit declaration from a global config. Invalid entries warn and are skipped.
+/// A unit that shares its name with a user service is an error.
 pub fn systemd_from_config(config: &Config) -> Result<Vec<SystemdRequest>> {
     let units = raw_systemd_units(config);
+    unit_conflicts::check_units(config, &units)?;
     #[cfg(target_os = "linux")]
     if !units.is_empty() {
         let mut units = units;
