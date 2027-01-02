@@ -1,5 +1,7 @@
 BeforeDiscovery {
     $script:isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $script:hasCopy = 'mise', 'mise-pull' | Where-Object { Test-Path "$env:ProgramFiles\$_\mise.exe" }
+    $script:hasCopy = [bool]$hasCopy
 }
 
 Describe 'bootstrap pull' {
@@ -152,7 +154,7 @@ static class StandIn {
             $output = Get-Install $exe
             $LASTEXITCODE | Should -Not -Be 0
             $output | Should -Match "may be able to change $([regex]::Escape($exe)): refusing $([regex]::Escape($exe)):"
-            $output | Should -Match ([regex]::Escape("`$dir = '$programFiles\mise"))
+            $output | Should -Match 'pull.html#windows-protected-mise'
         }
 
         It 'refuses a directory that users can change' {
@@ -165,7 +167,8 @@ static class StandIn {
             $output | Should -Match "may be able to change $([regex]::Escape($exe)): refusing $([regex]::Escape($parent)):"
         }
 
-        It 'prints commands that install a protected copy and continue with it' {
+        # It prints other commands on a machine that already has one of the copies.
+        It 'prints commands that install a protected copy and continue with it' -Skip:$hasCopy {
             $output = Get-Install (Get-Command mise.exe).Source
             $LASTEXITCODE | Should -Not -Be 0
             $target = Join-Path $root "it's here"
@@ -186,7 +189,7 @@ static class StandIn {
 
             $exe = Get-ChildItem $target -Recurse -Filter mise.exe
             @($exe).Count | Should -Be 1
-            foreach ($item in $exe, $exe.Directory, (Get-Item (Join-Path $exe.Directory 'tmp')), (Get-Item (Join-Path $exe.Directory 'mise-shim.exe'))) {
+            foreach ($item in $exe, $exe.Directory, (Get-Item (Join-Path $exe.Directory 'mise-shim.exe'))) {
                 $acl = Get-Acl -LiteralPath $item.FullName
                 $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
                 $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
@@ -194,8 +197,8 @@ static class StandIn {
                     ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique |
                     Should -Be 'S-1-5-18', 'S-1-5-32-544'
             }
-            # the installer removed its work directory
-            Get-ChildItem (Join-Path $exe.Directory 'tmp') -Filter 'mise-install-*' | ForEach-Object Name | Should -BeNullOrEmpty
+            # the work directory is gone
+            Get-ChildItem $exe.Directory -Directory | ForEach-Object Name | Should -BeNullOrEmpty
 
             # The rest is this install again, which accepts that path. Run it
             # with the mise under test: the release can be older than pull
@@ -229,6 +232,15 @@ static class StandIn {
             $ran = Invoke-Commands $script
             $LASTEXITCODE | Should -Not -Be 0
             $ran | Should -Match 'others can change'
+
+            # no access list at all lets everyone change it
+            Add-Type -Namespace MiseTest -Name Security -MemberDefinition '[DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);'
+            [MiseTest.Security]::SetNamedSecurityInfoW($exe, 1, 4, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero) | Should -Be 0
+            $ran = Invoke-Commands $script
+            $LASTEXITCODE | Should -Not -Be 0
+            $ran | Should -Match 'others can change'
+            # and it left nothing behind
+            Get-ChildItem (Split-Path $exe) -Directory | ForEach-Object Name | Should -BeNullOrEmpty
         }
     }
 

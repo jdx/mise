@@ -231,14 +231,17 @@ $env:PSModulePath = "$PSHOME\Modules"
 $dir = 'C:\Program Files\mise'
 $acl = New-Object Security.AccessControl.DirectorySecurity
 $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
-[void][IO.Directory]::CreateDirectory("$dir\tmp", $acl)
-$env:TEMP = $env:TMP = "$dir\tmp"
+$tmp = "$dir\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp, $acl)
+$env:TEMP = $env:TMP = $tmp
 $env:MISE_VERSION = 'v2026.10.4'
 $env:MISE_INSTALL_PATH = 'C:\Program Files\mise\mise.exe'
 $env:MISE_INSTALL_MODIFY_PATH = '0'
 $env:MISE_INSTALL_HELP = '0'
 irm https://mise.run/powershell | iex
 & 'C:\Program Files\mise\mise.exe' --version
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
 Run them in a new window: press <kbd>Win</kbd>+<kbd>R</kbd>, enter
@@ -246,8 +249,10 @@ Run them in a new window: press <kbd>Win</kbd>+<kbd>R</kbd>, enter
 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> to open it as administrator.
 They need Windows PowerShell, not PowerShell 7.
 
-- The directory is created with its final permissions: administrators and SYSTEM
-  can change it, and users can read and run what is in it.
+- Each directory is created with its final permissions: administrators and SYSTEM
+  can change it, and users can read and run what is in it. The temporary one has
+  a new name each time, because creating a directory that exists would keep its
+  permissions.
 - The [install script](/installing-mise.html#windows-script) downloads the
   release and checks its SHA-256, so the service's copy does not depend on the
   file that was refused.
@@ -266,11 +271,18 @@ alone. If a protected mise is already there, they use it.
 
 The service's copy and your own mise are then separate. Let the service
 [keep its copy up to date](#self-update) with `--self-update`. To update it by
-hand, open the same kind of window, and set `TEMP` first:
+hand, open the same kind of window and set `$mise` to the path that the service
+uses, which is `mise_bin` in `pull.toml`. Point `TEMP` to a new
+directory beside it, which gets the same permissions:
 
 ```powershell
-$env:TEMP = $env:TMP = 'C:\Program Files\mise\tmp'
-& 'C:\Program Files\mise\mise.exe' self-update --no-plugins
+$mise = 'C:\Program Files\mise\mise.exe'
+$tmp = "$(Split-Path $mise)\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp)
+$env:TEMP = $env:TMP = $tmp
+& $mise self-update --no-plugins
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
 #### Automate the protected copy {#automate-windows-protected-mise}
@@ -289,14 +301,14 @@ if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Pri
 $dir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'mise'
 $acl = New-Object Security.AccessControl.DirectorySecurity
 $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
-[void][IO.Directory]::CreateDirectory("$dir\tmp", $acl)
+[void][IO.Directory]::CreateDirectory($dir, $acl)
 
 # the installer runs the copy that is there, so stop if others can change it
 $sid = [Security.Principal.SecurityIdentifier]
 # SYSTEM, administrators, TrustedInstaller, and whoever owns a file
 $trusted = 'S-1-5-18', $administrators, 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $read = 0x1200a9 -bor 0xA0000000
-foreach ($path in $dir, "$dir\tmp", "$dir\mise.exe") {
+foreach ($path in $dir, "$dir\mise.exe") {
   if (-not (Test-Path -LiteralPath $path)) { continue }
   $item = Get-Item -LiteralPath $path -Force
   $found = Get-Acl -LiteralPath $path
@@ -309,11 +321,15 @@ foreach ($path in $dir, "$dir\tmp", "$dir\mise.exe") {
   }
 }
 
-$env:TEMP = $env:TMP = "$dir\tmp"
+$tmp = "$dir\tmp-$([guid]::NewGuid())"
+[void][IO.Directory]::CreateDirectory($tmp, $acl)
+$env:TEMP = $env:TMP = $tmp
 $env:MISE_INSTALL_PATH = "$dir\mise.exe"
 $env:MISE_INSTALL_MODIFY_PATH = '0'
 $env:MISE_INSTALL_HELP = '0'
 Invoke-RestMethod https://mise.run/powershell | Invoke-Expression
+$env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 # what an update could not remove while it was running
 Remove-Item "$dir\*.exe.old-*" -ErrorAction SilentlyContinue
 ```

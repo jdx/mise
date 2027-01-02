@@ -23,6 +23,10 @@ const DESTINATIONS: [&str; 2] = [r"mise\mise.exe", r"mise-pull\mise.exe"];
 /// control to whoever creates a file, which can be one account.
 const DIRECTORY_ACL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
+/// A helper that self-update leaves running can still be in the directory.
+const CLEAN_UP: &str = r#"  $env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue"#;
+
 /// Only administrators and SYSTEM may be able to change the executable, its
 /// directory, and every directory above it. `next` is the command that
 /// continues with another executable.
@@ -139,6 +143,8 @@ fn explain(
     // The elevated window still has the user's environment. PowerShell looks
     // for modules in the user's documents first, and the installer and
     // self-update work in TEMP, where the user's other programs can write.
+    // CreateDirectory keeps the permissions of a directory that exists, so
+    // the name is new each time.
     let prepare = |dest: &Path| {
         let dir = dest.parent().unwrap_or(dest);
         format!(
@@ -149,8 +155,9 @@ In a new window, so that your PowerShell profile does not run as administrator: 
   $dir = {}
   $acl = New-Object Security.AccessControl.DirectorySecurity
   $acl.SetSecurityDescriptorSddlForm('{DIRECTORY_ACL}')
-  [void][IO.Directory]::CreateDirectory("$dir\tmp", $acl)
-  $env:TEMP = $env:TMP = "$dir\tmp""#,
+  $tmp = "$dir\tmp-$([guid]::NewGuid())"
+  [void][IO.Directory]::CreateDirectory($tmp, $acl)
+  $env:TEMP = $env:TMP = $tmp"#,
             quote(dir)
         )
     };
@@ -172,7 +179,7 @@ In a new window, so that your PowerShell profile does not run as administrator: 
                 ));
                 lines.push(prepare(&dest));
                 lines.push(format!(
-                    "  & {} self-update --no-plugins {this}",
+                    "  & {} self-update --no-plugins {this}\n{CLEAN_UP}",
                     quote(&dest)
                 ));
             }
@@ -190,7 +197,8 @@ In a new window, so that your PowerShell profile does not run as administrator: 
   $env:MISE_INSTALL_MODIFY_PATH = '0'
   $env:MISE_INSTALL_HELP = '0'
   irm https://mise.run/powershell | iex
-  & {quoted} --version"
+  & {quoted} --version
+{CLEAN_UP}"
             ));
             dest
         }
@@ -272,7 +280,7 @@ mod tests {
             format!("  $env:MISE_VERSION = 'v{}'", env!("CARGO_PKG_VERSION")),
             format!("  $env:MISE_INSTALL_PATH = {}", quote(&dest)),
             "  $env:MISE_INSTALL_MODIFY_PATH = '0'".to_string(),
-            r#"  $env:TEMP = $env:TMP = "$dir\tmp""#.to_string(),
+            "  $env:TEMP = $env:TMP = $tmp".to_string(),
             format!("  & {} continue", quote(&dest)),
         ] {
             has_line(&message, &line);
@@ -331,7 +339,7 @@ mod tests {
         let old = |_: &Path| Ok("2020.1.1".to_string());
         let text = message(&candidates, &checks(&old));
         assert!(!text.contains("irm "), "{text}");
-        has_line(&text, r#"  $env:TEMP = $env:TMP = "$dir\tmp""#);
+        has_line(&text, "  $env:TEMP = $env:TMP = $tmp");
         let update = format!(
             "  & {} self-update --no-plugins {}",
             quote(&dest),
