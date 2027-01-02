@@ -200,6 +200,25 @@ pub(super) fn only_relists_dependencies(path: &Path, before: &str, after: &str) 
         )
 }
 
+/// Whether two versions of the lockfile at `path` hold the same versions, each in
+/// as many places. [`changes`] alone does not see one of several copies, or one
+/// dependent, move to a version that the lockfile had already.
+pub(super) fn moves_nothing(path: &Path, before: &str, after: &str) -> bool {
+    let places = |contents: &str| {
+        contents
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "._+-".contains(c)))
+            .filter(|word| word.contains('.'))
+            .filter(|word| {
+                word.trim_start_matches('v')
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map(str::to_string)
+            .counts()
+    };
+    changes(path, before, after).is_ok_and(|changes| changes.is_empty())
+        && places(before) == places(after)
+}
+
 /// `version` of a package that came from Git at `commit`: it can move to
 /// another commit and keep its version. [`shown`] shortens it.
 fn at_commit(version: &str, commit: &str) -> String {
@@ -594,6 +613,31 @@ mod tests {
         }
         let gems = Path::new("Gemfile.lock");
         assert!(!only_relists_dependencies(gems, &before, &relisted));
+    }
+
+    #[test]
+    fn a_copy_that_joins_another_version_moves() {
+        let path = Path::new("package-lock.json");
+        let lock = |nested: &str, meta: &str| {
+            format!(
+                r#"{{"name": "app", "lockfileVersion": 3, "packages": {{
+                    "": {{"dependencies": {{"a": "1", "b": "1", "foo": "1"}}}},
+                    "node_modules/foo": {{"version": "1.0.1"}},
+                    "node_modules/a": {{"version": "3.0.0", "dependencies": {{"foo": "1"}}}},
+                    "node_modules/a/node_modules/foo": {{"version": "1.0.0"}},
+                    "node_modules/b": {{"version": "3.0.0", "dependencies": {{"foo": "1"}},
+                        "peerDependencies": {{"c": "*"}}, "peerDependenciesMeta": {{"c": {meta}}}}},
+                    "node_modules/b/node_modules/foo": {{"version": "{nested}"}}
+                }}}}"#
+            )
+        };
+        let before = lock("1.0.0", r#"{"optional": false}"#);
+        assert!(moves_nothing(path, &before, &lock("1.0.0", "{}")));
+        let moved = lock("1.0.1", r#"{"optional": false}"#);
+        assert!(changes(path, &before, &moved).unwrap().is_empty());
+        assert!(!moves_nothing(path, &before, &moved));
+        assert!(!moves_nothing(path, &before, &lock("1.0.2", "{}")));
+        assert!(!moves_nothing(path, &before, "not a lockfile"));
     }
 
     #[test]

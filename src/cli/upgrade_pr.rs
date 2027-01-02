@@ -3181,9 +3181,9 @@ fn moves_no_versions(
 ) -> bool {
     let changed = changed_lockfiles(git, base, files, locks, lock_changes::is_supported);
     changed.len() == files.len()
-        && changed.iter().all(|(file, before, after)| {
-            lock_changes::changes(file, before, after).is_ok_and(|changes| changes.is_empty())
-        })
+        && changed
+            .iter()
+            .all(|(file, before, after)| lock_changes::moves_nothing(file, before, after))
 }
 
 /// Each lockfile that `is_wanted` and changed since `base`, as it was and as it
