@@ -22,6 +22,22 @@ mise use dummy@1.0.0
 assert "test \"\$(readlink '$installs_dir/global')\" = ./2.0.0"
 cd ..
 
+# Skipping config says nothing about what it selects, so an install leaves the
+# link alone. Regression test for https://github.com/jdx/mise/issues/18249
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+mise --no-config x tiny@1.0.0 -- true
+assert "test -d '$MISE_DATA_DIR/installs/tiny/1.0.0'"
+assert "test \"\$(readlink '$installs_dir/global')\" = ./2.0.0"
+MISE_NO_CONFIG=1 mise install tiny@2.1.0
+assert "test -d '$MISE_DATA_DIR/installs/tiny/2.1.0'"
+assert "test \"\$(readlink '$installs_dir/global')\" = ./2.0.0"
+
+# A link to a version that is uninstalled still goes.
+mise --no-config uninstall dummy@2.0.0
+assert "test ! -L '$installs_dir/global'"
+mise install
+assert "test \"\$(readlink '$installs_dir/global')\" = ./2.0.0"
+
 # Dropping the global selection removes the link.
 mise unuse -g dummy
 assert "test ! -e '$installs_dir/global' && test ! -L '$installs_dir/global'"
