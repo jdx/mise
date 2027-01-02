@@ -2406,6 +2406,9 @@ cask "widget" do
   sha256 :no_check
   url "https://example.com/café/widget-#{version}.zip"
   depends_on formula: "libfoo"
+  depends_on macos: :sonoma, arch: :arm64
+  depends_on maximum_macos: "<=:tahoe"
+  depends_on macos: :any, arch: [:x86_64]
   on_sonoma do
     url "https://example.com/wrong-platform.zip"
   end
@@ -2447,7 +2450,16 @@ end
         assert_eq!(metadata["version"], "1.2.3");
         assert_eq!(metadata["sha256"], "no_check");
         assert_eq!(metadata["url"], "https://example.com/café/widget-1.2.3.zip");
-        assert_eq!(metadata["depends_on"]["formula"][0], "libfoo");
+        assert_eq!(
+            metadata["depends_on"],
+            serde_json::json!({
+                "formula": ["libfoo"],
+                "cask": [],
+                "macos": {">=": ["14"]},
+                "maximum_macos": {"<=": ["26"]},
+                "arch": [{"type": "arm", "bits": 64}, {"type": "intel", "bits": 64}],
+            })
+        );
         assert_eq!(
             metadata["artifacts"][1]["binary"][0],
             "$APPDIR/Widget.app/Contents/MacOS/widget"
@@ -2467,6 +2479,51 @@ end
                 {"type": "run", "command": {"path": "/usr/bin/xattr"}, "args": ["-d", "com.apple.quarantine", "{{staged_path}}/Widget-1.2.3/bin/widget"], "must_succeed": false},
                 {"type": "run", "command": {"path": "/usr/bin/xattr"}, "args": ["-d", "com.apple.quarantine", "{{appdir}}/Widget.app"], "must_succeed": false}
             ])
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_metadata_reads_comparisons_with_and_without_a_space() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  [">=:sonoma", ">= :sonoma", "<=:sonoma", "<= :sonoma", ">14", "> 14", "<14", "< 14"].each do |comparison|
+    artifact macos_requirement(comparison, "==").to_a.flatten.join(" "), target: "x"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let read = metadata["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["artifact"][0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                ">= 14", ">= 14", "<= 14", "<= 14", "> 14", "> 14", "< 14", "< 14"
+            ]
         );
         Ok(())
     }

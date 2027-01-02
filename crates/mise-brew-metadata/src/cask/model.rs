@@ -115,6 +115,17 @@ pub struct CaskDependencies {
     pub formula: Vec<String>,
     #[serde(default)]
     pub cask: Vec<String>,
+    /// The macOS releases the cask runs on, such as `{">=": ["14"]}`, or `{}`
+    /// for any. Kept as published, like the two below, so that a form nobody
+    /// knows yet does not make the whole cask unreadable.
+    #[serde(default)]
+    pub macos: Option<Value>,
+    /// The newest macOS release the cask runs on, in the form of `macos`.
+    #[serde(default)]
+    pub maximum_macos: Option<Value>,
+    /// The processors the cask runs on, such as `[{"type": "arm", "bits": 64}]`.
+    #[serde(default)]
+    pub arch: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

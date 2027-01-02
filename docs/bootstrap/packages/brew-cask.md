@@ -41,6 +41,28 @@ installed there are not detected. Casks that depend on formulae need Apple
 Silicon, because the `brew` manager installs only Apple Silicon bottles on
 macOS.
 
+### Casks that need another macOS or processor {#requirements}
+
+A cask can name the macOS releases and the processors it runs on. mise checks
+both before it downloads, installs or replaces the cask, against the version of the cask
+that Homebrew publishes for your macOS release:
+
+- **Not installed yet:** `apply` warns that the cask needs, for example, macOS 27
+  or later, skips it, and installs the other packages. `status` shows it as
+  `skipped` with the reason. Naming the cask on the command line, as in
+  `mise bootstrap packages apply brew-cask:omniwm`, fails instead.
+- **Installed, and only the new version needs more:** `upgrade` keeps the
+  installed version, says why, and goes on with the other packages.
+  `outdated` lists the cask as `held`, and `status` adds the reason to it.
+
+With `--json`, the explanation is in the `reason` field. A cask that depends on
+another cask that cannot be installed here is treated the same way.
+
+Homebrew publishes an older version of some casks for older macOS releases, and
+mise installs that one. It does not look for any other older version. If a cask
+states a requirement in a form that mise does not understand, or mise cannot find
+out your macOS version, it treats the requirement as not met.
+
 ### Linux font casks
 
 On Linux, `brew-cask` installs only font casks that have no `preflight` or
@@ -282,8 +304,9 @@ on the next `apply`. So does an install that was interrupted.
 
 `mise bootstrap packages upgrade --manager brew-cask` installs the current
 version of each configured cask whose installed version differs from
-Homebrew's. Casks whose Homebrew version is `latest` are skipped, and
-[self-updating apps](#self-updating-apps) follow their own rules.
+Homebrew's. Casks whose Homebrew version is `latest` are skipped,
+[self-updating apps](#self-updating-apps) follow their own rules, and a version
+that [cannot run on this Mac](#requirements) is not installed.
 
 ## Prune
 
@@ -303,6 +326,11 @@ installers, command wrappers, or generic artifacts; casks with install or
 uninstall steps; casks whose files changed or are shared with another cask;
 interrupted installs; and casks installed by a mise version that did not record
 prune information, until an upgrade refreshes them. Casks cannot be imported.
+
+While mise keeps an older version of a cask because the current one
+[cannot run on this Mac](#requirements), prune skips every cask it would
+otherwise remove: the older version may depend on one that the current version no
+longer names. `--force` removes them anyway. Pruning `brew` formulae only warns.
 
 To remove a cask that prune skipped only because mise cannot prove it is
 unchanged, such as a self-updating app or a cask with install steps, pass
@@ -369,6 +397,7 @@ Access; mise reports those and removes the rest.
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `already exists and is not owned`                      | Remove the existing app and run `apply` again, set `adopt = true` if it is identical, or manage it outside mise.           |
 | `cannot adopt ...: existing artifact is not identical` | The installed app is a different build. Remove it to install the cask's build, or drop the entry.                          |
+| `needs macOS ... or later`                             | Update macOS to install this version. mise keeps an older version that is already installed.                               |
 | `unsupported artifact type`                            | mise cannot install this cask. Install it with Homebrew, or remove the entry.                                              |
 | An app lost its permissions after an upgrade           | Grant them again in System Settings under Privacy & Security.                                                              |
 | `owned by ... mise will not change the ownership`      | The Homebrew prefix belongs to another user. Declare an app-only cask as `macos-app` with `cask`, or use that user's brew. |

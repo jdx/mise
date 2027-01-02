@@ -343,7 +343,7 @@ impl SystemPrune {
             bail!("brew is not available: {}", manager.unavailable_reason());
         }
         let config = Config::get().await?;
-        let mut plan = brew_plan(&*config).await?;
+        let (mut plan, held) = brew_plan(&*config).await?;
         if plan.is_empty() {
             info!("brew: nothing to prune");
             let settings = Settings::get();
@@ -358,6 +358,13 @@ impl SystemPrune {
                 );
             }
             return Ok(());
+        }
+        if !held.is_empty() {
+            warn!(
+                "brew: mise keeps an older version of {}, because the current one cannot run here, \
+                 and does not know which formulae that version needs",
+                held.join(", ")
+            );
         }
         if self.dry_run {
             brew::apply_prune_plan(&plan, true)?;
@@ -375,7 +382,7 @@ impl SystemPrune {
                 return Ok(());
             }
             // a config may have changed while the prompt was open
-            let fresh = brew_plan(&*reload_config().await?).await?;
+            let (fresh, _) = brew_plan(&*reload_config().await?).await?;
             plan.remove
                 .retain(|candidate| fresh.remove.contains(candidate));
         }
@@ -482,21 +489,22 @@ impl SystemPrune {
     }
 }
 
-/// What prune would remove according to the configs as they are now.
+/// What prune would remove according to the configs as they are now, and the
+/// casks that may need some of it, because they stay at an older version.
 #[cfg(unix)]
-async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
+async fn brew_plan(config: &BootstrapHostConfig) -> Result<(brew::PrunePlan, Vec<String>)> {
     let mut declared = system::prune_declarations(config, "brew", &["brew", "brew-cask"]).await?;
     let configured_casks = declared.take("brew-cask");
     // A cask's formula dependencies belong to no config's formula options.
     let cask_dependencies = brew::cask_formula_dependencies(&configured_casks).await?;
     match brew::prune_plan(
-        &cask_dependencies,
+        &cask_dependencies.formulae,
         &declared.brew_groups,
         &declared.brew_taps,
     )
     .await
     {
-        Ok(plan) => Ok(plan),
+        Ok(plan) => Ok((plan, cask_dependencies.held)),
         Err(err) => Err(with_declaring_config_files(config, err).await),
     }
 }

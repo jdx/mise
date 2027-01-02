@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -43,6 +44,7 @@ mod fetch;
 mod flight;
 pub mod paths;
 mod prestage;
+mod requirements;
 mod running;
 mod state;
 mod zap;
@@ -54,9 +56,10 @@ use flight::*;
 pub(super) use mise_brew_metadata::cask::*;
 use paths::*;
 use prestage::*;
+use requirements::*;
 use running::*;
 use state::*;
-pub use state::{apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
+pub use state::{CaskFormulae, apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
 use zap::*;
 pub use zap::{CaskZapPlan, plan_cask_zap};
 
@@ -80,6 +83,9 @@ const MAX_NESTED_CASK_ARCHIVES: usize = 16;
 /// manager configured differently, as with `flatpak` and `flatpak-user`.
 pub struct BrewCaskManager {
     manager: CaskManager,
+    /// The user was asked to install Ruby for tap definitions and said no, which
+    /// also holds for the dependencies that are resolved during the install.
+    ruby_declined: AtomicBool,
 }
 
 struct InstallAncestry<'a> {
@@ -127,6 +133,9 @@ fn requested_tokens(pkgs: &[PackageRequest]) -> BTreeSet<String> {
         .collect()
 }
 
+const ALREADY_INSTALLED: &str = "already installed";
+const ALREADY_CURRENT: &str = "already up to date";
+const SKIPPED_LATEST: &str = "skipped: cask version is latest";
 const SKIPPED_APP_CURRENT: &str = "skipped: installed app is current or newer";
 const SKIPPED_APP_INCOMPARABLE: &str = "skipped: installed app version is incomparable";
 const SKIPPED_APP_UNREADABLE: &str = "skipped: installed app version is unreadable";
@@ -149,7 +158,7 @@ fn installed_skip_reason(
     mode: InstallMode,
 ) -> Result<Option<&'static str>> {
     if mode == InstallMode::Upgrade && cask.version == "latest" {
-        return Ok(Some("skipped: cask version is latest"));
+        return Ok(Some(SKIPPED_LATEST));
     }
     if previous.is_some_and(|receipt| receipt.version == cask.version)
         && command_wrapper_needs_repair(cask, artifacts)?
@@ -160,9 +169,9 @@ fn installed_skip_reason(
         && declared_apps_are_owned(cask, artifacts, previous)?
     {
         return Ok(Some(if mode == InstallMode::Install {
-            "already installed"
+            ALREADY_INSTALLED
         } else {
-            "already up to date"
+            ALREADY_CURRENT
         }));
     }
     if mode != InstallMode::Upgrade || !cask.auto_updates {
@@ -172,7 +181,7 @@ fn installed_skip_reason(
         return Ok(Some("skipped: no installed app ownership record"));
     };
     if receipt.version == cask.version {
-        return Ok(Some("already up to date"));
+        return Ok(Some(ALREADY_CURRENT));
     }
     if artifacts.apps.is_empty() && !artifacts.pkgs.is_empty() {
         // A pkg-only cask has no bundle to read, so the macOS package receipts
@@ -234,6 +243,55 @@ fn installed_skip_reason(
         return Ok(Some("skipped: installed app is running and updates itself"));
     }
     Ok(None)
+}
+
+/// The outcome for a cask whose current version cannot be installed here: an
+/// installed version stays as it is, and without one there is nothing to offer.
+fn keep_installed(cask: &Cask, reason: &str, mode: InstallMode) -> Result<String> {
+    if mise_installed_cask_version(cask)?.is_none() {
+        bail!("{}", blocked_message(cask, reason));
+    }
+    let outcome = match current_reason(cask, mode)? {
+        Some(current) => current.to_string(),
+        // not named, because an app that updates itself is past what mise recorded
+        None => format!("kept the installed version: {} {reason}", cask.version),
+    };
+    info!("{}:{}: {outcome}", cask.label(), cask.token);
+    Ok(outcome)
+}
+
+fn blocked_message(cask: &Cask, reason: &str) -> String {
+    format!("{}:{}: {} {reason}", cask.label(), cask.token, cask.version)
+}
+
+/// Why an installed cask has no newer version to offer, whether or not that
+/// version runs here.
+fn current_reason(cask: &Cask, mode: InstallMode) -> Result<Option<&'static str>> {
+    let installed = mise_installed_cask_version(cask)?;
+    if installed.as_deref() == Some(&cask.version) {
+        return Ok(Some(ALREADY_CURRENT));
+    }
+    // A version that cannot be installed may have artifacts mise cannot read.
+    let Ok(artifacts) = cask_artifacts(cask) else {
+        return Ok(None);
+    };
+    let reason = installed_skip_reason(
+        cask,
+        &artifacts,
+        previous_receipt(cask)?.as_ref(),
+        installed.as_deref(),
+        mode,
+    )?;
+    Ok(reason.filter(|reason| {
+        matches!(
+            *reason,
+            ALREADY_INSTALLED
+                | ALREADY_CURRENT
+                | SKIPPED_LATEST
+                | SKIPPED_APP_CURRENT
+                | SKIPPED_PKG_CURRENT
+        )
+    }))
 }
 
 /// Whether the cask installs a `suite`, which [`cask_artifacts`] lists among
@@ -597,6 +655,10 @@ pub struct CaskPrunePlan {
 struct CaskDependencyClosure {
     casks: BTreeMap<(String, Option<String>), String>,
     formulae: BTreeMap<(String, Option<String>), PackageRequest>,
+    /// Casks that stay at an older version because the current one cannot run
+    /// here. The closure has the dependencies of the current version, and the
+    /// older one may have others, which no receipt records.
+    held: BTreeSet<String>,
 }
 
 impl CaskPrunePlan {
@@ -615,13 +677,20 @@ impl BrewCaskManager {
     pub fn new() -> Self {
         Self {
             manager: CaskManager::BrewCask,
+            ruby_declined: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn new_macos_app() -> Self {
         Self {
             manager: CaskManager::MacosApp,
+            ruby_declined: AtomicBool::new(false),
         }
+    }
+
+    /// Whether resolving a cask may install Ruby to evaluate its tap definition.
+    fn may_provision_ruby(&self, opts: &InstallOpts) -> bool {
+        !opts.dry_run && !self.ruby_declined.load(Ordering::Relaxed)
     }
 
     /// Processes current-version cask requests in the selected install mode.
@@ -712,7 +781,7 @@ impl BrewCaskManager {
             self.manager,
             req,
             manager_options,
-            !opts.dry_run,
+            self.may_provision_ruby(opts),
             ancestry.inherited_appdir,
         )
         .await?;
@@ -732,8 +801,15 @@ impl BrewCaskManager {
             );
             return Ok(version);
         }
-        let mut artifacts = cask_artifacts(&cask)?;
-        validate_platform_support(&cask, &artifacts)?;
+        let artifacts = cask_artifacts(&cask);
+        if let Ok(artifacts) = &artifacts {
+            validate_platform_support(&cask, artifacts)?;
+        }
+        // Before anything is downloaded, installed as a dependency or replaced.
+        if let Some(reason) = blocked_reason(&cask, self.may_provision_ruby(opts)).await {
+            return keep_installed(&cask, &reason, mode);
+        }
+        let mut artifacts = artifacts?;
         // Validate the whole app batch before dependencies, downloads, or hooks
         // can mutate anything, including when producing a dry-run plan.
         artifacts.app_target_paths_for(&cask)?;
@@ -1382,11 +1458,16 @@ impl SystemPackageManager for BrewCaskManager {
         }
         let mut needs_ruby = vec![];
         for req in pkgs {
-            if let Err(err) = self
+            // A dependency counts as well: whether the cask can be installed
+            // here is decided in the query that follows.
+            let needed = match self
                 .resolve_cask(req, &ManagerPackageOptions::None, false)
                 .await
-                && super::tap::RubyRequired::caused(&err)
             {
+                Ok(cask) => requirements::needs_ruby(&cask).await,
+                Err(err) => super::tap::RubyRequired::caused(&err),
+            };
+            if needed {
                 needs_ruby.push(req.to_string());
             }
         }
@@ -1400,6 +1481,7 @@ impl SystemPackageManager for BrewCaskManager {
                 needs_ruby.join(", ")
             );
             if !mise_ui::prompt::confirm(msg)?.is_yes() {
+                self.ruby_declined.store(true, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -1434,7 +1516,10 @@ impl SystemPackageManager for BrewCaskManager {
             // A cask that cannot be resolved (a tap that is down, a token that
             // does not exist) is that entry's state, not the whole query's.
             let state = match self.resolve_cask(req, manager_options, false).await {
-                Ok(cask) => package_state(req, &cask)?,
+                Ok(cask) => {
+                    let blocked = blocked_reason(&cask, false).await;
+                    package_state(req, &cask, blocked.as_deref())?
+                }
                 Err(err) => PackageState::Unresolved {
                     reason: format!("{err:#}"),
                 },
@@ -1468,6 +1553,26 @@ impl SystemPackageManager for BrewCaskManager {
             return Some(PackageManagement::Unknown);
         };
         Some(cask_management(&cask))
+    }
+
+    async fn held_back(
+        &self,
+        status: &PackageStatus,
+        manager_options: &ManagerPackageOptions,
+    ) -> Option<String> {
+        status.state.installed_version()?;
+        let cask = self
+            .resolve_cask(&status.request, manager_options, false)
+            .await
+            .ok()?;
+        if cask_management(&cask) != PackageManagement::Mise {
+            return None;
+        }
+        let reason = blocked_reason(&cask, false).await?;
+        match current_reason(&cask, InstallMode::Upgrade) {
+            Ok(None) => Some(format!("{} {reason}", cask.version)),
+            _ => None,
+        }
     }
 
     async fn reconcile_installed(
@@ -1562,7 +1667,8 @@ impl SystemPackageManager for BrewCaskManager {
                 let cask = self
                     .resolve_cask(&status.request, manager_options, false)
                     .await?;
-                cask_update(&cask)
+                let blocked = blocked_reason(&cask, false).await;
+                cask_update(&cask, blocked)
             }))
             .buffered(jobs)
             .map(|update: Result<_>| {
@@ -1613,8 +1719,8 @@ impl SystemPackageManager for BrewCaskManager {
 }
 
 /// What `upgrade` would do with an installed cask, and what keeps it from
-/// upgrading one that is behind.
-fn cask_update(cask: &Cask) -> Result<PackageUpdate> {
+/// upgrading one that is behind. `blocked` is [`blocked_reason`]'s answer.
+fn cask_update(cask: &Cask, blocked: Option<String>) -> Result<PackageUpdate> {
     if cask.version == "latest" {
         return Ok(PackageUpdate::unknown("the cask does not say its version"));
     }
@@ -1623,6 +1729,11 @@ fn cask_update(cask: &Cask) -> Result<PackageUpdate> {
             UpdateState::Current
         } else {
             UpdateState::Held("Homebrew manages it; upgrade it with brew".to_string())
+        }
+    } else if let Some(reason) = blocked {
+        match current_reason(cask, InstallMode::Upgrade)? {
+            Some(_) => UpdateState::Current,
+            None => UpdateState::Held(reason),
         }
     } else {
         let installed = mise_installed_cask_version(cask)?;
@@ -1819,7 +1930,12 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         url_specs: cask.url_specs.clone(),
         sha256: Some(sha256.to_string()),
         artifacts: app_entries,
-        depends_on: Default::default(),
+        // What the app itself needs holds for whoever installs it.
+        depends_on: CaskDependencies {
+            formula: Vec::new(),
+            cask: Vec::new(),
+            ..cask.depends_on.clone()
+        },
         // How to unpack the download, which is the same whoever installs it.
         container: cask.container.clone(),
         // Conflicts name Homebrew tokens, which mean nothing among `macos-app`
@@ -1944,6 +2060,13 @@ async fn prestage_archives(
         // unsupported on this platform: the install path rejects it, so
         // downloading would be pure waste
         if validate_platform_support(&cask, &artifacts).is_err() {
+            continue;
+        }
+        // the same for a cask whose apps clash, or whose requirements this
+        // machine does not meet
+        if artifacts.app_target_paths_for(&cask).is_err()
+            || blocked_reason(&cask, false).await.is_some()
+        {
             continue;
         }
         // conflicts with something already installed: likewise rejected

@@ -56,7 +56,7 @@ pub struct BrewManager {}
 pub use api::failed_formula_name;
 pub use cask::paths::package_app_dir;
 pub use cask::{
-    BrewCaskManager, CaskPrunePlan, apply_cask_prune_plan, cask_formula_dependencies,
+    BrewCaskManager, CaskFormulae, CaskPrunePlan, apply_cask_prune_plan, cask_formula_dependencies,
     cask_prune_plan, plan_cask_zap,
 };
 pub use maintenance::{

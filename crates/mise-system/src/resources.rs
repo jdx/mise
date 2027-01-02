@@ -857,7 +857,7 @@ fn package_resource_state(
         return match state {
             PackageState::Missing => ("absent".to_string(), ResourceAction::Noop),
             #[cfg(unix)]
-            PackageState::Unavailable { reason } => {
+            PackageState::Unavailable { reason, .. } => {
                 (format!("skipped ({reason})"), ResourceAction::Unknown)
             }
             PackageState::Unresolved { reason } => {
@@ -914,7 +914,7 @@ fn package_resource_state(
             ResourceAction::Update,
         ),
         #[cfg(unix)]
-        PackageState::Unavailable { reason } => {
+        PackageState::Unavailable { reason, .. } => {
             (format!("skipped ({reason})"), ResourceAction::Unknown)
         }
         PackageState::Unresolved { reason } => {

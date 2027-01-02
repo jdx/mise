@@ -107,6 +107,10 @@ pub enum PackageState {
     #[cfg(unix)]
     Unavailable {
         reason: String,
+        /// The package is for another platform, as in a config that macOS and
+        /// Linux share. A run that installs the whole config skips it quietly;
+        /// one that should work here but cannot be installed gets a warning.
+        other_platform: bool,
     },
     /// The package's definition could not be fetched or evaluated, such as a
     /// cask whose tap is down. Its state is unknown, and this one entry must
@@ -154,7 +158,32 @@ impl PackageState {
     pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
         Self::Unavailable {
             reason: reason.into(),
+            other_platform: true,
         }
+    }
+
+    /// A package for this platform that this machine is too old, too new or
+    /// of the wrong kind for.
+    #[cfg(unix)]
+    pub(crate) fn incompatible(reason: impl Into<String>) -> Self {
+        Self::Unavailable {
+            reason: reason.into(),
+            other_platform: false,
+        }
+    }
+
+    /// Why a package meant for this platform cannot be installed on this
+    /// machine.
+    pub fn incompatible_reason(&self) -> Option<&str> {
+        #[cfg(unix)]
+        if let Self::Unavailable {
+            reason,
+            other_platform: false,
+        } = self
+        {
+            return Some(reason);
+        }
+        None
     }
 
     pub fn is_unavailable(&self) -> bool {
@@ -178,7 +207,7 @@ impl PackageState {
 
     pub fn unavailable_reason(&self) -> Option<&str> {
         #[cfg(unix)]
-        if let Self::Unavailable { reason } = self {
+        if let Self::Unavailable { reason, .. } = self {
             return Some(reason);
         }
         None
@@ -346,6 +375,17 @@ pub trait SystemPackageManager: Send + Sync {
         _status: &PackageStatus,
         _manager_options: &ManagerPackageOptions,
     ) -> Option<PackageManagement> {
+        None
+    }
+
+    /// Why an installed package stays at its version although the manager
+    /// offers another one, when that version cannot run on this machine.
+    /// `None` when nothing is held back for that.
+    async fn held_back(
+        &self,
+        _status: &PackageStatus,
+        _manager_options: &ManagerPackageOptions,
+    ) -> Option<String> {
         None
     }
 
