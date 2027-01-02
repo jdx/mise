@@ -1498,6 +1498,7 @@ impl BootstrapPullUninstall {
 
 /// How long a run may take. launchd has no limit of its own, and a hung
 /// fetch or bootstrap would hold the lock, so every later run would skip.
+#[cfg(unix)]
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
 /// Ends the run once `limit` has passed. It records the timeout in the state
@@ -1628,15 +1629,11 @@ const RUN_FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// a run is handed over at most once.
 const HANDED_OVER_ENV: &str = "__MISE_BOOTSTRAP_PULL_HANDED_OVER";
 
-/// When the run that handed over to this one started. One that has just used
-/// up its time still counts, so that it stops rather than starting afresh. A
-/// value older than that is left over from something else and ignored.
-fn handed_over_since(value: Option<&str>, now: u64) -> Option<u64> {
-    const GRACE_SECS: u64 = 10 * 60;
-    value?
-        .parse()
-        .ok()
-        .filter(|started| now.saturating_sub(*started) < RUN_LIMIT.as_secs() + GRACE_SECS)
+/// When the run that handed over to this one started, however long ago: one
+/// that has used up its time must stop or finish, not start afresh. Nothing
+/// that a run starts sees the variable, so it is never left over.
+fn handed_over_since(value: Option<&str>) -> Option<u64> {
+    value?.parse().ok()
 }
 
 /// Takes the run lock, or returns `None` when another run holds it. A run that
@@ -1685,19 +1682,27 @@ impl BootstrapPullRun {
             Pin::load(&paths)?;
         }
         pull::check_root_owned(&paths)?;
-        let handed_over = handed_over_since(
-            std::env::var(HANDED_OVER_ENV).ok().as_deref(),
-            pull::now_secs(),
-        );
+        let handed_over = handed_over_since(std::env::var(HANDED_OVER_ENV).ok().as_deref());
         // the lock comes first, so `install` cannot change the pin mid-run
         let mut lock = lock_run(&paths, handed_over.is_some())?;
         if lock.is_none() {
             // the run this one continues has not applied its commit
             if handed_over.is_some() {
-                bail!(
+                let message = format!(
                     "another process holds {}, so this run could not go on after updating mise; the next run applies the commit",
                     paths.lock().display()
                 );
+                // only added to: rotating the log or saving the state is for
+                // whoever holds the lock
+                if let Ok(file) = std::fs::OpenOptions::new().append(true).open(paths.log()) {
+                    RunLog {
+                        file,
+                        #[cfg(unix)]
+                        progress: None,
+                    }
+                    .line(&message);
+                }
+                bail!("{message}");
             }
             info!("bootstrap pull: another run is in progress");
             return Ok(());
@@ -2736,21 +2741,12 @@ mod tests {
     }
 
     #[test]
-    fn a_handed_over_run_keeps_its_start_and_ignores_stale_markers() {
-        let now = 1_800_000_000;
-        let since = |value| handed_over_since(value, now);
-        assert_eq!(since(None), None);
-        assert_eq!(since(Some("")), None);
-        assert_eq!(since(Some("1")), None);
-        assert_eq!(since(Some("1799999000")), Some(1_799_999_000));
-        // a run that is just out of time is stopped, not started afresh
-        let limit = RUN_LIMIT.as_secs();
-        let expired = (now - limit).to_string();
-        assert_eq!(handed_over_since(Some(&expired), now), Some(now - limit));
-        let stale = (now - limit - 3600).to_string();
-        assert_eq!(handed_over_since(Some(&stale), now), None);
-        // a clock set back during the run must not start a second update
-        assert_eq!(since(Some("1800000060")), Some(1_800_000_060));
+    fn a_handed_over_run_keeps_its_start() {
+        assert_eq!(handed_over_since(None), None);
+        assert_eq!(handed_over_since(Some("")), None);
+        // also one that is long out of time, which must not update mise again
+        assert_eq!(handed_over_since(Some("1")), Some(1));
+        assert_eq!(handed_over_since(Some("1799999000")), Some(1_799_999_000));
     }
 
     #[test]

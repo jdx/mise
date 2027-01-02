@@ -323,6 +323,7 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 if command -v flock >/dev/null; then
   assert_contains "flock '$dir/pull.lock' $pull_run 2>&1" "another run is in progress"
   assert_fail "__MISE_BOOTSTRAP_PULL_HANDED_OVER=$(date +%s) flock '$dir/pull.lock' $pull_run" "could not go on after updating mise"
+  assert_contains "tail -1 '$dir/pull.log'" "could not go on after updating mise"
 fi
 
 # a failed update fails the run, is retried on the next one, then backs off
