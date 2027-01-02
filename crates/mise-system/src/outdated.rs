@@ -2,6 +2,7 @@
 //! outdated`. Nothing here installs, upgrades, elevates or refreshes a package
 //! index.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -50,11 +51,13 @@ async fn on_own_thread(mp: ManagerPackages, timeout: Duration) -> ManagerOutdate
     let requests = present(&mp.requests).cloned().collect::<Vec<_>>();
     let runtime = tokio::runtime::Handle::current();
     let (sender, answer) = tokio::sync::oneshot::channel();
+    let known = Known::default();
+    let found = known.clone();
     let thread = std::thread::Builder::new()
         .name(format!("outdated-{name}"))
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let _ = sender.send(runtime.block_on(collect_manager(&mp, timeout)));
+            let _ = sender.send(runtime.block_on(collect_manager(&mp, timeout, &found)));
         });
     let failure = match thread {
         Err(err) => format!("could not start a thread: {err}"),
@@ -64,12 +67,26 @@ async fn on_own_thread(mp: ManagerPackages, timeout: Duration) -> ManagerOutdate
             Err(_) => no_answer(&name, timeout),
         },
     };
+    let packages = match known.lock().unwrap().take() {
+        Some(mut packages) => {
+            // one without an installed version already says what failed
+            for package in packages.iter_mut().filter(|p| p.installed.is_some()) {
+                package.update = PackageUpdate::failed(&failure);
+            }
+            packages
+        }
+        None => all_failed(requests, &failure),
+    };
     ManagerOutdated {
         name,
         skipped: None,
-        packages: all_failed(requests, &failure),
+        packages,
     }
 }
+
+/// The packages to list for a manager that never returns from being asked for
+/// updates, once their installed versions are known.
+type Known = Arc<Mutex<Option<Vec<OutdatedPackage>>>>;
 
 fn no_answer(name: &str, timeout: Duration) -> String {
     format!("{name} did not answer within {}s", timeout.as_secs())
@@ -94,7 +111,11 @@ fn present(requests: &[PackageRequest]) -> impl Iterator<Item = &PackageRequest>
         .filter(|request| request.desired == PackageDesiredState::Present)
 }
 
-async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutdated {
+async fn collect_manager(
+    mp: &ManagerPackages,
+    timeout: Duration,
+    known: &Known,
+) -> ManagerOutdated {
     let deadline = Deadline {
         at: tokio::time::Instant::now() + timeout,
         timeout,
@@ -137,11 +158,24 @@ async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutd
         .cloned()
         .collect::<Vec<_>>();
     // the installed versions are known by now, so a failure keeps them
-    let mut updates = match deadline.limit(updates(mp, &installed)).await {
+    let failed = |reason: String| vec![PackageUpdate::failed(reason); installed.len()];
+    *known.lock().unwrap() = Some(listed(mp, &statuses, failed("no answer".to_string())));
+    let updates = match deadline.limit(updates(mp, &installed)).await {
         Ok(updates) => updates,
-        Err(err) => vec![PackageUpdate::failed(format!("{err:#}")); installed.len()],
-    }
-    .into_iter();
+        Err(err) => failed(format!("{err:#}")),
+    };
+    result.packages = listed(mp, &statuses, updates);
+    result
+}
+
+/// The packages to list, with one of `updates` for each that is installed.
+fn listed(
+    mp: &ManagerPackages,
+    statuses: &[PackageStatus],
+    updates: Vec<PackageUpdate>,
+) -> Vec<OutdatedPackage> {
+    let mut updates = updates.into_iter();
+    let mut packages = vec![];
     for status in statuses {
         let update = match &status.state {
             // nothing to update: `status` lists what is missing
@@ -153,14 +187,14 @@ async fn collect_manager(mp: &ManagerPackages, timeout: Duration) -> ManagerOutd
                 None => PackageUpdate::failed("no answer"),
             },
         };
-        result.packages.push(OutdatedPackage {
-            installed: installed_version(mp, &status).map(str::to_string),
-            request: status.request,
-            display_name: status.display_name,
+        packages.push(OutdatedPackage {
+            installed: installed_version(mp, status).map(str::to_string),
+            request: status.request.clone(),
+            display_name: status.display_name.clone(),
             update,
         });
     }
-    result
+    packages
 }
 
 /// The time one manager has for all of its queries.
@@ -247,21 +281,17 @@ mod tests {
         ShortAnswer,
         /// keeps the default `updates`
         CannotTell,
-        Plugin,
     }
 
     struct FakeManager(&'static str, Behavior);
 
     /// The default answer, as a manager without `updates` gives it.
-    struct NoAnswer(bool);
+    struct NoAnswer;
 
     #[async_trait(?Send)]
     impl SystemPackageManager for NoAnswer {
         fn name(&self) -> &str {
             "nix"
-        }
-        fn is_plugin(&self) -> bool {
-            self.0
         }
         fn is_available(&self) -> bool {
             true
@@ -319,8 +349,7 @@ mod tests {
                 Behavior::Hangs => std::future::pending::<()>().await,
                 Behavior::Blocks => std::thread::sleep(Duration::from_millis(500)),
                 Behavior::ShortAnswer => return Ok(vec![]),
-                Behavior::CannotTell => return NoAnswer(false).updates(installed, options).await,
-                Behavior::Plugin => return NoAnswer(true).updates(installed, options).await,
+                Behavior::CannotTell => return NoAnswer.updates(installed, options).await,
                 _ => {}
             }
             Ok(installed
@@ -442,12 +471,13 @@ mod tests {
     #[tokio::test]
     async fn a_manager_that_blocks_its_thread_does_not_stop_the_others() {
         let results = run(vec![
-            manager("stuck", Behavior::Blocks, &["new"]),
+            manager("stuck", Behavior::Blocks, &["new", "missing"]),
             manager("fine", Behavior::Answers, &["old"]),
         ])
         .await;
         let failed = UpdateState::Failed("stuck did not answer within 0s".to_string());
-        assert_eq!(states(&results[0]), [("new", None, &failed)]);
+        // it was stuck only after it had listed what is installed
+        assert_eq!(states(&results[0]), [("new", Some("1.0"), &failed)]);
         assert_eq!(
             states(&results[1]),
             [("old", Some("1.0"), &UpdateState::Outdated)]
@@ -501,7 +531,6 @@ mod tests {
         disabled.disabled = true;
         let results = run(vec![
             manager("nix", Behavior::CannotTell, &["new"]),
-            manager("kata", Behavior::Plugin, &["new"]),
             manager("gone", Behavior::Unavailable, &["old"]),
             disabled,
         ])
@@ -515,16 +544,8 @@ mod tests {
                 &unknown("mise can't check nix for updates yet")
             )]
         );
-        assert_eq!(
-            states(&results[1]),
-            [(
-                "new",
-                Some("1.0"),
-                &unknown("package plugins can't report updates yet")
-            )]
-        );
-        assert_eq!(results[2].skipped.as_deref(), Some("not on this machine"));
-        assert!(results[2].packages.is_empty());
-        assert!(results[3].skipped.is_some() && results[3].packages.is_empty());
+        assert_eq!(results[1].skipped.as_deref(), Some("not on this machine"));
+        assert!(results[1].packages.is_empty());
+        assert!(results[2].skipped.is_some() && results[2].packages.is_empty());
     }
 }

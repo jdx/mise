@@ -32,7 +32,7 @@ use crate::hooks::mise_install_satisfied::{
 use crate::hooks::mise_path::MisePathContext;
 use crate::hooks::package::{
     PackageActionContext, PackageActionResponse, PackageInstalledContext, PackageInstalledResponse,
-    PackageUninstallContext,
+    PackageOutdatedContext, PackageOutdatedResponse, PackageUninstallContext,
 };
 use crate::hooks::parse_legacy_file::ParseLegacyFileResponse;
 use crate::hooks::post_install::PostInstallContext;

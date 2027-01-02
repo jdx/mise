@@ -8,7 +8,8 @@ A package manager plugin adds a manager to
 [`[bootstrap.packages]`](/bootstrap/packages/) for packages that belong to
 another program, such as VS Code extensions, `gh` extensions or Helm plugins.
 mise asks the plugin which requested packages are installed, then hands it
-batches to install, upgrade or remove.
+batches to install, upgrade or remove. A plugin can also report which versions
+are available.
 
 The packages stay in the host program's own state, not in mise's data
 directory. Users set up a plugin as described in the bootstrap guide to
@@ -26,6 +27,7 @@ mise-vscode-extensions/
     ├── package_installed.lua   # required: report what is installed
     ├── package_install.lua     # required: install a batch
     ├── package_upgrade.lua     # optional: upgrade a batch
+    ├── package_outdated.lua    # optional: report available versions
     └── package_uninstall.lua   # optional: remove a batch for prune
 ```
 
@@ -115,11 +117,80 @@ function PLUGIN:PackageUpgrade(ctx)
     for _, pkg in ipairs(ctx.packages) do
         if ctx.dry_run then
             print("would upgrade " .. pkg.name)
-        elseif not pkg.version then
+        elseif pkg.version then
+            cmd.exec('code --install-extension "$EXTENSION"', { env = { EXTENSION = pkg.name .. "@" .. pkg.version } })
+        else
             -- --force updates this extension; --update-extensions would update all of them
             cmd.exec('code --install-extension "$EXTENSION" --force', { env = { EXTENSION = pkg.name } })
         end
     end
+end
+```
+
+```lua [hooks/package_outdated.lua]
+local cmd = require("cmd")
+local http = require("http")
+local json = require("json")
+
+-- `code --install-extension` does not install pre-releases by default. It also
+-- skips releases that need a newer VS Code, which this short example does not
+-- check: a real plugin should compare Microsoft.VisualStudio.Code.Engine.
+local function is_prerelease(version)
+    for _, property in ipairs(version.properties or {}) do
+        if property.key == "Microsoft.VisualStudio.Code.PreRelease" then
+            return property.value == "true"
+        end
+    end
+    return false
+end
+
+function PLUGIN:PackageOutdated(ctx)
+    -- one request for all extensions; filterType 7 is the full name
+    local criteria = {}
+    for _, pkg in ipairs(ctx.packages) do
+        table.insert(criteria, { filterType = 7, value = pkg.name })
+    end
+    local resp = http.request({
+        method = "POST",
+        url = "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery",
+        headers = {
+            ["Accept"] = "application/json;api-version=3.0-preview.1",
+            ["Content-Type"] = "application/json",
+        },
+        body = json.encode({
+            filters = { { criteria = criteria, pageSize = #criteria } },
+            -- the latest release and pre-release of each, with their properties
+            flags = 0x10010,
+        }),
+        timeout = 30,
+    })
+    if resp.status_code ~= 200 then
+        error("the Marketplace answered with status " .. resp.status_code)
+    end
+    local available = {}
+    for _, extension in ipairs(json.decode(resp.body).results[1].extensions) do
+        local name = extension.publisher.publisherName .. "." .. extension.extensionName
+        for _, version in ipairs(extension.versions) do
+            if not is_prerelease(version) then
+                available[name:lower()] = version.version
+                break
+            end
+        end
+    end
+    local installed = "\n" .. cmd.exec("code --list-extensions --show-versions", { timeout = 20 }):lower() .. "\n"
+    local results = {}
+    for _, pkg in ipairs(ctx.packages) do
+        local version = available[pkg.name:lower()]
+        if pkg.version then
+            -- an upgrade moves a pinned extension to its pin, and no further
+            local pinned = "\n" .. (pkg.name .. "@" .. pkg.version):lower() .. "\n"
+            if not installed:find(pinned, 1, true) then
+                version = pkg.version
+            end
+        end
+        table.insert(results, { name = pkg.name, available_version = version })
+    end
+    return { packages = results }
 end
 ```
 
@@ -148,8 +219,8 @@ then `PackageInstall` with the ones reported missing or at another version, then
 ones. The commands pass extension names in the `EXTENSION` environment variable
 rather than splicing them into the command line.
 
-There is no hook for available updates yet: `mise bootstrap packages outdated`
-lists the installed packages of a plugin as `unknown`.
+`mise bootstrap packages outdated` calls `PackageOutdated` with the installed
+ones and lists those whose available version is not the installed one.
 
 ## mise.plugin.toml {#mise-plugin-toml}
 
@@ -214,6 +285,7 @@ versions. A resolution error raises a Lua error.
 | `PackageInstall`   | `hooks/package_install.lua`   | yes      | to install missing packages and packages at another version           |
 | `PackageUpgrade`   | `hooks/package_upgrade.lua`   | no       | for `mise bootstrap packages upgrade`; falls back to `PackageInstall` |
 | `PackageUninstall` | `hooks/package_uninstall.lua` | no       | for `mise bootstrap packages prune --manager <name>`                  |
+| `PackageOutdated`  | `hooks/package_outdated.lua`  | no       | for `mise bootstrap packages outdated`                                |
 
 Each request in `ctx.packages` is a table with `name` and `version`. A hook
 fails the whole batch by raising an error with `error()`. mise does not call an
@@ -285,13 +357,65 @@ works even after the last declaration for the manager is gone. After the user
 confirms a prune, mise reloads the config and drops any package that has become
 declared; it never adds a package the user did not confirm.
 
+### PackageOutdated {#packageoutdated}
+
+`mise bootstrap packages outdated` calls this hook to find out which version an
+upgrade would install. It is optional: without it, the plugin's packages are
+listed as `unknown`.
+
+| `ctx` field | Value                                                                                                            |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `packages`  | The requests that `PackageInstalled` reported installed; `version` is the requested pin, or `nil` for `"latest"` |
+
+Return `{ packages = { ... } }` with an entry for every package you know the
+answer for, also when it is up to date:
+
+| Field               | Value                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `name`              | The request's `name`                                                               |
+| `available_version` | The version `mise bootstrap packages upgrade` would install, as a string, or `nil` |
+
+```lua
+return { packages = {
+    { name = "golang.go", available_version = "0.41.0" },
+} }
+```
+
+mise never orders versions. It compares `available_version` with the `version`
+from `PackageInstalled` using exact string equality, and any difference is an
+update, also when the available version looks older. So return exactly what
+`PackageInstalled` would report after an upgrade: the same spelling, and not a
+newer release that the host program would refuse.
+
+| The hook                                        | `mise bootstrap packages outdated` lists                   |
+| ----------------------------------------------- | ---------------------------------------------------------- |
+| returns the installed version                   | `current`, only in the JSON output                         |
+| returns another version                         | `outdated`                                                 |
+| leaves a package out, or returns no version     | `unknown` for that package                                 |
+| returns a package that is not in `ctx.packages` | nothing for it                                             |
+| raises an error or returns something else       | `error` for all of the plugin's packages, with the message |
+| takes too long                                  | `error` for all of the plugin's packages                   |
+
+Other managers are listed in every case.
+
+For a request with a `version`, return that version if an upgrade would move the
+package to it. Otherwise return the newest version on offer: mise lists the
+package as `held`, with the version that the pin keeps back.
+
+The hook must only read. It runs in a command that promises to change nothing,
+so don't install or upgrade anything, prompt, or refresh an index that the host
+program's installs read. mise does not check this. `PackageInstalled` and this
+hook share one minute per manager. Look packages up in one request where you
+can, and pass a [`timeout`](/plugin-lua-modules.html#command-module) to slow
+commands: a command without one can keep running after mise has given up.
+
 ## Rules {#hard-contracts}
 
 - Never run `sudo` in any hook. mise never elevates for package manager
   plugins.
 - Treat versions as opaque strings and compare them with `==`; never parse or
   sort them.
-- Keep `PackageInstalled` free of side effects and prompts.
+- Keep `PackageInstalled` and `PackageOutdated` free of side effects and prompts.
 - Never treat a package's absence from a batch as a request to remove it. A
   command can target a subset, and removing the last declaration for a manager
   sends no batch at all.
@@ -307,7 +431,7 @@ Test against a throwaway profile of the host program, or a fake command on
 `PATH` that records its arguments, before you change real packages. Cover an
 empty config, missing and installed packages, a pinned version that differs, a
 failing action and a request for a subset on the command line. Check that
-`mise bootstrap packages status` changes nothing, that each action touches only
+`mise bootstrap packages status` and `mise bootstrap packages outdated` change nothing, that each action touches only
 `ctx.packages`, and that `--dry-run` changes nothing. Test
 `mise bootstrap packages prune --manager vscode --dry-run` and a real prune
 separately.

@@ -37,6 +37,23 @@ pub struct PackageInstalledResponse {
     pub packages: Vec<InstalledPackage>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageOutdatedContext {
+    pub packages: Vec<PackageRequest>,
+}
+
+/// The version an upgrade would install, or `None` when the plugin can't tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailablePackage {
+    pub name: String,
+    pub available_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageOutdatedResponse {
+    pub packages: Vec<AvailablePackage>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageActionResponse;
 
@@ -88,6 +105,18 @@ impl Plugin {
         })
         .await
     }
+
+    pub async fn package_outdated(
+        &self,
+        ctx: PackageOutdatedContext,
+    ) -> Result<PackageOutdatedResponse> {
+        debug!("[vfox:{}] package_outdated", self.name);
+        self.eval_async(chunk! {
+            require "hooks/package_outdated"
+            return PLUGIN:PackageOutdated($ctx)
+        })
+        .await
+    }
 }
 
 fn packages_into_lua(packages: Vec<PackageRequest>, lua: &Lua) -> mlua::Result<Value> {
@@ -124,6 +153,56 @@ impl IntoLua for PackageUninstallContext {
         let table = lua.create_table()?;
         table.set("packages", packages_into_lua(self.packages, lua)?)?;
         Ok(Value::Table(table))
+    }
+}
+
+impl IntoLua for PackageOutdatedContext {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        let table = lua.create_table()?;
+        table.set("packages", packages_into_lua(self.packages, lua)?)?;
+        Ok(Value::Table(table))
+    }
+}
+
+impl FromLua for PackageOutdatedResponse {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        let Value::Table(table) = value else {
+            return Err(LuaError::FromLuaConversionError {
+                from: value.type_name(),
+                to: "PackageOutdatedResponse".to_string(),
+                message: Some("Expected table".to_string()),
+            });
+        };
+        let list = table.get::<mlua::Table>("packages")?;
+        let entries = list.pairs::<Value, Value>().count();
+        let packages = list
+            .sequence_values::<mlua::Table>()
+            .map(|item| {
+                let item = item?;
+                // Lua would turn the number 2.0 into the string "2".
+                let available_version = match item.get("available_version")? {
+                    Value::Nil => None,
+                    Value::String(version) => Some(version.to_str()?.to_string()),
+                    other => {
+                        return Err(LuaError::runtime(format!(
+                            "PackageOutdated must return available_version as a string, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                Ok(AvailablePackage {
+                    name: item.get("name")?,
+                    available_version,
+                })
+            })
+            .collect::<mlua::Result<Vec<_>>>()?;
+        // One entry without the list around it would otherwise pass for no answer.
+        if packages.len() != entries {
+            return Err(LuaError::runtime(
+                "PackageOutdated must return packages as a list of tables",
+            ));
+        }
+        Ok(Self { packages })
     }
 }
 
@@ -248,6 +327,36 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn outdated_response_keeps_versions_as_strings_and_may_leave_one_out() {
+        let lua = Lua::new();
+        let parse = |code: &str| {
+            let value: Value = lua.load(code).eval().unwrap();
+            PackageOutdatedResponse::from_lua(value, &lua)
+        };
+        let response = parse(
+            r#"return { packages = {{ name = "diff", available_version = "release:edge" }, { name = "s3" }}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            response.packages[0].available_version.as_deref(),
+            Some("release:edge")
+        );
+        assert_eq!(response.packages[1].available_version, None);
+        assert!(parse("return {}").is_err());
+        assert!(
+            parse("return { packages = {} }")
+                .unwrap()
+                .packages
+                .is_empty()
+        );
+        let entry = r#"return { packages = { name = "diff", available_version = "2" } }"#;
+        assert!(parse(entry).is_err());
+        let number = r#"return { packages = {{ name = "diff", available_version = 2.0 }} }"#;
+        assert!(parse(number).is_err());
+        assert!(parse("return nil").is_err());
     }
 
     #[test]

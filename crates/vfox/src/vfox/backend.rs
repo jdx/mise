@@ -168,6 +168,14 @@ impl Vfox {
         self.get_sdk_with_env(sdk)?.package_uninstall(ctx).await
     }
 
+    pub async fn package_outdated(
+        &self,
+        sdk: &str,
+        ctx: PackageOutdatedContext,
+    ) -> Result<PackageOutdatedResponse> {
+        self.get_sdk_with_env(sdk)?.package_outdated(ctx).await
+    }
+
     pub async fn settings_read(
         &self,
         sdk: &str,

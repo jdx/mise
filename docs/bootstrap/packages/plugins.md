@@ -171,6 +171,14 @@ the plugin. A pin on a plugin that does not support pins is reported and
 skipped, as with built-in managers. Plugins do not support
 `state = "absent"`.
 
+## List available updates
+
+[`mise bootstrap packages outdated`](/cli/bootstrap/packages/outdated.html)
+lists a plugin's packages with their available versions when the plugin can
+report them, and as `unknown` otherwise. The plugin decides where it looks; see
+[`PackageOutdated`](/package-plugin-development.html#packageoutdated) to add
+this to a plugin.
+
 ## Prune
 
 [`mise bootstrap packages prune --manager <plugin>`](/cli/bootstrap/packages/prune.html)

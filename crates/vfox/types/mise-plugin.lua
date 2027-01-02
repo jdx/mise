@@ -150,6 +150,39 @@ ARCH_TYPE = ""
 ---@field download_path string Download path
 ---@field options table<string, any> Tool options from the current config
 
+---@class PackageRequest
+---@field name string Package name, without the manager prefix
+---@field version? string Requested pin, or nil for "latest"
+
+---@class PackageInstalledCtx
+---@field packages PackageRequest[] Every request in this run
+
+---@class InstalledPackage
+---@field name string The request's name
+---@field state "installed"|"missing"
+---@field version? string Installed version, for an installed package
+
+---@class PackageInstalledResult
+---@field packages InstalledPackage[] One entry for every request
+
+---@class PackageActionCtx
+---@field packages PackageRequest[] Packages to install or upgrade
+---@field dry_run boolean Print what would happen and change nothing
+---@field update boolean Refresh the manager's metadata first
+
+---@class PackageUninstallCtx
+---@field packages PackageRequest[] Packages to remove; version is the installed version
+
+---@class PackageOutdatedCtx
+---@field packages PackageRequest[] The installed packages to look up
+
+---@class AvailablePackage
+---@field name string The request's name
+---@field available_version? string Version an upgrade would install, spelled as PackageInstalled reports it; nil when unknown
+
+---@class PackageOutdatedResult
+---@field packages AvailablePackage[] Packages with a known answer, including ones that are up to date
+
 ---@class Plugin
 ---@field name string Plugin name
 ---@field Available? fun(self: Plugin, ctx: AvailableCtx): AvailableVersion[]
@@ -164,6 +197,11 @@ ARCH_TYPE = ""
 ---@field BackendInstall? fun(self: Plugin, ctx: BackendInstallCtx): BackendInstallResult
 ---@field BackendExecEnv? fun(self: Plugin, ctx: BackendExecEnvCtx): BackendExecEnvResult
 ---@field BackendUninstall? fun(self: Plugin, ctx: BackendUninstallCtx)
+---@field PackageInstalled? fun(self: Plugin, ctx: PackageInstalledCtx): PackageInstalledResult
+---@field PackageInstall? fun(self: Plugin, ctx: PackageActionCtx)
+---@field PackageUpgrade? fun(self: Plugin, ctx: PackageActionCtx)
+---@field PackageUninstall? fun(self: Plugin, ctx: PackageUninstallCtx)
+---@field PackageOutdated? fun(self: Plugin, ctx: PackageOutdatedCtx): PackageOutdatedResult Must only read
 PLUGIN = {}
 
 ------------------------------------------------------------------------

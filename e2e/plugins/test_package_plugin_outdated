@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+
+# what `packages outdated` makes of the answers of a plugin's PackageOutdated hook
+
+# make_plugin NAME, with the PackageOutdated hook on stdin
+make_plugin() {
+  local dir="$PWD/$1-plugin"
+  mkdir -p "$dir/hooks"
+  echo "PLUGIN = { name = \"$1\", version = \"0.1.0\" }" >"$dir/metadata.lua"
+  printf '[package-manager]\nsupports_version_pins = true\n' >"$dir/mise.plugin.toml"
+  cat >"$dir/hooks/package_installed.lua" <<'LUA'
+function PLUGIN:PackageInstalled(ctx)
+  local packages = {}
+  for _, package in ipairs(ctx.packages) do
+    local missing = package.name == "missing"
+    table.insert(packages, {
+      name = package.name,
+      state = missing and "missing" or "installed",
+      version = not missing and "1.0" or nil,
+    })
+  end
+  return { packages = packages }
+end
+LUA
+  cat >"$dir/hooks/package_install.lua" <<'LUA'
+function PLUGIN:PackageInstall(ctx)
+  error("listing must not install")
+end
+LUA
+  cat >"$dir/hooks/package_outdated.lua"
+  assert "mise plugin link -f $1 $dir" ""
+}
+
+make_plugin good <<'LUA'
+function PLUGIN:PackageOutdated(ctx)
+  local asked = {}
+  for _, package in ipairs(ctx.packages) do
+    table.insert(asked, package.name .. "=" .. tostring(package.version))
+  end
+  print("asked for " .. table.concat(asked, " "))
+  return { packages = {
+    { name = "current", available_version = "1.0" },
+    { name = "looks-older", available_version = "0.9-nightly" },
+    { name = "newer", available_version = "2.0" },
+    { name = "nobody-asked", available_version = "2.0" },
+    { name = "pinned", available_version = "2.0" },
+    { name = "repinned", available_version = "1.5" },
+    { name = "no-version" },
+  } }
+end
+LUA
+make_plugin broken <<'LUA'
+function PLUGIN:PackageOutdated(ctx)
+  error("the store is offline", 0)
+end
+LUA
+make_plugin confused <<'LUA'
+function PLUGIN:PackageOutdated(ctx)
+  return "2.0"
+end
+LUA
+
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"broken:app" = "latest"
+"confused:app" = "latest"
+"good:current" = "latest"
+"good:left-out" = "latest"
+"good:looks-older" = "latest"
+"good:missing" = "latest"
+"good:newer" = "latest"
+"good:no-version" = "latest"
+"good:pinned" = "1.0"
+"good:repinned" = "1.5"
+TOML
+
+# only what is installed is asked for, with the pins
+assert_contains "mise bootstrap packages outdated 2>&1 >/dev/null" \
+  "asked for current=nil left-out=nil looks-older=nil newer=nil no-version=nil pinned=1.0 repinned=1.5"
+
+good() {
+  echo "mise bootstrap packages outdated --json | jq -c '.good.packages[] | select(.package == \"$1\") | [.installed_version, .available_version, .state, .reason]'"
+}
+assert "$(good current)" '["1.0","1.0","current",null]'
+assert "$(good newer)" '["1.0","2.0","outdated",null]'
+# versions are opaque, so any other version is an update
+assert "$(good looks-older)" '["1.0","0.9-nightly","outdated",null]'
+assert "$(good left-out)" '["1.0",null,"unknown","the plugin reported no available version"]'
+assert "$(good no-version)" '["1.0",null,"unknown","the plugin reported no available version"]'
+# a pin holds back any version but its own
+assert "$(good pinned)" '["1.0","2.0","held","the config pins 1.0"]'
+assert "$(good repinned)" '["1.0","1.5","outdated",null]'
+assert_empty "$(good missing)"
+assert_empty "$(good nobody-asked)"
+
+# a failing plugin keeps its installed versions and hides nobody else
+assert "mise bootstrap packages outdated --json | jq -c '.broken.packages[] | [.installed_version, .available_version, .state]'" '["1.0",null,"error"]'
+assert "mise bootstrap packages outdated --json | jq -c '.confused.packages[] | [.installed_version, .available_version, .state]'" '["1.0",null,"error"]'
+assert_contains "mise bootstrap packages outdated" "error (the store is offline)"
+assert_contains "mise bootstrap packages outdated" "held (the config pins 1.0)"
+assert_not_contains "mise bootstrap packages outdated" "current"

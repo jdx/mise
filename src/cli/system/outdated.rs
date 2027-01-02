@@ -14,9 +14,10 @@ use crate::ui::table::MiseTable;
 /// manager's own rules. It installs and upgrades nothing, and never uses sudo.
 ///
 /// Some managers answer from a package index on this machine, which can be old:
-/// this command does not refresh it. Packages of plugins, and of managers mise
-/// can't ask yet, are listed as `unknown`. A manager that fails does not hide
-/// the others: its packages are listed as `error`.
+/// this command does not refresh it. Packages of managers mise can't ask yet,
+/// and of plugins that don't report available versions, are listed as
+/// `unknown`. A manager that fails does not hide the others: its packages are
+/// listed as `error`.
 ///
 /// Packages that are up to date are only in the JSON output. Packages that are
 /// not installed are in neither; see `mise bootstrap packages status` for those.
