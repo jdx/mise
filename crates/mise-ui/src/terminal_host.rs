@@ -62,6 +62,26 @@ impl Drop for DirectOutput {
     }
 }
 
+// A prompt, or a child that may prompt, has the terminal. Unlike with direct
+// output, not even a snapshot may be printed: it would bury the question.
+static SUSPENDED: AtomicUsize = AtomicUsize::new(0);
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Suspended(());
+
+pub(crate) fn suspend() -> Suspended {
+    let _guard = super::multi_progress_report::lock_pause_flag();
+    clear();
+    SUSPENDED.fetch_add(1, Ordering::Relaxed);
+    Suspended(())
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        SUSPENDED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Host {
     _writer: io::PipeWriter,
     exit_code: i32,
@@ -245,6 +265,7 @@ fn display(
                 .as_ref()
                 .is_some_and(|s| !s.ci && !s.raw && !s.quiet && !s.verbose)
                 && let Some(_guard) = super::multi_progress_report::try_render()
+                && SUSPENDED.load(Ordering::Relaxed) == 0
                 && let Some(screen) = SCREEN.get()
             {
                 let run = &visible;

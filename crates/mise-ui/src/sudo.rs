@@ -12,7 +12,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 use jdx_err::bail;
 
-use crate::multi_progress_report::{MultiProgressReport, ProgressPauseGuard};
+use crate::multi_progress_report::{TerminalLoan, lend_terminal};
 use jdx_err::Result;
 use mise_settings::Settings;
 use mise_util::cmd::CmdLineRunner;
@@ -445,10 +445,10 @@ pub fn subprocess_mode() -> &'static str {
 /// prompt. Whether sudo will prompt is not the deciding question: the child has
 /// the terminal either way, so its own output would corrupt the display too.
 /// This is what `--raw` already achieves by disabling the renderer outright.
-/// [`MultiProgressReport::pause_progress`] is reference-counted and already
+/// [`lend_terminal`] is reference-counted and already
 /// no-ops when no renderer is animating, so there is nothing to pre-filter.
-fn pause_progress_for_child() -> Option<ProgressPauseGuard> {
-    MultiProgressReport::try_get().map(|report| report.pause_progress())
+fn pause_progress_for_child() -> TerminalLoan {
+    lend_terminal()
 }
 
 /// Run `program args...`, elevating with sudo when not running as root.
@@ -561,9 +561,7 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     }
     // doas and run0 have no `-v`; they prompt on the terminal while the command
     // runs, so keep the progress display off it and give them stdin
-    let _progress_pause = (interactive && !is_sudo(&argv[0]))
-        .then(pause_progress_for_child)
-        .flatten();
+    let _progress_pause = (interactive && !is_sudo(&argv[0])).then(pause_progress_for_child);
     log::info!("$ {}", argv.join(" "));
     let mut cmd = Command::new(&argv[0]);
     if interactive && !is_sudo(&argv[0]) {
@@ -639,7 +637,7 @@ fn write_private_env(child: &mut Child, envs: &[(String, String)]) -> std::io::R
 /// whose output is captured. doas and run0 have nothing like `sudo -v`: they
 /// prompt on the terminal while the command runs, so this returns a guard that
 /// keeps the progress display off it.
-fn authenticate_before_capture() -> Result<Option<ProgressPauseGuard>> {
+fn authenticate_before_capture() -> Result<Option<TerminalLoan>> {
     let elevator = elevator();
     if !Settings::get().system_packages.sudo
         || !attended()
@@ -656,7 +654,7 @@ fn authenticate_before_capture() -> Result<Option<ProgressPauseGuard>> {
             .execute()?;
         return Ok(None);
     }
-    Ok(progress_pause)
+    Ok(Some(progress_pause))
 }
 
 /// Copy the lines of `from` to `to` with registered secrets redacted.
@@ -1496,11 +1494,10 @@ mod tests {
         let _serial = crate::multi_progress_report::PAUSE_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let report = MultiProgressReport::get();
+        let report = crate::multi_progress_report::MultiProgressReport::get();
         let baseline = report.progress_suspension_depth();
 
         let outer = pause_progress_for_child();
-        assert!(outer.is_some(), "a live report must hand back a guard");
         assert_eq!(report.progress_suspension_depth(), baseline + 1);
 
         let inner = pause_progress_for_child();

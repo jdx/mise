@@ -153,6 +153,29 @@ pub fn print_above_progress(print: impl FnOnce()) {
     progress::resume();
 }
 
+/// The terminal, lent to a prompt or to a child with inherited streams.
+/// Nothing draws progress on it until this is dropped.
+#[derive(Debug)]
+#[must_use]
+pub struct TerminalLoan {
+    _report: Option<ProgressPauseGuard>,
+    #[cfg(unix)]
+    _host: crate::terminal_host::Suspended,
+}
+
+/// Stop drawing progress until the returned loan is dropped.
+///
+/// The shared display also draws before the first report exists, when a pause
+/// through [`MultiProgressReport::try_get`] alone would leave it running over a
+/// prompt. This needs no settings, so it also works while they load.
+pub fn lend_terminal() -> TerminalLoan {
+    TerminalLoan {
+        _report: MultiProgressReport::try_get().map(|report| report.pause_progress()),
+        #[cfg(unix)]
+        _host: crate::terminal_host::suspend(),
+    }
+}
+
 /// Print through [`MultiProgressReport::print_unless_paused`] when a report
 /// exists, and immediately otherwise.
 pub(crate) fn print_unless_paused(print: impl FnOnce() + Send + 'static) {

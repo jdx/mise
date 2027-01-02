@@ -473,6 +473,7 @@ async fn attempt_once(
     tails: &Tails,
 ) -> Result<Option<String>> {
     let local = check.location == CheckLocation::Local;
+    let mut _terminal = None;
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -488,6 +489,7 @@ async fn attempt_once(
                 prefix: None,
                 batch_mode,
             };
+            _terminal = session.lend_terminal_to_connect();
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
             let args = session.args(false, &["env", &variable, "sh", "-c", &check.command]);
             let mut command = tokio::process::Command::new(&session.ssh);
