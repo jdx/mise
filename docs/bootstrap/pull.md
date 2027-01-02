@@ -99,7 +99,7 @@ error.
 
 ### Use a dedicated GitHub deploy key
 
-To give a machine access to a single repository, generate its key on that machine.
+On Linux and macOS, generate a key on the machine that needs access to the repository.
 
 ```sh
 sudo mise bootstrap pull key --repo example/fleet

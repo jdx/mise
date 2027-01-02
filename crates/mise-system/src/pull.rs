@@ -2461,6 +2461,19 @@ mod tests {
     }
 
     #[test]
+    fn managed_keys_only_on_supported_platforms() {
+        let mut pin = self_update_pin(None);
+        pin.repository = "git@github.com:example/fleet.git".into();
+        pin.validate().unwrap();
+        pin.deploy_key = Some(deploy::DeployKey {
+            public_key: "ssh-ed25519 example".into(),
+            github_id: None,
+        });
+        assert_eq!(pin.validate().is_ok(), cfg!(unix));
+        assert_eq!(deploy::github_url("example/fleet").is_ok(), cfg!(unix));
+    }
+
+    #[test]
     fn windows_pull_task_runs_as_system_without_a_shell() {
         let mut pin = self_update_pin(None);
         pin.mise_bin = r"C:\Program Files\A & B\mise.exe".into();

@@ -19,6 +19,9 @@ pub struct DeployKey {
 }
 
 pub fn github_url(name: &str) -> Result<String> {
+    if !cfg!(unix) {
+        bail!("deploy keys require macOS or Linux");
+    }
     let repo = mise_util::github_relay::repository(name)?;
     if repo.ends_with(".git") {
         bail!("use OWNER/REPO without .git");
@@ -88,9 +91,6 @@ impl DeployKey {
     /// Caller holds the pull lock. Publish the pair together, never replace
     /// a previously registered identity (including an incomplete directory).
     pub fn generate(paths: &Paths, url: &str) -> Result<Self> {
-        if !cfg!(unix) {
-            bail!("deploy keys require macOS or Linux");
-        }
         let dir = directory(paths, url)?;
         if !dir.try_exists()? {
             let staging = tempfile::tempdir_in(&paths.dir)?;
