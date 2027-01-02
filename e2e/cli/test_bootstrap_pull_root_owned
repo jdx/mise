@@ -37,3 +37,7 @@ output=$(MISE_CD="$PWD/other dir" MISE_BOOTSTRAP_PULL_DIR="$PWD/pull dir" mise b
 echo "$output" >output
 assert_contains "cat output" "/other dir' bootstrap pull install"
 assert_contains "cat output" "--dir '$PWD/pull dir'"
+# and so does the one that turns on self-update for that pin
+if grep -q "Then continue with it" output; then
+  assert_contains "cat output" "pull install --self-update --dir '$PWD/pull dir'"
+fi

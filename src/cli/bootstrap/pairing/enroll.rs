@@ -259,7 +259,7 @@ pub(super) struct Installation {
 impl Setup {
     pub(super) fn privileged(&self) -> Result<Command> {
         let exe = std::env::current_exe()?.canonicalize()?;
-        executable::check(&exe, |bin| self.continue_command(bin))?;
+        executable::check(&exe, None, |bin| self.continue_command(bin))?;
         let mut cmd = if crate::system::sudo::is_root() {
             Command::new(exe)
         } else {

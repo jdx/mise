@@ -406,11 +406,20 @@ class DownloadSourceTests(unittest.TestCase):
         return tarball, hashlib.sha256(tarball.read_bytes()).hexdigest()
 
     def install(self, version="2026.1.0", fail_urls=(), flaky_urls=(), other_asset_sum_urls=(),
-                tampered_mirror=False, **variables):
+                tampered_mirror=False, broken_archive=False, existing=None, **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             asset = f"mise-v{version}-linux-x64.tar.gz"
             tarball, digest = self.make_tarball(tmp / "genuine", asset, version)
+            if broken_archive:
+                # its checksum is right, but it cannot be extracted
+                tarball.write_bytes(tarball.read_bytes()[:40])
+                digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+            if existing:
+                binary = tmp / "bin/mise"
+                binary.parent.mkdir()
+                binary.write_text(f"#!/bin/sh\necho {existing}\n")
+                binary.chmod(0o755)
             mirror_tarball, mirror_digest = tarball, digest
             if tampered_mirror:
                 # a self-consistent archive and checksum served by mise.jdx.dev
@@ -440,6 +449,10 @@ class DownloadSourceTests(unittest.TestCase):
                 env=env, text=True, capture_output=True, check=False,
             )
             installed = (tmp / "bin/mise").exists()
+            # everything in the install directory, by name
+            self.files = {
+                f.name: (f.read_text(), f.stat().st_mode & 0o777) for f in (tmp / "bin").glob("*")
+            } | {f.name: None for f in (tmp / "bin").glob(".*")}
             return result, log.read_text().splitlines(), installed
 
     def assert_installed(self, result, installed):
@@ -502,6 +515,16 @@ class DownloadSourceTests(unittest.TestCase):
     def test_checksum_mismatch_fails(self):
         result, urls, installed = self.install(SUM="0" * 64)
         self.assert_refused(result, installed, "checksum mismatch")
+
+    def test_existing_mise_is_replaced(self):
+        result, urls, installed = self.install(existing="2025.1.0")
+        self.assert_installed(result, installed)
+        self.assertEqual(self.files, {"mise": ("#!/bin/sh\necho 2026.1.0\n", 0o755)})
+
+    def test_failed_extraction_keeps_existing_mise(self):
+        result, urls, installed = self.install(existing="2025.1.0", broken_archive=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.files, {"mise": ("#!/bin/sh\necho 2025.1.0\n", 0o755)})
 
     def test_both_hosts_fail(self):
         result, urls, installed = self.install(

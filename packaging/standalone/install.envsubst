@@ -475,7 +475,6 @@ install_mise() {
     error "MISE_INSTALL_PATH '$install_path' is a directory. Please set it to a file path, e.g. '$install_path/mise'."
   fi
   mkdir -p "$install_dir"
-  rm -f "$install_path"
   extract_dir="$(mktemp -d)"
   cd "$extract_dir"
   if [ "$ext" = "tar.zst" ] && ! tar_supports_zstd; then
@@ -487,7 +486,13 @@ install_mise() {
     chown 0:0 mise/bin/mise
     chmod 755 mise/bin/mise
   fi
-  mv mise/bin/mise "$install_path"
+  # An existing mise stays until the new one is complete beside it, so an
+  # install that fails or is interrupted never leaves none.
+  new_path="$(mktemp "$install_dir/.mise.XXXXXX")"
+  if ! mv -f mise/bin/mise "$new_path" || ! mv -f "$new_path" "$install_path"; then
+    rm -f "$new_path"
+    error "mise: could not write $install_path"
+  fi
 
   # cleanup
   cd / # Move out of $extract_dir before removing it

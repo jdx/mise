@@ -517,7 +517,10 @@ impl BootstrapPullInstall {
         // replace it could run anything as root.
         if privileged || !self.no_service {
             #[cfg(unix)]
-            executable::check(&pin.mise_bin, |bin| {
+            let dir = (self.dir.is_some() || std::env::var_os(pull::DIR_ENV).is_some())
+                .then_some(paths.dir.as_path());
+            #[cfg(unix)]
+            executable::check(&pin.mise_bin, dir, |bin| {
                 executable::install_command(&crate::env::ARGS.read().unwrap(), bin, &paths)
             })?;
             #[cfg(windows)]

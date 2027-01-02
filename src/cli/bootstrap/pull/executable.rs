@@ -17,9 +17,11 @@ const GUIDE: &str = "https://mise.jdx.dev/bootstrap/pull.html#root-owned-mise";
 const DESTINATIONS: [&str; 2] = ["/usr/local/libexec/mise", "/opt/mise/bin/mise"];
 
 /// The executable, and every directory above it, must be root's alone.
-/// `next` is the command that continues with another executable.
+/// `dir` is the pull directory, unless it is the default one, and `next` is
+/// the command that continues with another executable.
 pub(in crate::cli::bootstrap) fn check(
     bin: &Path,
+    dir: Option<&Path>,
     next: impl FnOnce(&Path) -> String,
 ) -> Result<()> {
     pull::check_root_only_path(bin).wrap_err_with(|| {
@@ -32,7 +34,7 @@ pub(in crate::cli::bootstrap) fn check(
         };
         let refused = pull::first_not_root_only(bin);
         let candidates = DESTINATIONS.map(PathBuf::from);
-        explain(bin, refused.as_deref(), &candidates, &host, next)
+        explain(bin, refused.as_deref(), &candidates, &host, dir, next)
     })
 }
 
@@ -176,6 +178,7 @@ fn explain(
     refused: Option<&Path>,
     candidates: &[PathBuf],
     host: &Host,
+    dir: Option<&Path>,
     next: impl FnOnce(&Path) -> String,
 ) -> String {
     let problem = match refused {
@@ -251,8 +254,9 @@ fn explain(
     };
     lines.push(format!("\nThen continue with it:\n\n  {next}"));
     let dest = quote(&dest);
+    let dir = dir.map_or_else(String::new, |dir| format!(" --dir {}", quote(dir)));
     lines.push(format!(
-        "\nYour own mise stays as it is, and updating it does not update the service's copy. Update that with `{sudo}{dest} self-update`, or let the service do it with `{sudo}{dest} bootstrap pull install --self-update`.\nTo install and update the copy from a bootstrap config, see {GUIDE}"
+        "\nYour own mise stays as it is, and updating it does not update the service's copy. Update that with `{sudo}{dest} self-update`, or let the service do it with `{sudo}{dest} bootstrap pull install --self-update{dir}`.\nTo install and update the copy from a bootstrap config, see {GUIDE}"
     ));
     lines.join("\n")
 }
@@ -312,6 +316,7 @@ mod tests {
             Some(Path::new("/home/a b")),
             candidates,
             host,
+            Some(Path::new("/srv/pull dir")),
             |dest| format!("sudo {} continue", quote(dest)),
         )
     }
@@ -342,6 +347,12 @@ mod tests {
         ] {
             assert!(message.lines().any(|l| l == line), "{line}\n---\n{message}");
         }
+        // turning on self-update must not change another pin
+        let update = format!(
+            "`sudo {} bootstrap pull install --self-update --dir '/srv/pull dir'`",
+            quote(&dest)
+        );
+        assert!(message.contains(&update), "{message}");
         // nothing copies the executable that was refused
         assert!(!message.contains("'/home/a b/bin/mise'"), "{message}");
     }
