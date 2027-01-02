@@ -853,6 +853,8 @@ jobs:
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
           - run: mise run test:windows-overflow
+            # Release PRs may check out a frozen head from before this task.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-windows-overflow.py') != '' }}
           - run: mise run test:agent-plugin-versions
           - name: Check that changed agent plugins have a new version
             if: github.event_name == 'pull_request'
