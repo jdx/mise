@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use demand::{Confirm, Dialog, DialogButton};
 
 use crate::ctrlc;
-use crate::multi_progress_report::MultiProgressReport;
+use crate::multi_progress_report::lend_terminal;
 use crate::theme::get_theme;
 use mise_util::env;
 
@@ -157,8 +157,8 @@ fn ask_confirm<S: Into<String>>(
     let message = message.into();
     // Held across both branches below: a prompt written to stderr is just as
     // easily overwritten by progress redraws when it is read from a pipe as when
-    // it is read from the terminal. The guard is a no-op when no report is active.
-    let _progress_pause = MultiProgressReport::try_get().map(|report| report.pause_progress());
+    // it is read from the terminal. The guard is a no-op when nothing draws progress.
+    let _progress_pause = lend_terminal();
     // Deliberately not `can_prompt_dialog()`: `Confirm` does have a non-tty
     // branch, so `echo y | mise ...` is a supported way to answer. What it cannot
     // do is tell EOF from a bare newline -- it discards the 0-byte return of
@@ -296,7 +296,7 @@ pub fn confirm_with_all<S: Into<String>>(message: S) -> jdx_err::Result<Confirma
         return Ok(Confirmation::Yes);
     }
 
-    let _progress_pause = MultiProgressReport::try_get().map(|report| report.pause_progress());
+    let _progress_pause = lend_terminal();
     let theme = get_theme();
     let answer = Dialog::new(message)
         .buttons(vec![

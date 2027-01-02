@@ -463,6 +463,10 @@ impl Tails {
     }
 }
 
+/// Runs the check in `$1` after an empty line, whose arrival says that `ssh`
+/// has nothing more to ask. The text of a failure leaves out empty lines.
+const CONNECTED_SCRIPT: &str = r#"echo; exec sh -c "$1""#;
+
 /// One attempt: `None` when it passed, or how it ended. Its output goes to
 /// `tails`.
 async fn attempt_once(
@@ -473,6 +477,8 @@ async fn attempt_once(
     tails: &Tails,
 ) -> Result<Option<String>> {
     let local = check.location == CheckLocation::Local;
+    // lent to `ssh` until the host's first output: the check itself asks nothing
+    let mut terminal = None;
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -488,8 +494,14 @@ async fn attempt_once(
                 prefix: None,
                 batch_mode,
             };
+            terminal = session.lend_terminal_to_connect();
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
-            let args = session.args(false, &["env", &variable, "sh", "-c", &check.command]);
+            let mut argv = vec!["env", &variable, "sh", "-c"];
+            if terminal.is_some() {
+                argv.extend([CONNECTED_SCRIPT, "sh"]);
+            }
+            argv.push(&check.command);
+            let args = session.args(false, &argv);
             let mut command = tokio::process::Command::new(&session.ssh);
             command.args(args);
             command
@@ -528,8 +540,8 @@ async fn attempt_once(
     // read while the shell runs, so a full pipe never blocks it
     let drain = async {
         tokio::try_join!(
-            output_tail(stdout, &tails.stdout),
-            output_tail(stderr, &tails.stderr)
+            output_tail(stdout, &tails.stdout, || drop(terminal.take())),
+            output_tail(stderr, &tails.stderr, || ())
         )
         .map(|_| ())
     };
@@ -626,10 +638,11 @@ impl Drop for TreeKill {
 }
 
 /// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`] in
-/// `tail`.
+/// `tail`. `on_output` is called each time some of it arrives.
 async fn output_tail(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     tail: &Mutex<Vec<u8>>,
+    mut on_output: impl FnMut(),
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
     let mut buffer = [0; 8192];
@@ -638,6 +651,7 @@ async fn output_tail(
         if read == 0 {
             return Ok(());
         }
+        on_output();
         let mut tail = tail.lock().unwrap();
         tail.extend_from_slice(&buffer[..read]);
         if tail.len() > OUTPUT_BYTES {
@@ -1161,7 +1175,7 @@ mod tests {
     async fn only_the_end_of_the_output_is_kept() {
         let output = vec![b'x'; OUTPUT_BYTES * 3];
         let tail = Mutex::default();
-        output_tail(&output[..], &tail).await.unwrap();
+        output_tail(&output[..], &tail, || ()).await.unwrap();
         assert_eq!(tail.into_inner().unwrap().len(), OUTPUT_BYTES);
     }
 }

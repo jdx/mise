@@ -22,7 +22,7 @@ use super::resolve::ResolvedFormula;
 use super::tag;
 use jdx_err::Result;
 use mise_settings::Settings;
-use mise_ui::multi_progress_report::MultiProgressReport;
+use mise_ui::multi_progress_report::lend_terminal;
 use mise_ui::progress_report::SingleReport;
 use mise_util::cmd::CmdLineRunner;
 use mise_util::file::{ExtractOptions, ExtractionFormat};
@@ -255,10 +255,7 @@ pub(super) async fn build(
         );
     }
     // Keep the progress display from drawing over the question.
-    let _progress_pause = interactive
-        .then(MultiProgressReport::try_get)
-        .flatten()
-        .map(|report| report.pause_progress());
+    let _progress_pause = interactive.then(lend_terminal);
     let cmd = CmdLineRunner::new(&ruby)
         .raw(interactive)
         .arg(&shim_path)

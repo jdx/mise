@@ -178,9 +178,7 @@ impl VfoxPlugin {
         // top of an exclusive child. (#13254)
         vfox.terminal_lock = Some(Arc::new(|exclusive, body| {
             if exclusive {
-                let _progress_pause =
-                    crate::ui::multi_progress_report::MultiProgressReport::try_get()
-                        .map(|report| report.pause_progress());
+                let _progress_pause = crate::ui::multi_progress_report::lend_terminal();
                 let _write_lock = crate::cmd::raw_write_lock_blocking();
                 body()
             } else {
