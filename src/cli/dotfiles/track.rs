@@ -335,8 +335,11 @@ impl DotfilesTrack {
                 })
                 .or_else(|| saved.and_then(|resolved| resolved.include.clone()));
             // and the saved plaintext approval, so the preview does not
-            // warn about files the save then takes without a warning
+            // warn about files the save then takes without a warning.
+            // `effective` is the shared history here, and `--local` moves
+            // the path to one that does not have that approval.
             if !self.encrypt
+                && !self.local
                 && !allow_plaintext
                 && !existing.is_some_and(|existing| existing.policy.explicit.allow_plaintext)
                 && let Some(saved) = saved
