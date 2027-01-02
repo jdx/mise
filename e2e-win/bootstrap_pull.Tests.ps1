@@ -34,6 +34,11 @@ Describe 'bootstrap pull' {
             mise bootstrap pull install --dir $dir --repo $repo --allowed-signers $signers --mise-bin $exe --no-service
             $LASTEXITCODE | Should -Be 0
             (Get-Acl $dir).AreAccessRulesProtected | Should -BeTrue
+            $inputs = @(Get-ChildItem $dir -File -Include 'pull.toml', 'allowed_signers.*' -Recurse)
+            $inputs.Count | Should -Be 2
+            foreach ($file in $inputs) {
+                (Get-Acl $file.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+            }
             (mise bootstrap pull status --dir $dir --json | ConvertFrom-Json).service.Count | Should -Be 0
             git init -q -b main $repo
             git -C $repo config user.name ops
@@ -44,6 +49,10 @@ Describe 'bootstrap pull' {
             git -C $repo -c "user.signingkey=$($key.Replace('\', '/'))" commit -qS -m signed
             $LASTEXITCODE | Should -Be 0
             $good = git -C $repo rev-parse HEAD
+            # The source is operator-provided. Give it the same machine owner
+            # required of every local repository fetched by SYSTEM.
+            icacls $repo /setowner '*S-1-5-32-544' /T | Out-Null
+            $LASTEXITCODE | Should -Be 0
 
             mise bootstrap pull install --dir $dir --interval 15m
             $LASTEXITCODE | Should -Be 0

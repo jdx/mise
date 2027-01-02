@@ -877,6 +877,8 @@ pub fn write_file(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<(
     temp.write_all(content.as_ref())?;
     temp.as_file().sync_all()?;
     set_mode(temp.path(), mode)?;
+    #[cfg(windows)]
+    windows::own_new_input(temp.path())?;
     temp.persist(path)
         .map_err(|err| err.error)
         .wrap_err_with(|| format!("writing {}", path.display()))?;
@@ -1405,12 +1407,22 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
         .tempdir_in(&paths.dir)
         .wrap_err_with(|| format!("creating a directory in {}", paths.dir.display()))?;
     set_mode(staging.path(), 0o700)?;
+    #[cfg(windows)]
+    windows::own_new_input(staging.path())?;
     let mut init = git(staging.path())?;
     init.args(["init", "--quiet"]);
     git_output(init)?;
+    #[cfg(windows)]
+    {
+        windows::own_new_input(&staging.path().join(".git"))?;
+        windows::own_new_input(&staging.path().join(".git/config"))?;
+    }
     let mut remote = git(staging.path())?;
     remote.args(["remote", "add", "origin", "--", &pin.repository]);
     git_output(remote)?;
+    // Git replaces the config file when adding the remote.
+    #[cfg(windows)]
+    windows::own_new_input(&staging.path().join(".git/config"))?;
     // an empty or partial directory from an older mise is replaced
     if checkout.exists() {
         std::fs::remove_dir_all(&checkout)

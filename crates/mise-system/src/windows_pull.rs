@@ -8,12 +8,32 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::windows_security::{
-    FileSecurity, READ_CONTROL, SHARE_ALL, create_directory_with_sddl, open_no_follow,
+    FileSecurity, READ_CONTROL, SHARE_ALL, WRITE_OWNER, create_directory_with_sddl, open_no_follow,
+    resolve, set_security,
 };
 
 // Keep other users out of the checkout and log as well as the pin. In
 // particular, don't inherit ProgramData's grants to all local users.
-const PULL_ACL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+// Limit OWNER RIGHTS to reading the ACL. The default owner of newly
+// created children can be the individual account even in an elevated
+// process. It must not have implicit permission to rewrite the ACL.
+const PULL_ACL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)";
+
+/// Give newly created inputs a machine owner before publishing them.
+/// Never change ownership of an existing pin or repository to make it pass
+/// the checks. Another user might already have changed its contents.
+pub(super) fn own_new_input(path: &Path) -> Result<()> {
+    if super::is_privileged()? {
+        let file = open_no_follow(path, READ_CONTROL | WRITE_OWNER, SHARE_ALL)?;
+        if FileSecurity::read(&file)?.admin_only(false) {
+            return Ok(());
+        }
+        let administrators = resolve(Some("S-1-5-32-544"), None, false)?;
+        set_security(&file, &administrators)
+            .wrap_err_with(|| format!("setting the Administrators owner on {}", path.display()))?;
+    }
+    Ok(())
+}
 
 /// Don't let the caller's current directory or PATH select schtasks.exe.
 pub fn schtasks() -> Result<PathBuf> {
