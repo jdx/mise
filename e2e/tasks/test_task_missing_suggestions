@@ -13,8 +13,9 @@ EOF
 assert_fail_contains "mise run complie" "no task complie found"
 assert_fail_contains "mise run complie" "Did you mean one of these?"
 assert_fail_contains "mise run complie" "compile"
-assert_fail_contains "mise run build" "Available tasks:"
-assert_fail_contains "mise run build" "clean    clean compile dir"
+assert_fail_contains "mise run build" "Available tasks:
+  clean    clean compile dir
+  compile  compile project"
 
 rm mise.toml
 export MISE_EXPERIMENTAL=1
