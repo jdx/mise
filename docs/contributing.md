@@ -88,8 +88,11 @@ needs.
 
 `mise.toml` puts `target/debug` and `node_modules/.bin` at the front of `PATH`
 for everything mise sets up in the checkout: tasks, `mise exec`, and an
-activated shell. A `mise` command that a task runs is therefore your
-development build once it exists. The `mise` shell function from `mise activate`
+activated shell. Directories your shell already had on `PATH` can still come
+before them, so a `mise` command in a task can be the installed one. The
+`render:*` tasks that run mise rule that out: they use the build in
+`target/debug` (or `$CARGO_TARGET_DIR/debug`) and fail when there is none. The
+`mise` shell function from `mise activate`
 still calls the binary that activated the shell. Run `target/debug/mise` when
 you need to be sure which binary you are testing. An old build in
 `target/debug` can fail the repository's `min_version` check; rebuild it or
