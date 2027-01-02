@@ -441,32 +441,44 @@ pub(in crate::cli) struct PluginUpdates {
 
 /// A plugin-only request must never become an empty tool list (an upgrade of everything).
 pub(in crate::cli) fn named_plugins(
-    config: &Config,
+    config: &Arc<Config>,
     args: &[crate::args::ToolArg],
+    builder: crate::toolset::ToolsetBuilder,
+    inactive: bool,
+    include_task_tools: bool,
 ) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for arg in args {
-        if let Some(name) = arg.short.strip_prefix("plugin:") {
-            // A backend plugin can itself be called "plugin". Preserve an
-            // explicitly configured tool with that prefix.
-            if config
-                .config_files
-                .values()
-                .any(|file| file.declared_tool_names().contains(&arg.short))
-            {
-                if system::plugin_declarations_from_config(config).contains_key(name) {
-                    bail!("{} names both a tool and a bootstrap plugin", arg.short);
-                }
-                continue;
-            }
-            if name.is_empty() || arg.version.is_some() || arg.ba.opts.is_some() {
-                bail!("use plugin:<name> without a version or options");
-            }
-            names.push(name.to_owned());
-        }
+    let names: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.short.strip_prefix("plugin:").map(str::to_owned))
+        .collect();
+    if names.is_empty() {
+        return Ok(names);
     }
-    if !names.is_empty() && names.len() != args.len() {
+    // A backend named "plugin" can also supply tools, including aliases
+    // and inactive installations. Leave those requests on the tool path.
+    let declarations = system::plugin_declarations_from_config(config);
+    if !names.iter().any(|name| declarations.contains_key(name)) {
+        return Ok(Vec::new());
+    }
+    if names.len() != args.len() {
         bail!("select bootstrap plugins separately from tools");
+    }
+    if inactive || include_task_tools {
+        bail!("plugin selectors cannot be combined with --inactive or --include-task-tools");
+    }
+    let tools = builder.build_unresolved(config)?;
+    let configured = tools
+        .versions
+        .keys()
+        .map(|ba| ba.as_ref())
+        .collect::<Vec<_>>();
+    for arg in args {
+        if arg.version.is_some() || arg.ba.opts.is_some() {
+            bail!("use plugin:<name> without a version or options");
+        }
+        if !crate::cli::configured_args::matching_names(&configured, &arg.ba).is_empty() {
+            bail!("{} names both a tool and a bootstrap plugin", arg.short);
+        }
     }
     Ok(names)
 }

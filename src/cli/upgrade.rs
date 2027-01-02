@@ -1054,12 +1054,16 @@ impl Upgrade {
         } else {
             Config::get().await?
         };
-        let names = super::bootstrap::named_plugins(&config, &self.tool)?;
+        let names = super::bootstrap::named_plugins(
+            &config,
+            &self.tool,
+            self.toolset_builder(),
+            self.inactive,
+            self.include_task_tools,
+        )?;
         if !names.is_empty() {
-            if !self.exclude.is_empty() || self.include_task_tools {
-                jdx_err::bail!(
-                    "plugin selectors cannot be combined with --exclude or --include-task-tools"
-                );
+            if !self.exclude.is_empty() {
+                jdx_err::bail!("plugin selectors cannot be combined with --exclude");
             }
             let (count, failed) = self.upgrade_plugins(&config, &names).await?;
             if !failed.is_empty() {

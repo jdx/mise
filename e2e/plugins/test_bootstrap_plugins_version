@@ -75,6 +75,7 @@ assert_contains "mise outdated plugin:tagged" "plugin:tagged"
 assert_fail_contains "mise upgrade --dry-run-code plugin:tagged 2>&1" "Would upgrade plugin tagged"
 assert_contains "mise upgrade --dry-run --bump plugin:tagged" "tagged-v0.4.0"
 assert_fail_contains "mise upgrade plugin:tagged plugin:missing 2>&1" "not configured"
+assert_fail_contains "mise outdated --inactive plugin:tagged 2>&1" "--inactive"
 assert_fail_contains "mise upgrade node plugin:tagged 2>&1" "separately"
 assert "$head_sha" "$(sha_of 0.3.0)"
 mise upgrade plugin:tagged
@@ -128,3 +129,12 @@ assert "$head_sha" "$(sha_of 0.4.1)"
 
 mise upgrade
 assert "$head_sha" "$(sha_of 0.4.2)"
+
+# A qualified backend name can select an aliased tool too.
+cat >>mise.toml <<'TOML'
+[tool_alias]
+editor = "plugin:tagged"
+[tools]
+editor = "1"
+TOML
+assert_fail_contains "mise upgrade plugin:tagged 2>&1" "names both a tool and a bootstrap plugin"

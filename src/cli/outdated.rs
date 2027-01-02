@@ -180,13 +180,19 @@ impl Outdated {
         };
         // Naming tools leaves everything else alone.
         let sweep = self.tool.is_empty();
-        let plugins = super::bootstrap::named_plugins(&config, &self.tool)?;
+        let plugins = super::bootstrap::named_plugins(
+            &config,
+            &self.tool,
+            builder(),
+            self.inactive,
+            self.include_task_tools,
+        )?;
         if !plugins.is_empty() {
             self.tool.clear();
         }
         let mut tasks = TaskCheck::default();
         let mut named = NamedTools::default();
-        if self.include_task_tools && plugins.is_empty() {
+        if self.include_task_tools {
             let mut tools = declared_tools::task_tools(&config, scope).await?;
             let effective = builder().build_unresolved(&config)?;
             let configured = effective.versions.keys().map(|ba| ba.as_ref());
