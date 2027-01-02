@@ -29,9 +29,14 @@ const REMOVE_TMP: &str =
     "Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue";
 
 /// Only administrators and SYSTEM may be able to change the executable, its
-/// directory, and every directory above it. `next` is the command that
-/// continues with another executable.
-pub(super) fn check(bin: &Path, next: impl FnOnce(&Path) -> String) -> Result<()> {
+/// directory, and every directory above it. `dir` is the pull directory,
+/// unless it is the default one, and `next` is the command that continues
+/// with another executable.
+pub(super) fn check(
+    bin: &Path,
+    dir: Option<&Path>,
+    next: impl FnOnce(&Path) -> String,
+) -> Result<()> {
     let Err(refused) = pull::windows::check_executable(bin) else {
         return Ok(());
     };
@@ -46,7 +51,10 @@ pub(super) fn check(bin: &Path, next: impl FnOnce(&Path) -> String) -> Result<()
         protected: &protected,
         identify: &destination::version_with_pull_mode,
     };
-    bail!("{}", explain(bin, &refused, &candidates, &checks, next))
+    bail!(
+        "{}",
+        explain(bin, &refused, &candidates, &checks, dir, next)
+    )
 }
 
 fn protected(path: &Path) -> Result<()> {
@@ -131,6 +139,7 @@ fn explain(
     refused: &Report,
     candidates: &[PathBuf],
     checks: &Checks,
+    dir: Option<&Path>,
     next: impl FnOnce(&Path) -> String,
 ) -> String {
     let mut lines = vec![format!(
@@ -212,8 +221,11 @@ In a new window, so that your PowerShell profile does not run as administrator: 
         "\nThen continue with it, as administrator:\n\n  {}",
         next(&dest)
     ));
+    let dir = dir.map_or_else(String::new, |dir| {
+        format!(" --dir {}", argument(&dir.to_string_lossy()))
+    });
     lines.push(format!(
-        "\nYour own mise stays as it is, and updating it does not update the service's copy. Let the service update that with `& {} bootstrap pull install --self-update`.\nTo update it by hand, or to install it from a bootstrap config, see {GUIDE}",
+        "\nYour own mise stays as it is, and updating it does not update the service's copy. Let the service update that with `& {} bootstrap pull install --self-update{dir}`.\nTo update it by hand, or to install it from a bootstrap config, see {GUIDE}",
         quote(&dest)
     ));
     lines.join("\n")
@@ -261,6 +273,7 @@ mod tests {
             &jdx_err::err!(r"refusing C:\Users\a b"),
             candidates,
             checks,
+            Some(Path::new(r"D:\pull dir")),
             |dest| format!("& {} continue", quote(dest)),
         )
     }
@@ -290,6 +303,12 @@ mod tests {
         ] {
             has_line(&message, &line);
         }
+        // turning on self-update must not change another pin
+        let update = format!(
+            r"`& {} bootstrap pull install --self-update --dir 'D:\pull dir'`",
+            quote(&dest)
+        );
+        assert!(message.contains(&update), "{message}");
         // nothing copies the executable that was refused
         assert!(!message.contains(r"'C:\Users\a b\mise.exe'"), "{message}");
         // and mise itself wrote nothing
