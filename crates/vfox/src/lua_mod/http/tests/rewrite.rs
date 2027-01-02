@@ -64,6 +64,8 @@ async fn test_url_rewriter_applies_to_all_lua_http_methods() {
 
     lua.load(mlua::chunk! {
         local http = require("http")
+        local write, err = http.try_request({url = $url, method = "POST", body = "secret"})
+        assert(write == nil and string.find(err, "cannot change origin"))
         local request = {
             url = $url,
             headers = {
