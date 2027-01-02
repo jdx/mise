@@ -1365,7 +1365,7 @@ mod tests {
         mode(&root, 0o755)?;
         let ruby = safe.join("ruby");
         mise_util::file::write(&ruby, "#!/bin/sh\n")?;
-        mise_util::file::make_executable(&ruby)?;
+        mode(&ruby, 0o755)?;
         assert!(may_try_path_ruby(1, &ruby));
 
         // a link out of a safe directory, through one anyone can write to
@@ -3541,6 +3541,7 @@ end
     #[cfg(unix)]
     #[tokio::test]
     async fn finds_a_ruby_homebrew_keeps_off_path() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let prefix = tempfile::tempdir()?;
         let prefix = prefix.path();
         // exits 0 for the version check when `compatible`
@@ -3549,7 +3550,10 @@ end
             mise_util::file::create_dir_all(path.parent().unwrap())?;
             let status = if compatible { 0 } else { 1 };
             mise_util::file::write(&path, format!("#!/bin/sh\nexit {status}\n"))?;
-            mise_util::file::make_executable(&path)?;
+            // a umask such as 002 would let a group replace it
+            for path in path.ancestors().take_while(|dir| dir.starts_with(prefix)) {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            }
             Ok(path)
         };
         assert_eq!(first_compatible(prefix).await, None);
@@ -3568,13 +3572,10 @@ end
         assert_eq!(first_compatible(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
         // a Ruby any account could replace is not run
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let bin = prefix.join("opt/ruby/bin");
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
-            assert_eq!(first_compatible(prefix).await, Some(versioned));
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
-        }
+        let bin = prefix.join("opt/ruby/bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+        assert_eq!(first_compatible(prefix).await, Some(versioned));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
 
