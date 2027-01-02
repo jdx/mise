@@ -30,3 +30,10 @@ assert_not_contains "cat output" "--mise-bin '$PWD/my bin/mise'"
 assert_contains "cat output" "pull.html#root-owned-mise"
 # nothing was written
 assert_directory_not_exists "$PWD/pull dir"
+
+# sudo drops MISE_CD and MISE_BOOTSTRAP_PULL_DIR, so the command names them
+mkdir "other dir"
+output=$(MISE_CD="$PWD/other dir" MISE_BOOTSTRAP_PULL_DIR="$PWD/pull dir" mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers "$signers" --dry-run 2>&1 || true)
+echo "$output" >output
+assert_contains "cat output" "/other dir' bootstrap pull install"
+assert_contains "cat output" "--dir '$PWD/pull dir'"

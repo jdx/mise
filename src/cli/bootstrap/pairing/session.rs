@@ -99,6 +99,48 @@ fn preserve_setup_globals_only() {
     assert_eq!(child_args(&args), ["bootstrap", "--env", "setup"]);
 }
 
+/// The arguments before `setup` in a setup that runs again. `child_args` drops
+/// the directory, and the environments can come from a `MISE_ENV` that was set
+/// for the first command alone.
+fn globals(args: &[String], cwd: Option<&std::path::Path>, envs: &[String]) -> Vec<String> {
+    let mut words = vec![];
+    if let Some(cwd) = cwd {
+        words.extend(["--cd".to_string(), cwd.to_string_lossy().into_owned()]);
+    }
+    let forwarded = child_args(args);
+    if !forwarded
+        .iter()
+        .any(|arg| arg.starts_with("-E") || *arg == "--env" || arg.starts_with("--env="))
+    {
+        for env in envs {
+            words.extend(["--env".to_string(), env.clone()]);
+        }
+    }
+    words.extend(forwarded.into_iter().map(String::from));
+    words
+}
+
+#[test]
+fn continue_setup_keeps_the_directory_and_environments() {
+    let cwd = Some(std::path::Path::new("/srv/a b"));
+    let envs = ["work".to_string(), "ci".to_string()];
+    let args = ["mise", "-C", "a b", "bootstrap", "setup", "--pull"].map(String::from);
+    assert_eq!(
+        globals(&args, cwd, &envs),
+        [
+            "--cd",
+            "/srv/a b",
+            "--env",
+            "work",
+            "--env",
+            "ci",
+            "bootstrap"
+        ]
+    );
+    let args = ["mise", "-E", "work", "bootstrap", "setup"].map(String::from);
+    assert_eq!(globals(&args, None, &envs), ["-E", "work", "bootstrap"]);
+}
+
 #[test]
 fn continue_setup_keeps_the_answers() {
     let setup = Setup {
@@ -133,8 +175,9 @@ impl Setup {
     /// This setup, with the answers already given, run by another mise.
     pub(super) fn continue_command(&self, bin: &std::path::Path) -> String {
         let args = crate::env::ARGS.read().unwrap();
+        let cwd = crate::cli::bootstrap::pull::executable::moved_to();
         let mut words = vec![bin.to_string_lossy().into_owned()];
-        words.extend(child_args(&args).into_iter().map(String::from));
+        words.extend(globals(&args, cwd.as_deref(), &crate::env::MISE_ENV));
         words.extend(self.pull_args());
         shell_words::join(words)
     }

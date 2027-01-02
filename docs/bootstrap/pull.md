@@ -133,15 +133,20 @@ run_as = "root"
 run = '''
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-install -d -o root -g 0 -m 755 /usr/local/libexec
+dir=/usr/local/libexec
+[ -d "$dir" ] || install -d -o root -g 0 -m 755 "$dir"
+# the installer runs the copy that is there, so stop if anyone but root can change it
+unsafe=$(find / /usr /usr/local "$dir" "$dir/mise" -prune \( ! -user 0 -o -perm -020 -o -perm -002 \) 2>/dev/null || true)
+[ -z "$unsafe" ] || { echo "not only root can change: $unsafe" >&2; exit 1; }
 script=$(curl -fsSL https://mise.run)
-printf '%s\n' "$script" | env MISE_INSTALL_PATH=/usr/local/libexec/mise MISE_INSTALL_HELP=0 sh
+printf '%s\n' "$script" | env MISE_INSTALL_PATH="$dir/mise" MISE_INSTALL_HELP=0 sh
 '''
 ```
 
 Without `MISE_VERSION`, the script installs the newest release that is at least
 24 hours old and keeps a copy that is already as new, so the hook never
-downgrades one that `--self-update` updated. The hook creates only the
+downgrades one that `--self-update` updated. The hook stops if the file, or a
+directory above it, is a symbolic link or can be changed by another user. It creates only the
 executable: run `pull install` with it once afterwards. Don't call
 `pull install` from a hook in the repository that the service applies, because
 it waits for the run that started it.

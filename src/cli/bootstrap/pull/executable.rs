@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use jdx_err::{Result, WrapErr};
+use jdx_err::{Result, WrapErr, bail, err};
 
 use crate::system::pull::{self, Paths};
 
@@ -25,7 +25,7 @@ pub(in crate::cli::bootstrap) fn check(
     pull::check_root_only_path(bin).wrap_err_with(|| {
         let host = Host {
             check: &pull::check_root_only_path,
-            version: &|bin| super::version_of(bin).ok(),
+            identify: &identify,
             // `sudo mise` runs as root from the shell of someone who is not
             sudo: !crate::system::sudo::is_root() || std::env::var_os("SUDO_USER").is_some(),
             macos: cfg!(target_os = "macos"),
@@ -36,16 +36,44 @@ pub(in crate::cli::bootstrap) fn check(
     })
 }
 
+/// The version of the mise at `bin`, which only root can change. An error
+/// says why the service cannot use it.
+fn identify(bin: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(bin)?.permissions().mode();
+    if mode & 0o001 == 0 && !crate::system::sudo::is_root() {
+        bail!("you cannot run it (mode {:o})", mode & 0o7777);
+    }
+    // any program can print a number for --version
+    super::check_install_flag(bin, "--mise-bin", "pull mode options")
+        .map_err(|_| err!("it is not a mise with pull mode"))?;
+    super::version_of(bin)
+}
+
+/// The directory `--cd` or `MISE_CD` moved mise to. sudo does not pass
+/// `MISE_CD` on.
+pub(in crate::cli::bootstrap) fn moved_to() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    (crate::env::original_cwd()? != cwd).then_some(cwd)
+}
+
 /// The command that repeats this `install` with `bin` as the executable.
 pub(super) fn install_command(args: &[String], bin: &Path, paths: &Paths) -> String {
     let dir = std::env::var_os(pull::DIR_ENV).map(|_| paths.dir.as_path());
-    repeat_install(args, bin, dir)
+    repeat_install(args, bin, dir, moved_to().as_deref())
 }
 
 /// `dir` is a pull directory that came from the environment, which sudo does
-/// not pass on.
-fn repeat_install(args: &[String], bin: &Path, dir: Option<&Path>) -> String {
+/// not pass on. `cwd` is the directory mise moved to, which the arguments may
+/// already name.
+fn repeat_install(args: &[String], bin: &Path, dir: Option<&Path>, cwd: Option<&Path>) -> String {
     let mut words = vec![bin.to_string_lossy().into_owned()];
+    let has_cd = args
+        .iter()
+        .any(|arg| arg == "--cd" || arg.starts_with("--cd=") || arg.starts_with("-C"));
+    if let Some(cwd) = cwd.filter(|_| !has_cd) {
+        words.extend(["--cd".into(), cwd.to_string_lossy().into_owned()]);
+    }
     let mut args = args.iter().skip(1);
     let mut has_dir = false;
     while let Some(arg) = args.next() {
@@ -70,8 +98,8 @@ fn repeat_install(args: &[String], bin: &Path, dir: Option<&Path>) -> String {
 /// What the choice of a destination asks of this machine.
 struct Host<'a> {
     check: &'a dyn Fn(&Path) -> Result<()>,
-    /// The version of a mise executable, or `None` for anything else.
-    version: &'a dyn Fn(&Path) -> Option<String>,
+    /// The version of a mise the service can use, or why it cannot.
+    identify: &'a dyn Fn(&Path) -> Result<String>,
     sudo: bool,
     macos: bool,
 }
@@ -91,20 +119,17 @@ fn choose(candidates: &[PathBuf], host: &Host) -> (Option<Destination>, Vec<Stri
     for bin in candidates {
         match std::fs::symlink_metadata(bin) {
             Ok(_) => {
-                let reason = match (host.check)(bin) {
-                    Err(err) => format!("{err:#}"),
-                    Ok(()) => match (host.version)(bin) {
-                        Some(version) => {
-                            let bin = bin.clone();
-                            return (Some(Destination::Ready { bin, version }), skipped);
-                        }
-                        None => "it is not a working mise".to_string(),
-                    },
-                };
-                skipped.push(format!(
-                    "{} already exists, so leave it alone: {reason}",
-                    bin.display()
-                ));
+                // run it only after the check
+                match (host.check)(bin).and_then(|()| (host.identify)(bin)) {
+                    Ok(version) => {
+                        let bin = bin.clone();
+                        return (Some(Destination::Ready { bin, version }), skipped);
+                    }
+                    Err(err) => skipped.push(format!(
+                        "{} already exists, so leave it alone: {err:#}",
+                        bin.display()
+                    )),
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 match missing_directories(bin, host) {
@@ -132,7 +157,7 @@ fn missing_directories(bin: &Path, host: &Host) -> Result<Vec<PathBuf>> {
             Ok(_) => {
                 (host.check)(dir)?;
                 if !dir.is_dir() {
-                    jdx_err::bail!("{} is not a directory", dir.display());
+                    bail!("{} is not a directory", dir.display());
                 }
                 break;
             }
@@ -261,16 +286,20 @@ mod tests {
     fn check_mode(path: &Path) -> Result<()> {
         for path in [path, path.parent().unwrap()] {
             if std::fs::metadata(path)?.permissions().mode() & 0o022 != 0 {
-                jdx_err::bail!("refusing {}", path.display());
+                bail!("refusing {}", path.display());
             }
         }
         Ok(())
     }
 
-    fn host<'a>(version: &'a dyn Fn(&Path) -> Option<String>) -> Host<'a> {
+    fn no_mise(_: &Path) -> Result<String> {
+        bail!("it is not a mise with pull mode")
+    }
+
+    fn host<'a>(identify: &'a dyn Fn(&Path) -> Result<String>) -> Host<'a> {
         Host {
             check: &check_mode,
-            version,
+            identify,
             sudo: true,
             macos: false,
         }
@@ -291,7 +320,7 @@ mod tests {
     fn prints_commands_with_quoted_paths() {
         let (_tmp, base) = sandbox();
         let dest = base.join("opt/libexec/mise");
-        let message = message(std::slice::from_ref(&dest), &host(&|_| None));
+        let message = message(std::slice::from_ref(&dest), &host(&no_mise));
         let q = |path: &str| quote(&base.join(path));
         let version = env!("CARGO_PKG_VERSION");
         assert!(
@@ -320,7 +349,7 @@ mod tests {
     #[test]
     fn root_needs_no_sudo_and_macos_gets_the_system_path() {
         let (_tmp, base) = sandbox();
-        let mut host = host(&|_| None);
+        let mut host = host(&no_mise);
         host.sudo = false;
         host.macos = true;
         let message = message(&[base.join("mise")], &host);
@@ -346,7 +375,7 @@ mod tests {
         let taken = [unrelated, writable, dangling, parent, not_a_directory];
 
         let candidates: Vec<_> = taken.iter().cloned().chain([free.clone()]).collect();
-        let (destination, skipped) = choose(&candidates, &host(&|_| None));
+        let (destination, skipped) = choose(&candidates, &host(&no_mise));
         assert_eq!(
             destination,
             Some(Destination::Install {
@@ -358,9 +387,9 @@ mod tests {
         for (path, reason) in taken.iter().zip(&skipped) {
             assert!(reason.contains(&path.display().to_string()), "{reason}");
         }
-        assert!(skipped[0].contains("leave it alone: it is not a working mise"));
+        assert!(skipped[0].contains("leave it alone: it is not a mise with pull mode"));
 
-        let message = message(&taken, &host(&|_| None));
+        let message = message(&taken, &host(&no_mise));
         assert!(!message.contains("curl"), "{message}");
         assert!(message.contains("pass it with --mise-bin"), "{message}");
     }
@@ -374,13 +403,13 @@ mod tests {
         symlink(&target, &dest).unwrap();
         let candidates = [dest.clone()];
 
-        let same = |_: &Path| Some(format!("{}-DEBUG", env!("CARGO_PKG_VERSION")));
+        let same = |_: &Path| Ok(format!("{}-DEBUG", env!("CARGO_PKG_VERSION")));
         let text = message(&candidates, &host(&same));
         assert!(!text.contains("curl"), "{text}");
         assert!(!text.contains("to the same version"), "{text}");
         assert!(text.contains(&format!("sudo {} continue", quote(&dest))));
 
-        let old = |_: &Path| Some("2020.1.1".to_string());
+        let old = |_: &Path| Ok("2020.1.1".to_string());
         let text = message(&candidates, &host(&old));
         let update = format!(
             "  sudo {} self-update {}",
@@ -410,13 +439,33 @@ mod tests {
         .map(String::from);
         let bin = Path::new("/opt/mise/bin/mise");
         let repeated = "sudo /opt/mise/bin/mise -C x bootstrap pull install --repo '/srv/a b' --env '$x' --mise-bin /opt/mise/bin/mise";
-        assert_eq!(repeat_install(&args, bin, None), repeated);
+        assert_eq!(repeat_install(&args, bin, None, None), repeated);
+        let cwd = Some(Path::new("/srv/c d"));
+        assert_eq!(repeat_install(&args, bin, None, cwd), repeated);
         let dir = Some(Path::new("/srv/p q"));
         assert_eq!(
-            repeat_install(&args, bin, dir),
+            repeat_install(&args, bin, dir, None),
             format!("{repeated} --dir '/srv/p q'")
         );
         let args = ["mise", "--dir=/given"].map(String::from);
-        assert!(!repeat_install(&args, bin, dir).contains("p q"));
+        assert_eq!(
+            repeat_install(&args, bin, dir, cwd),
+            "sudo /opt/mise/bin/mise --cd '/srv/c d' '--dir=/given' --mise-bin /opt/mise/bin/mise"
+        );
+    }
+
+    #[test]
+    fn a_number_for_a_version_does_not_make_it_mise() {
+        let (_tmp, base) = sandbox();
+        let bin = base.join("mise");
+        std::fs::write(&bin, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = identify(&bin).unwrap_err().to_string();
+        assert!(err.contains("not a mise with pull mode"), "{err}");
+        if !crate::system::sudo::is_root() {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let err = identify(&bin).unwrap_err().to_string();
+            assert!(err.contains("you cannot run it"), "{err}");
+        }
     }
 }
