@@ -2,8 +2,7 @@ name: registry
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["release/**"]
+  # The pull request of a release tests every tool. Other ones test what they change.
   pull_request:
     branches: [main]
 

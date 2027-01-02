@@ -1,9 +1,10 @@
 name: test
 
 on:
+  # A release is tested once, by its pull request. Don't add `release/**` or `v*`
+  # here: that would repeat the whole suite for the same commit.
   push:
-    tags: ["v*"]
-    branches: ["main", "mise", "release/**"]
+    branches: ["main", "mise"]
   pull_request:
     # Stacked PRs need the same platform checks before their base reaches main.
     branches: ["main", "codex/**"]
