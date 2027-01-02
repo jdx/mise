@@ -821,10 +821,11 @@ then the release is merged back into `main` with a merge commit.
 - **Replace a release whose checks passed:** run `start-release.yml` with `replace`,
   before it is confirmed.
 - **The build of a tag failed or was cancelled:** first look for a `release.yml`
-  run for the same tag that is newer or was started again. If one is running, wait for it. Only if there is none and
-  the release isn't published, repeat the failed jobs of the newest run. Once the
-  release is published, repeat only the `Merge back` job of `release-plz.yml`, if
-  the release isn't merged back yet. Don't move the tag.
+  run for the same tag that is newer or was started again. If one is
+  running, wait for it. Only if there is none and the release isn't published,
+  repeat the failed jobs of the newest run. Once the release is published, repeat
+  only the `Merge back` job of `release-plz.yml`, if the release isn't merged back
+  yet. Don't move the tag.
 - **A published release conflicts with `main`:** merge `main` into the release branch,
   resolve the conflicts and push. Then run `release-plz.yml` for that branch. Don't
   rebase: the tagged commit has to stay in the history.

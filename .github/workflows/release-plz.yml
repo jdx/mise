@@ -12,8 +12,9 @@
 # If a run stops halfway, repeat its failed jobs: what is out already isn't
 # published twice. If Merge back stopped because release.yml failed or was
 # cancelled, first look for a run of release.yml for the same tag that is newer or
-# was started again, and wait for that one. Repeat the failed build only if there is none and the release isn't
-# published. Once it is published, repeat only Merge back, if it still has to run.
+# was started again, and wait for that one. Repeat the failed build only if
+# there is none and the release isn't published. Once it is published, repeat only
+# Merge back, if it still has to run.
 #
 # To change a release that isn't out, merge the fix into main and run
 # start-release.yml with `replace`. If a published release conflicts with main,
