@@ -367,6 +367,11 @@ succeeds and `mise bootstrap pull status` shows how many restarts are pending.
 The next pull retries the full bootstrap, including tasks and hooks. If the same
 restart is pending again, pull logs a warning. Failures still use the usual backoff.
 
+Only restarts that a pull skipped are retried. If `mise bootstrap remote` or a
+`mise bootstrap` run by hand skips one on this host, run it again once the
+service can restart, or use `run --force` if you want the pinned commit applied
+instead.
+
 To apply the current commit again by hand,
 for example after fixing something on the host by hand, run
 `sudo mise bootstrap pull run --force`. The installed signature policy still applies.

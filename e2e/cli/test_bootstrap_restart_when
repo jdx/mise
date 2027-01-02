@@ -227,6 +227,26 @@ TOML
   assert_succeed "$part >account.json"
   assert "jq '.pending | length' account.json" "0"
 
+  # Pull cannot know about a restart that another bootstrap skipped: the
+  # commit it applied has not changed. That bootstrap says so instead.
+  rm "$IDLE"
+  services 10
+  hint="pull mode on this host does not retry"
+  held="mise bootstrap --only services --yes 2>&1"
+  assert_not_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/no-pull' $held" "$hint"
+  touch "$IDLE"
+  assert_contains "$run 2>&1" "up to date"
+  assert_not_contains "$status" "pending restarts"
+  assert_fail "grep -q 'sleep 10' $UNITS/dev.mise.agent.service"
+  rm "$IDLE"
+  assert_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' $held" "$hint"
+  touch "$IDLE"
+  # A pull retries what its own run skipped, so it does not say so.
+  assert_not_contains "cat pull/pull.log" "$hint"
+  # With nothing left waiting there is nothing to say.
+  assert_not_contains "MISE_BOOTSTRAP_PULL_DIR='$PWD/pull' $held" "$hint"
+  assert_succeed "grep -q 'sleep 10' $UNITS/dev.mise.agent.service"
+
   # A bootstrap started by a hook inherits the outer pull's environment.
   mkdir outer
   echo reserved >outer/restarts.json
