@@ -17,7 +17,7 @@ refuses() {
   assert_not_contains_text "$output" "getting 1 Go module"
   [[ ! -e $slot/bin ]] || fail "it was installed with $1"
 }
-refuses GOPROXY=off "GOPROXY names off first"
+refuses GOPROXY=off "GOPROXY names 'off' first"
 refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first"
 refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@"
 refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@"

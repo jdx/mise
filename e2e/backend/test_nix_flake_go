@@ -13,9 +13,9 @@ export MISE_TRUSTED_CONFIG_PATHS="$project"
 # What the user keeps private.
 refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@$version is private" "${commands[@]}"
 refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@$version is private" "mise nix build"
-refuses GOPROXY=off "GOPROXY names off first" "mise nix build"
+refuses GOPROXY=off "GOPROXY names 'off' first" "mise nix build"
 refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first" "mise nix build"
-refuses GOPROXY=direct "GOPROXY names direct first" "mise nix build"
+refuses GOPROXY=direct "GOPROXY names 'direct' first" "mise nix build"
 echo "GOPRIVATE=github.com/google/*" >goenv
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@" "mise nix build"
 refuses "GOPRIVATE=[" "GOPRIVATE" "mise nix build"
