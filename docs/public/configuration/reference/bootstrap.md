@@ -209,6 +209,10 @@ unless absolute or under `~/`; defaults to project_dir.
 - `bootstrap.repeat.<key>.users.<key>` (`table`)
 - `bootstrap.repeat.<key>.tools` (`table`): [bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates.
 - `bootstrap.repeat.<key>.tools.<tool>` (`table`)
+- `bootstrap.repeat.<key>.settings` (`table`): [bootstrap.settings] plugin tables, one set per item, with templates in keys and strings.
+- `bootstrap.repeat.<key>.settings.<key>` (`table`)
+- `bootstrap.repeat.<key>.packages` (`table`): [bootstrap.packages] entries keyed by package name, with templates in keys and strings.
+- `bootstrap.repeat.<key>.packages.<key>` (`string | table`)
 - `bootstrap.repeat.<key>.macos` (`table`): macOS launchd agents and daemons, one set per item.
 - `bootstrap.repeat.<key>.macos.launchd` (`table`): macOS launchd agents and daemons, one set per item.
 - `bootstrap.repeat.<key>.macos.launchd.agents` (`table`): [bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates.
@@ -995,6 +999,16 @@ owner = "ci"
 [bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
 user = "ci"
 program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+```
+
+### `bootstrap.repeat.<key>.packages.<key>`
+
+```toml
+[bootstrap.repeat.utilities]
+for_each = ["jq", "ripgrep"]
+
+[bootstrap.repeat.utilities.packages]
+"brew:{{ repeat.item }}" = "latest"
 ```
 
 ### `bootstrap.repeat.<key>.macos`

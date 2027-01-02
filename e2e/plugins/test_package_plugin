@@ -67,6 +67,15 @@ EOF
 assert "mise plugin link -f fake $PWD/fake-package-plugin" ""
 assert_contains "mise plugin ls" "fake"
 
+cat >mise.toml <<'TOML'
+[bootstrap.repeat.apps]
+for_each = ["alpha", "beta"]
+[bootstrap.repeat.apps.packages]
+"fake:{{ repeat.item }}" = "latest"
+TOML
+assert_contains "mise bootstrap packages status" "alpha"
+assert_contains "mise bootstrap packages status" "beta"
+
 cat >mise.toml <<'EOF'
 [bootstrap.packages]
 "fake:extension" = "1.0"

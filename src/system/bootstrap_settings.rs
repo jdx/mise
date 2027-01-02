@@ -104,7 +104,10 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
         let mut git = KeyedValues::new();
-        for cf in config_files.values().rev() {
+        for cf in super::bootstrap_host::view_map_of(config, config_files)
+            .values()
+            .rev()
+        {
             let Some(bootstrap) = cf.bootstrap_config() else {
                 continue;
             };
