@@ -3736,6 +3736,15 @@ fn path_is_disabled_registry_idiomatic(
         && matching_idiomatic_filenames(path, enabled_registry_files(settings)).is_empty()
 }
 
+/// The registry tools that can read the version file at `path`, whether or not they are enabled.
+pub(crate) fn registry_tools_reading(path: &Path) -> BTreeSet<&'static str> {
+    REGISTRY
+        .values()
+        .filter(|rt| rt.idiomatic_files.iter().any(|f| path.ends_with(f.path)))
+        .map(|rt| rt.short)
+        .collect()
+}
+
 /// Version files to consider for shim registration without starting plugin backends.
 pub(crate) fn enabled_registry_files(settings: &IdiomaticVersionFileSettings) -> Vec<&'static str> {
     REGISTRY

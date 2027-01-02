@@ -498,6 +498,15 @@ The same goes for a project whose `.miserc.toml` overrides config filenames or
 selects [environments](/configuration/environments.html). What counts is the directory
 the command starts in.
 
+After `mise trust`, a
+[version file](/configuration.html#idiomatic-version-files) such as `.nvmrc`
+sends only the commands of the tools that can read it through mise, such as
+`node` and `npm`. Every command goes through mise when the file's name does not
+settle that, such as when a plugin may read the file, an alias changes one of its
+tools, or paranoid mode checks config. After a package manager adds a command to one
+of these tools, as `pip install` does, run `mise reshim` so that static shims of the
+same name notice it. mise does this itself for `npm install -g`.
+
 Outside those projects the shim does not load any config, so it:
 
 - does not set `[env]` variables, from global or project config
