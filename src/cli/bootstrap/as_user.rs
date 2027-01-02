@@ -462,7 +462,10 @@ impl BootstrapAsUser {
             // a mise that the hook starts is the account's own, not a part
             command
                 .args(["__run-hook", hook])
-                .env_remove(bootstrap_user::AS_USER_ENV);
+                .env_remove(bootstrap_user::AS_USER_ENV)
+                // nor may it record history, for the reason that
+                // `history::config::can_record` gives for a part
+                .env("MISE_HISTORY_ENABLED", "false");
             if self.dry_run {
                 command.arg("--dry-run");
             }
@@ -499,9 +502,6 @@ impl BootstrapAsUser {
                 "MISE_GLOBAL_CONFIG_FILE",
                 ceiling.join("no-global-config.toml"),
             )
-            // without that config, the dotfiles the account tracks look
-            // untracked, and a checkpoint would record them as removed
-            .env("MISE_HISTORY_ENABLED", "false")
             .status()
             .wrap_err("running mise bootstrap")?;
         let Some(part) = &self.part else {

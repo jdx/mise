@@ -44,3 +44,27 @@ echo changed >~/.tracked-by-account
 assert_succeed "mise dot save"
 assert_not_contains "$head" "$before"
 assert_contains "$files" "home/.tracked-by-account"
+
+# a part still restarts a watcher that runs but does not watch this history,
+# which only switching history off prevents. A fake systemctl says it runs.
+[[ "$(uname)" == Linux ]] || exit 0
+mkdir -p fakebin runtime/systemd/private
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+echo "\$*" >>"$PWD/systemctl.log"
+if [[ \$2 == is-enabled ]]; then echo enabled; fi
+SH
+chmod +x fakebin/systemctl
+cat <<'EOF' >"$config/mise.toml"
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+EOF
+tar -C "$config" -cf "$PWD/fleet.tar" .
+services="XDG_RUNTIME_DIR='$PWD/runtime' PATH='$PWD/fakebin':\"\$PATH\" $as_user --part services <'$PWD/fleet.tar'"
+assert_succeed "$services"
+stale="not watching the history store; restarting it"
+: >systemctl.log
+assert_not_contains "MISE_HISTORY_ENABLED=false $services 2>&1" "$stale"
+assert_not_contains "cat systemctl.log" "restart dev.mise.mise-history.service"
+assert_contains "$services 2>&1" "$stale"
+assert_contains "cat systemctl.log" "restart dev.mise.mise-history.service"
