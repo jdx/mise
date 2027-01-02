@@ -23,9 +23,10 @@ const DESTINATIONS: [&str; 2] = [r"mise\mise.exe", r"mise-pull\mise.exe"];
 /// control to whoever creates a file, which can be one account.
 const DIRECTORY_ACL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-/// A helper that self-update leaves running can still be in the directory.
-const CLEAN_UP: &str = r#"  $env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
-  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue"#;
+/// The rest of the commands need no protected `TEMP`.
+const LEAVE_TMP: &str = r#"  $env:TEMP = $env:TMP = "$env:SystemRoot\Temp""#;
+const REMOVE_TMP: &str =
+    "Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue";
 
 /// Only administrators and SYSTEM may be able to change the executable, its
 /// directory, and every directory above it. `next` is the command that
@@ -178,8 +179,11 @@ In a new window, so that your PowerShell profile does not run as administrator: 
                     "This is mise {this}. The commands below bring that copy to the same version."
                 ));
                 lines.push(prepare(&dest));
+                // a failed one can leave files there that are still needed
                 lines.push(format!(
-                    "  & {} self-update --no-plugins {this}\n{CLEAN_UP}",
+                    "  & {} self-update --no-plugins {this}
+  if ($LASTEXITCODE -eq 0) {{ {REMOVE_TMP} }}
+{LEAVE_TMP}",
                     quote(&dest)
                 ));
             }
@@ -198,7 +202,8 @@ In a new window, so that your PowerShell profile does not run as administrator: 
   $env:MISE_INSTALL_HELP = '0'
   irm https://mise.run/powershell | iex
   & {quoted} --version
-{CLEAN_UP}"
+{LEAVE_TMP}
+  {REMOVE_TMP}"
             ));
             dest
         }
@@ -346,6 +351,11 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
         has_line(&text, &update);
+        // a failed update can need what is in there
+        has_line(
+            &text,
+            &format!("  if ($LASTEXITCODE -eq 0) {{ {REMOVE_TMP} }}"),
+        );
     }
 
     #[test]

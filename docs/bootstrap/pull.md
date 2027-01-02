@@ -277,12 +277,12 @@ directory beside it, which gets the same permissions:
 
 ```powershell
 $mise = 'C:\Program Files\mise\mise.exe'
-$tmp = "$(Split-Path $mise)\tmp-$([guid]::NewGuid())"
+$tmp = "$(Split-Path -LiteralPath $mise)\tmp-$([guid]::NewGuid())"
 [void][IO.Directory]::CreateDirectory($tmp)
 $env:TEMP = $env:TMP = $tmp
 & $mise self-update --no-plugins
+if ($LASTEXITCODE -eq 0) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 $env:TEMP = $env:TMP = "$env:SystemRoot\Temp"
-Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
 #### Automate the protected copy {#automate-windows-protected-mise}
