@@ -260,7 +260,8 @@ end
 | `http.try_get(...)`, `http.try_head(...)`               | `response, nil`, or `nil, message` on a network error | Does not raise                                                                  |
 | `http.try_download_file(...)`                           | `true, nil`, or `nil, message`                        | Does not raise                                                                  |
 
-`headers` is optional. Response header names are in lower case, such as
+`headers` is optional. Response header values keep their original bytes.
+Response header names are in lower case, such as
 `resp.headers["content-length"]`. `download_file` creates the directories above
 `path` if they are missing. `get`, `request` and their `try_` variants hold the whole body in memory
 and fail when it is larger than 128 MiB, so fetch large files with

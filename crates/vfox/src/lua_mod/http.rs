@@ -598,7 +598,7 @@ async fn try_download_file(lua: &Lua, input: MultiValue) -> Result<MultiValue> {
 fn get_headers(lua: &Lua, headers: &reqwest::header::HeaderMap) -> Result<Table> {
     let t = lua.create_table()?;
     for (name, value) in headers.iter() {
-        t.set(name.as_str(), value.to_str().into_lua_err()?)?;
+        t.set(name.as_str(), lua.create_string(value.as_bytes())?)?;
     }
     Ok(t)
 }

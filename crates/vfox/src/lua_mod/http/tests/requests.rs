@@ -289,7 +289,7 @@ async fn writes_return_http_errors_without_retrying_or_following_redirects() {
         .await;
     Mock::given(method("PUT"))
         .and(wiremock::matchers::body_bytes(vec![0, 255]))
-        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/other"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/café".as_bytes()))
         .expect(1)
         .mount(&server)
         .await;
@@ -310,6 +310,7 @@ async fn writes_return_http_errors_without_retrying_or_following_redirects() {
         assert(resp.status_code == 503 and resp.body == "busy" and resp.headers["retry-after"] == "1")
         local put, err = http.try_request({ method = "PUT", url = $url, body = string.char(0,255) })
         assert(err == nil and put.status_code == 307)
+        assert(put.headers.location == "/café")
         assert(http.request({ method = "DELETE", url = $url }).status_code == 204)
     }).exec_async().await.unwrap();
 }
