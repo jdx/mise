@@ -167,7 +167,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Provision a remote host](https://mise.jdx.dev/bootstrap/remote-provisioning.md): Connect to a fresh server as root, hand off to a regular account and choose how to install mise on the host.
 - [Roll out to several hosts](https://mise.jdx.dev/bootstrap/remote-fleet.md): Select hosts from your inventory, forward sudo credentials and roll out changes in batches with health checks.
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.md): Lend a remote host read-only access to private GitHub repositories for one SSH session, without copying your token to it.
-- [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and checks SSH commit signatures by default.
+- [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a service fetches it on a timer and checks SSH commit signatures by default.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/index.md): Declare machine-wide packages in mise.toml and install them with apt, Homebrew, WinGet, and other package managers.
 - [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install and upgrade Alpine Linux packages with apk from mise.toml, including version pins and rootless elevation behavior.
 - [apt](https://mise.jdx.dev/bootstrap/packages/apt.md): Install and remove Debian, Ubuntu and Termux packages with apt-get from mise.toml, including version pins, and manage apt sources on Debian and Ubuntu.

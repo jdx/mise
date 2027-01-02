@@ -11,16 +11,18 @@ description: "Pin a repository and its signers, and install the service that app
 
 Pin a repository and its signers, and install the service that applies it
 
-Run as root. Copies `--allowed-signers` into the pull directory and writes
+Run as root or as Administrator on Windows. Copies `--allowed-signers` into the pull directory and writes
 `pull.toml` there with the URL, ref, environments and interval; nothing in
 the repository can change them later. Then writes
 `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist` and loads it, or
 writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
-and enables the timer. The first run starts right away.
+and enables the timer. On Windows, registers a scheduled task as SYSTEM
+at startup and on the interval. The first run starts right away.
 
 The service runs the mise executable that first ran `install`, or
 `--mise-bin`. It must be owned by root and writable only by root, as must every
-directory above it.
+directory above it. On Windows use an administrator-protected copy in
+Program Files and omit `--user`.
 
 Installing again changes only what it is given and keeps the rest of the
 pin, including its signers, so `sudo mise bootstrap pull install
@@ -65,7 +67,7 @@ head. Different `--env` or `--user` values apply the current commit again.
   Such as `12h` or `7d`; `1d` when self-update is turned on, and installing again keeps the pinned one. When a run installs a new release, it applies the current commit again with it. `0` updates mise only with an apply: of a new commit, or with `pull run --force`.
 - **`--dir <DIR>`** — Directory for the pin, state, log and checkout
 
-  Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+  Defaults to /var/db/mise/bootstrap-pull on macOS, /var/lib/mise/bootstrap-pull on Linux or %ProgramData%/mise-bootstrap-pull on Windows. Override with `MISE_BOOTSTRAP_PULL_DIR`.
 - **`--no-service`** — Write the pin, but no service; run `mise bootstrap pull run` yourself
 - **`-n --dry-run`** — Show what would be written without writing it
 - **`-h --help`** — Print help

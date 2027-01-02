@@ -11,7 +11,7 @@ description: "Stop and remove the pull service"
 
 Stop and remove the pull service
 
-Unloads and deletes the LaunchDaemon or the systemd units. The pull
+Removes the LaunchDaemon, systemd units or Windows scheduled task. The pull
 directory stays unless `--purge` is given. What the bootstrap applied
 stays on the host either way.
 

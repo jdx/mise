@@ -129,11 +129,15 @@ fn current_user_id() -> String {
 /// `schtasks /create /xml` expects).
 pub(crate) fn render_definition(request: &ScheduledTaskRequest, user_id: &str) -> Result<Vec<u8>> {
     let xml = render_xml(request, user_id)?;
+    Ok(encode_xml(&xml))
+}
+
+pub(crate) fn encode_xml(xml: &str) -> Vec<u8> {
     let mut out = vec![0xFF, 0xFE];
     for unit in xml.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
     }
-    Ok(out)
+    out
 }
 
 pub(crate) fn render_xml(request: &ScheduledTaskRequest, user_id: &str) -> Result<String> {
@@ -420,7 +424,7 @@ fn split_command(command: &str) -> (String, String) {
     (program, args)
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

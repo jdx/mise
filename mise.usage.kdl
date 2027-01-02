@@ -2482,13 +2482,13 @@ An installed git plugin whose URL, subdirectory, or ref no longer matches its en
             example "mise bootstrap plugins status --missing" help="Exit with status 1 if any plugin is missing or differs"
         }
     }
-    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" effect=read {
+    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository as root or SYSTEM" effect=read {
         long_help #"""
-Keep this host converged with a configuration repository, as root
+Keep this host converged with a configuration repository as root or SYSTEM
 
 By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
-its commits, then installs a LaunchDaemon (macOS) or a systemd timer
-(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+its commits, then installs a LaunchDaemon (macOS), a systemd timer (Linux)
+or a scheduled task (Windows) that runs `mise bootstrap pull run`. Each run
 fetches the ref from the pinned URL and applies its commit with
 `mise bootstrap --yes` only if the commit's SSH signature verifies against
 the pinned signers and it fast-forwards the last commit that applied.
@@ -2503,16 +2503,18 @@ See https://mise.jdx.dev/bootstrap/pull.html.
             long_help #"""
 Pin a repository and its signers, and install the service that applies it
 
-Run as root. Copies `--allowed-signers` into the pull directory and writes
+Run as root or as Administrator on Windows. Copies `--allowed-signers` into the pull directory and writes
 `pull.toml` there with the URL, ref, environments and interval; nothing in
 the repository can change them later. Then writes
 `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist` and loads it, or
 writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
-and enables the timer. The first run starts right away.
+and enables the timer. On Windows, registers a scheduled task as SYSTEM
+at startup and on the interval. The first run starts right away.
 
 The service runs the mise executable that first ran `install`, or
 `--mise-bin`. It must be owned by root and writable only by root, as must every
-directory above it.
+directory above it. On Windows use an administrator-protected copy in
+Program Files and omit `--user`.
 
 Installing again changes only what it is given and keeps the rest of the
 pin, including its signers, so `sudo mise bootstrap pull install
@@ -2606,7 +2608,7 @@ Such as `12h` or `7d`; `1d` when self-update is turned on, and installing again 
                 long_help #"""
 Directory for the pin, state, log and checkout
 
-Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+Defaults to /var/db/mise/bootstrap-pull on macOS, /var/lib/mise/bootstrap-pull on Linux or %ProgramData%/mise-bootstrap-pull on Windows. Override with `MISE_BOOTSTRAP_PULL_DIR`.
 """#
                 arg <DIR>
             }
@@ -2668,7 +2670,7 @@ the root-only `pull.log`.
             long_help #"""
 Stop and remove the pull service
 
-Unloads and deletes the LaunchDaemon or the systemd units. The pull
+Removes the LaunchDaemon, systemd units or Windows scheduled task. The pull
 directory stays unless `--purge` is given. What the bootstrap applied
 stays on the host either way.
 """#

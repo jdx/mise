@@ -17,13 +17,18 @@ use crate::system::pull::{
     RunRecord, SelfUpdateCheck, State,
 };
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::install as install_service;
+
 const DISABLED: &str = "Commit signature verification disabled";
 
-/// Keep this host converged with a configuration repository, as root
+/// Keep this host converged with a configuration repository as root or SYSTEM
 ///
 /// By default, `install` pins a repository URL, a ref, and the SSH keys allowed to sign
-/// its commits, then installs a LaunchDaemon (macOS) or a systemd timer
-/// (Linux) that runs `mise bootstrap pull run` on an interval. Each run
+/// its commits, then installs a LaunchDaemon (macOS), a systemd timer (Linux)
+/// or a scheduled task (Windows) that runs `mise bootstrap pull run`. Each run
 /// fetches the ref from the pinned URL and applies its commit with
 /// `mise bootstrap --yes` only if the commit's SSH signature verifies against
 /// the pinned signers and it fast-forwards the last commit that applied.
@@ -49,16 +54,18 @@ enum BootstrapPullCommands {
 
 /// Pin a repository and its signers, and install the service that applies it
 ///
-/// Run as root. Copies `--allowed-signers` into the pull directory and writes
+/// Run as root or as Administrator on Windows. Copies `--allowed-signers` into the pull directory and writes
 /// `pull.toml` there with the URL, ref, environments and interval; nothing in
 /// the repository can change them later. Then writes
 /// `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist` and loads it, or
 /// writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
-/// and enables the timer. The first run starts right away.
+/// and enables the timer. On Windows, registers a scheduled task as SYSTEM
+/// at startup and on the interval. The first run starts right away.
 ///
 /// The service runs the mise executable that first ran `install`, or
 /// `--mise-bin`. It must be owned by root and writable only by root, as must every
-/// directory above it.
+/// directory above it. On Windows use an administrator-protected copy in
+/// Program Files and omit `--user`.
 ///
 /// Installing again changes only what it is given and keeps the rest of the
 /// pin, including its signers, so `sudo mise bootstrap pull install
@@ -184,8 +191,9 @@ struct BootstrapPullInstall {
 
     /// Directory for the pin, state, log and checkout
     ///
-    /// Defaults to /var/db/mise/bootstrap-pull on macOS and
-    /// /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+    /// Defaults to /var/db/mise/bootstrap-pull on macOS, /var/lib/mise/bootstrap-pull
+    /// on Linux or %ProgramData%/mise-bootstrap-pull on Windows. Override with
+    /// `MISE_BOOTSTRAP_PULL_DIR`.
     #[usage(long, value_name = "DIR")]
     dir: Option<PathBuf>,
 
@@ -262,7 +270,7 @@ struct BootstrapPullStatus {
 
 /// Stop and remove the pull service
 ///
-/// Unloads and deletes the LaunchDaemon or the systemd units. The pull
+/// Removes the LaunchDaemon, systemd units or Windows scheduled task. The pull
 /// directory stays unless `--purge` is given. What the bootstrap applied
 /// stays on the host either way.
 #[derive(Debug, usage_rs::Args)]
@@ -319,16 +327,18 @@ fn paths(dir: Option<&Path>) -> Result<Paths> {
     Ok(Paths::new(dir))
 }
 
-fn is_root() -> bool {
-    crate::system::sudo::is_root()
-}
-
 impl BootstrapPullInstall {
     fn run(self) -> Result<()> {
-        if !cfg!(unix) {
-            bail!("pull mode supports macOS and Linux");
-        }
         let paths = paths(self.dir.as_deref())?;
+        let privileged = pull::is_privileged()?;
+        #[cfg(windows)]
+        if !self.no_service && !self.dry_run && !privileged {
+            bail!("installing the pull task requires an administrator terminal or --no-service");
+        }
+        #[cfg(windows)]
+        if privileged {
+            pull::windows::check_existing(&paths)?;
+        }
         // the pin as found, trusted or not, so a change while waiting for a
         // run is caught even when this install replaces a pin it did not keep
         let snapshot = read_pin_bytes(&paths);
@@ -401,11 +411,17 @@ impl BootstrapPullInstall {
             crate::system::bootstrap_user::BootstrapUser::lookup(user)?;
         }
 
+        #[cfg(windows)]
+        if !self.no_service {
+            // Reject an unrepresentable schedule before changing the pin.
+            pull::windows_task_xml(&pin, &paths)?;
+        }
+        #[cfg(not(windows))]
         if !self.no_service {
             if !cfg!(any(target_os = "macos", target_os = "linux")) {
                 bail!("pull mode can install a service only on macOS and Linux; pass --no-service");
             }
-            if !is_root() && !self.dry_run {
+            if !privileged && !self.dry_run {
                 bail!(
                     "installing the pull service needs root: run it with sudo, or pass --no-service"
                 );
@@ -413,7 +429,7 @@ impl BootstrapPullInstall {
         }
         // The service runs this executable as root, so another user who could
         // replace it could run anything as root.
-        if is_root() || !self.no_service {
+        if privileged || !self.no_service {
             check_executable_is_root_owned(&pin.mise_bin)?;
         }
         if pin.self_update_interval_secs.is_some() {
@@ -923,6 +939,13 @@ fn wait_for_runs(paths: &Paths, limit: Option<std::time::Duration>) -> Result<fs
             return Ok(lock);
         }
         if std::time::Instant::now() >= deadline {
+            if cfg!(windows) {
+                bail!(
+                    "No scheduled task remains for {}. A pull run is still active after {}s, so the pull files were kept. To finish cleanup, retry the original uninstall command with the same options after the run ends.",
+                    paths.dir.display(),
+                    limit.as_secs()
+                );
+            }
             bail!(
                 "a pull run has held {} for over {}s; stop it, for example by killing the `mise bootstrap pull run` process, and try again. Nothing was removed",
                 paths.lock().display(),
@@ -935,9 +958,11 @@ fn wait_for_runs(paths: &Paths, limit: Option<std::time::Duration>) -> Result<fs
 /// How long `uninstall` waits for a run in progress.
 const UNINSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
-#[cfg(not(unix))]
-fn check_executable_is_root_owned(_bin: &Path) -> Result<()> {
-    Ok(())
+#[cfg(windows)]
+fn check_executable_is_root_owned(bin: &Path) -> Result<()> {
+    pull::windows::check_executable(bin).wrap_err_with(|| {
+        format!("the pull task runs {} as SYSTEM; pass --mise-bin with an administrator-protected copy under Program Files", bin.display())
+    })
 }
 
 fn remove_path(path: &Path) -> Result<()> {
@@ -951,7 +976,13 @@ fn remove_path(path: &Path) -> Result<()> {
 }
 
 fn print_service(pin: &Pin, paths: &Paths) -> Result<()> {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        miseprintln!(
+            "would register and start scheduled task {} as SYSTEM:\n{}",
+            pull::windows_task_name(paths),
+            pull::windows_task_xml(pin, paths)?
+        );
+    } else if cfg!(target_os = "macos") {
         miseprintln!("would write {}:", pull::launchd_plist_path().display());
         miseprintln!(
             "{}",
@@ -982,7 +1013,7 @@ const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 /// A service-manager command that finished within [`STOP_DEADLINE`].
 struct Finished {
     status: std::process::ExitStatus,
-    stderr: String,
+    output: String,
 }
 
 /// Runs a service-manager command, killing it after [`STOP_DEADLINE`]. Not
@@ -990,20 +1021,20 @@ struct Finished {
 fn run_bounded(program: &str, args: &[&str]) -> Result<Finished> {
     use std::io::Read;
     debug!("bootstrap pull: {program} {}", args.join(" "));
+    // Different service managers use different streams for diagnostics.
+    // Drain both while the process runs so a full pipe cannot stall it.
+    let (mut output, writer) = std::io::pipe()?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
         .spawn()
         .wrap_err_with(|| format!("running {program}"))?;
-    let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.read_to_string(&mut text);
-        }
-        text
+        let mut bytes = Vec::new();
+        let _ = output.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let deadline = std::time::Instant::now() + STOP_DEADLINE;
     let status = loop {
@@ -1023,10 +1054,11 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<Finished> {
     };
     Ok(Finished {
         status,
-        stderr: reader.join().unwrap_or_default(),
+        output: reader.join().unwrap_or_default(),
     })
 }
 
+#[cfg(unix)]
 fn run_command(program: &str, args: &[&str]) -> Result<()> {
     debug!("bootstrap pull: {program} {}", args.join(" "));
     let output = Command::new(program)
@@ -1048,6 +1080,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
 /// Whether the pull daemon is loaded in launchd's system domain. `print`
 /// exits 113 for a service launchd does not have; any other failure leaves
 /// the state unknown, which is an error rather than "not loaded".
+#[cfg(unix)]
 fn launchd_loaded() -> Result<bool> {
     let target = format!("system/{}", pull::LAUNCHD_LABEL);
     let status = run_bounded("launchctl", &["print", &target])?.status;
@@ -1062,6 +1095,7 @@ fn launchd_loaded() -> Result<bool> {
 /// for example with 36 (operation now in progress), for a job it did
 /// unload, and the unload can finish just after it returns, so success is
 /// the daemon no longer being loaded.
+#[cfg(unix)]
 fn launchd_bootout() -> Result<()> {
     if !launchd_loaded()? {
         return Ok(());
@@ -1080,12 +1114,13 @@ fn launchd_bootout() -> Result<()> {
         bail!(
             "launchctl bootout {target} failed ({}): {}",
             finished.status,
-            finished.stderr.trim()
+            finished.output.trim()
         );
     }
     bail!("{target} is still loaded after launchctl bootout")
 }
 
+#[cfg(unix)]
 fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
     if cfg!(target_os = "macos") {
         let plist = pull::launchd_plist_path();
@@ -1120,10 +1155,6 @@ fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
 impl BootstrapPullUninstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
-        let files = pull::installed_service_files();
-        if !files.is_empty() && !is_root() {
-            bail!("removing the pull service needs root: run it with sudo");
-        }
         // --purge deletes a whole directory, so it must be one that install
         // wrote, not a mistyped --dir
         if self.purge && paths.dir.exists() && !paths.pin().is_file() {
@@ -1136,6 +1167,33 @@ impl BootstrapPullUninstall {
                     .unwrap_or_default()
                     .to_string_lossy()
             );
+        }
+        #[cfg(windows)]
+        windows::uninstall(&paths)?;
+        #[cfg(windows)]
+        let _lock = Self::wait_for_idle(&paths)?;
+        #[cfg(unix)]
+        let _lock = Self::uninstall_service(&paths)?;
+        if self.purge && paths.dir.exists() {
+            remove_path(&paths.dir)?;
+            info!("bootstrap pull: removed {}", paths.dir.display());
+        }
+        Ok(())
+    }
+
+    fn wait_for_idle(paths: &Paths) -> Result<Option<fslock::LockFile>> {
+        if paths.dir.is_dir() {
+            Ok(Some(wait_for_runs(paths, Some(UNINSTALL_WAIT))?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(unix)]
+    fn uninstall_service(paths: &Paths) -> Result<Option<fslock::LockFile>> {
+        let files = pull::installed_service_files();
+        if !files.is_empty() && !pull::is_privileged()? {
+            bail!("removing the pull service needs root: run it with sudo");
         }
         let mut problems = vec![];
         if cfg!(target_os = "macos")
@@ -1164,7 +1222,7 @@ impl BootstrapPullUninstall {
                         "systemctl {} failed ({}): {}",
                         args.join(" "),
                         finished.status,
-                        finished.stderr.trim()
+                        finished.output.trim()
                     )
                 }
                 Err(err) => format!("{err:#}"),
@@ -1191,11 +1249,7 @@ impl BootstrapPullUninstall {
         // The service is stopped first, which ends a run it started even
         // when that run hangs, and starts no more. A run started by hand
         // still finishes before the files go.
-        let _lock = if paths.dir.is_dir() {
-            Some(wait_for_runs(&paths, Some(UNINSTALL_WAIT))?)
-        } else {
-            None
-        };
+        let lock = Self::wait_for_idle(paths)?;
         for file in &files {
             remove_path(file)?;
             info!("bootstrap pull: removed {}", file.display());
@@ -1206,11 +1260,7 @@ impl BootstrapPullUninstall {
         if files.is_empty() {
             info!("bootstrap pull: no service is installed");
         }
-        if self.purge && paths.dir.exists() {
-            remove_path(&paths.dir)?;
-            info!("bootstrap pull: removed {}", paths.dir.display());
-        }
-        Ok(())
+        Ok(lock)
     }
 }
 
@@ -1372,6 +1422,10 @@ impl BootstrapPullRun {
         };
         let pin = Pin::load(&paths)?;
         pin.validate()?;
+        #[cfg(windows)]
+        if pull::is_privileged()? {
+            check_executable_is_root_owned(&pin.mise_bin)?;
+        }
         if !pin.skip_signature_verification {
             pull::check_signers_root_owned(&paths, &pin)?;
             pull::load_allowed_signers(&paths, &pin)?;
@@ -1391,7 +1445,8 @@ impl BootstrapPullRun {
             pin.repository,
             pin.full_ref()
         ));
-        if !is_root() {
+        #[cfg(unix)]
+        if !pull::is_privileged()? {
             log.line(
                 "not running as root: parts that need root will try sudo, which fails without a terminal",
             );
@@ -2087,6 +2142,9 @@ impl BootstrapPullStatus {
         let last_applied = std::fs::read_to_string(paths.last_applied())
             .ok()
             .and_then(|s| serde_json::from_str::<LastApplied>(&s).ok());
+        #[cfg(windows)]
+        let service = windows::installed(&paths)?;
+        #[cfg(not(windows))]
         let service = pull::installed_service_files();
         let progress = live::Progress::read(&paths);
         if self.json {
@@ -2226,6 +2284,37 @@ impl BootstrapPullStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_timeout_reports_that_scheduling_has_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let _running = pull::lock(&paths).unwrap();
+        let Err(error) = wait_for_runs(&paths, Some(std::time::Duration::ZERO)) else {
+            panic!("the active run still holds the lock");
+        };
+        let message = error.to_string();
+        assert!(message.contains("No scheduled task remains"));
+        assert!(message.contains("files were kept"));
+        assert!(message.contains("same options"));
+        assert!(!message.contains("--purge"));
+    }
+
+    #[test]
+    fn service_failure_keeps_both_output_streams() {
+        #[cfg(windows)]
+        let result = run_bounded(
+            "cmd.exe",
+            &["/d", "/c", "echo first & echo second 1>&2 & exit /b 1"],
+        );
+        #[cfg(unix)]
+        let result = run_bounded("sh", &["-c", "echo first; echo second >&2; exit 1"]);
+        let finished = result.unwrap();
+        assert!(!finished.status.success());
+        assert!(finished.output.contains("first"));
+        assert!(finished.output.contains("second"));
+    }
 
     fn pinned() -> Pin {
         Pin {
