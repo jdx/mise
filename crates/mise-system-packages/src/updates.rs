@@ -191,7 +191,7 @@ pub(crate) mod testing {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[tokio::test]
     async fn giving_up_on_a_script_stops_what_it_runs() {
@@ -205,14 +205,19 @@ mod tests {
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let marker = dir.path().join("marker");
+        // macOS checks a new executable before its first run, which can take
+        // seconds on a busy Mac. Both waits share this deadline. It has to stay
+        // below the 10s that nextest allows, and well below the `sleep 30`, whose
+        // own end would otherwise pass for having been stopped.
+        let deadline = Instant::now() + Duration::from_secs(8);
         let appears = async |path: &std::path::Path| {
-            for _ in 0..80 {
-                if path.exists() {
-                    return true;
+            while !path.exists() {
+                if Instant::now() >= deadline {
+                    return false;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            false
+            true
         };
         let started = dir.path().join("marker.started");
         let env = [("MARKER", marker.as_os_str())];
