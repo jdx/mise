@@ -29,6 +29,11 @@ fn names_backend_of(named: &BackendArg, configured: &BackendArg) -> bool {
             .chain(ba.is_provided_by_plugin().then(|| ba.short.clone()))
             .collect()
     };
+    // An asdf backend called "plugin" drops the suffix when resolving
+    // plugin:<name>. Never turn that selector into a request for "plugin".
+    if named.short.starts_with("plugin:") {
+        return configured.full_without_opts() == named.short;
+    }
     !identities(named).is_disjoint(&identities(configured))
 }
 

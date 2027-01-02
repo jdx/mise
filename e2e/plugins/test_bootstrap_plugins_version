@@ -161,3 +161,12 @@ editor = "plugin:tagged"
 editor = "1"
 TOML
 assert_fail_contains "mise upgrade plugin:tagged 2>&1" "names both a tool and a bootstrap plugin"
+
+# A backend literally named plugin must not swallow the selector's suffix.
+mkdir -p "$MISE_DATA_DIR/plugins/plugin/bin"
+touch "$MISE_DATA_DIR/plugins/plugin/bin/list-all"
+cat >mise.toml <<'TOML'
+[tools]
+plugin = "1"
+TOML
+assert_fail_contains "MISE_OFFLINE=1 mise outdated --no-global plugin:missing 2>&1" "not configured"

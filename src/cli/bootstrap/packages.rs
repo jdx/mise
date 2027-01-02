@@ -480,17 +480,16 @@ pub(in crate::cli) fn named_plugins(
         bail!("plugin selectors cannot be combined with --inactive or --include-task-tools");
     }
     let tools = builder.build_unresolved(config)?;
+    let configured = tools
+        .versions
+        .keys()
+        .map(|ba| ba.as_ref())
+        .collect::<Vec<_>>();
     for arg in args {
         if arg.version.is_some() || arg.ba.opts.is_some() {
             bail!("use plugin:<name> without a version or options");
         }
-        // Compare the literal selector. Resolving it as an asdf backend
-        // would drop the suffix and match an unrelated tool called "plugin".
-        if tools
-            .versions
-            .keys()
-            .any(|ba| ba.short == arg.short || ba.full_without_opts() == arg.short)
-        {
+        if !crate::cli::configured_args::matching_names(&configured, &arg.ba).is_empty() {
             bail!("{} names both a tool and a bootstrap plugin", arg.short);
         }
     }
