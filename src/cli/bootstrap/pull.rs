@@ -941,7 +941,7 @@ fn wait_for_runs(paths: &Paths, limit: Option<std::time::Duration>) -> Result<fs
         if std::time::Instant::now() >= deadline {
             if cfg!(windows) {
                 bail!(
-                    "No scheduled task remains for {}. A pull run is still active after {}s, so the pull files were kept. Once it finishes, rerun `mise bootstrap pull uninstall` with the same directory and add `--purge` to remove the files.",
+                    "No scheduled task remains for {}. A pull run is still active after {}s, so the pull files were kept. To finish cleanup, retry the original uninstall command with the same options after the run ends.",
                     paths.dir.display(),
                     limit.as_secs()
                 );
@@ -2262,7 +2262,8 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("No scheduled task remains"));
         assert!(message.contains("files were kept"));
-        assert!(message.contains("--purge"));
+        assert!(message.contains("same options"));
+        assert!(!message.contains("--purge"));
     }
 
     #[test]
