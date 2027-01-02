@@ -395,6 +395,9 @@ export const commands: { [key: string]: Command } = {
           install: {
             hide: false,
           },
+          key: {
+            hide: false,
+          },
           run: {
             hide: false,
           },

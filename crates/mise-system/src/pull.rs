@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::last_applied::StepCounts;
 
+pub mod deploy;
+
 #[cfg(windows)]
 #[path = "windows_pull.rs"]
 pub mod windows;
@@ -124,6 +126,8 @@ impl Paths {
 pub struct Pin {
     /// The repository URL, fetched by URL on every run.
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_key: Option<deploy::DeployKey>,
     /// A branch name, or a full ref such as `refs/tags/live`.
     #[serde(rename = "ref")]
     pub git_ref: String,
@@ -204,6 +208,9 @@ impl Pin {
         crate::remote_repository::validate_origin(&self.repository)?;
         local_repository_path(&self.repository)?;
         validate_ref(&self.git_ref)?;
+        if self.deploy_key.is_some() {
+            deploy::github_name(&self.repository)?;
+        }
         if self.skip_signature_verification {
             if !self.allowed_signers_sha256.is_empty() {
                 bail!("skip_signature_verification conflicts with allowed_signers_sha256");
@@ -1456,6 +1463,19 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
     {
         windows::trust_repository(&mut command, &source)?;
     }
+    if let Some(key) = &pin.deploy_key {
+        // Resolve insteadOf rules without contacting a remote. A rewrite
+        // could bypass SSH or fetch a different repository using this key.
+        let mut resolve = git(&paths.checkout())?;
+        resolve.args(["ls-remote", "--get-url", "--", &pin.repository]);
+        let resolved = resolve.output().wrap_err("resolving deploy key URL")?;
+        if !resolved.status.success()
+            || resolved.stdout != format!("{}\n", pin.repository).as_bytes()
+        {
+            bail!("Git must not rewrite the pinned deploy key URL");
+        }
+        key.configure(paths, &pin.repository, &mut command)?;
+    }
     command.args([
         "fetch",
         "--quiet",
@@ -2232,6 +2252,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
@@ -2382,6 +2403,7 @@ mod tests {
             self_update: true,
             self_update_interval_secs: Some(3600),
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let text = toml::to_string(&pin).unwrap();
@@ -2433,8 +2455,22 @@ mod tests {
             self_update: true,
             self_update_interval_secs: interval_secs,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         }
+    }
+
+    #[test]
+    fn managed_keys_only_on_supported_platforms() {
+        let mut pin = self_update_pin(None);
+        pin.repository = "git@github.com:example/fleet.git".into();
+        pin.validate().unwrap();
+        pin.deploy_key = Some(deploy::DeployKey {
+            public_key: "ssh-ed25519 example".into(),
+            github_id: None,
+        });
+        assert_eq!(pin.validate().is_ok(), cfg!(unix));
+        assert_eq!(deploy::github_url("example/fleet").is_ok(), cfg!(unix));
     }
 
     #[test]
@@ -2652,6 +2688,7 @@ mod tests {
             self_update: false,
             self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
+            deploy_key: None,
             skip_signature_verification: false,
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());

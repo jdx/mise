@@ -173,6 +173,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap pull", Read),
     // Installs a root service that applies a repository's bootstrap on a timer.
     ("bootstrap pull install", Destructive),
+    ("bootstrap pull key", Write),
     // Applies a pinned repository's bootstrap, hooks and tasks as root.
     ("bootstrap pull run", Destructive),
     ("bootstrap pull status", Read),

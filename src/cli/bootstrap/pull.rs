@@ -46,10 +46,38 @@ pub(super) struct BootstrapPull {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapPullCommands {
+    Key(BootstrapPullKey),
     Install(Box<BootstrapPullInstall>),
     Run(BootstrapPullRun),
     Status(BootstrapPullStatus),
     Uninstall(BootstrapPullUninstall),
+}
+
+/// Create or show the public half of a repository-specific GitHub deploy key
+///
+/// Run as root before installing the service. Register the printed key as
+/// read-only in the repository's Settings > Deploy keys. Repeating this
+/// command prints the same key. The private key stays in the pull directory.
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapPullKey {
+    /// GitHub repository name without the .git suffix
+    #[usage(long, value_name = "OWNER/REPO")]
+    repo: String,
+    /// Pull directory
+    #[usage(long)]
+    dir: Option<PathBuf>,
+}
+
+impl BootstrapPullKey {
+    fn run(self) -> Result<()> {
+        let paths = paths(self.dir.as_deref())?;
+        let url = pull::deploy::github_url(&self.repo)?;
+        pull::create_dir(&paths)?;
+        let _lock = wait_for_runs(&paths, None)?;
+        let key = pull::deploy::DeployKey::generate(&paths, &url)?;
+        miseprintln!("{}", key.public_key);
+        Ok(())
+    }
 }
 
 /// Pin a repository and its signers, and install the service that applies it
@@ -95,6 +123,14 @@ struct BootstrapPullInstall {
     /// Required the first time; installing again keeps the pinned one.
     #[usage(long, value_name = "GIT_URL")]
     repo: Option<String>,
+
+    /// Use the identity created by mise bootstrap pull key for this GitHub SSH URL
+    #[usage(long)]
+    deploy_key: bool,
+
+    /// GitHub deploy key ID to show in status and removal instructions
+    #[usage(long, requires = "deploy_key")]
+    deploy_key_id: Option<u64>,
 
     /// The branch to follow, or a full ref such as `refs/tags/live`
     ///
@@ -290,6 +326,10 @@ struct BootstrapPullUninstall {
     #[usage(long, value_name = "DIR")]
     dir: Option<PathBuf>,
 
+    /// Remove only an unused local deploy key, leaving the service alone
+    #[usage(long, value_name = "OWNER/REPO", conflicts = "purge")]
+    deploy_key: Option<String>,
+
     /// Also delete the pull directory: the pin, state, log and checkout
     #[usage(long)]
     purge: bool,
@@ -299,6 +339,7 @@ impl BootstrapPull {
     /// `mise bootstrap --dry-run` before this command
     pub(super) fn inherit_dry_run(&mut self) -> Result<()> {
         match &mut self.command {
+            BootstrapPullCommands::Key(_) => no_dry_run("bootstrap pull key")?,
             BootstrapPullCommands::Install(cmd) => cmd.dry_run = true,
             BootstrapPullCommands::Run(_) => no_dry_run("bootstrap pull run")?,
             BootstrapPullCommands::Uninstall(_) => no_dry_run("bootstrap pull uninstall")?,
@@ -309,6 +350,7 @@ impl BootstrapPull {
 
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapPullCommands::Key(cmd) => cmd.run(),
             BootstrapPullCommands::Install(cmd) => cmd.run(),
             BootstrapPullCommands::Run(cmd) => cmd.run(),
             BootstrapPullCommands::Status(cmd) => cmd.run(),
@@ -402,9 +444,20 @@ impl BootstrapPullInstall {
                 .wrap_err_with(|| format!("checking {}", path.display()))?;
             Some((content, path, entries))
         };
-        let pin = self
+        let mut pin = self
             .update(signers.as_ref().map(|(s, _, _)| s.as_str()))?
             .apply(previous.as_ref(), || Ok(std::env::current_exe()?))?;
+        if self.deploy_key {
+            let mut key = pull::deploy::DeployKey::load(&paths, &pin.repository)
+                .wrap_err("run mise bootstrap pull key --repo OWNER/REPO first")?;
+            key.github_id = self.deploy_key_id.or_else(|| {
+                pin.deploy_key
+                    .as_ref()
+                    .filter(|old| old.public_key == key.public_key)
+                    .and_then(|old| old.github_id)
+            });
+            pin.deploy_key = Some(key);
+        }
         pin.validate()?;
         // a run cannot act for an account this host does not have
         if let Some(user) = &pin.user {
@@ -447,6 +500,9 @@ impl BootstrapPullInstall {
             )?;
         }
 
+        if pin.deploy_key.is_some() {
+            check_install_flag(&pin.mise_bin, "--deploy-key", "a managed deploy key")?;
+        }
         let pin_toml = toml::to_string(&pin)?;
         let changes = previous
             .as_ref()
@@ -492,8 +548,13 @@ impl BootstrapPullInstall {
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
-        // what this pin kept must be what is pinned now, not what another
-        // install replaced while this one waited
+        // Recheck both the pin and the key under the lock. Removing or
+        // replacing an unused key leaves the pin snapshot unchanged.
+        if let Some(key) = &pin.deploy_key
+            && pull::deploy::DeployKey::load(&paths, &pin.repository)?.public_key != key.public_key
+        {
+            bail!("the deploy key does not match the pinned public key");
+        }
         if read_pin_bytes(&paths) != snapshot {
             bail!(
                 "{} changed while waiting for the run in progress; run install again",
@@ -728,11 +789,15 @@ impl PinUpdate {
                     self_update: false,
                     self_update_interval_secs: None,
                     allowed_signers_sha256: self.allowed_signers_sha256.clone(),
+                    deploy_key: None,
                     skip_signature_verification: self.skip_signature_verification,
                 }
             }
         };
         if let Some(repository) = self.repository {
+            if pin.repository != repository {
+                pin.deploy_key = None;
+            }
             pin.repository = repository;
         }
         if let Some(git_ref) = self.git_ref {
@@ -803,6 +868,11 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     [
         ("repository", old.repository.clone(), new.repository.clone()),
         ("ref", old.git_ref.clone(), new.git_ref.clone()),
+        (
+            "deploy_key",
+            format!("{:?}", old.deploy_key),
+            format!("{:?}", new.deploy_key),
+        ),
         ("env", env(&old.env), env(&new.env)),
         (
             "interval",
@@ -1155,6 +1225,17 @@ fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
 impl BootstrapPullUninstall {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
+        if let Some(name) = &self.deploy_key {
+            let url = pull::deploy::github_url(name)?;
+            if !paths.dir.is_dir() {
+                bail!("no pull directory in {}", paths.dir.display());
+            }
+            pull::create_dir(&paths)?;
+            let _lock = wait_for_runs(&paths, Some(UNINSTALL_WAIT))?;
+            let notice = pull::deploy::DeployKey::remove_unused(&paths, &url)?;
+            miseprintln!("Removed the local deploy key. {notice}");
+            return Ok(());
+        }
         // --purge deletes a whole directory, so it must be one that install
         // wrote, not a mistyped --dir
         if self.purge && paths.dir.exists() && !paths.pin().is_file() {
@@ -1174,6 +1255,12 @@ impl BootstrapPullUninstall {
         let _lock = Self::wait_for_idle(&paths)?;
         #[cfg(unix)]
         let _lock = Self::uninstall_service(&paths)?;
+        if let Ok(pin) = Pin::load(&paths)
+            && let Some(key) = pin.deploy_key
+            && let Ok(notice) = key.notice(&pin.repository)
+        {
+            miseprintln!("Removing the service does not revoke GitHub access. {notice}");
+        }
         if self.purge && paths.dir.exists() {
             remove_path(&paths.dir)?;
             info!("bootstrap pull: removed {}", paths.dir.display());
@@ -2167,6 +2254,9 @@ impl BootstrapPullStatus {
             miseprintln!("progress:    {}", progress.describe());
         }
         miseprintln!("repository:  {} ({})", pin.repository, pin.full_ref());
+        if let Some(key) = &pin.deploy_key {
+            miseprintln!("{}", key.notice(&pin.repository)?);
+        }
         miseprintln!(
             "{}",
             if pin.skip_signature_verification {
@@ -2326,6 +2416,7 @@ mod tests {
             user: Some("admin".to_string()),
             self_update: false,
             self_update_interval_secs: None,
+            deploy_key: None,
             skip_signature_verification: false,
             allowed_signers_sha256: "a".repeat(64),
         }
