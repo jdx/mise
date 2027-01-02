@@ -25,6 +25,7 @@ return function(hook)
   local path = versions[1].install_path
   assert(path:match("/artifact$"), path)
   assert(tools.versions("artifact[bin=other]")[1].install_path == path)
+  assert(tools.versions("nodejs[bin=other]")[1].install_path == path)
   assert(not os.getenv("PATH"):find(path .. "/bin", 1, true))
   assert(versions[2].requested_version == "999.8.7")
   assert(not versions[2].installed and versions[2].install_path == nil)
@@ -57,6 +58,7 @@ cat >mise.toml <<TOML
 [tool_alias]
 artifact = "github:example/artifact"
 [tools]
+"nodejs[bin=other]" = "path:$PWD/artifact"
 artifact = ["path:$PWD/artifact", "999.8.7"]
 "lookup-backend:tool" = "recommended"
 [bootstrap.packages]

@@ -133,7 +133,8 @@ async fn lookup_tool(name: &str) -> Result<Vec<vfox::BootstrapTool>> {
 
     let config = Config::get().await?;
     let tools = ToolsetBuilder::new().build_unresolved(&config)?;
-    let name = crate::args::strip_opts(&crate::backend::unalias_backend(name));
+    let key = crate::args::strip_opts(name);
+    let name = crate::backend::unalias_backend(&key);
     let Some((_, list)) = tools.versions.iter().find(|(ba, _)| ba.short == name) else {
         return Ok(Vec::new());
     };
