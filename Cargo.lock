@@ -223,6 +223,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -4076,9 +4077,9 @@ dependencies = [
 
 [[package]]
 name = "fnox-client"
-version = "1.59.0"
+version = "1.60.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d02aadbae0a4ef332c3bd448bbf2d3dfbe648ab836829dd9a5d75d748642874"
+checksum = "d5a34bc416a06f9cdf62e19193c23dcb6ef0c1f82a261aedf61d21405a29a958"
 dependencies = [
  "blake3",
  "indexmap 2.15.0",
@@ -9452,9 +9453,9 @@ dependencies = [
 
 [[package]]
 name = "packslip"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2339b865ae829716e687be2bb7d8bc2bbb9f426db055962f6954f9af7b611c5a"
+checksum = "f8d91389772b7e9333e3a45a24931f35d9e40fd8027347bb2c300f9dac36fe64"
 dependencies = [
  "base64 0.23.1",
  "blake2",
