@@ -225,12 +225,13 @@ fn explain(
             if !missing.is_empty() {
                 let dirs: Vec<_> = missing.iter().map(|dir| quote(dir)).collect();
                 lines.push(format!(
-                    "  {sudo}install -d -o root -g 0 -m 755 {}",
+                    "  {sudo}/usr/bin/install -d -o root -g 0 -m 755 {}",
                     dirs.join(" ")
                 ));
             }
             // macOS keeps the user's PATH under sudo, and Homebrew's
-            // directories belong to a user
+            // directories belong to a user. sudo finds its command there
+            // too, so the commands have full paths
             let path = if host.macos {
                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin "
             } else {
@@ -238,7 +239,7 @@ fn explain(
             };
             let quoted = quote(&dest);
             lines.push(format!(
-                "  curl -fsSL https://mise.run | {sudo}env {path}MISE_VERSION=v{this} MISE_INSTALL_PATH={quoted} MISE_INSTALL_HELP=0 sh"
+                "  curl -fsSL https://mise.run | {sudo}/usr/bin/env {path}MISE_VERSION=v{this} MISE_INSTALL_PATH={quoted} MISE_INSTALL_HELP=0 sh"
             ));
             lines.push(format!(
                 "\nCheck that root owns it with mode -rwxr-xr-x, and that it is {this}:\n\n  ls -l {quoted}\n  {quoted} --version"
@@ -334,12 +335,12 @@ mod tests {
         );
         for line in [
             format!(
-                "  sudo install -d -o root -g 0 -m 755 {} {}",
+                "  sudo /usr/bin/install -d -o root -g 0 -m 755 {} {}",
                 q("opt"),
                 q("opt/libexec")
             ),
             format!(
-                "  curl -fsSL https://mise.run | sudo env MISE_VERSION=v{version} MISE_INSTALL_PATH={} MISE_INSTALL_HELP=0 sh",
+                "  curl -fsSL https://mise.run | sudo /usr/bin/env MISE_VERSION=v{version} MISE_INSTALL_PATH={} MISE_INSTALL_HELP=0 sh",
                 quote(&dest)
             ),
             format!("  {} --version", quote(&dest)),
@@ -365,7 +366,10 @@ mod tests {
         host.macos = true;
         let message = message(&[base.join("mise")], &host);
         assert!(!message.contains("sudo"), "{message}");
-        assert!(message.contains("env PATH=/usr/bin:/bin:"), "{message}");
+        assert!(
+            message.contains("| /usr/bin/env PATH=/usr/bin:/bin:"),
+            "{message}"
+        );
         // the directory is there already, so its mode is left alone
         assert!(!message.contains("install -d"), "{message}");
     }
