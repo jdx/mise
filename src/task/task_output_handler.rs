@@ -671,8 +671,21 @@ impl OutputHandler {
         if let Some(o) = Settings::get().task.output {
             return o.style_with_raw(self.raw(task));
         }
-        // 4. defaults
-        if self.raw(task) || self.jobs() == 1 || self.is_linear {
+        // 4. Defaults. Raw and interactive tasks own the terminal. Otherwise
+        // the live display needs to clear its frame before printing each line,
+        // even when there is only one task.
+        if self.raw(task) {
+            return TaskOutput::Interleave;
+        }
+        #[cfg(unix)]
+        if mise_ui::terminal_host::enabled()
+            && !self.quiet(task)
+            && !Settings::get().ci
+            && !Settings::get().verbose
+        {
+            return TaskOutput::Prefix;
+        }
+        if self.jobs() == 1 || self.is_linear {
             TaskOutput::Interleave
         } else {
             TaskOutput::Prefix

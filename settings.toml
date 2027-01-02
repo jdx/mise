@@ -5196,7 +5196,7 @@ env = "MISE_TASK_MONOREPO_RESPECT_GITIGNORE"
 type = "Bool"
 
 [task.output]
-default_docs = "`interleave` when tasks run one at a time, otherwise `prefix`"
+default_docs = "`prefix` with live terminal progress or parallel tasks, otherwise `interleave`"
 description = "Default output style for `mise run`."
 docs = """
 How much mise prints is a separate choice: [`task.quiet`](#task.quiet),

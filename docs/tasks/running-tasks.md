@@ -362,11 +362,15 @@ field changed meaning; new fields can appear without one.
 
 ## Output
 
-When tasks run in parallel, mise labels each output line with the task name
-(`prefix`). When only one task can run at a time (a single task, a chain of
-dependencies, or `--jobs 1`), it prints output directly (`interleave`).
-[`run` groups](#output-in-run-groups) don't count toward this. Choose a
-style with `--output`, `MISE_TASK_OUTPUT`, the
+On a Unix terminal with [live progress](#shared-progress-on-unix), mise labels
+each output line with the task name (`prefix`), even for a single task.
+This lets mise redraw progress around warnings and other task output.
+
+Without the live display, mise uses `prefix` for parallel tasks and prints
+output directly (`interleave`) for a single task, a sequential chain, or
+`--jobs 1`. [`run` groups](#output-in-run-groups) don't count toward this
+choice. For a task that prompts, see [Interactive input](#interactive-input).
+Choose a style with `--output`, `MISE_TASK_OUTPUT`, the
 [`task.output`](/configuration/settings.html#task.output) setting, or a task's
 [`output`](/tasks/task-configuration.html#output) property:
 
@@ -404,11 +408,13 @@ compatible `hk check` under the task that started them. The same display
 works with `mise bootstrap`, including rolling remote applies. No separate
 clx executable is required.
 
-The automatic display keeps stdin, stdout and stderr connected to the
-terminal. With `--output prefix`, progress redraws around task output.
-When an interleaved task writes directly to the terminal, mise prints
-occasional snapshots of nested work so a redraw cannot erase the task's
-own lines. Raw and interactive tasks keep the terminal to themselves.
+For example, if your `build` task runs `cargo build` through a CLX-aware
+version of mbx, `mise run build` shows Cargo's progress as it compiles.
+The default `prefix` style reads task output through pipes. To let the task
+write directly to the terminal, run `mise run --output interleave build`.
+In this mode mise prints occasional snapshots of nested work so a redraw
+cannot erase the task's own lines. Raw and interactive tasks keep the
+terminal to themselves.
 Set `MISE_CLX=off` to opt out. Set `CLX_REX=1` for Rex status updates or
 `MISE_TERMINAL_PROGRESS=0` to disable terminal progress indicators.
 
@@ -416,7 +422,8 @@ When all three streams are noninteractive, CI gets plain updates and
 detected coding agents get a compact summary. A mix of terminal and
 redirected streams keeps the usual output. Explicit `MISE_CLX=auto`,
 `terminal`, `ci`, `agent` or `jsonl` runs the command under a supervisor
-that pipes its output. Use the default for commands that need a terminal.
+that pipes its output. For commands that need a terminal, use
+[`interactive = true`](#interactive-input) without a supervisor.
 
 To inspect a running task from another shell, choose a new snapshot file.
 
@@ -439,16 +446,18 @@ Without a host, keep using your usual output.
 mise picks the default style once per run, from the tasks you name and their
 dependencies, before any `run` step starts. Tasks started by
 `{ tasks = [...] }`, `{ task = ... }` and `{ parallel = [...] }` steps are not
-part of that choice. So `mise run ci` uses `interleave` here, although `lint` and
-`test` run at the same time: their lines are unlabelled and can mix, and both
-have stdin connected unless their [output must be redacted](#interactive-input).
+part of that choice. In this example `mise run ci` uses `prefix` with live
+terminal progress. Without it, the run defaults to `interleave` because
+`ci` is a single task. The lines from `lint` and `test` can then mix, and
+both tasks have stdin connected unless their
+[output must be redacted](#interactive-input).
 
 ```toml
 [tasks.ci]
 run = [{ task = "fmt" }, { tasks = ["lint", "test"] }]
 ```
 
-To label their lines, run `mise run --output prefix ci`, set
+To always label their lines, run `mise run --output prefix ci`, set
 [`task.output`](/configuration/settings.html#task.output) for the project, or set
 `output = "prefix"` on `lint` and `test`. `output` on `ci` does not apply to the
 named tasks it starts, but `{ parallel = [...] }` scripts are part of `ci` and do
@@ -529,12 +538,11 @@ their runs leave no log (and remove the one an earlier run left).
 
 ## Interactive input
 
-Unless a task is `interactive` or `raw`, stdin is connected only with
-`interleave` output: the default for a single task, a sequential chain, or
-`--jobs 1` (including the tasks their [`run` groups](#output-in-run-groups)
-start), or when you pass `--output interleave`. With other output styles,
-including `prefix`, the default when tasks run in parallel, stdin is not
-connected. It is also not connected when output must be redacted: when the task
+The default live display uses `prefix`, which disconnects task stdin.
+For a single run, use `mise run --output interleave <task>` to connect
+stdin. Outside `interactive` and `raw` tasks, only `interleave` connects
+stdin, and only when output does not need redaction. For example, mise
+disconnects stdin when the task
 receives [secrets](/tasks/task-configuration.html#secrets), or when the config
 marks a value for [redaction](/environments/secrets/#redaction) with
 `redact = true` or `redactions`.
