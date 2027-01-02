@@ -180,9 +180,13 @@ impl Outdated {
         };
         // Naming tools leaves everything else alone.
         let sweep = self.tool.is_empty();
+        let plugins = super::bootstrap::named_plugins(&config, &self.tool)?;
+        if !plugins.is_empty() {
+            self.tool.clear();
+        }
         let mut tasks = TaskCheck::default();
         let mut named = NamedTools::default();
-        if self.include_task_tools {
+        if self.include_task_tools && plugins.is_empty() {
             let mut tools = declared_tools::task_tools(&config, scope).await?;
             let effective = builder().build_unresolved(&config)?;
             let configured = effective.versions.keys().map(|ba| ba.as_ref());
@@ -201,7 +205,7 @@ impl Outdated {
             self.tool = named.tools;
         }
         // Nothing of `[tools]` is looked up when only the tools of tasks are named.
-        let mut ts = if named.only_tasks() {
+        let mut ts = if named.only_tasks() || !plugins.is_empty() {
             Toolset::default()
         } else {
             builder().with_args(&self.tool).build(&config).await?
@@ -322,13 +326,13 @@ impl Outdated {
         } else {
             Default::default()
         };
-        let plugins = if sweep {
+        let plugins = if sweep || !plugins.is_empty() {
             let global = match scope {
                 ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
                 ConfigScope::LocalOnly => Some(false),
                 ConfigScope::All => None,
             };
-            crate::cli::bootstrap::plugin_updates(&config, global, self.bump).await?
+            crate::cli::bootstrap::plugin_updates(&config, global, self.bump, &plugins).await?
         } else {
             Default::default()
         };

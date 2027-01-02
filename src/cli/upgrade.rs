@@ -689,10 +689,14 @@ impl Upgrade {
     /// on the runs that move skills, except those that open a pull request: the
     /// installed plugin is shared, and could not be put back. Returns how many moved, or would have,
     /// and the ones that failed.
-    async fn upgrade_plugins(&self, config: &Arc<Config>) -> Result<(usize, Vec<String>)> {
+    async fn upgrade_plugins(
+        &self,
+        config: &Arc<Config>,
+        names: &[String],
+    ) -> Result<(usize, Vec<String>)> {
         let mut upgraded = 0;
         let mut failed = vec![];
-        if !self.tool.is_empty()
+        if (!self.tool.is_empty() && names.is_empty())
             || self.interactive
             || self.vulnerable
             || self.for_auto_update
@@ -700,6 +704,9 @@ impl Upgrade {
             || self.skip_plugins
             || self.pr
         {
+            if !names.is_empty() {
+                jdx_err::bail!("this upgrade mode does not support bootstrap plugins");
+            }
             return Ok((upgraded, failed));
         }
         let global = match self.scope() {
@@ -707,7 +714,8 @@ impl Upgrade {
             ConfigScope::LocalOnly => Some(false),
             ConfigScope::All => None,
         };
-        let checked = crate::cli::bootstrap::plugin_updates(config, global, self.bump).await?;
+        let checked =
+            crate::cli::bootstrap::plugin_updates(config, global, self.bump, names).await?;
         failed.extend(checked.unchecked);
         for update in checked.updates {
             let change = format!(
@@ -1046,6 +1054,22 @@ impl Upgrade {
         } else {
             Config::get().await?
         };
+        let names = super::bootstrap::named_plugins(&config, &self.tool)?;
+        if !names.is_empty() {
+            if !self.exclude.is_empty() || self.include_task_tools {
+                jdx_err::bail!(
+                    "plugin selectors cannot be combined with --exclude or --include-task-tools"
+                );
+            }
+            let (count, failed) = self.upgrade_plugins(&config, &names).await?;
+            if !failed.is_empty() {
+                jdx_err::bail!("could not upgrade plugins: {}", failed.join(", "));
+            }
+            if self.dry_run_code && count > 0 {
+                return Err(exit::request(1));
+            }
+            return Ok(());
+        }
         if self.include_task_tools {
             return Box::pin(self.upgrade_with_task_tools(config)).await;
         }
@@ -1164,7 +1188,7 @@ impl Upgrade {
             crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let skills = self.upgrade_skills(&mut config).await?;
-        let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config).await?;
+        let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config, &[]).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())

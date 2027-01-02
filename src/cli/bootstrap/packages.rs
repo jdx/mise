@@ -439,6 +439,38 @@ pub(in crate::cli) struct PluginUpdates {
     pub(in crate::cli) unchecked: Vec<String>,
 }
 
+/// A plugin-only request must never become an empty tool list (an upgrade of everything).
+pub(in crate::cli) fn named_plugins(
+    config: &Config,
+    args: &[crate::args::ToolArg],
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for arg in args {
+        if let Some(name) = arg.short.strip_prefix("plugin:") {
+            // A backend plugin can itself be called "plugin". Preserve an
+            // explicitly configured tool with that prefix.
+            if config
+                .config_files
+                .values()
+                .any(|file| file.declared_tool_names().contains(&arg.short))
+            {
+                if system::plugin_declarations_from_config(config).contains_key(name) {
+                    bail!("{} names both a tool and a bootstrap plugin", arg.short);
+                }
+                continue;
+            }
+            if name.is_empty() || arg.version.is_some() || arg.ba.opts.is_some() {
+                bail!("use plugin:<name> without a version or options");
+            }
+            names.push(name.to_owned());
+        }
+    }
+    if !names.is_empty() && names.len() != args.len() {
+        bail!("select bootstrap plugins separately from tools");
+    }
+    Ok(names)
+}
+
 /// The installed plugins with a `version` that declare `global` config or
 /// not, as asked, and are behind the newest tag they select. With `bump`, the
 /// newest tag of all counts, and moves `version`. Plugins that locked mode
@@ -447,12 +479,26 @@ pub(in crate::cli) async fn plugin_updates(
     config: &Arc<Config>,
     global: Option<bool>,
     bump: bool,
+    names: &[String],
 ) -> Result<PluginUpdates> {
     let mut result = PluginUpdates::default();
-    if !Settings::get().experimental_enabled(&PLUGIN_VERSIONS) {
+    if !names.is_empty() {
+        Settings::get().ensure_experimental(mise_config::experimental::PLUGIN_VERSIONS.what)?;
+    } else if !Settings::get().experimental_enabled(&PLUGIN_VERSIONS) {
         return Ok(result);
     }
-    for (name, declared) in system::plugin_declarations_from_config(config) {
+    let declarations = system::plugin_declarations_from_config(config);
+    for name in names {
+        if !declarations.get(name).is_some_and(|d| {
+            d.version.is_some() && global.is_none_or(|g| g == is_global_config(&d.config))
+        }) {
+            bail!("plugin:{name} is not configured with a version in this scope");
+        }
+    }
+    for (name, declared) in declarations {
+        if !names.is_empty() && !names.contains(&name) {
+            continue;
+        }
         let Some(spec) = declared.version.clone() else {
             continue;
         };

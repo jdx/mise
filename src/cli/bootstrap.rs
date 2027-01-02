@@ -63,7 +63,7 @@ use macos::{BootstrapLaunchdCompat, BootstrapMacos, BootstrapMacosDefaultsCompat
 use packages::{
     BootstrapPackages, BootstrapPackagesCommands, BootstrapPlugins, apply_bootstrap_plugins,
 };
-pub(in crate::cli) use packages::{plugin_updates, upgrade_plugin};
+pub(in crate::cli) use packages::{named_plugins, plugin_updates, upgrade_plugin};
 use parts::{
     BootstrapPart, BootstrapPartArg, bootstrap_part_name, bootstrap_prediction_has_skipped_change,
     warn_legacy_part_aliases,
