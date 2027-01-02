@@ -8,6 +8,8 @@
 MISE="$(command -v mise)"
 export CALLS="$PWD/calls"
 unset CARGO_TARGET_DIR
+# `cd` prints the directory it finds through CDPATH.
+export CDPATH=.
 
 mkdir -p repo/scripts repo/completions repo/man/man1 repo/docs/cli installed stubs
 cp "$ROOT/tasks.toml" repo/tasks.toml

@@ -15,6 +15,6 @@ if [[ ! -f $worktree_mise_dir/mise || ! -x $worktree_mise_dir/mise ]]; then
 	echo "No mise build at '$worktree_mise_dir/mise'. Run 'mise run build' first. An installed mise is not used here, because it would generate the files of its own version." >&2
 	exit 1
 fi
-worktree_mise_dir="$(cd "$worktree_mise_dir" && pwd)"
+worktree_mise_dir="$(unset CDPATH && cd -- "$worktree_mise_dir" && pwd)"
 export PATH="$worktree_mise_dir:$PATH"
 unset worktree_mise_dir

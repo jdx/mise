@@ -195,8 +195,6 @@ set -euo pipefail
 source scripts/use-worktree-mise.sh
 mise render-help
 '''
-# Called by its path, so this never runs an installed mise either.
-run_windows = '"{{ get_env(name="CARGO_TARGET_DIR", default="target") }}/debug/mise.exe" render-help'
 
 ["render:llms"]
 description = 'Generate docs/public/llms.txt and the mise.toml reference as Markdown (docs for AI agents)'
