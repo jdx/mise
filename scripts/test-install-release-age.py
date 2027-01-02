@@ -406,7 +406,7 @@ class DownloadSourceTests(unittest.TestCase):
         return tarball, hashlib.sha256(tarball.read_bytes()).hexdigest()
 
     def install(self, version="2026.1.0", fail_urls=(), flaky_urls=(), other_asset_sum_urls=(),
-                tampered_mirror=False, broken_archive=False, existing=None, **variables):
+                tampered_mirror=False, broken_archive=False, existing=None, prelude="", **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             asset = f"mise-v{version}-linux-x64.tar.gz"
@@ -445,7 +445,7 @@ class DownloadSourceTests(unittest.TestCase):
                 env[name] = f"{digest}  ./{asset}"
             env.update(variables)
             result = subprocess.run(
-                ["sh", "-c", SCRIPT + "\n" + self.CURL_STUB],
+                ["sh", "-c", SCRIPT + "\n" + prelude + self.CURL_STUB],
                 env=env, text=True, capture_output=True, check=False,
             )
             installed = (tmp / "bin/mise").exists()
@@ -521,10 +521,21 @@ class DownloadSourceTests(unittest.TestCase):
         self.assert_installed(result, installed)
         self.assertEqual(self.files, {"mise": ("#!/bin/sh\necho 2026.1.0\n", 0o755)})
 
-    def test_failed_extraction_keeps_existing_mise(self):
-        result, urls, installed = self.install(existing="2025.1.0", broken_archive=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.files, {"mise": ("#!/bin/sh\necho 2025.1.0\n", 0o755)})
+    def test_failed_install_keeps_existing_mise(self):
+        for case, kwargs in [
+            ("download fails", dict(fail_urls=[MIRROR + "/v{v}/{a}", GITHUB + "/v{v}/{a}"])),
+            ("wrong checksum", dict(SUM="0" * 64)),
+            ("broken archive", dict(broken_archive=True)),
+            # as on a full disk: the copy stops halfway
+            ("copy fails", dict(prelude='mv() { for to; do :; done; echo partial >"$to"; return 1; }')),
+            ("rename fails", dict(
+                prelude='mv() { case "$3" in */mise) return 1 ;; *) command mv "$@" ;; esac; }')),
+        ]:
+            with self.subTest(case=case):
+                result, urls, installed = self.install(existing="2025.1.0", **kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(
+                    self.files, {"mise": ("#!/bin/sh\necho 2025.1.0\n", 0o755)}, result.stderr)
 
     def test_both_hosts_fail(self):
         result, urls, installed = self.install(
