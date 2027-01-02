@@ -241,11 +241,17 @@ skips_mise local-settings which-one
 runs_node local-settings 22.0.0
 # Corepack can add its commands to the Node.js install without a reshim, before or after one.
 cp "$(command -v bash)" src/jq-1.0.0/bin/pnpm
+# A variable can enable another reader of a version file for one command.
+cp "$(command -v bash)" src/jq-1.0.0/bin/bun
+echo '{}' >local-settings/package.json
+mise trust -q local-settings
+mise -C local-settings env >/dev/null
 mise reshim --force
 goes_through_mise local-settings pnpm
+goes_through_mise local-settings bun
 cp "$(command -v bash)" src/node-22.0.0/bin/pnpm
 assert_contains "cd local-settings && pnpm -c 'echo \"\$BASH\"'" "/22.0.0/"
-rm src/jq-1.0.0/bin/pnpm src/node-22.0.0/bin/pnpm
+rm src/jq-1.0.0/bin/{bun,pnpm} src/node-22.0.0/bin/pnpm
 mise reshim --force
 # Running mise there and a full rebuild say the same.
 mise -C local-settings env >/dev/null

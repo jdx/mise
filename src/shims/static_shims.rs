@@ -403,13 +403,15 @@ impl ProjectUse {
     ) -> Self {
         let mut project = Self::at(cf.get_path());
         let is_version_file = matches!(cf.source(), ToolSource::IdiomaticVersionFile(_));
+        if is_version_file {
+            project.add_version_file_readers(cf.get_path());
+        }
         for request in requests {
             let ba = installed_as(request);
             project.add_tool(&ba);
             // The same as `version_file` says of it before it is loaded.
             if is_version_file {
                 project.any |= is_path_version(&request.version());
-                project.add_corepack(&ba.short);
                 project.version_file_tools.insert(ba.short.clone());
             }
             match request.lazy_bins() {
@@ -479,8 +481,7 @@ impl ProjectUse {
     /// those of its project, if they loaded.
     fn version_file(path: &Path, settings: Option<&IdiomaticVersionFileSettings>) -> Self {
         let mut project = Self::at(path);
-        // Every tool, enabled or not. Settings can change with no reshim to notice it.
-        let tools = config_file::registry_tools_reading(path);
+        let tools = project.add_version_file_readers(path);
         project.any = tools.is_empty()
             // `cargo install` adds commands outside the install.
             || tools.contains("rust")
@@ -491,20 +492,24 @@ impl ProjectUse {
             })
             // The commands of such a version are not in an installs directory.
             || file::read_config_to_string(path).map_or(true, |text| text.contains("path:"));
-        for tool in &tools {
-            project.add_tool(&BackendArg::from(*tool));
-            project.add_corepack(tool);
-            project.version_file_tools.insert(tool.to_string());
-        }
+        project
+            .version_file_tools
+            .extend(tools.iter().map(|tool| tool.to_string()));
         project
     }
 
-    /// Add the commands that `tool` can gain from Corepack, if it is Node.js.
-    fn add_corepack(&mut self, tool: &str) {
-        if tool == "node" {
+    /// Add the registry tools that can read the version file at `path`, enabled or not: a
+    /// variable can enable one for a single command, which no script or reshim notices.
+    fn add_version_file_readers(&mut self, path: &Path) -> BTreeSet<&'static str> {
+        let tools = config_file::registry_tools_reading(path);
+        for tool in &tools {
+            self.add_tool(&BackendArg::from(*tool));
+        }
+        if tools.contains("node") {
             self.commands
                 .extend(COREPACK_BINS.iter().map(|bin| bin.to_string()));
         }
+        tools
     }
 
     /// Add those of `names` that an install of one of its tools has now. A package manager can
@@ -579,7 +584,7 @@ fn path_alias_names(aliases: &AliasMap) -> impl Iterator<Item = String> + '_ {
 
 /// Leave every command to mise where a version file may name an alias of a `path:` version, which
 /// another config of the project has, or global config as the loaded `config` says.
-pub(super) fn apply_path_aliases(projects: &mut [ProjectUse], config: Option<&Config>) {
+pub(super) fn apply_path_aliases(projects: &mut Vec<ProjectUse>, config: Option<&Config>) {
     if projects.iter().all(|p| p.version_file_tools.is_empty()) {
         return;
     }
@@ -595,15 +600,27 @@ pub(super) fn apply_path_aliases(projects: &mut [ProjectUse], config: Option<&Co
         .filter(|project| !project.path_aliases.is_empty())
         .map(|project| (project.dir.clone(), project.path_aliases.clone()))
         .collect();
-    for project in projects {
+    let mut below = vec![];
+    for project in projects.iter_mut() {
         let tools = &project.version_file_tools;
-        // A config in a directory below applies there, where the version file does as well.
-        project.any |= !tools.is_disjoint(&global)
-            || aliased.iter().any(|(dir, names)| {
-                !tools.is_disjoint(names)
-                    && (dir.starts_with(&project.dir) || project.dir.starts_with(dir))
-            });
+        let mut any = !tools.is_disjoint(&global);
+        for (dir, _) in aliased
+            .iter()
+            .filter(|(_, names)| !tools.is_disjoint(names))
+        {
+            if project.dir.starts_with(dir) {
+                any = true;
+            } else if dir.starts_with(&project.dir) {
+                // The version file applies there too, but the alias only there.
+                below.push(ProjectUse {
+                    any: true,
+                    ..ProjectUse::in_dir(dir)
+                });
+            }
+        }
+        project.any |= any;
     }
+    projects.extend(below);
 }
 
 /// Whether a plugin may provide `tool`, so that the registry does not tell which version files it
@@ -1555,22 +1572,19 @@ mod tests {
     }
 
     /// What a version file `name` holding `text` says, with the tools `enabled`.
-    /// `aliases` are the tools that `mise.toml` in a subdirectory has aliases for.
+    /// `aliases` are the tools that `mise.toml` next to it has aliases for.
     fn version_file(name: &str, text: &str, enabled: &[&str], aliases: &[&str]) -> ProjectUse {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(name);
         file::write(&path, text).unwrap();
+        let project = ProjectUse::version_file(&path, Some(&version_settings(enabled)));
         let other = ProjectUse {
             path_aliases: aliases.iter().map(|tool| tool.to_string()).collect(),
-            ..ProjectUse::in_dir(&tmp.path().join("sub"))
+            ..ProjectUse::in_dir(&project.dir)
         };
-        let project = ProjectUse::version_file(&path, Some(&version_settings(enabled)));
-        let mut projects = [project, other];
-        // Where the temporary directory is a link, only the existing one is resolved.
-        projects[1].dir = projects[0].dir.join("sub");
+        let mut projects = vec![project, other];
         apply_path_aliases(&mut projects, None);
-        let [project, _] = projects;
-        project
+        projects.swap_remove(0)
     }
 
     #[test]
@@ -1615,6 +1629,32 @@ mod tests {
         assert!(ProjectUse::version_file(&path, Some(&version_settings(&["node"]))).any);
         file::write(&path, "20\n").unwrap();
         assert!(ProjectUse::version_file(&path, None).any);
+    }
+
+    #[test]
+    fn an_alias_below_a_version_file_applies_only_there() {
+        let aliased = |dir: &str| ProjectUse {
+            dir: dir.into(),
+            path_aliases: BTreeSet::from(["node".to_string()]),
+            ..Default::default()
+        };
+        let any = |others: Vec<ProjectUse>| {
+            let mut projects = vec![ProjectUse {
+                dir: "/work".into(),
+                version_file_tools: BTreeSet::from(["node".to_string()]),
+                ..Default::default()
+            }];
+            projects.extend(others);
+            apply_path_aliases(&mut projects, None);
+            projects
+                .into_iter()
+                .filter(|project| project.any)
+                .map(|project| project.dir)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(any(vec![aliased("/work/a")]), [PathBuf::from("/work/a")]);
+        assert_eq!(any(vec![aliased("/")]), [PathBuf::from("/work")]);
+        assert!(any(vec![aliased("/other")]).is_empty());
     }
 
     #[test]
