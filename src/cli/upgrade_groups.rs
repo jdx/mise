@@ -2354,6 +2354,7 @@ async fn run_group(
                 false => vec![],
             },
             resolved,
+            takes_packages: !claims.providers.is_empty(),
         };
         match publish(ctx, name, group, job, kind).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
@@ -2409,6 +2410,7 @@ async fn run_group(
             retire,
             carries: published.clone(),
             resolved,
+            takes_packages: !claims.providers.is_empty(),
         };
         match publish(ctx, name, group, job, kind).await {
             Ok(Outcome::LeftAlone) => status.left_alone = true,
@@ -2844,6 +2846,8 @@ struct Kind {
     carries: Vec<String>,
     /// Close it, as nothing in the group has an advisory any more.
     resolved: bool,
+    /// The group takes packages too, also when none of them has an update.
+    takes_packages: bool,
 }
 
 /// Opens or updates `job`'s pull request, or closes it once it is stale, or as
@@ -2931,7 +2935,7 @@ async fn publish_job(
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty() || !job.task_tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
-    let is_mixed = !job.packages.is_empty();
+    let is_mixed = kind.takes_packages;
     let branch = job.branch.clone();
     let rebase = ctx
         .rebase

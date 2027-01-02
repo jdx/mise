@@ -1548,3 +1548,34 @@ assert_fail_contains "mise upgrade --pr 2>&1" "could not check sameage for updat
 assert_contains "git -C \"$REMOTE\" show partial-tasks/tools:mise.toml" 'tools.dummy = "2.0.0"'
 assert_contains "git -C \"$REMOTE\" show partial-tasks/tools:mise.toml" 'tools.sameage = "prefix:99"'
 assert_empty "git status --porcelain"
+
+# A group that takes packages too opens nothing, also while none of those has an update.
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[tools]
+dummy = "prefix:99"
+sameage = "1.0.0"
+
+[upgrade_prs]
+branch_prefix = "partial-mixed/"
+
+[upgrade_prs.groups.both]
+tools = ["*"]
+github-actions = ["*"]
+bump = true
+TOML
+git add -A
+git commit -qm "tools and packages in one group"
+git push -q -f "$REMOTE" HEAD:main
+assert_fail_contains "CHECKOUT=v5 mise upgrade --pr 2>&1" "could not check dummy for updates"
+assert_empty "git -C \"$REMOTE\" branch --list 'partial-mixed/*'"
+assert_empty "git status --porcelain"
+# Without the one that cannot be checked, it opens its pull request.
+sed -i.bak 's/prefix:99/1.0.0/' mise.toml
+rm mise.toml.bak
+git commit -qam "a version that exists"
+git push -q -f "$REMOTE" HEAD:main
+assert_succeed "CHECKOUT=v5 mise upgrade --pr"
+assert_contains "git -C \"$REMOTE\" show partial-mixed/both:mise.toml" 'sameage = "2.0.0"'
