@@ -3346,7 +3346,12 @@ On Linux and macOS. Both screens must be visible to the operator. The first appr
         flag --repo help="Fetch this GitHub repository, skipping the source questions" conflicts=--local {
             arg "<OWNER/REPO>"
         }
-        flag --branch help="Fetch a branch or tag. Defaults to main for recurring pulls and the repository default branch for one-time setup." requires=--repo {
+        flag --branch help="Fetch a branch or tag" requires=--repo {
+            long_help #"""
+Fetch a branch or tag
+
+One-time setup follows the repository default branch. Recurring pulls default to main and treat short names as branches. For a tag with --pull, use the full ref, such as refs/tags/live.
+"""#
             arg <REF>
         }
         flag --local help="Receive a local snapshot, skipping the source questions"

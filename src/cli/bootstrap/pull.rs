@@ -627,7 +627,14 @@ impl BootstrapPullInstall {
             format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
             0o644,
         )?;
-        pull::remove_stale_signers(&paths, &pin)?;
+        let after_pin = |result: Result<()>| {
+            if self.review {
+                result.wrap_err_with(|| review_recovery(&pin, &paths))
+            } else {
+                result
+            }
+        };
+        after_pin(pull::remove_stale_signers(&paths, &pin))?;
         // only once the new pin is in place: if writing it failed, the old
         // repository keeps its last good commit and its rewind check. If
         // this fails instead, the checkout's origin no longer matches the
@@ -644,11 +651,11 @@ impl BootstrapPullInstall {
             );
             // the state goes first, so whatever is left behind is a checkout
             // whose origin the next install sees is not the pinned one
-            remove_path(&paths.state())?;
+            after_pin(remove_path(&paths.state()))?;
             // the old repository's record would report a commit this host
             // no longer follows
-            remove_path(&paths.last_applied())?;
-            remove_path(&paths.checkout())?;
+            after_pin(remove_path(&paths.last_applied()))?;
+            after_pin(remove_path(&paths.checkout()))?;
         }
         match &changes {
             Some(changes) if changes.is_empty() => {
@@ -681,13 +688,15 @@ impl BootstrapPullInstall {
             );
             return Ok(());
         }
-        if let Err(error) = install_service(&pin, &paths) {
-            if self.review {
-                return Err(error).wrap_err(review_recovery(&paths));
-            }
-            return Err(error);
+        after_pin(install_service(&pin, &paths))?;
+        if self.review {
+            miseprintln!(
+                "Check on it with {}",
+                review_command(&pin, &paths, "status")
+            );
+        } else {
+            miseprintln!("Check on it with `mise bootstrap pull status`");
         }
-        miseprintln!("Check on it with `mise bootstrap pull status`");
         Ok(())
     }
 }
@@ -957,11 +966,19 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
     .collect()
 }
 
-fn review_recovery(paths: &Paths) -> String {
-    let dir = paths.dir.to_string_lossy();
-    let dir = shell_words::quote(&dir);
+fn review_command(pin: &Pin, paths: &Paths, action: &str) -> String {
     format!(
-        "the new pin was written but service installation failed. Inspect the installation with\n  sudo mise bootstrap pull status --dir {dir}\nTo discard this installation before retrying setup, delete all pull state in that directory with\n  sudo mise bootstrap pull uninstall --purge --dir {dir}"
+        "sudo {} bootstrap pull {action} --dir {}",
+        shell_words::quote(&pin.mise_bin.to_string_lossy()),
+        shell_words::quote(&paths.dir.to_string_lossy())
+    )
+}
+
+fn review_recovery(pin: &Pin, paths: &Paths) -> String {
+    let status = review_command(pin, paths, "status");
+    let purge = review_command(pin, paths, "uninstall --purge");
+    format!(
+        "the new pin was written but installation did not finish. Inspect the installation with\n  {status}\nTo discard this installation before retrying setup, delete all pull state in that directory with\n  {purge}"
     )
 }
 
@@ -2560,7 +2577,15 @@ mod tests {
     #[test]
     fn review_recovery_targets_the_selected_directory() {
         let paths = Paths::new("/srv/pull config".into());
-        let message = review_recovery(&paths);
+        let mut pin = pinned();
+        pin.mise_bin = "/opt/mise tools/mise".into();
+        let message = review_recovery(&pin, &paths);
+        assert_eq!(
+            message
+                .matches("sudo '/opt/mise tools/mise' bootstrap")
+                .count(),
+            2
+        );
         assert!(message.contains("pull status --dir '/srv/pull config'"));
         assert!(message.contains("pull uninstall --purge --dir '/srv/pull config'"));
     }

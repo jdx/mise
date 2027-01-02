@@ -13,7 +13,11 @@ pub(super) struct Setup {
     /// Fetch this GitHub repository, skipping the source questions
     #[usage(long, value_name = "OWNER/REPO", conflicts = "local")]
     repo: Option<String>,
-    /// Fetch a branch or tag. Defaults to main for recurring pulls and the repository default branch for one-time setup.
+    /// Fetch a branch or tag
+    ///
+    /// One-time setup follows the repository default branch. Recurring pulls
+    /// default to main and treat short names as branches. For a tag with
+    /// --pull, use the full ref, such as refs/tags/live.
     #[usage(long, requires = "repo", value_name = "REF")]
     branch: Option<String>,
     /// Receive a local snapshot, skipping the source questions
