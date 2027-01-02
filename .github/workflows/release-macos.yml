@@ -1,0 +1,263 @@
+# Builds, signs and notarizes the macOS binaries of a release before it is confirmed,
+# so that its tag build only has to check them. release-plz.yml calls this from main,
+# so a release branch can't change what runs here. release.yml takes the result with
+# scripts/release-prebuilt.sh, and builds from source if there is none.
+#
+# No job here can fail a release. If one fails, the tag build warns and compiles.
+#
+# Nothing here publishes anything. Like all artifacts of a public repository, the files
+# can be downloaded by anybody who is signed in to GitHub, so they are named
+# `unreleased-` and deleted after a few days.
+#
+# The jobs with the Developer ID key run only scripts from main. They never compile the
+# release commit and never run what they sign.
+name: release-macos
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: Release branch, such as release/2026.12.25
+        required: true
+        type: string
+      commit:
+        description: Full hash of the release commit
+        required: true
+        type: string
+      tag:
+        description: Tag that the release will get
+        required: true
+        type: string
+    secrets:
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12:
+        required: false
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS:
+        required: false
+      APPLE_API_KEY_P8:
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER_ID:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MBX_DISABLE: "1"
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Only a version bump on top of reviewed code is signed without a confirmation.
+  check:
+    name: check commit
+    if: github.repository == 'jdx/mise' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: check
+        env:
+          BRANCH: ${{ inputs.branch }}
+          COMMIT: ${{ inputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -o pipefail
+          refuse() {
+            echo "::warning title=macOS isn't built early::$1. The tag build will build it from source."
+            exit 0
+          }
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ && $BRANCH == "release/${TAG#v}" && $TAG =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]] ||
+            refuse "unexpected release $BRANCH, $TAG, $COMMIT"
+          git fetch origin "refs/heads/$BRANCH"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$COMMIT" ]] || refuse "$BRANCH isn't at $COMMIT any more"
+          answer="$(python3 scripts/check-release-commit.py "$COMMIT" HEAD 2>&1)" || refuse "$answer"
+          echo "$answer"
+          git show "$COMMIT:scripts/build-tarball.sh" | grep MISE_MACOS_STEP >/dev/null ||
+            refuse "$COMMIT is from before macOS was built in steps"
+          echo "allowed=true" >>"$GITHUB_OUTPUT"
+
+  helpers:
+    name: build embedded apps
+    continue-on-error: true
+    needs: check
+    if: needs.check.outputs.allowed == 'true'
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build the apps for both architectures
+        env:
+          MISE_MACOS_STEP: helpers
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup run stable scripts/build-tarball.sh "$target"
+            tar -cf "helpers-$target.tar" -C dist/helpers mise-notify.app mise-enclave.app
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unreleased-unsigned-macos-helpers
+          path: helpers-*.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  sign-helpers:
+    name: sign embedded apps
+    continue-on-error: true
+    needs: helpers
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    # Empty, so none, until the environment exists. See docs/contributing.md.
+    environment: ${{ vars.MACOS_SIGNING_ENVIRONMENT }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unreleased-unsigned-macos-helpers
+          path: unsigned
+      - uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        with:
+          p12-file-base64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12 }}
+          p12-password: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
+      - name: Sign the apps
+        run: |
+          mkdir signed
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir "$target"
+            tar -xf "unsigned/helpers-$target.tar" -C "$target"
+            scripts/sign-macos.sh helpers "$target"
+            scripts/verify-macos.sh helpers "$target"
+            tar -cf "signed/helpers-$target.tar" -C "$target" mise-notify.app mise-enclave.app
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unreleased-signed-macos-helpers
+          path: signed/helpers-*.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  build:
+    name: build ${{ matrix.name }}
+    continue-on-error: true
+    needs: sign-helpers
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep this the same as build-tarball-macos in release.yml.
+        include:
+          - name: macos-x64
+            target: x86_64-apple-darwin
+          - name: macos-arm64
+            target: aarch64-apple-darwin
+            pgo: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unreleased-signed-macos-helpers
+          path: ${{ runner.temp }}/signed
+      - name: Unpack the signed apps
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir "$RUNNER_TEMP/helpers"
+          tar -xf "$RUNNER_TEMP/signed/helpers-$TARGET.tar" -C "$RUNNER_TEMP/helpers"
+          echo "MISE_MACOS_HELPERS_DIR=$RUNNER_TEMP/helpers" >>"$GITHUB_ENV"
+      - name: Setup Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - name: Install llvm-tools (PGO)
+        if: matrix.pgo
+        run: rustup component add --toolchain stable llvm-tools
+      - name: build ${{ matrix.target }}
+        uses: jdx/workflows/retry@v1
+        env:
+          MISE_MACOS_STEP: compile
+          MISE_PGO: ${{ matrix.pgo || '' }}
+        with:
+          timeout_minutes: 280
+          max_attempts: 3
+          command: rustup run stable scripts/build-tarball.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unreleased-unsigned-${{ matrix.target }}
+          path: dist/unsigned-mise.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  sign:
+    name: sign ${{ matrix.name }}
+    continue-on-error: true
+    # One architecture can be ready without the other.
+    needs: [sign-helpers, build]
+    if: ${{ !cancelled() && needs.sign-helpers.result == 'success' }}
+    runs-on: namespace-profile-endev-macos-arm64;github.run-id=${{ github.run_id }};job.priority=2
+    environment: ${{ vars.MACOS_SIGNING_ENVIRONMENT }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-x64
+            target: x86_64-apple-darwin
+          - name: macos-arm64
+            target: aarch64-apple-darwin
+    env:
+      COMMIT: ${{ inputs.commit }}
+      NAME: mise-${{ inputs.tag }}-${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unreleased-unsigned-${{ matrix.target }}
+          path: unsigned
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unreleased-signed-macos-helpers
+          path: signed
+      - uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        with:
+          p12-file-base64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12 }}
+          p12-password: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
+      - name: Sign and notarize
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          mkdir helpers
+          tar -xf "signed/helpers-$TARGET.tar" -C helpers
+          scripts/sign-macos.sh binary unsigned/unsigned-mise.tar helpers "$NAME" "$COMMIT" out
+      - name: Check the result as the tag build will
+        run: scripts/verify-macos.sh out "$NAME" "$COMMIT" "$TARGET"
+      # release-prebuilt.sh looks for this name.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unreleased-${{ matrix.target }}-${{ inputs.commit }}
+          path: out
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3

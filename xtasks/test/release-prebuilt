@@ -2,4 +2,5 @@
 #MISE description="Test the selection of prebuilt release binaries"
 set -euo pipefail
 
-exec bash scripts/test-release-prebuilt.sh
+bash scripts/test-release-prebuilt.sh
+exec python3 -B scripts/test-check-release-commit.py

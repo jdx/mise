@@ -123,6 +123,25 @@ jobs:
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
 
+  # Takes about an hour, and the checks take two. Nothing waits for this: release.yml
+  # builds macOS from source if it isn't ready or has failed.
+  macos:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      branch: ${{ inputs.branch }}
+      commit: ${{ needs.plan.outputs.commit }}
+      tag: ${{ needs.plan.outputs.tag }}
+    secrets:
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12 }}
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+
   # The confirmation covers everything after it too, because the rest starts from
   # the tag and the published release.
   publish:
@@ -218,7 +237,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # release.yml builds everything again and may wait for SignPath.
+      # release.yml builds what wasn't built before and may wait for SignPath.
       - run: scripts/release-wait.sh published "$TAG"
         env:
           GH_TOKEN: ${{ github.token }}

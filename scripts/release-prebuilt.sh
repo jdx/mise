@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Find the release PR's build for this tag. Never take a run ID from a
 # dispatch input. Only the tag workflow decides which files it can sign.
+#   release-prebuilt.sh           Linux and FreeBSD archives
+#   release-prebuilt.sh windows   unsigned Windows zips
+#   release-prebuilt.sh macos     archives that release-macos.yml signed
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?}
@@ -41,6 +44,37 @@ find_run() {
 				.base.ref == "main" and .head.ref == $branch and .head.sha == $sha) end)
 		)] | first.id // empty' <<<"$runs"
 }
+
+# release-plz.yml runs on main and is still going when it pushes the tag, so its run
+# names neither this commit nor a result. The artifact has the commit in its name and
+# is uploaded last, and only main can start that workflow with this path and branch.
+if [[ ${1:-} == macos ]]; then
+	found='{}'
+	for target in aarch64-apple-darwin x86_64-apple-darwin; do
+		name=unreleased-$target-$sha
+		runs=$(lookup "repos/$repo/actions/artifacts?name=$name&per_page=100" | jq -r --arg name "$name" '
+			[.artifacts[] | select(.name == $name and .expired == false
+				and (.expires_at | fromdateiso8601) > now + 3600
+				and (.digest // "" | test("^sha256:[0-9a-f]{64}$"))
+				and .workflow_run.head_branch == "main"
+				and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+			| sort_by(.created_at) | reverse | .[].workflow_run.id')
+		for run in $runs; do
+			if lookup "repos/$repo/actions/runs/$run" | jq -e --arg repo "$repo" '
+				.path == ".github/workflows/release-plz.yml" and .event == "workflow_dispatch"
+				and .head_branch == "main" and .head_repository.full_name == $repo' >/dev/null; then
+				found=$(jq -c --arg target "$target" --argjson run "$run" '.[$target] = $run' <<<"$found")
+				break
+			fi
+		done
+		if ! jq -e --arg target "$target" 'has($target)' <<<"$found" >/dev/null; then
+			echo "::warning::No signed $target binary for $sha. Building from source."
+		fi
+	done
+	echo "Signed before the confirmation: $found"
+	echo "macos=$found" >>"$GITHUB_OUTPUT"
+	exit 0
+fi
 
 run=$(find_run release.yml pull_request)
 prefix=tarball-

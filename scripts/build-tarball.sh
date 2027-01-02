@@ -95,15 +95,46 @@ if [[ $os == "macos" ]]; then
 	# legacy rebase/bind opcodes on every launch. Measurably faster startup for
 	# a binary this large. macOS 11 (EOL since 2023) cannot run these binaries.
 	export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-12.0}
-	# The notification helper is embedded as a complete signed app. Local builds
-	# use an ad-hoc identity; release builds use the same Developer ID certificate
-	# as the outer mise binary so macOS can validate it after extraction.
+	# The notification and Secure Enclave helpers are embedded as complete signed
+	# apps. Local builds use an ad-hoc identity; release builds use the same
+	# Developer ID certificate as the outer mise binary so macOS can validate them
+	# after extraction.
 	if [[ ${DRY_RUN:-0} == 1 ]]; then
 		export MISE_NOTIFICATION_SIGN_IDENTITY=-
 	else
 		export MISE_NOTIFICATION_SIGN_IDENTITY="Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
 	fi
 fi
+
+# release-macos.yml builds in steps, so that the signing key is never in a job that
+# compiles. `helpers` only makes the two apps, for its signing job. `compile`
+# embeds the signed ones from MISE_MACOS_HELPERS_DIR and leaves the executable
+# unsigned. Without a step, everything happens here, with the key.
+macos_step=${MISE_MACOS_STEP:-}
+case "$os:$macos_step" in
+*: | macos:compile) ;;
+macos:helpers)
+	# The build scripts make the apps, and checking is enough to run those.
+	messages=$(mktemp)
+	MISE_NOTIFICATION_SIGN_IDENTITY=- cargo check --profile=serious --target "$RUST_TRIPLE" --ignore-rust-version \
+		--no-default-features --features "$features" --message-format=json-render-diagnostics >"$messages"
+	rm -rf dist/helpers
+	mkdir -p dist/helpers
+	for app in mise-notify mise-enclave; do
+		found=
+		while IFS= read -r out_dir; do
+			if [[ -s "$out_dir/$app.app/Contents/MacOS/$app" ]]; then
+				found="$out_dir/$app.app"
+			fi
+		done < <(jq -r 'select(.reason == "build-script-executed") | .out_dir' "$messages")
+		[[ -n $found ]] || error "the build scripts made no $app.app"
+		ditto "$found" "dist/helpers/$app.app"
+	done
+	rm "$messages"
+	exit 0
+	;;
+*) error "unsupported MISE_MACOS_STEP for $os: $macos_step" ;;
+esac
 
 case "$RUST_TRIPLE" in
 *-linux-gnu | *-linux-gnueabihf)
@@ -200,6 +231,11 @@ fi
 
 cd dist
 
+if [[ $macos_step == compile ]]; then
+	tar -cf unsigned-mise.tar mise
+	exit 0
+fi
+
 if [[ $os == "macos" && ${DRY_RUN:-0} != 1 ]]; then
 	# --options runtime and --timestamp are what the notary service requires;
 	# without them a submission comes back Invalid.
@@ -211,13 +247,5 @@ if [[ $os == "windows" ]]; then
 	zip -r "$basename.zip" mise
 	ls -oh "$basename.zip"
 else
-	tar_owner_args=(--owner=0 --group=0)
-	if tar --version 2>&1 | grep '^bsdtar' >/dev/null; then
-		# macOS ships BSD tar, whose ownership flags differ from GNU tar's.
-		tar_owner_args=(--uid 0 --gid 0 --uname root --gname root)
-	fi
-	XZ_OPT=-9 tar "${tar_owner_args[@]}" -acf "$basename.tar.xz" mise
-	tar "${tar_owner_args[@]}" -cf - mise | gzip -9 >"$basename.tar.gz"
-	ZSTD_NBTHREADS=0 ZSTD_CLEVEL=19 tar "${tar_owner_args[@]}" -acf "$basename.tar.zst" mise
-	ls -oh "$basename.tar."*
+	../scripts/pack-tarball.sh "$basename"
 fi

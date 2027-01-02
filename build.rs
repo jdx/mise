@@ -198,10 +198,28 @@ fn build_enclave_helper() -> Result<()> {
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-changed={info}");
     println!("cargo:rerun-if-env-changed=MISE_NOTIFICATION_SIGN_IDENTITY");
+    println!("cargo:rerun-if-env-changed=MISE_MACOS_HELPERS_DIR");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return Ok(());
     }
     let app = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mise-enclave.app");
+    if let Some(dir) = env::var_os("MISE_MACOS_HELPERS_DIR") {
+        // Already signed by scripts/sign-macos.sh. Copy it unchanged.
+        let source = PathBuf::from(dir).join("mise-enclave.app");
+        let copied = Command::new("/usr/bin/ditto")
+            .arg(&source)
+            .arg(&app)
+            .status()?;
+        if !copied.success() {
+            return Err(err!("failed to copy {}", source.display()));
+        }
+        let identity = env::var("MISE_NOTIFICATION_SIGN_IDENTITY").unwrap_or_else(|_| "-".into());
+        println!(
+            "cargo:rustc-env=MISE_ENCLAVE_RELEASE_SIGNED={}",
+            if identity == "-" { "0" } else { "1" }
+        );
+        return Ok(());
+    }
     let contents = app.join("Contents");
     let output = contents.join("MacOS/mise-enclave");
     fs::create_dir_all(contents.join("MacOS"))?;
