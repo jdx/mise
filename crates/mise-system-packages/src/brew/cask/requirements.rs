@@ -83,8 +83,11 @@ async fn check(
     if let Some(reason) = unmet_requirement(cask) {
         return Some(reason);
     }
-    // The install refuses these whatever the dependencies say.
-    if cask_artifacts(cask).is_ok_and(|artifacts| artifacts.app_target_paths_for(cask).is_err()) {
+    // The install refuses these whatever the dependencies say. An installed
+    // version still has to be kept, so that one needs the answer.
+    if matches!(mise_installed_cask_version(cask), Ok(None))
+        && cask_artifacts(cask).is_ok_and(|artifacts| artifacts.app_target_paths_for(cask).is_err())
+    {
         return None;
     }
     let mut seen = BTreeSet::from([cask.token.clone()]);

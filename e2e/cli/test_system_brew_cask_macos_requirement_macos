@@ -26,6 +26,7 @@ mkdir -p "$MISE_BREW_CASK_OPT_APPDIR"
 cat >"$TMPDIR/make.py" <<'PYTHON'
 import hashlib
 import json
+import os
 import plistlib
 import sys
 import zipfile
@@ -42,7 +43,7 @@ cask = {
     "auto_updates": True,
     "url": f"http://127.0.0.1:{port}/{token}-{version}.zip",
     "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(),
-    "artifacts": [{"app": [f"{token}.app"]}],
+    "artifacts": [{"app": [f"{token}.app"]}] * int(os.environ.get("COPIES", "1")),
     "depends_on": json.loads(depends_on),
 }
 with open(f"{web}/api/cask/{token}.json", "w") as file:
@@ -59,12 +60,14 @@ make_cask() {
 make_cask widget 1 '{"macos": {">=": ["15"]}}'
 make_cask gadget 1 '{"macos": {">=": ["15"]}}'
 make_cask parent 1 '{"cask": ["child"], "macos": {}}'
+make_cask clash 1 '{"macos": {}}'
 make_cask child 1 '{"maximum_macos": {"<=": ["15"]}}'
 
 cat >mise.toml <<'TOML'
 [bootstrap.packages]
 "brew-cask:widget" = "latest"
 "brew-cask:parent" = "latest"
+"brew-cask:clash" = "latest"
 "macos-app:gadget" = { cask = "gadget" }
 TOML
 
@@ -75,6 +78,9 @@ assert "ls -d Applications/parent.app Applications/child.app 2>/dev/null | wc -l
 assert "cat Applications/gadget.app/Contents/payload" "1"
 
 make_cask widget 2 '{"arch": [{"type": "arm", "bits": 64}, {"type": "intel", "bits": 64}], "macos": {">=": ["27"]}}'
+# Kept because of its dependency, although mise could not install it anyway: two
+# of its apps have the same name.
+COPIES=2 make_cask clash 2 '{"cask": ["child"], "macos": {}}'
 make_cask gadget 2 '{"macos": {">=": ["27"]}}'
 mise cache clear
 
@@ -85,6 +91,7 @@ assert "mise bootstrap packages status --json | jq -r '.\"macos-app\".packages[0
 for arg in --dry-run --yes; do
   output="$(mise bootstrap packages upgrade --yes "$arg" 2>&1)"
   assert_contains_text "$output" "brew-cask:widget: kept the installed version: 2 $REASON"
+  assert_contains_text "$output" "brew-cask:clash: kept the installed version: 2 depends on the cask child"
   assert_contains_text "$output" "macos-app:gadget: kept the installed version: 2 $REASON"
   assert_not_contains_text "$output" "install cask"
   assert "cat Applications/widget.app/Contents/payload" "1"

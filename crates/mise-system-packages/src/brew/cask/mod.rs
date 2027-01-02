@@ -2062,8 +2062,11 @@ async fn prestage_archives(
         if validate_platform_support(&cask, &artifacts).is_err() {
             continue;
         }
-        // the same for a cask whose requirements this machine does not meet
-        if blocked_reason(&cask, false).await.is_some() {
+        // the same for a cask whose apps clash, or whose requirements this
+        // machine does not meet
+        if artifacts.app_target_paths_for(&cask).is_err()
+            || blocked_reason(&cask, false).await.is_some()
+        {
             continue;
         }
         // conflicts with something already installed: likewise rejected
