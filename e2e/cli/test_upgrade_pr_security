@@ -235,6 +235,7 @@ cat >bin/uv <<'SH'
 [ "$*" != "workspace dir" ] || exec pwd
 echo "$*" >>"$CALLS"
 sed "s/1\.0\.0/${UV_TAKES:-1.0.1}/" uv.lock >uv.new && mv uv.new uv.lock
+[ -z "$UV_REWRITES" ] || echo "# rewritten" >>uv.lock
 SH
 # Takes the newest crab that the requirement lets in, unless it is told which.
 cat >bin/cargo <<'PY'
@@ -711,3 +712,26 @@ assert_contains "git -C $REMOTE show mise/upgrade-mixed:app.csproj" 'Version="1.
 assert_contains "$security 2>&1" "already moves Acme.Bad to a version without the advisory"
 assert_contains "cat $API_LOG.osv" '"version": "1.0.0"'
 assert_not_contains "cat $API_LOG.osv" "7.7.7"
+
+# When a requirement or the release age holds the fix back, the package manager can
+# still rewrite its lockfile. That fixes nothing, so it opens no pull request.
+mkdir ../stuck
+cd ../stuck || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$server/acme/app.git"
+printf '[upgrade_prs]\nschedule = []\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.stuck]\nuv = ["*"]\n' >mise.toml
+printf '[project]\nname = "app"\nversion = "1.0.0"\n' >pyproject.toml
+printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >uv.lock
+mise trust -q
+git add -A
+git commit -qm init
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "UV_TAKES=1.0.0 UV_REWRITES=1 $security 2>&1" "moved no versions in uv.lock, so it fixes no advisory"
+assert_not_contains "branches" "mise/upgrade-stuck--security"
+assert_empty "git status --porcelain"
+# With the fix in reach, the same rewrite comes along.
+assert_succeed "UV_REWRITES=1 $security"
+assert "locked mise/upgrade-stuck--security uv.lock 'rewritten|^version'" 'version = "1.0.1"
+# rewritten'
