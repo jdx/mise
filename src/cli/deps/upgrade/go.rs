@@ -364,18 +364,24 @@ impl<'a> Go<'a> {
 
     /// What decides where `go` looks for a module: its settings, and the rules
     /// by which Git goes to another repository than the one a path names.
-    fn source(&self) -> Result<[String; 2]> {
+    /// None when those rules are not known.
+    fn source(&self) -> Result<Option<[String; 2]>> {
         let settings = self.run(&[&["env"], SOURCE_SETTINGS].concat())?;
         let git = DepsCommand {
             program: "git".into(),
             ..self.cmd.clone()
         };
-        let rules = ["config", "--get-regexp", r"^url\..*\.insteadof$"];
-        // Without Git, Go has no repositories to look in.
-        let rules = probe(&git, self.env, self.remove, &self.root, &rules)
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
-        Ok([settings, rules])
+        let keys = r"^(url\..*\.insteadof|includeif\..*)$";
+        let args = ["config", "--get-regexp", keys];
+        let Ok(output) = probe(&git, self.env, self.remove, &self.root, &args) else {
+            return Ok(None);
+        };
+        let rules = String::from_utf8_lossy(&output.stdout).into_owned();
+        // Git ends with 1 when there are none. Go runs it in another directory,
+        // where an `includeIf` can apply that does not apply here.
+        let known = matches!(output.status.code(), Some(0 | 1))
+            && !rules.lines().any(|line| line.starts_with("includeif."));
+        Ok(known.then_some([settings, rules]))
     }
 
     /// The modules at `paths`, which name new major versions, with their releases.
@@ -390,11 +396,11 @@ impl<'a> Go<'a> {
         // Go lists the releases of these otherwise because of this go.mod.
         let mut own = go_mod.replaced();
         own.extend(go_mod.excluded());
-        let shared = |path: &str| !own.contains(path);
+        let shared = |path: &str| source.is_some() && !own.contains(path);
         let absent = |path: &str| -> CacheManager<bool> {
             let file = dirs::CACHE.join("go-majors").join("absent.msgpack.z");
             let builder = CacheManagerBuilder::new(file).with_cache_key(path.to_string());
-            let keys = source.iter().cloned();
+            let keys = source.iter().flatten().cloned();
             keys.fold(builder, CacheManagerBuilder::with_cache_key)
                 .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
                 .build()
