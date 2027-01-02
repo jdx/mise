@@ -42,7 +42,7 @@ use crate::flake::FLAKE_ENV;
 use crate::lockfile::lockfile_path_for_config;
 use crate::registry::REGISTRY;
 use crate::toolset::{
-    ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion, Toolset, ToolsetBuilder,
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset, ToolsetBuilder,
     install_state, tool_env_var_name,
 };
 use crate::{dirs, env, file, hash, runtime_symlinks};
@@ -58,6 +58,9 @@ const TOOL_FILTER_SETTINGS: &[&str] = &[
     "disable_backends",
     "enable_backends",
 ];
+
+/// Like [`VERSION_FILE_SETTING`], from before it. mise still accepts it, with no effect.
+const OLD_VERSION_FILE_SETTING: &str = "idiomatic_version_file_disable_tools";
 
 /// A setting that contains the name of one in [`TOOL_FILTER_SETTINGS`], but only says which
 /// version files mise reads. Those files speak for themselves.
@@ -391,9 +394,15 @@ impl ProjectUse {
         unknown: &[String],
     ) -> Self {
         let mut project = Self::at(cf.get_path());
+        let is_version_file = matches!(cf.source(), ToolSource::IdiomaticVersionFile(_));
         for request in requests {
             let ba = installed_as(request);
             project.add_tool(&ba);
+            // The same as `version_file` says of it before it is loaded.
+            if is_version_file {
+                project.any |= is_path_version(&request.version());
+                project.add_corepack(&ba.short);
+            }
             match request.lazy_bins() {
                 Ok(bins) => project.commands.extend(bins.into_iter().flatten()),
                 Err(_) => project.any = true,
@@ -470,13 +479,17 @@ impl ProjectUse {
             || file::read_config_to_string(path).map_or(true, |text| text.contains("path:"));
         for tool in &tools {
             project.add_tool(&BackendArg::from(*tool));
-        }
-        if tools.contains("node") {
-            project
-                .commands
-                .extend(COREPACK_BINS.iter().map(|bin| bin.to_string()));
+            project.add_corepack(tool);
         }
         project
+    }
+
+    /// Add the commands that `tool` can gain from Corepack, if it is Node.js.
+    fn add_corepack(&mut self, tool: &str) {
+        if tool == "node" {
+            self.commands
+                .extend(COREPACK_BINS.iter().map(|bin| bin.to_string()));
+        }
     }
 
     /// Add those of `names` that an install of one of its tools has now. A package manager can
@@ -590,9 +603,11 @@ fn add_miserc_projects_for_dirs(projects: &mut Vec<ProjectUse>, listed: BTreeSet
 /// Whether the text of a config mentions one of [`TOOL_FILTER_SETTINGS`], or has mise read version
 /// files that a plugin names, which nothing here would look for.
 fn filters_tools(text: &str) -> bool {
-    let rest = text.replace(VERSION_FILE_SETTING, " ");
+    let rest = text
+        .replace(VERSION_FILE_SETTING, " ")
+        .replace(OLD_VERSION_FILE_SETTING, " ");
     TOOL_FILTER_SETTINGS.iter().any(|name| rest.contains(name))
-        || (rest.len() != text.len() && enables_plugin_version_files(text))
+        || (text.contains(VERSION_FILE_SETTING) && enables_plugin_version_files(text))
 }
 
 /// Whether the text of a config enables the version files of a tool that may be a plugin, or does
@@ -1450,7 +1465,7 @@ mod tests {
         assert_eq!(
             names(
                 "/p/mise.toml",
-                "[settings]\nidiomatic_version_file_enable_tools = ['node']\n"
+                "[settings]\nidiomatic_version_file_enable_tools = ['node']\nidiomatic_version_file_disable_tools = ['ruby']\n"
             ),
             Some(WrittenNames::default())
         );

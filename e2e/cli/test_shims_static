@@ -175,7 +175,10 @@ mise -C ambiguous-alias trust -q
 goes_through_mise ambiguous-alias which-one
 runs_node ambiguous-alias 22.0.0
 echo "path:$PWD/src/node-22.0.0" >ambiguous-path/.nvmrc
-mise -C ambiguous-path trust -q
+mise trust -q ambiguous-path/.nvmrc
+goes_through_mise ambiguous-path which-one
+mise -C ambiguous-path env >/dev/null
+mise reshim --force
 goes_through_mise ambiguous-path which-one
 # The registry does not know the version file of a plugin that only the project enables.
 mkdir ambiguous-setting
@@ -216,6 +219,14 @@ mise trust local-settings
 goes_through_mise local-settings node
 skips_mise local-settings which-one
 runs_node local-settings 22.0.0
+# Corepack can add its commands to the Node.js install without a reshim, before or after one.
+cp "$(command -v bash)" src/jq-1.0.0/bin/pnpm
+mise reshim --force
+goes_through_mise local-settings pnpm
+cp "$(command -v bash)" src/node-22.0.0/bin/pnpm
+assert_contains "cd local-settings && pnpm -c 'echo \"\$BASH\"'" "/22.0.0/"
+rm src/jq-1.0.0/bin/pnpm src/node-22.0.0/bin/pnpm
+mise reshim --force
 # Running mise there and a full rebuild say the same.
 mise -C local-settings env >/dev/null
 skips_mise local-settings which-one
