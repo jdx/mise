@@ -2067,9 +2067,9 @@ afterward.
             example "mise bootstrap mise-shell-activate status --missing" help="Exit with status 1 if any activation differs"
         }
     }
-    cmd offer help="Help a computer running mise bootstrap setup fetch its project once" effect=write {
+    cmd offer help="Help a computer running mise bootstrap setup fetch a project or enroll for updates" effect=write {
         long_help #"""
-Help a computer running mise bootstrap setup fetch its project once
+Help a computer running mise bootstrap setup fetch a project or enroll for updates
 
 On Linux and macOS. Approve a single read-only GitHub repository or select a local directory to send. The GitHub credential stays here.
 """#
@@ -2080,6 +2080,9 @@ On Linux and macOS. Approve a single read-only GitHub repository or select a loc
         }
         flag --rendezvous help="Use a short invitation and try direct via Cloudflare STUN before relaying" conflicts=--direct {
             arg <WSS_URL>
+        }
+        flag --signer help="SSH signing public key (.pub) to offer for signed pulls (defaults to the global Git user.signingKey)" {
+            arg <FILE>
         }
         flag --exclude help="Exclude an additional glob from a local project snapshot" var=#true {
             arg <GLOB>
@@ -2548,6 +2551,13 @@ Required the first time; installing again keeps the pinned one.
             flag --deploy-key help="Use the identity created by mise bootstrap pull key for this GitHub SSH URL"
             flag --deploy-key-id help="GitHub deploy key ID to show in status and removal instructions" requires=--deploy-key {
                 arg <DEPLOY_KEY_ID>
+            }
+            flag --review help="Preview a new installation and ask before enabling the service on Linux or macOS" conflicts=--no-service requires=--deploy-key {
+                long_help #"""
+Preview a new installation and ask before enabling the service on Linux or macOS
+
+Requires --deploy-key and conflicts with --no-service. Verifies commit signatures unless explicitly disabled.
+"""#
             }
             flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
                 long_help #"""
@@ -3331,16 +3341,29 @@ It does not ask for confirmation.
         long_help #"""
 Receive and review a project from a computer running mise bootstrap offer
 
-On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
+On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. One-time access is the default. Use --pull to review and install automatic updates as root.
 """#
         flag --repo help="Fetch this GitHub repository, skipping the source questions" conflicts=--local {
             arg "<OWNER/REPO>"
         }
-        flag --branch help="Fetch this branch or tag instead of the default branch" requires=--repo {
+        flag --branch help="Fetch a branch or tag" requires=--repo {
+            long_help #"""
+Fetch a branch or tag
+
+One-time setup follows the repository default branch. Recurring pulls default to main and treat short names as branches. For a tag with --pull, use the full ref, such as refs/tags/live.
+"""#
             arg <REF>
         }
         flag --local help="Receive a local snapshot, skipping the source questions"
         flag --plan help="Print both computers' commands as JSON without pairing. Use with --repo or --local."
+        flag --pull help="Enroll in recurring GitHub updates using a root-owned mise executable" conflicts=--local requires=--repo
+        flag --interval help="Check for updates this often (default 30m, minimum 1m)" requires=--pull {
+            arg <DURATION>
+        }
+        flag --user help="Account to act for during updates (defaults to the current user)" requires=--pull {
+            arg <NAME>
+        }
+        flag --skip-signature-verification help="Let everyone who can update the ref run code as root" requires=--pull
         flag --internet help="Use iroh's public relays to connect across networks with a pasted invitation" conflicts=--direct
         flag --direct help="Use a pasted ID@HOST:PORT with no discovery or relay"
         flag --relay help="Use this iroh relay instead of the public relays (implies --internet)" conflicts=--direct {

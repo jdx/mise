@@ -37,6 +37,9 @@ head. Different `--env` or `--user` values apply the current commit again.
   Required the first time; installing again keeps the pinned one.
 - **`--deploy-key`** — Use the identity created by mise bootstrap pull key for this GitHub SSH URL
 - **`--deploy-key-id <DEPLOY_KEY_ID>`** — GitHub deploy key ID to show in status and removal instructions
+- **`--review`** — Preview a new installation and ask before enabling the service on Linux or macOS
+
+  Requires --deploy-key and conflicts with --no-service. Verifies commit signatures unless explicitly disabled.
 - **`--ref <REF>`** — The branch to follow, or a full ref such as `refs/tags/live`
 
   `main` the first time; installing again keeps the pinned one.
