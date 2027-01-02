@@ -76,9 +76,12 @@ assert_fail "mise bootstrap health" "conflicting bootstrap health declarations"
 : >"$MISE_CONFIG_DIR/config.toml"
 cat >mise.toml <<'TOML'
 [bootstrap.health.background]
-run = """sh -c '(sleep 1; touch leaked) >/dev/null 2>&1 &'"""
+run = """sh -c '(sleep 1; touch leaked) & exit 2'"""
 TOML
-assert_succeed "mise bootstrap health"
+code=0
+mise bootstrap health --json >report || code=$?
+assert "echo $code" "2"
+assert "jq -r '.[0].state' report" "fail"
 sleep 2
 assert_fail "test -e leaked"
 

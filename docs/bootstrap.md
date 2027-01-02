@@ -371,9 +371,9 @@ run = "pg_isready -t 5"
 
 `os_updates` reads the local update list on macOS or simulates an APT upgrade
 on Linux. It counts held-back upgrades too. It warns when updates are
-available or the list cannot be read,
-including on unsupported systems. Keep the list current separately. The check
-doesn't refresh it or install anything.
+available or the list cannot be read, including on unsupported systems.
+Keep the list current separately. The check doesn't refresh it or install
+anything.
 
 Each named check runs a program from trusted config with the caller's working
 directory and environment. Quote arguments with spaces. mise splits the words
@@ -382,10 +382,9 @@ streams. A more local config replaces a check of the same name. Independent
 bootstrap roots must agree on checks with the same name. Set
 `os_updates = false` to turn off an inherited update check.
 
-Exit 0 means `ok`, 1 means `warn`, and any other exit or a program that cannot
-start means `fail`. A check that takes longer than 15 seconds or writes more
-than 4 MiB across both output streams gets a warning.
-Use short, read-only commands.
+For a custom check, exit 0 means `ok`, 1 means `warn`, and any other exit
+means `fail`. A program that cannot start or takes longer than 15 seconds
+also fails. Use short, read-only commands.
 
 `mise bootstrap health --json` writes an array of results with `name`, `state`
 and `text`. Read it even on a nonzero exit. Both output formats exit 2 for

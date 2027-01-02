@@ -131,19 +131,13 @@ async fn custom(run: &str) -> Outcome {
     let Some((program, args)) = words.split_first() else {
         return (State::Fail, "empty command".into());
     };
-    let Ok(output) = CmdLineRunner::new(program)
+    let Ok(status) = CmdLineRunner::new(program)
         .args(args)
         .with_timeout(DEADLINE)
-        .capture_isolated(MAX_OUTPUT)
+        .status_isolated()
         .await
     else {
-        return (State::Fail, "could not start check".into());
-    };
-    let Ok(status) = output.status else {
-        return (
-            State::Warn,
-            "check timed out or could not finish within the output limit".into(),
-        );
+        return (State::Fail, "could not run check or it timed out".into());
     };
     match status.code() {
         Some(0) => (State::Ok, "passed".into()),
@@ -154,7 +148,7 @@ async fn custom(run: &str) -> Outcome {
 
 async fn updates() -> Outcome {
     let (program, args): (&str, &[&str]) = match std::env::consts::OS {
-        "linux" => (
+        "linux" if std::path::Path::new("/usr/bin/apt-get").is_file() => (
             "/usr/bin/apt-get",
             &["--simulate", "--with-new-pkgs", "upgrade"],
         ),
@@ -169,16 +163,19 @@ async fn updates() -> Outcome {
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")
         .with_timeout(DEADLINE)
-        .output_isolated(MAX_OUTPUT)
+        .capture_isolated(MAX_OUTPUT)
         .await;
     let Ok(output) = output else {
+        return (State::Warn, format!("could not start {program}"));
+    };
+    let Ok(status) = output.status else {
         return (
             State::Warn,
             format!("could not query {program} within the check limits"),
         );
     };
-    if !output.status.success() {
-        return (State::Warn, format!("{program} failed ({})", output.status));
+    if !status.success() {
+        return (State::Warn, format!("{program} failed ({status})"));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let count = if cfg!(target_os = "macos") {
