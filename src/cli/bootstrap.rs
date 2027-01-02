@@ -1829,7 +1829,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Settings) {
             debug!("bootstrap: settings plugins skipped");
         } else {
-            for item in apply_bootstrap_settings(&config, &[], false, self.dry_run).await? {
+            for item in apply_bootstrap_settings(&config, &[], &[], false, self.dry_run).await? {
                 follow_up.add_skipped(item);
             }
         }

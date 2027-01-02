@@ -36,6 +36,13 @@ assert "mise bootstrap settings status git --json | jq -r '.[] | select(.key == 
 assert_contains "mise bootstrap settings apply git --dry-run 2>&1" 'would set git: safe.directory ["/old"] -> ["/srv/app","/srv/web"]'
 assert "git config --global --get-all safe.directory" "/old"
 
+# A partial apply writes both requested keys and leaves other drift alone.
+assert_succeed "mise bootstrap settings apply git --key 'url.*' --key pack.threads"
+assert "git config --global url.git@github.com:.insteadOf" "https://github.com/"
+assert "git config --global pack.threads" "4"
+assert "git config --global --get-all safe.directory" "/old"
+assert_succeed "mise bootstrap settings status git --missing --key 'url.*' --key pack.threads"
+
 assert_contains "mise bootstrap --only settings --yes 2>&1" 'git: init.defaultBranch (unset) -> "main"'
 assert "git config --global init.defaultBranch" "main"
 assert "git config --global --get-all safe.directory" "/srv/app

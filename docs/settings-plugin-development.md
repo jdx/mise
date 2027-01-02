@@ -107,8 +107,8 @@ list stays one value.
 
 ## SettingsRead {#settingsread}
 
-`ctx.keys` holds the keys mise asks about: every declared key, except after a
-write, when it holds only the keys that were written. Return the current value
+`ctx.keys` holds every declared key by default. With `--key`, it holds only
+the selected keys. After a write it holds only the written keys. Return the current value
 of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
@@ -279,8 +279,7 @@ end
 
 - It always holds the whole section, merged from all config files. That includes
   the `SettingsRead` after a write, where `ctx.keys` holds only the written keys.
-  `mise bootstrap settings apply <plugin>` selects whole sections, so it doesn't
-  narrow `ctx.declared` either.
+  Selecting keys with `--key` leaves `ctx.declared` intact too.
 - A key whose value holds an integer beyond 2^53 is left out, since Lua would
   round it. It doesn't stop mise from writing other keys as long as
   `SettingsRead` returns its declared value. If it differs, mise refuses to write
