@@ -155,5 +155,4 @@ check = run("one", "--rolling", "--health-check-host", "echo checking; sleep 1.5
 _, running, rest = check.partition(b"running the health check")
 during, passed, _ = rest.partition(b"health check passed (attempt 1")
 assert running and passed and b"Health check" in during and FRAME in during, check
-assert b"mise: connected" not in check, check
 PY

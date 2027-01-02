@@ -456,20 +456,16 @@ struct Tails {
 
 impl Tails {
     fn text(&self) -> String {
-        let mut text =
-            String::from_utf8_lossy(&self.stdout.lock().unwrap()).replacen(CONNECTED, "", 1);
+        let mut text = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
         text.push('\n');
         text.push_str(&String::from_utf8_lossy(&self.stderr.lock().unwrap()));
         text
     }
 }
 
-/// What a host writes before its check when `ssh` may ask something first. Its
-/// arrival says that the questions are over. Never part of the check's output.
-const CONNECTED: &str = "mise: connected for the health check\n";
-
-/// Writes `$1` and runs the check in `$2` in place of itself.
-const CONNECTED_SCRIPT: &str = r#"printf %s "$1"; exec sh -c "$2""#;
+/// Runs the check in `$1` after an empty line, whose arrival says that `ssh`
+/// has nothing more to ask. The text of a failure leaves out empty lines.
+const CONNECTED_SCRIPT: &str = r#"echo; exec sh -c "$1""#;
 
 /// One attempt: `None` when it passed, or how it ended. Its output goes to
 /// `tails`.
@@ -502,7 +498,7 @@ async fn attempt_once(
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
             let mut argv = vec!["env", &variable, "sh", "-c"];
             if terminal.is_some() {
-                argv.extend([CONNECTED_SCRIPT, "sh", CONNECTED]);
+                argv.extend([CONNECTED_SCRIPT, "sh"]);
             }
             argv.push(&check.command);
             let args = session.args(false, &argv);
@@ -1181,16 +1177,5 @@ mod tests {
         let tail = Mutex::default();
         output_tail(&output[..], &tail, || ()).await.unwrap();
         assert_eq!(tail.into_inner().unwrap().len(), OUTPUT_BYTES);
-    }
-
-    #[test]
-    fn the_connected_line_is_not_part_of_a_checks_output() {
-        let tails = Tails::default();
-        tails
-            .stdout
-            .lock()
-            .unwrap()
-            .extend(format!("motd\n{CONNECTED}not ready\n").bytes());
-        assert_eq!(tails.text(), "motd\nnot ready\n\n");
     }
 }
