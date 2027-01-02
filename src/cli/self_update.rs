@@ -513,17 +513,20 @@ fn replace_binary_at(
                 "replacing {} failed after moving it aside ({err}); copying the new binary there",
                 exe.display()
             );
-            restore_binary_at(exe, new_binary, delays)
+            install_binary_at(exe, new_binary, delays)
                 .wrap_err_with(|| format!("failed to put the new mise at {}", exe.display()))
         }
     }
 }
 
 /// Copy `new_binary` beside `exe` and rename it into place, so `exe` never holds a partial copy.
+///
+/// The copy is a new file in the install directory, so it takes that directory's permissions.
+/// Renaming `new_binary` itself out of `TEMP` would keep the ones of `TEMP`.
 #[cfg(windows)]
-fn restore_binary_at(exe: &Path, new_binary: &Path, delays: &[Duration]) -> std::io::Result<()> {
+fn install_binary_at(exe: &Path, new_binary: &Path, delays: &[Duration]) -> std::io::Result<()> {
     let staged = exe.with_file_name(format!(
-        ".{}.{}.__restore__.exe",
+        ".{}.{}.__install__.exe",
         exe.file_stem().and_then(|s| s.to_str()).unwrap_or("mise"),
         std::process::id()
     ));
@@ -1261,10 +1264,7 @@ impl SelfUpdate {
             .parent()
             .expect("MISE_BIN should have a parent directory")
             .join("mise-shim.exe");
-        if fs::rename(&staged, &dest).is_err() {
-            // Fallback for cross-filesystem moves
-            fs::copy(&staged, &dest)?;
-        }
+        install_binary_at(&dest, &staged, &LOCK_RETRY_DELAYS)?;
         debug!("Updated mise-shim.exe at {}", dest.display());
         Ok(())
     }
@@ -2013,7 +2013,7 @@ mod tests {
         );
     }
 
-    /// The `__restore__` copies `restore_binary_at` staged beside `exe`.
+    /// The `__install__` copies `install_binary_at` staged beside `exe`.
     fn staged_copies(exe: &Path) -> usize {
         fs::read_dir(exe.parent().unwrap())
             .unwrap()
@@ -2021,7 +2021,7 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .ends_with(".__restore__.exe")
+                    .ends_with(".__install__.exe")
             })
             .count()
     }
@@ -2042,6 +2042,87 @@ mod tests {
             "{err}"
         );
         assert!(!exe.exists());
+        assert_eq!(staged_copies(&exe), 0);
+    }
+
+    /// Runs `icacls` on `path` and returns what it printed after the path: the access list.
+    fn icacls(path: &Path, args: &[&str]) -> String {
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{stdout}");
+        stdout
+            .replacen(&*path.to_string_lossy(), "", 1)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// An elevated update stages the shim in the user's own `TEMP` and installs it where only
+    /// administrators may write, so the shim must not bring the permissions of `TEMP` with it.
+    #[test]
+    fn an_installed_binary_takes_the_permissions_of_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        // Everyone, by SID because the name is translated
+        icacls(temp.path(), &["/grant", "*S-1-1-0:(OI)(CI)F"]);
+        let staged = temp.path().join("mise-shim.exe");
+        fs::write(&staged, b"new").unwrap();
+        let sibling = install.path().join("sibling.exe");
+        fs::write(&sibling, b"sibling").unwrap();
+        let expected = icacls(&sibling, &[]);
+        assert_ne!(
+            icacls(&staged, &[]),
+            expected,
+            "the directories must differ"
+        );
+
+        let dest = install.path().join("mise-shim.exe");
+        // The first install creates the shim. The second replaces one that an older mise moved
+        // here with the permissions of `TEMP`.
+        for replaces_moved_shim in [false, true] {
+            if replaces_moved_shim {
+                let moved = temp.path().join("moved.exe");
+                fs::write(&moved, b"old").unwrap();
+                fs::rename(&moved, &dest).unwrap();
+                assert_ne!(icacls(&dest, &[]), expected, "a rename keeps permissions");
+            }
+            install_binary_at(&dest, &staged, &[]).unwrap();
+            assert_eq!(icacls(&dest, &[]), expected);
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+            assert_eq!(staged_copies(&dest), 0);
+        }
+    }
+
+    /// NTFS refuses to replace a program that is running, and ReFS replaces it. Either way the
+    /// file has to be whole: the old one after a failure, the new one otherwise.
+    #[test]
+    fn a_running_binary_is_replaced_whole_or_not_at_all() {
+        let (_dir, exe, new_binary) = install_dir(b"", b"new");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        fs::copy(system.join("sort.exe"), &exe).unwrap();
+        let old = fs::read(&exe).unwrap();
+        // Reads its input until the pipe is closed
+        let mut child = Command::new(&exe)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let result = install_binary_at(&exe, &new_binary, &[Duration::ZERO]);
+        let installed = fs::read(&exe).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "it stopped too early");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        match result {
+            Ok(()) => assert_eq!(installed, b"new"),
+            Err(err) => {
+                assert_eq!(err.raw_os_error(), Some(5));
+                assert!(installed == old, "the running program changed");
+            }
+        }
         assert_eq!(staged_copies(&exe), 0);
     }
 
