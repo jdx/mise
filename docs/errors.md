@@ -206,7 +206,7 @@ The URL in the message does not exist. Common causes:
 - Every release that matches a prefix is newer than the
   [minimum release age](/security/release-age.html#minimum-release-age). For a day after
   Node.js 26.11.0 comes out, `node = "26.11"` fails with a 404 for
-  `node-v26.11.tar.gz`, and `mise ls-remote node` warns that a newer release
+  `node-v26.11.tar.gz`, and `mise ls-remote node` says that a newer release
   is hidden. Name the exact version, such as `node@26.11.0`, to install it now,
   or wait until the release is old enough.
 - The repository or package name in a backend identifier is wrong, such as
