@@ -963,14 +963,6 @@ impl ProjectLock {
             }
             Ok(())
         };
-        let relock = |args: &[&str]| {
-            let args = [&["lock"], args].concat();
-            let output = super::probe(&cmd, env, remove, root, &args)?;
-            if !output.status.success() {
-                bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-            }
-            Ok(())
-        };
         let copy = ProjectLock {
             manifest: dir.join("pyproject.toml"),
             lockfile: dir.join("uv.lock"),
@@ -979,7 +971,9 @@ impl ProjectLock {
             ..self.clone()
         };
         // Only the versions in this lockfile matter, not the cutoffs it records.
-        let (_, ages) = copy.uv_ages(relock)?;
+        let (_, ages) = self.uv_ages(|dir, args| {
+            super::uv_ages::uv_lock(&self.command, env, remove, root, dir, args)
+        })?;
         let Err(err) = copy.update_uv(&cmd, &ages, &execute).await else {
             return Ok(std::fs::read_to_string(&copy.lockfile)?);
         };

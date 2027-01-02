@@ -1406,6 +1406,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_can_bring_a_package_that_the_project_exempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[("a", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
+        let after = uv_lock(&[
+            ("a", "1.0.1", "2026-01-12"),
+            ("child", "1.0.0", "2026-01-12"),
+        ]);
+        // What uv records for the settings, although uv.lock has no `child` yet.
+        let own = "[options]\n\n[options.exclude-newer-package]\nchild = false\n";
+        let ages = |own| Ages::new(own, lock.cutoff.unwrap(), Timestamp::now()).unwrap();
+        let young = |own| lock.too_young(&before, &after, &ages(own)).unwrap();
+        assert!(young(own).is_empty());
+        assert_eq!(young("").len(), 1);
+    }
+
+    #[test]
     fn a_gem_is_better_when_no_platform_gets_worse() {
         // 1 and 2 are vulnerable, 3 is safe, and 9 is a fix.
         let check = |old: &str, new: &str| {

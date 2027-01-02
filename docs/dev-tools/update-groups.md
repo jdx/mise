@@ -624,7 +624,8 @@ Some package managers have constraints on release-age filtering:
   custom groups), older Cargo reports an error; set
   `minimum_release_age = "0s"` on Cargo groups instead.
 - `uv` also goes by the project's own `exclude-newer`, and the stricter of the two
-  counts. `minimum_release_age = "0s"` leaves only the project's.
+  counts. Its `exclude-newer-package` still decides for the packages it names, also
+  when that is less strict. `minimum_release_age = "0s"` leaves only the project's.
   [`uv.lock` records the project's settings](/dev-tools/deps.html#limit-release-age),
   not the group's age.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`

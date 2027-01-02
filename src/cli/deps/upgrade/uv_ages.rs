@@ -2,21 +2,22 @@
 //!
 //! uv writes the cutoff it resolved with to uv.lock, and `uv lock --check` and
 //! `uv sync --locked` refuse a lockfile whose cutoffs are not the ones the project
-//! configures. A cutoff that mise passes is never that. So mise has uv lock the
-//! project without one, which shows what uv records for it, wherever that is
-//! configured. The update goes by the stricter of the two, and what uv recorded for
-//! the project takes the place of mise's cutoff after it.
+//! configures. A cutoff that mise passes is never that. So mise has uv lock an empty
+//! project with the same settings, which shows what uv records for them. The update
+//! goes by the stricter of the two, and what uv recorded for the settings takes the
+//! place of mise's cutoff after it.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::Path;
 
 use jdx_err::{Result, bail, err};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use serde::Deserialize;
-use toml_edit::DocumentMut;
 
-use super::{DepsCommand, ProjectLock};
+use super::{DepsCommand, ProjectLock, private_tempdir, probe};
+use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// What uv.lock records about the release age.
 const KEYS: [&str; 3] = [
@@ -38,7 +39,7 @@ pub(super) struct Ages {
 
 impl Ages {
     /// The cutoffs of a project for which uv writes `lock`, with the one of mise.
-    fn new(lock: &str, cutoff: Timestamp, now: Timestamp) -> Result<Self> {
+    pub(super) fn new(lock: &str, cutoff: Timestamp, now: Timestamp) -> Result<Self> {
         #[derive(Deserialize)]
         struct Lock {
             #[serde(default)]
@@ -115,17 +116,40 @@ impl Ages {
     }
 }
 
+/// Runs `uv lock` with `args` for the project in `dir`, as `cmd` would run in `root`,
+/// so that a path in the environment leads to the same place.
+pub(super) fn uv_lock(
+    cmd: &DepsCommand,
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    root: &Path,
+    dir: &Path,
+    args: &[&str],
+) -> Result<()> {
+    let mut cmd = cmd.clone();
+    if dir != root {
+        let dir = dir.to_string_lossy().into_owned();
+        cmd.env.insert("UV_PROJECT".into(), dir);
+    }
+    let output = probe(&cmd, env, remove, root, &[&["lock"], args].concat())?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
 impl ProjectLock {
     /// Runs `cmd`, an update with uv, and leaves uv.lock as the project's own
-    /// configuration has it. `relock` runs `uv lock`, which
-    /// updates nothing, with some more arguments.
+    /// configuration has it. `uv_lock` runs `uv lock` for the project in a directory,
+    /// with some more arguments.
     pub(super) async fn update_uv_project(
         &self,
         cmd: &DepsCommand,
         execute: impl Fn(&DepsCommand) -> Result<()>,
-        relock: impl Fn(&[&str]) -> Result<()>,
+        uv_lock: impl Fn(&Path, &[&str]) -> Result<()>,
     ) -> Result<()> {
-        let (own, ages) = self.uv_ages(&relock)?;
+        let before = std::fs::read_to_string(&self.lockfile)?;
+        let (own, ages) = self.uv_ages(&uv_lock)?;
         let is_overridden = Cell::new(false);
         let execute = |cmd: &DepsCommand| {
             let mut args = cmd.args.iter();
@@ -136,95 +160,132 @@ impl ProjectLock {
         };
         self.update_uv(cmd, &ages, execute).await?;
         if is_overridden.get()
-            && let Err(err) = self.restore_ages(own, &relock)
+            && let Err(err) = self.restore_ages(&before, own, &uv_lock)
         {
             warn!("`uv lock --check` may not accept the updated uv.lock: {err:#}");
         }
         Ok(())
     }
 
-    /// The lockfile uv writes for the project without an update, and the cutoffs an
-    /// update goes by. uv.lock stays as it is.
-    pub(super) fn uv_ages(&self, relock: impl Fn(&[&str]) -> Result<()>) -> Result<(String, Ages)> {
-        let before = std::fs::read_to_string(&self.lockfile)?;
+    /// The lockfile uv writes for an empty project with the settings of this one, and
+    /// the cutoffs an update goes by. Without the first, those are only mise's.
+    pub(super) fn uv_ages(
+        &self,
+        uv_lock: impl Fn(&Path, &[&str]) -> Result<()>,
+    ) -> Result<(Result<String>, Ages)> {
         let Some(cutoff) = self.cutoff else {
-            return Ok((before, Ages::default()));
-        };
-        let own = self.ask_uv_ages(&before, &relock);
-        self.check_files()?;
-        if std::fs::read_to_string(&self.lockfile)? != before {
-            crate::file::write_atomic(&self.lockfile, &before)?;
-        }
-        let own = match own {
-            // Some versions of uv write another date next to the same duration each
-            // time. That is no reason to change the file.
-            Ok(own) if is_same_age(&before, &own) => before,
-            Ok(own) => own,
-            // A bump can require a fix that is too young for the project. What the
-            // lockfile recorded is then the best there is.
-            Err(err) => {
-                debug!("uv cannot lock the project as it is: {err:#}");
-                before
-            }
+            return Ok((Err(err!("there is no release age")), Ages::default()));
         };
         let now = Timestamp::now();
-        let ages = Ages::new(&own, cutoff, now).unwrap_or_else(|err| {
-            debug!("could not read the release age in uv.lock: {err:#}");
-            Ages::of_mise(cutoff, now)
+        let asked = self.ask_uv_ages(uv_lock).and_then(|own| {
+            let ages = Ages::new(&own, cutoff, now)?;
+            Ok((own, ages))
         });
-        Ok((own, ages))
-    }
-
-    /// What uv makes of `before`, the lockfile, with the cutoffs the project has now. It
-    /// leaves something else in uv.lock.
-    fn ask_uv_ages(&self, before: &str, relock: impl Fn(&[&str]) -> Result<()>) -> Result<String> {
-        let ask = |text: &str, args: &[&str]| -> Result<String> {
-            crate::file::write_atomic(&self.lockfile, text)?;
-            relock(args)?;
-            self.check_files()?;
-            Ok(std::fs::read_to_string(&self.lockfile)?)
-        };
-        // uv takes a lockfile with an earlier date than the project's, and says nothing
-        // of the difference. Without any, it has to write what the project has.
-        let without = without_keys(before, &KEYS)?;
-        let own = ask(&without, &[])?;
-        if own != without {
-            return Ok(own);
-        }
-        // So the project has no cutoff for every package. It can have some for single
-        // ones, which uv only writes along with another change, such as a cutoff that
-        // leaves nothing out.
-        match ask(&without, &["--exclude-newer=2099-01-01T00:00:00Z"]) {
-            Ok(own) => without_keys(&own, &KEYS[..2]),
+        Ok(match asked {
+            Ok((own, ages)) => (Ok(own), ages),
             Err(err) => {
-                debug!("could not ask uv for the cutoffs of single packages: {err:#}");
-                Ok(without)
+                debug!("could not ask uv for the release age of the project: {err:#}");
+                (Err(err), Ages::of_mise(cutoff, now))
             }
-        }
+        })
     }
 
-    /// Has uv.lock record the cutoffs that it has in `own`, a lockfile of the same
-    /// project, and asks uv whether it takes that.
-    fn restore_ages(&self, mut own: String, relock: impl Fn(&[&str]) -> Result<()>) -> Result<()> {
-        let resolved = std::fs::read_to_string(&self.lockfile)?;
-        // uv records the cutoffs of locked packages only. When the update brought one
-        // that the project has a cutoff for, the first answer shows that.
-        for _ in 0..2 {
-            let restored = with_ages_of(&resolved, &own)?;
-            crate::file::write_atomic(&self.lockfile, &restored)?;
-            let result = relock(&[]);
-            self.check_files()?;
-            let answer = std::fs::read_to_string(&self.lockfile)?;
-            if answer == restored {
-                return result;
-            }
-            // It may have moved versions.
-            crate::file::write_atomic(&self.lockfile, &restored)?;
-            result?;
-            own = answer;
+    /// What uv records for the settings of the project. It has no requirements, so uv
+    /// has nothing to resolve, and lists the cutoff of every package that has one.
+    fn ask_uv_ages(&self, uv_lock: impl Fn(&Path, &[&str]) -> Result<()>) -> Result<String> {
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let temp = private_tempdir()?;
+        let dir = dunce::canonicalize(temp.path())?;
+        for (name, text) in empty_project(root)? {
+            std::fs::write(dir.join(name), text)?;
         }
-        bail!("uv wants to change more than its release age")
+        uv_lock(&dir, &[])?;
+        Ok(std::fs::read_to_string(dir.join("uv.lock"))?)
     }
+
+    /// Has uv.lock record the project's cutoffs, and asks uv whether it takes that.
+    /// Those are in `own`. `before` is the lockfile ahead of the update.
+    fn restore_ages(
+        &self,
+        before: &str,
+        own: Result<String>,
+        uv_lock: impl Fn(&Path, &[&str]) -> Result<()>,
+    ) -> Result<()> {
+        let own = own?;
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let resolved = std::fs::read_to_string(&self.lockfile)?;
+        let accepts = |own: &str| -> Result<()> {
+            let restored = with_ages_of(&resolved, own)?;
+            self.check_files()?;
+            crate::file::write_atomic(&self.lockfile, &restored)?;
+            uv_lock(root, &["--check"])
+        };
+        // Some versions of uv write another date next to the same duration each time,
+        // and some leave out packages that are not locked. That is no reason to change
+        // the file, when uv takes it.
+        if is_same_age(before, &own) && accepts(before).is_ok() {
+            return Ok(());
+        }
+        accepts(&own)
+    }
+}
+
+/// The files of a project without requirements that has the settings about release
+/// ages that uv reads for the one at `root`, and runs on the same Python.
+fn empty_project(root: &Path) -> Result<Vec<(&'static str, String)>> {
+    let read = |path: &Path| match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    let wanted = |settings: &toml::Table| -> toml::Table {
+        let is_wanted = |key: &str| key.starts_with("exclude-newer") || key.starts_with("python-");
+        let settings = settings.iter().filter(|(key, _)| is_wanted(key));
+        settings.map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let mut files = vec![];
+    // uv looks no further up than a table of its own, so there always is one.
+    let mut own = toml::Table::new();
+    for dir in root.ancestors() {
+        if let Some(text) = read(&dir.join("uv.toml"))? {
+            files.push((
+                "uv.toml",
+                toml::to_string(&wanted(&toml::from_str(&text)?))?,
+            ));
+            break;
+        }
+        // uv skips one that it cannot read.
+        let manifest = read(&dir.join("pyproject.toml"))?.unwrap_or_default();
+        let manifest: toml::Table = toml::from_str(&manifest).unwrap_or_default();
+        let settings = manifest.get("tool").and_then(|tool| tool.get("uv"));
+        if let Some(settings) = settings.and_then(toml::Value::as_table) {
+            own = wanted(settings);
+            break;
+        }
+    }
+    let mut project = toml::Table::new();
+    project.insert("name".into(), "mise-release-age".into());
+    project.insert("version".into(), "0".into());
+    let manifest = read(&root.join("pyproject.toml"))?.unwrap_or_default();
+    let manifest: toml::Table = toml::from_str(&manifest)?;
+    let python = manifest
+        .get("project")
+        .and_then(|p| p.get("requires-python"));
+    if let Some(python) = python {
+        project.insert("requires-python".into(), python.clone());
+    }
+    let tool = toml::Table::from_iter([("uv".to_string(), own.into())]);
+    let manifest = toml::Table::from_iter([
+        ("project".to_string(), toml::Value::from(project)),
+        ("tool".to_string(), tool.into()),
+    ]);
+    files.push(("pyproject.toml", toml::to_string(&manifest)?));
+    for name in [".python-version", ".python-versions"] {
+        if let Some(text) = read(&root.join(name))? {
+            files.push((name, text));
+        }
+    }
+    Ok(files)
 }
 
 /// `lock` with the release age that `own` records. uv writes both, so the text of
@@ -250,46 +311,45 @@ fn with_ages_of(lock: &str, own: &str) -> Result<String> {
     Ok(restored)
 }
 
-/// `lock` without `keys` in its options, as uv writes it for a project without them.
-fn without_keys(lock: &str, keys: &[&str]) -> Result<String> {
-    let mut doc: DocumentMut = lock.parse()?;
-    if let Some(options) = doc.get_mut("options").and_then(|o| o.as_table_like_mut()) {
-        for key in keys {
-            options.remove(key);
-        }
-        if options.is_empty() {
-            doc.remove("options");
-        }
-    }
-    Ok(doc.to_string())
-}
-
-/// Whether two lockfiles record the same release age. A date next to a duration
-/// does not count.
-fn is_same_age(a: &str, b: &str) -> bool {
-    let ages = |lock: &str| -> Option<toml::Table> {
-        let lock: toml::Table = toml::from_str(lock).ok()?;
-        let mut ages = lock.get("options").and_then(toml::Value::as_table).cloned();
-        let ages = ages.get_or_insert_default();
+/// Whether `lock` records the release age that `own` does. A date next to a duration
+/// does not count, nor does a package that is not in `lock`.
+fn is_same_age(lock: &str, own: &str) -> bool {
+    let ages = |text: &str| -> Option<toml::Table> {
+        let text: toml::Table = toml::from_str(text).ok()?;
+        let options = text.get("options").and_then(toml::Value::as_table);
+        let mut ages = options.cloned().unwrap_or_default();
         ages.retain(|key, _| KEYS.contains(&key));
         if ages.contains_key("exclude-newer-span") {
             ages.remove("exclude-newer");
         }
-        let packages = ages.get_mut("exclude-newer-package");
-        for (_, package) in packages
-            .and_then(|p| p.as_table_mut())
-            .into_iter()
-            .flatten()
-        {
+        Some(ages)
+    };
+    let packages = |ages: &mut toml::Table| -> toml::Table {
+        let packages = ages.remove("exclude-newer-package");
+        let mut packages = match packages {
+            Some(toml::Value::Table(packages)) => packages,
+            _ => Default::default(),
+        };
+        for (_, package) in packages.iter_mut() {
             if let Some(package) = package.as_table_mut()
                 && package.contains_key("span")
             {
                 package.remove("timestamp");
             }
         }
-        Some(ages.clone())
+        packages
     };
-    ages(a).is_some_and(|a| Some(a) == ages(b))
+    let (Some(mut a), Some(mut b)) = (ages(lock), ages(own)) else {
+        return false;
+    };
+    let (recorded, mut wanted) = (packages(&mut a), packages(&mut b));
+    let locked: BTreeSet<String> = all_packages(Path::new("uv.lock"), lock)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    wanted.retain(|name, _| recorded.contains_key(name) || locked.contains::<str>(name));
+    a == b && recorded == wanted
 }
 
 /// Where the options are in `lock`, a uv.lock, or where they would be: ahead of
@@ -312,17 +372,12 @@ fn options(lock: &str) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::Path;
 
     use super::*;
 
     const NOW: &str = "2026-01-15T12:00:00Z";
     /// Seven days before.
     const CUTOFF: &str = "2026-01-08T12:00:00Z";
-
-    /// What uv records when it is asked for the cutoffs of single packages, and there
-    /// are none.
-    const FAR: &str = "[options]\nexclude-newer = \"2099-01-01T00:00:00Z\"\n\n";
 
     fn date(date: &str) -> Timestamp {
         date.parse().unwrap()
@@ -409,24 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lockfile_without_ages_is_like_one_of_a_project_without_any() {
-        let package = "[options]\n\n[options.exclude-newer-package]\ndemo = false\n\n";
-        for options in ["", SPAN, package] {
-            assert_eq!(
-                without_keys(&lock(options, "1"), &KEYS).unwrap(),
-                lock("", "1"),
-                "{options}"
-            );
-        }
-        let mode = "[options]\nresolution-mode = \"lowest\"\n";
-        let both = SPAN.replace("[options]\n", mode);
-        assert_eq!(
-            without_keys(&lock(&both, "1"), &KEYS).unwrap(),
-            lock(&format!("{mode}\n"), "1")
-        );
-    }
-
-    #[test]
     fn a_date_next_to_a_duration_says_nothing() {
         let same = |a: &str, b: &str| is_same_age(&lock(a, "1"), &lock(b, "2"));
         let other_date = SPAN.replace("0001-01-01", "2026-01-08");
@@ -439,6 +476,10 @@ mod tests {
         let package = "[options]\n\n[options.exclude-newer-package]\ndemo = { timestamp = \"2026-01-08T00:00:00Z\", span = \"P1D\" }\n\n";
         assert!(same(package, &package.replace("2026", "2025")));
         assert!(!same(package, &package.replace("P1D", "P2D")));
+        assert!(!same("", package));
+        assert!(!same(package, ""));
+        // Not every version of uv lists a package that is not locked.
+        assert!(same("", &package.replace("demo", "other")));
     }
 
     fn project(dir: &Path, text: &str) -> ProjectLock {
@@ -468,18 +509,19 @@ mod tests {
         }
     }
 
-    /// Updates a project whose lockfile is `before` to `version`. `relock` gives what
-    /// uv makes of a lockfile by itself. Returns the arguments of the update too.
+    /// Updates a project whose lockfile is `before` to `version`. uv records `own` for
+    /// its settings, and accepts a lockfile that has what `accepts` says. Returns the
+    /// arguments of the update too.
     async fn update(
         before: &str,
         version: &str,
-        relock: impl Fn(&str) -> Result<String>,
+        own: Result<&str>,
+        accepts: impl Fn(&str) -> bool,
     ) -> (String, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path(), before);
+        let root = tempfile::tempdir().unwrap();
+        let project = project(root.path(), before);
         let args = RefCell::new(String::new());
         let execute = |cmd: &DepsCommand| {
-            assert_eq!(std::fs::read_to_string(&project.lockfile)?, before);
             args.replace(cmd.args.join(" "));
             let flag = cmd.args.iter().find_map(|a| a.split_once("newer="));
             let options = match flag {
@@ -488,15 +530,27 @@ mod tests {
             };
             Ok(std::fs::write(&project.lockfile, lock(&options, version))?)
         };
-        let relock = |args: &[&str]| {
-            let text = std::fs::read_to_string(&project.lockfile)?;
-            let text = match args {
-                [] => relock(&text)?,
-                _ => lock(FAR, "0"),
-            };
-            Ok(std::fs::write(&project.lockfile, text)?)
+        let uv_lock = |dir: &Path, args: &[&str]| {
+            if dir == root.path() {
+                assert_eq!(args, ["--check"]);
+                let text = std::fs::read_to_string(&project.lockfile)?;
+                return match accepts(&text) {
+                    true => Ok(()),
+                    false => bail!("needs to be updated"),
+                };
+            }
+            assert!(args.is_empty());
+            // The lockfile of the project is not touched to ask.
+            assert_eq!(std::fs::read_to_string(&project.lockfile)?, before);
+            match &own {
+                Ok(own) => Ok(std::fs::write(
+                    dir.join("uv.lock"),
+                    format!("version = 1\n\n{own}[[package]]\nname = \"mise-release-age\"\n"),
+                )?),
+                Err(err) => bail!("{err}"),
+            }
         };
-        let result = project.update_uv_project(&project.command, execute, relock);
+        let result = project.update_uv_project(&project.command, execute, uv_lock);
         result.await.unwrap();
         let text = std::fs::read_to_string(&project.lockfile).unwrap();
         (text, args.into_inner())
@@ -505,93 +559,97 @@ mod tests {
     #[tokio::test]
     async fn an_update_leaves_the_cutoffs_of_the_project() {
         let flag = format!("lock --upgrade --exclude-newer={CUTOFF}");
-        // uv leaves a lockfile alone that fits the project.
-        let fits = |own: &'static str| {
-            move |text: &str| match text.contains(own) && text.contains("options") != own.is_empty()
-            {
-                true => Ok(text.to_string()),
-                false => Ok(lock(own, "0")),
-            }
-        };
-        let young = SPAN.replace("P7D", "P1D").leak();
-        assert_eq!(
-            update(&lock(young, "1"), "2", fits(young)).await,
-            (lock(young, "2"), flag.clone())
-        );
-        assert_eq!(
-            update(&lock("", "1"), "2", fits("")).await,
-            (lock("", "2"), flag.clone())
-        );
-        // Without a newer version nothing changes at all.
-        assert_eq!(
-            update(&lock("", "1"), "1", fits("")).await,
-            (lock("", "1"), flag.clone())
-        );
-        // The lockfile of an earlier update has mise's cutoff.
+        let young = &SPAN.replace("P7D", "P1D");
+        let other_date = &young.replace("0001-01-01", "2026-01-14");
         let absolute = "[options]\nexclude-newer = \"2025-12-01T00:00:00Z\"\n\n";
-        assert_eq!(
-            update(&lock(absolute, "1"), "2", fits(young)).await,
-            (lock(young, "2"), flag.clone())
-        );
-        // uv would take that one as it is, when the project's own is later.
         let later = "[options]\nexclude-newer = \"2098-01-01T00:00:00Z\"\n\n";
-        let takes_earlier = |text: &str| match text.contains("exclude-newer") {
-            true => Ok(text.to_string()),
-            false => Ok(lock(later, "0")),
-        };
-        assert_eq!(
-            update(&lock(absolute, "1"), "2", takes_earlier).await,
-            (lock(later, "2"), flag.clone())
-        );
+        for (before, own, after) in [
+            (young.as_str(), young.as_str(), young.as_str()),
+            ("", "", ""),
+            // The lockfile of an earlier update has mise's cutoff.
+            (absolute, young, young),
+            (absolute, "", ""),
+            (absolute, later, later),
+            // The date that is there stays.
+            (other_date, young, other_date),
+        ] {
+            for version in ["1", "2"] {
+                assert_eq!(
+                    update(&lock(before, "1"), version, Ok(own), |_| true).await,
+                    (lock(after, version), flag.clone()),
+                    "{before} {own}"
+                );
+            }
+        }
         // uv has the stricter age already, and records it itself.
-        let strict = SPAN.replace("P7D", "P10000D").leak();
+        let strict = &SPAN.replace("P7D", "P10000D");
         assert_eq!(
-            update(&lock(strict, "1"), "2", fits(strict)).await,
+            update(&lock(strict, "1"), "2", Ok(strict), |_| false).await,
             (lock(strict, "2"), "lock --upgrade".to_string())
         );
     }
 
-    #[test]
-    fn a_project_can_have_cutoffs_for_single_packages_only() {
-        let package = "[options.exclude-newer-package]\ndemo = false\n\n";
-        let own = format!("[options]\n\n{package}");
-        // uv takes a lockfile without them, and writes them with another change.
-        for before in ["", &own, SPAN] {
-            let before = lock(before, "1");
-            let dir = tempfile::tempdir().unwrap();
-            let project = project(dir.path(), &before);
-            let relock = |args: &[&str]| {
-                if let [cutoff] = args {
-                    assert_eq!(*cutoff, "--exclude-newer=2099-01-01T00:00:00Z");
-                    std::fs::write(&project.lockfile, lock(&format!("{FAR}{package}"), "0"))?;
-                }
-                Ok(())
-            };
-            let (found, ages) = project.uv_ages(relock).unwrap();
-            assert!(is_same_age(&found, &lock(&own, "1")), "{found}");
-            assert_eq!(ages.cutoff("demo"), None);
-            assert_eq!(ages.cutoff("other"), project.cutoff);
-            assert_eq!(std::fs::read_to_string(&project.lockfile).unwrap(), before);
-        }
-    }
-
     #[tokio::test]
-    async fn an_update_gets_the_cutoff_of_a_package_it_brings() {
+    async fn a_package_that_is_not_locked_is_listed_when_uv_wants_that() {
         let more = "[options]\n\n[options.exclude-newer-package]\nextra = false\n\n";
-        // uv records that only for the new version.
-        let relock = |text: &str| {
-            Ok(match (text.contains("\"2\""), text.contains("extra")) {
-                (true, false) => lock(more, "3"),
-                _ => text.to_string(),
-            })
-        };
-        let (text, _) = update(&lock("", "1"), "2", relock).await;
+        let (text, _) = update(&lock("", "1"), "2", Ok(more), |_| true).await;
+        assert_eq!(text, lock("", "2"));
+        let (text, _) = update(&lock("", "1"), "2", Ok(more), |t| t.contains("extra")).await;
         assert_eq!(text, lock(more, "2"));
     }
 
     #[tokio::test]
-    async fn an_update_stays_when_uv_cannot_lock_the_project() {
-        let (text, _) = update(&lock("", "1"), "2", |_| bail!("no solution")).await;
-        assert_eq!(text, lock("", "2"));
+    async fn an_update_stays_when_uv_does_not_say_what_the_project_has() {
+        // What the lockfile recorded can be of mise, and says nothing of the project.
+        let old = "[options]\nexclude-newer = \"2020-01-01T00:00:00Z\"\n\n";
+        let mise = format!("[options]\nexclude-newer = \"{CUTOFF}\"\n\n");
+        let flag = format!("lock --upgrade --exclude-newer={CUTOFF}");
+        let result = update(&lock(old, "1"), "2", Err(err!("no Python")), |_| true).await;
+        assert_eq!(result, (lock(&mise, "2"), flag));
+    }
+
+    #[test]
+    fn an_empty_project_has_the_settings_about_ages_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().join("app");
+        std::fs::create_dir(root).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(temp.path().join(path), text).unwrap();
+        let files = || -> BTreeMap<_, toml::Table> {
+            let files = empty_project(root).unwrap().into_iter();
+            let files = files.filter(|(name, _)| name.ends_with(".toml"));
+            files
+                .map(|(n, t)| (n, toml::from_str(&t).unwrap()))
+                .collect()
+        };
+        let table = |text: &str| toml::from_str::<toml::Table>(text).unwrap();
+        let project = "[project]\nname = \"mise-release-age\"\nversion = \"0\"\n";
+        write("pyproject.toml", "[tool.uv]\nexclude-newer = \"1 day\"\n");
+        write("app/pyproject.toml", "[project]\nname = \"app\"\n");
+        write("app/.python-version", "3.12\n");
+        // uv goes up to the first directory with settings.
+        let found = files();
+        let parent = table(&format!("{project}[tool.uv]\nexclude-newer = \"1 day\"\n"));
+        assert_eq!(found["pyproject.toml"], parent);
+        let python = (".python-version", "3.12\n".to_string());
+        assert!(empty_project(root).unwrap().contains(&python));
+        write(
+            "app/pyproject.toml",
+            "[project]\nname = \"app\"\nrequires-python = \">=3.9\"\ndependencies = [\"demo\"]\n[tool.uv]\npackage = true\nexclude-newer-package = { demo = false }\n[tool.uv.workspace]\nmembers = [\"a\"]\n",
+        );
+        let own = format!(
+            "{project}requires-python = \">=3.9\"\n[tool.uv.exclude-newer-package]\ndemo = false\n"
+        );
+        let found = files();
+        assert_eq!(found["pyproject.toml"], table(&own));
+        assert!(!found.contains_key("uv.toml"));
+        // uv.toml takes the place of the table.
+        write(
+            "app/uv.toml",
+            "index-url = \"https://user:secret@example.com\"\nexclude-newer = \"2 days\"\n",
+        );
+        let found = files();
+        assert_eq!(found["uv.toml"], table("exclude-newer = \"2 days\""));
+        let empty = format!("{project}requires-python = \">=3.9\"\n[tool.uv]\n");
+        assert_eq!(found["pyproject.toml"], table(&empty));
     }
 }

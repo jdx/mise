@@ -2105,16 +2105,10 @@ pub(in crate::cli) async fn run_updates(
         } else if lock.provider == "npm" && (lock.security.is_some() || !lock.limits.is_empty()) {
             lock.update_npm(cmd, &env, &remove, execute).await?;
         } else if lock.provider == "uv" {
-            let relock = |args: &[&str]| {
-                lock.check_files()?;
-                let root = lock.manifest.parent().expect("absolute manifest path");
-                let output = probe(&cmd, &env, &remove, root, &[&["lock"], args].concat())?;
-                if !output.status.success() {
-                    bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-                }
-                Ok(())
-            };
-            lock.update_uv_project(&cmd, execute, relock).await?;
+            let root = lock.manifest.parent().expect("absolute manifest path");
+            let uv_lock =
+                |dir: &Path, args: &[&str]| uv_ages::uv_lock(&cmd, &env, &remove, root, dir, args);
+            lock.update_uv_project(&cmd, execute, uv_lock).await?;
         } else if lock.provider == "poetry" && !lock.limits.is_empty() {
             lock.update_within_limits(|| execute(&cmd))?;
         } else {

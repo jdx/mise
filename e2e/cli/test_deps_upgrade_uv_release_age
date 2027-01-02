@@ -106,6 +106,10 @@ assert "locked parent" "1.0"
 upgrade "7 days" "1.2"
 assert "locked child" "1.1"
 assert_contains "cat uv.lock" "child = false"
+# One that is not locked changes nothing.
+project 'exclude-newer = "3 days"
+exclude-newer-package = { absent = false }'
+upgrade "7 days" "1.2"
 
 # A lockfile that an earlier update left with a cutoff of its own is put right.
 project 'exclude-newer = "3 days"'
@@ -143,6 +147,13 @@ mise x -- uv lock
 upgrade "7 days" "1.2"
 assert "locked child" "1.0"
 rm -r member
+
+# This version refuses a lockfile that leaves out a package with a cutoff, also when
+# nothing needs that package.
+mise use uv@0.12.0
+project 'exclude-newer = "3 days"
+exclude-newer-package = { absent = false }'
+upgrade "7 days" "1.2"
 
 # This version writes another date next to the duration each time.
 mise use uv@0.11.0
