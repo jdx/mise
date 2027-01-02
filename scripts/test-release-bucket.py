@@ -23,22 +23,44 @@ class ReleaseBucketTest(unittest.TestCase):
         self.bucket = {"mise-latest-linux-x64": b"old", "VERSION": b"old"}
         self.copies = []
         self.fail = None
-        for name in (
-            f"releases/{TAG}/SHASUMS256.txt",
-            "releases/mise-latest-linux-x64",
-            "releases/mise-latest-linux-x64.tar.gz",
-            "artifacts/rpm/packages/mise.rpm",
-            "artifacts/rpm/repodata/hash-primary.xml.gz",
-            "artifacts/deb/pool/main/mise.deb",
+        self.write(Path(f"releases/{TAG}/SHASUMS256.txt"))
+        self.write(Path("releases/mise-latest-linux-x64.tar.gz"))
+        latest = ["mise-latest-linux-x64"] + [
+            f"SHASUMS{bits}.{ext}"
+            for bits in (256, 512)
+            for ext in ("txt", "asc", "txt.minisig")
+        ]
+        sources = {key: Path("releases", key) for key in latest}
+        for name in ("mise", "mise.plugin", "mise-task"):
+            key = f"schema/{name}.json"
+            sources[key] = Path(key)
+        sources["registry/latest.tar.zst"] = Path("registry.tar.zst")
+        for key in (
+            "mise.run/bash",
+            "mise.run/fish",
+            "mise.run/zsh",
+            "rpm/mise.repo",
+            "rpm/packages/mise.rpm",
+            "rpm/repodata/hash-primary.xml.gz",
+            "rpm/repodata/repomd.xml",
+            "rpm/repodata/repomd.xml.asc",
+            "deb/pool/main/mise.deb",
+            "deb/dists/stable/main/binary-amd64/Packages",
+            "deb/dists/stable/main/binary-amd64/Packages.gz",
+            "deb/dists/stable/main/binary-arm64/Packages",
+            "deb/dists/stable/main/binary-arm64/Packages.gz",
+            "deb/dists/stable/Release",
+            "deb/dists/stable/Release.gpg",
+            "deb/dists/stable/InRelease",
         ):
-            self.write(Path(name))
-        self.checksums = (
-            b"abc  ./mise-latest-linux-x64\ndef  ./mise-latest-linux-x64.tar.gz\n"
+            sources[key] = Path("artifacts", key)
+        for path in sources.values():
+            self.write(path)
+        sources["SHASUMS256.txt"].write_text(
+            "abc  ./mise-latest-linux-x64\ndef  ./mise-latest-linux-x64.tar.gz\n"
         )
-        Path("releases/SHASUMS256.txt").write_bytes(self.checksums)
-        for path, *_ in release.inventory(TAG, Path("registry.tar.zst")):
-            if not path.exists():
-                self.write(path)
+        self.expected = {key: path.read_bytes() for key, path in sources.items()}
+        self.expected["VERSION"] = b"old"
 
     def write(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,11 +125,8 @@ class ReleaseBucketTest(unittest.TestCase):
         self.fail = None
         self.copies.clear()
         release.promote(TAG)
-        self.assertEqual(self.bucket["SHASUMS256.txt"], self.checksums)
-        self.assertNotIn("mise-latest-linux-x64.tar.gz", self.copies)
-        self.assertIn("schema/mise.json", self.copies)
-        self.assertIn("mise.run/bash", self.copies)
-        self.assertIn("registry/latest.tar.zst", self.copies)
+        live = {k: v for k, v in self.bucket.items() if not k.startswith(TAG + "/")}
+        self.assertEqual(live, self.expected)
         self.assertLess(
             self.copies.index("rpm/repodata/hash-primary.xml.gz"),
             self.copies.index("rpm/repodata/repomd.xml"),
