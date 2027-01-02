@@ -600,7 +600,8 @@ Without `encrypt = true`, credential-named files that an include list selects
 are saved in plaintext and can be shared with your origin. Previews and path
 listings label them `plaintext:`, and saves produce
 [capture warnings](/dotfiles/reference.html#capture-warnings), which do not
-stop a save. Adding encryption later does not remove plaintext from earlier
+stop a save. `allow_plaintext = true` on the entry turns these warnings off.
+Adding encryption later does not remove plaintext from earlier
 commits.
 :::
 
@@ -612,7 +613,20 @@ filter:
 "~/.config/fish" = { mode = "track", include = ["functions/secrets.fish"] }
 ```
 
-That entry selects only this file. To save real credentials, encrypt them:
+That entry selects only this file, and saves warn about it. If everything the
+list selects is safe in plaintext, such as notes with "token" in their names,
+set `allow_plaintext = true` to accept that:
+
+```toml
+[dotfiles]
+"~/notes" = { mode = "track", include = ["howto/**"], allow_plaintext = true }
+```
+
+mise then saves the files without the warning, and `mise dot paths` still lists
+them as `plaintext:`. This also covers matching files you add later, so keep
+the patterns narrow.
+
+To save real credentials, encrypt them:
 
 ```toml
 [dotfiles]
@@ -859,8 +873,8 @@ its own. Everything inside a local-only directory is local-only too: a shared
 declaration of a path in it is refused.
 
 `track-local` takes no `encrypt` or `variants`, since its history never leaves
-the machine. Credential-named files are still left out unless the entry sets
-`allow_plaintext = true`.
+the machine. Credential-named files are still left out unless you track the
+file itself with `allow_plaintext = true` or an `include` list selects it.
 
 ## Track files that mise also deploys {#ownership}
 

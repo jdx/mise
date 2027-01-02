@@ -39,7 +39,7 @@ A whole-file entry is keyed by its target path, absolute or starting with
 | `include`           | list of globs   | Track only: the files a tracked directory saves. See [Select files in a directory](/dotfiles/history.html#choose-which-files-a-directory-saves).                                                                                  |
 | `autosave`          | boolean         | Track only: `false` saves the path only on `mise dot save <path>`. See [Save some files only on request](/dotfiles/history.html#save-on-request).                                                                                 |
 | `encrypt`           | boolean         | Track only: encrypt contents before saving them to Git. See [Encrypted files](/dotfiles/encryption.html).                                                                                                                         |
-| `allow_plaintext`   | boolean         | Track only: save a credential-named file that you track directly in plaintext. See [Credential filter](#credential-filtering-and-omissions).                                                                                      |
+| `allow_plaintext`   | boolean         | Track only: accept plaintext for a credential-named file you track directly, or for those an `include` list selects. See [Credential filter](#credential-filtering-and-omissions).                                                |
 | `merge`             | `"union"`       | Track only: keep both sides' lines instead of pausing on a conflict. See [Keep both sides of append-only files](/dotfiles/sync.html#union-merge).                                                                                 |
 
 A `[dotfiles]` entry takes no `group` key; declare a group's entries under
@@ -488,7 +488,8 @@ templates and are not left out. `mise dot save` and
 counts, and `mise dot paths` lists each path and its reason. To save a
 credential, [encrypt it](/dotfiles/encryption.html). A populated
 [`include` list](/dotfiles/history.html#choose-which-files-a-directory-saves)
-selects credential-named files too.
+selects credential-named files too, and saves warn about them unless the entry
+also sets `allow_plaintext = true`.
 
 When you track a file directly and its name looks like a credential store,
 `mise dot track` asks whether to save it in plaintext. The default answer is
@@ -507,6 +508,12 @@ again. `mise dot paths` still lists the file as plaintext. Use
 `mise dot track --encrypt` for a real credential. `--allow-plaintext` can
 approve a file before it exists; if that path later becomes a directory, the
 directory stays tracked and the usual filter applies to its contents.
+
+On a directory entry, `allow_plaintext = true` applies only to the files its
+`include` list selects: mise saves them as before, without the warning. See
+[Select files in a directory](/dotfiles/history.html#choose-which-files-a-directory-saves).
+Without an `include` list, the filter still applies. `*.local.toml` files stay
+out either way, and `encrypt = true` takes precedence.
 
 ### Nested repositories {#nested-repositories}
 
@@ -551,9 +558,10 @@ mise dot exclude node_modules
 ### Capture warnings {#capture-warnings}
 
 Saves warn when an include list selects a credential-named file for plaintext
-storage. They also report when a changed include list leaves out files that an
-earlier checkpoint contained: those paths stop appearing in new checkpoints,
-and their earlier versions stay in Git history.
+storage, unless the entry sets `allow_plaintext = true`. They also report when
+a changed include list leaves out files that an earlier checkpoint contained:
+those paths stop appearing in new checkpoints, and their earlier versions stay
+in Git history.
 
 An include pattern also selects matching files created later. With
 `include = ["**"]` on `~/.config/fish`, a `functions/secrets.fish` added later
