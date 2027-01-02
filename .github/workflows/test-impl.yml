@@ -679,6 +679,8 @@ jobs:
           - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           - run: python3 -B scripts/test-linux-overflow.py
+            # Release PRs check out a frozen head that may predate this script.
+            if: ${{ !startsWith(github.head_ref, 'release/') || hashFiles('scripts/test-linux-overflow.py') != '' }}
           # Nothing builds the packaged crates, and releases publish them with
           # --no-verify, so a file missing from `include` breaks `cargo install`.
           - run: python3 scripts/test-check-crate-includes.py
