@@ -279,7 +279,8 @@ yourself. Each run:
    directory.
 2. Checks that the checkout's `origin` is still the pinned URL.
 3. Stops if the ref still names the commit that last applied, unless a
-   [scheduled mise update](#self-update) is due.
+   [scheduled mise update](#self-update) is due, the pin changed, or a
+   [service restart](./services.md) is pending.
 4. Checks the commit against the installed signature policy.
 5. Checks that the commit descends from the last commit that applied.
 6. Checks out the commit and runs `mise bootstrap --yes` from it. The
@@ -299,7 +300,12 @@ A run that takes longer than 4 hours, such as one stuck on a fetch or a hung
 bootstrap step, stops itself and the commands it started, and records the
 timeout as its error.
 
-A run applies a commit only when it is new. To apply the current commit again,
+If a service's `restart_when` times out with `on_timeout = "skip"`, the run
+succeeds and `mise bootstrap pull status` shows how many restarts are pending.
+The next pull retries the full bootstrap, including tasks and hooks. If the same
+restart is pending again, pull logs a warning. Failures still use the usual backoff.
+
+To apply the current commit again by hand,
 for example after fixing something on the host by hand, run
 `sudo mise bootstrap pull run --force`. The installed signature policy still applies.
 

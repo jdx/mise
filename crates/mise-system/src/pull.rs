@@ -482,6 +482,9 @@ pub fn parse_version_output(stdout: &str) -> Option<String> {
 /// What pull mode remembers between runs, in `state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Opaque identifiers for skipped restarts. Never persist check commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restarts: Vec<String>,
     /// The commit that last applied cleanly; the checkout is kept on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub good_commit: Option<String>,

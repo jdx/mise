@@ -489,6 +489,9 @@ entries are applied. With `"skip"`, mise warns, lists the service in the
 summary at the end of `mise bootstrap`, and succeeds. Either way, status still
 reports the service as changed, so the next apply checks again.
 
+In [pull mode](./pull.md), a skipped restart makes the next pull apply the
+full bootstrap again even if the commit hasn't changed.
+
 To skip the checks, pass `--force-restart` to `mise bootstrap`,
 `mise bootstrap remote`, or the section's `apply` command. Every service that
 the run has to restart or stop is then changed right away, interrupting its

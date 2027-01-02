@@ -1145,7 +1145,11 @@ pub(super) async fn apply_user_services(
     if let Some(activity) = activity {
         activity.finish(result.is_ok());
     }
-    if let Some(reason) = result? {
+    let report = result?;
+    for name in report.unchecked {
+        super::restart_report::unchecked(&format!("user services: {name}"));
+    }
+    if let Some(reason) = report.skipped_reason {
         let message = format!(
             "user services: {} service(s) skipped ({reason})",
             requests.len()
