@@ -699,6 +699,9 @@ impl Completion {
                 Self::check_tool_completion(tool, shell).await;
                 return Ok(());
             }
+            let loader = crate::env::var_os(crate::tool_completions::LOADER_ENV).is_some();
+            // It is for this command alone, not for a tool that prints its completion.
+            crate::env::remove_var(crate::tool_completions::LOADER_ENV);
             let config = crate::config::Config::get().await?;
             let script = match crate::packslip::completion_script(
                 &config,
@@ -717,6 +720,11 @@ impl Completion {
                     ));
                 }
                 Err(err) => return Err(err),
+            };
+            let script = if loader {
+                script.for_loader(shell.packslip_name())
+            } else {
+                script.text
             };
             miseprintln!("{}", script.trim());
             return Ok(());

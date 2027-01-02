@@ -219,7 +219,8 @@ For tool completions, paths are relative to the directory containing the active 
 following symlinks. Both the executable and the script must resolve inside the
 tool installation. When you press Tab, mise reads the script for that version
 without running the tool. If the file is missing, the shell keeps its previous
-completion. The shell runs the script, so use files you trust.
+completion. The shell loads the script from its own path, so a script can find
+files next to itself. The shell runs the script, so use files you trust.
 
 Some tools print their completion script when an environment variable is set,
 not when they are given arguments. CLIs built on Python's Click, for example,
@@ -369,8 +370,16 @@ directories or activating a project's environment cannot redirect the prefix.
 Only this leading placeholder and `{shell}` are expanded. Use a path under the
 prefix without `..`.
 
-Your shell runs the contents of the file, so check who can change it and
-any symlink target. mise does not search `PATH` for a generator or check
+The script may read other files in its directory. For example, git's zsh
+completion loads `git-completion.bash` from next to itself:
+
+```toml
+[completions.git.files]
+zsh = "{{ system_brew_prefix }}/share/zsh/site-functions/_git"
+```
+
+Your shell runs the file, and whatever that script loads, so check who can change
+them and any symlink target. mise does not search `PATH` for a generator or check
 which package owns the file.
 
 ## Agent skills

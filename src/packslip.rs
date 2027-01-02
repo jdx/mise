@@ -27,7 +27,7 @@ use crate::file;
 use crate::github::{self, ReleaseAssetLookup};
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
 use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
-use crate::tool_completions::Lookup;
+use crate::tool_completions::{Lookup, Script};
 use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
@@ -2384,7 +2384,7 @@ fn completion_cache_path(
         .join(format!("{shell}.completion")))
 }
 
-pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
+pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<Script> {
     find_completion(config, tool, shell, Lookup::Script).await
 }
 
@@ -2400,7 +2400,7 @@ async fn find_completion(
     tool: &str,
     shell: &str,
     lookup: Lookup,
-) -> Result<String> {
+) -> Result<Script> {
     if let Some(script) = crate::tool_completions::global_script(config, tool, shell) {
         return script;
     }
@@ -2411,7 +2411,7 @@ async fn find_completion(
             crate::tool_completions::ensure_not_off(config, tool, shell)?;
             let shell = usage_rs::complete::Shell::from_name(shell)
                 .ok_or_else(|| err!("unsupported completion shell: {shell}"))?;
-            return Ok(usage_rs::script::script("mise", shell));
+            return Ok(usage_rs::script::script("mise", shell).into());
         }
         Err(err) => return Err(err),
     };
@@ -2531,7 +2531,7 @@ async fn find_completion(
             // or an executable to print one. A source with neither is passed over, as it
             // would be once tried.
             if file::read_to_string(&cache).is_ok_and(|cached| !cached.trim().is_empty()) {
-                return Ok(String::new());
+                return Ok(String::new().into());
             }
             let program = match &source {
                 CompletionSource::Exec(argv, _) => argv.first(),
@@ -2553,7 +2553,9 @@ async fn find_completion(
                 Some(program) => match backend.which(config, &tv, program).await? {
                     // the file a run would pick, which on Windows may be one the OS
                     // cannot start
-                    Some(path) if file::can_execute_directly(&path) => return Ok(String::new()),
+                    Some(path) if file::can_execute_directly(&path) => {
+                        return Ok(String::new().into());
+                    }
                     Some(path) => format!("{} cannot be started", file::display_path(&path)),
                     None => format!("{} has no executable called {program}", tv.style()),
                 },
@@ -2569,7 +2571,7 @@ async fn find_completion(
             if let Ok(cached) = file::read_to_string(&cache)
                 && !cached.trim().is_empty()
             {
-                return Ok(cached);
+                return Ok(cached.into());
             }
         }
         let attempt = match source {
@@ -2620,7 +2622,7 @@ async fn find_completion(
                 {
                     let _ = file::write_atomic(&cache, &script);
                 }
-                return Ok(script);
+                return Ok(script.into());
             }
             Err(err) => {
                 may_pass |= !crate::tool_completions::is_no_script(&err);
@@ -2709,6 +2711,7 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     // nothing saved, and the name is unset.
     let saved = completions::saved_name(tool);
     let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
+    let loader_env = crate::tool_completions::LOADER_ENV;
     // What the fish loader's child shell exits with for any other failure of mise's.
     let other_failure = no_script + 1;
     let helpers = completions::zsh_helpers_name(tool);
@@ -2728,7 +2731,7 @@ local __mise_matches="${{compstate[nmatches]:-0}}"
 local __mise_status=0
 {loader}() {{
   local __mise_script
-  __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
+  __mise_script="$({loader_env}=1 command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
   # A vendor's script may define a helper function only where none of that
   # name exists yet, as the ones clap generates do, and would then complete
   # with the helpers of another version, or of the completion the command
@@ -2893,7 +2896,7 @@ return $__mise_ret
 }}
 {func}() {{
   local __mise_script __mise_status=0
-  __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
+  __mise_script=$({loader_env}=1 command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
   eval "$__mise_script"
   local __mise_spec
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
@@ -2943,7 +2946,7 @@ function {loader}
     # An empty completion path keeps the child from autoloading this stub.
     $__mise_fish --no-config -c '
         set fish_complete_path
-        command mise completion fish --tool $argv[1] 2>/dev/null | source
+        {loader_env}=1 command mise completion fish --tool $argv[1] 2>/dev/null | source
         set -l __mise_status $pipestatus[1]
         test $__mise_status -eq {no_script}; and exit {no_script}
         test $__mise_status -ne 0; and exit {other_failure}
@@ -2987,7 +2990,12 @@ function global:{loader} {{
     $__mise_stay = $true
     $__mise_handed = $false
     try {{
-        $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        $env:{loader_env} = '1'
+        try {{
+            $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        }} finally {{
+            $env:{loader_env} = $null
+        }}
         $__mise_status = $LASTEXITCODE
         $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
@@ -5503,6 +5511,10 @@ mod tests {
                 "{stub}"
             );
             assert!(stub.contains("'rg'"), "the stub names the tool: {stub}");
+            assert!(
+                stub.contains(crate::tool_completions::LOADER_ENV),
+                "a file is loaded by its path: {stub}"
+            );
         }
         let zsh = stub("rg", Shell::Zsh).unwrap();
         assert!(zsh.starts_with("#compdef rg\n"), "{zsh}");
