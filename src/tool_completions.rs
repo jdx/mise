@@ -38,6 +38,21 @@ impl Declared {
     // outside a tool installation. Never resolve it against the project.
     fn global_file(&self, shell: &str) -> Option<PathBuf> {
         let file = self.decl.file(shell)?;
+        // Recognize only this leading component. Rendering a template here
+        // would let project variables or commands choose shell code.
+        if let Some(suffix) = file.strip_prefix("{{ system_brew_prefix }}/") {
+            if !crate::config::is_global_config(&self.source)
+                || suffix.is_empty()
+                || suffix.contains("{{")
+                || !Path::new(suffix)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let prefix = crate::env::pristine_system_brew_prefix()?;
+            return Some(prefix.join(suffix.replace("{shell}", shell)));
+        }
         (Path::new(file).is_absolute() && crate::config::is_global_config(&self.source))
             .then(|| PathBuf::from(file.replace("{shell}", shell)))
     }

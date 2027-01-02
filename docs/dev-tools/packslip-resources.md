@@ -318,6 +318,21 @@ paths in global config. The script applies wherever the file exists, even if
 a project provides a different `docker` or the command is missing. A project
 can override the entry or disable it with `docker = false` in `[completions]`.
 
+To share a global config between macOS and Linux, start a `file` or `files`
+path with <code v-pre>{{ system_brew_prefix }}/</code>. For example, for a
+Brew installation of `gh` that includes its zsh completion, use
+
+```toml
+[completions.gh.files]
+zsh = "{{ system_brew_prefix }}/share/zsh/site-functions/_gh"
+```
+
+This selects `/opt/homebrew` on macOS and `/home/linuxbrew/.linuxbrew` on Linux
+by default. An override from the original shell must be absolute. Changing
+directories or activating a project's environment cannot redirect the prefix.
+Only this leading placeholder and `{shell}` are expanded. Use a path under the
+prefix without `..`.
+
 Your shell runs the contents of the file, so check who can change it and
 any symlink target. mise does not search `PATH` for a generator or check
 which package owns the file.
