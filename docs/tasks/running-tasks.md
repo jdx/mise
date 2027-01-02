@@ -636,8 +636,7 @@ mise leaves out a line that has nothing to say. Steps, waits and cache counts
 come from tools that report progress, such as hk, mbx and aube. `slower`
 compares a task with the median of its earlier successful runs with the same
 arguments, once there are five of them. It skips tasks with secrets in their
-arguments. If you [record your runs](#explain-a-run), a `slower` line can also
-name a step and its `last time`, which comes from one earlier recording.
+arguments.
 `--no-timings` and `--quiet` hide the
 summary.
 
@@ -651,8 +650,9 @@ mise tasks explain build
 ```
 
 This shows what the task waited for and the steps inside it, without the other
-tasks of that `mise run`. If an earlier recording of the same `mise run`
-succeeded, it also lists the steps whose times changed. A recording holds the names, messages, counts and
+tasks of that `mise run`. If there is a recording of an earlier successful run
+of the task with the same arguments, it also lists the steps whose times
+changed. A recording holds the names, messages, counts and
 times that tools report, never their output. It belongs to the directory that
 you started `mise run` in, where the last 20 are kept. Add `--json` for scripts
 and agents.

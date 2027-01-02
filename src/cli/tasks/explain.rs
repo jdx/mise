@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use super::history::{escape_control, format_ms, local_time, status, task_name};
 use crate::config::Config;
+#[cfg(unix)]
+use crate::task::task_history::{RunStatus, comparable};
 use crate::task::task_history::{TaskHistory, TaskRun, usual_ms};
 
 /// Explain where a task's last run spent its time
@@ -11,7 +13,7 @@ use crate::task::task_history::{TaskHistory, TaskRun, usual_ms};
 /// Compares the run with how long the task usually takes, from the history
 /// that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`,
 /// this shows what the task waited for, the slow steps inside it, and what changed
-/// since the last successful recording of the same `mise run`.
+/// since its last successful recording with the same arguments.
 ///
 /// Recordings belong to the directory that `mise run` was started in, so
 /// explain a run from there. They are made on Linux and macOS only.
@@ -64,16 +66,14 @@ impl TasksExplain {
             }
         };
         let usual_ms = usual_ms(earlier, run);
-        let found = run.clx_run_id.as_deref().and_then(|id| recorded(id, run));
-        let without_task = matches!(found, Some(None));
-        let recording = found.flatten();
+        let found = run.clx_run_id.is_some().then(|| recorded(earlier, run));
         if self.json {
             miseprintln!(
                 "{}",
                 serde_json::to_string_pretty(&Explanation {
                     run,
                     usual_ms,
-                    recording,
+                    recording: found.and_then(|found| found.ok()),
                 })?
             );
             return Ok(());
@@ -88,22 +88,17 @@ impl TasksExplain {
         if let Some(usual) = usual_ms {
             miseprintln!("Usually takes {}", format_ms(usual));
         }
-        if let Some(recording) = recording {
-            miseprintln!();
-            print_recording(&recording)?;
-        } else if without_task {
-            hint(
-                "its recording has nothing under this task's name: the task is quiet, or its name holds a secret",
-            );
-        } else if run.clx_run_id.is_some() {
-            hint(
-                "its recording isn't here: it was started in another directory, or newer recordings replaced it",
-            );
-        } else if cfg!(unix) {
-            hint(&format!(
+        match found {
+            Some(Ok(recording)) => {
+                miseprintln!();
+                print_recording(&recording)?;
+            }
+            Some(Err(reason)) => hint(reason),
+            None if cfg!(unix) => hint(&format!(
                 "to see the steps inside it, record a run with `CLX_HISTORY=1 mise run {}`",
                 shell_words::quote(&name)
-            ));
+            )),
+            None => {}
         }
         Ok(())
     }
@@ -134,31 +129,28 @@ fn print_recording(recording: &Value) -> Result<()> {
     Ok(())
 }
 
-/// What the recording says about `run`. `None` if the recording was made elsewhere or has
-/// been replaced, and `Some(None)` if it has no activity for the task.
+/// What its recording says about `run`, or why it says nothing.
 #[cfg(unix)]
-fn recorded(id: &str, run: &TaskRun) -> Option<Option<Value>> {
-    use clx::execution::{explain::explain, recording, snapshot};
-    use mise_ui::run_summary::{executed, executed_in_both};
-    let path = recording::resolve(id.as_ref()).ok()?;
-    let all = snapshot::latest(&path).ok()?;
-    let times = named(&all, &run.task);
-    // If the task ran several times, this is the one that took closest to as long as `run`.
-    let Some(task) = times
-        .iter()
-        .min_by_key(|a| work_ms(a).abs_diff(run.duration_ms))
-        .and_then(|task| only_task(&all, task))
-    else {
-        return Some(None);
-    };
-    // Nothing says which of several times corresponds to which in another recording.
-    let baseline = (times.len() == 1 && executed(&task["activities"][0]))
-        .then(|| recording::baseline(&path, &all))
-        .flatten()
-        .and_then(|old| match named(&old, &run.task).as_slice() {
-            [task] if executed(task) => only_task(&old, task),
-            _ => None,
+fn recorded(earlier: &[TaskRun], run: &TaskRun) -> std::result::Result<Value, &'static str> {
+    use clx::execution::explain::explain;
+    let label = run
+        .clx_label
+        .as_deref()
+        .ok_or("it has no steps in its recording, because it is quiet")?;
+    let all = snapshot_of(run).ok_or(
+        "its recording isn't here: it was started in another directory, or newer recordings replaced it",
+    )?;
+    let task = only_task(&all, label)
+        .ok_or("its recording can't tell its steps from others with the same name")?;
+    let baseline = (run.status == RunStatus::Ok || run.status == RunStatus::Failed)
+        .then(|| {
+            earlier
+                .iter()
+                .rev()
+                .filter(|old| comparable(old, run))
+                .find_map(|old| only_task(&snapshot_of(old)?, old.clx_label.as_deref()?))
         })
+        .flatten()
         .map(|old| executed_in_both(&task, without_wait(old)));
     let own = &task["activities"][0];
     let waited_ms = own["wait_ms"].as_u64().unwrap_or(0);
@@ -166,38 +158,26 @@ fn recorded(id: &str, run: &TaskRun) -> Option<Option<Value>> {
     let mut result = explain(&without_wait(task), baseline.as_ref());
     result["waited_ms"] = waited_ms.into();
     result["waited_for"] = waited_for.into();
-    Some(Some(result))
+    Ok(result)
 }
 
-/// The activities of the task `name`, one for each time it ran, without steps inside it that
-/// have the same name. Labels are redacted when they are recorded, so a task whose name holds
-/// a secret isn't found: a label with a part missing can't say which task it was.
 #[cfg(unix)]
-fn named<'a>(all: &'a Value, name: &str) -> Vec<&'a Value> {
-    let mut inside = std::collections::HashSet::new();
-    all["activities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        // A step always comes after the one it is part of.
-        .filter(|a| {
-            let nested = a["parent"].as_u64().is_some_and(|id| inside.contains(&id));
-            let same = a["label"] == name;
-            if (nested || same)
-                && let Some(id) = a["id"].as_u64()
-            {
-                inside.insert(id);
-            }
-            same && !nested
-        })
-        .collect()
+fn snapshot_of(run: &TaskRun) -> Option<Value> {
+    use clx::execution::{recording, snapshot};
+    let path = recording::resolve(run.clx_run_id.as_deref()?.as_ref()).ok()?;
+    snapshot::latest(&path).ok()
 }
 
-/// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to one of them and
-/// the steps inside it. The task comes first.
+/// Narrow the snapshot of a whole `mise run`, which can hold many tasks, to the one recorded
+/// as `label` and the steps inside it. The task comes first. `None` if anything else has the
+/// same label, such as a second run of the task: nothing says which of them is which.
 #[cfg(unix)]
-fn only_task(all: &Value, task: &Value) -> Option<Value> {
+fn only_task(all: &Value, label: &str) -> Option<Value> {
     let activities = all["activities"].as_array()?;
+    let mut labelled = activities.iter().filter(|a| a["label"] == label);
+    let (Some(task), None) = (labelled.next(), labelled.next()) else {
+        return None;
+    };
     let mut task = task.clone();
     let mut ids = std::collections::HashSet::from([task["id"].as_u64()?]);
     // A step always comes after the one it is part of.
@@ -241,11 +221,44 @@ fn without_wait(mut only: Value) -> Value {
     only
 }
 
+/// Whether an activity did its work, instead of being restored from a cache or skipped.
+#[cfg(unix)]
+fn executed(activity: &Value) -> bool {
+    activity["result"] != "cached" && activity["result"] != "skipped"
+}
+
+/// Take the times out of `baseline` that say nothing about `run`, because the work was
+/// cached or skipped in either of them. CLX then doesn't compare it.
+#[cfg(unix)]
+fn executed_in_both(run: &Value, mut baseline: Value) -> Value {
+    use clx::execution::snapshot::path_components;
+    let paths = path_components(run);
+    let unexecuted: std::collections::HashSet<_> = activities(run)
+        .filter(|a| !executed(a))
+        .filter_map(|a| paths.get(&a["id"].as_u64()?))
+        .collect();
+    let old_paths = path_components(&baseline);
+    for a in baseline["activities"].as_array_mut().into_iter().flatten() {
+        let path = a["id"].as_u64().and_then(|id| old_paths.get(&id));
+        if (!executed(a) || path.is_some_and(|path| unexecuted.contains(path)))
+            && let Some(a) = a.as_object_mut()
+        {
+            a.remove("elapsed_ms");
+            a.remove("elapsed_s");
+        }
+    }
+    baseline
+}
+
+#[cfg(unix)]
+fn activities(run: &Value) -> impl Iterator<Item = &Value> {
+    run["activities"].as_array().into_iter().flatten()
+}
+
 #[cfg(unix)]
 fn labels(all: &Value, ids: &Value) -> Vec<String> {
-    let activities = all["activities"].as_array().into_iter().flatten();
     let ids: Vec<_> = ids.as_array().into_iter().flatten().collect();
-    activities
+    activities(all)
         .filter(|a| ids.contains(&&a["id"]))
         .filter_map(|a| a["label"].as_str().map(String::from))
         .collect()
@@ -257,8 +270,8 @@ fn print_recording(_: &Value) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn recorded(_: &str, _: &TaskRun) -> Option<Option<Value>> {
-    None
+fn recorded(_: &[TaskRun], _: &TaskRun) -> std::result::Result<Value, &'static str> {
+    Err("recordings are made on Linux and macOS only")
 }
 
 #[cfg(all(test, unix))]
@@ -276,32 +289,38 @@ mod tests {
              "wait_ms": 20_000, "waited_on": [2]},
             {"id": 5, "parent": 4, "label": "link", "state": "done", "start_ms": 21_000, "elapsed_ms": 9_000},
         ]});
-        let only = without_wait(only_task(&all, named(&all, "fast")[0]).unwrap());
+        let only = without_wait(only_task(&all, "fast").unwrap());
         let result = clx::execution::explain::explain(&only, None);
         assert_eq!(result["elapsed_ms"], 10_000);
         assert_eq!(result["slowest_leaf"]["path"], "fast → link");
         assert!(!result.to_string().contains("compile"));
         assert_eq!(labels(&all, &json!([2])), ["slow"]);
-        assert!(named(&all, "other").is_empty());
+        assert!(only_task(&all, "other").is_none());
     }
 
     #[test]
-    fn a_step_with_the_name_of_its_task_is_not_another_run() {
+    fn a_label_that_is_not_unique_is_not_guessed() {
         let all = json!({"activities": [
-            {"id": 2, "parent": 1, "label": "build"}, {"id": 3, "parent": 2, "label": "cargo"},
-            {"id": 4, "parent": 3, "label": "build"}, {"id": 5, "parent": 1, "label": "build"}]});
-        let ids: Vec<_> = named(&all, "build")
-            .iter()
-            .map(|a| a["id"].clone())
-            .collect();
-        assert_eq!(ids, [2, 5]);
+            {"id": 2, "parent": 1, "label": "build"}, {"id": 3, "parent": 2, "label": "build"}]});
+        assert!(only_task(&all, "build").is_none());
     }
 
     #[test]
-    fn a_redacted_label_is_not_taken_for_another_task() {
-        let all = json!({"activities": [
-            {"id": 2, "parent": 1, "label": "deploy-[redacted]"},
-            {"id": 3, "parent": 1, "label": "[redacted]"}]});
-        assert!(named(&all, "deploy-dev").is_empty());
+    fn work_that_was_cached_in_either_run_is_not_compared() {
+        let run = |ms, result| {
+            json!({"activities": [
+                {"id": 2, "parent": 1, "label": "ci", "elapsed_ms": 9_000},
+                {"id": 3, "parent": 2, "label": "build", "elapsed_ms": ms, "result": result}]})
+        };
+        let changes = |new: &Value, old: Value| {
+            clx::execution::explain::explain(new, Some(&executed_in_both(new, old)))["changes"]
+                .clone()
+        };
+        let (long, short) = (run(9_000, "success"), run(10, "success"));
+        assert_eq!(changes(&long, short)[0]["path"], "ci → build");
+        for result in ["cached", "skipped"] {
+            assert_eq!(changes(&long, run(10, result)), json!([]));
+            assert_eq!(changes(&run(10, result), long.clone()), json!([]));
+        }
     }
 }

@@ -11,7 +11,7 @@ description: "Explain where a task's last run spent its time"
 
 Explain where a task's last run spent its time
 
-Compares the run with how long the task usually takes, from the history that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`, this shows what the task waited for, the slow steps inside it, and what changed since the last successful recording of the same `mise run`.
+Compares the run with how long the task usually takes, from the history that `mise run` keeps. If the run was also recorded with `CLX_HISTORY=1`, this shows what the task waited for, the slow steps inside it, and what changed since its last successful recording with the same arguments.
 
 Recordings belong to the directory that `mise run` was started in, so explain a run from there. They are made on Linux and macOS only.
 

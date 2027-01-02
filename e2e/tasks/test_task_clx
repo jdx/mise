@@ -165,9 +165,13 @@ CLX_HISTORY=1 MISE_CLX=agent mise run steps ::: plain >out
 assert_contains "mise tasks explain steps --json | jq -c .recording" "steps → compile"
 assert_not_contains "mise tasks explain plain --json | jq -c .recording" "steps"
 assert "mise tasks explain plain --json | jq '.recording != null'" "true"
-CLX_HISTORY=1 MISE_CLX=agent mise run steps a ::: steps b >out
-CLX_HISTORY=1 MISE_CLX=agent mise run steps a ::: steps b >out
+# Other arguments are other work, and two runs in one recording can't be told apart.
+CLX_HISTORY=1 MISE_CLX=agent mise run steps a >out
 assert "mise tasks explain steps --json | jq '.recording | [.elapsed_ms > 0, .baseline_id]' -c" "[true,null]"
+CLX_HISTORY=1 MISE_CLX=agent mise run steps a ::: steps b >out
+assert_contains "mise tasks explain steps 2>&1" "can't tell its steps from others"
+CLX_HISTORY=1 MISE_CLX=agent mise run muted >out
+assert_contains "mise tasks explain muted 2>&1" "because it is quiet"
 CLX_HISTORY=1 MISE_CLX=agent mise run steps >out
 mkdir -p elsewhere
 assert_contains "cd elsewhere && mise tasks explain steps 2>&1" "its recording isn't here"

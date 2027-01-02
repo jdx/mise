@@ -173,15 +173,11 @@ fn redact_snapshot(value: &mut serde_json::Value) {
 
 // Say where a successful run's time went. A failed one ends with its error,
 // which has to stay the last thing on the screen.
-fn summarize(session: &Session, t: u32, recorder: Option<&Recorder>) {
+fn summarize(session: &Session, t: u32) {
     let mut run = session.snapshot(t);
     snapshot::finish(&mut run, 0);
     redact_snapshot(&mut run);
-    let baseline = recorder.and_then(|r| {
-        let path = recording::resolve(r.id().as_ref()).ok()?;
-        recording::baseline(&path, &run)
-    });
-    let lines = super::run_summary::take(&run, baseline.as_ref());
+    let lines = super::run_summary::take(&run);
     if !lines.is_empty() {
         clear();
         let _ = writeln!(io::stderr(), "{}", lines.join("\n"));
@@ -236,7 +232,7 @@ fn display(
         }
         if let Some(code) = exit {
             if code == 0 {
-                summarize(&session, t, recorder.as_ref());
+                summarize(&session, t);
             }
             break;
         }

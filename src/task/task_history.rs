@@ -69,6 +69,10 @@ pub struct TaskRun {
     /// Public CLX history identifier, never a path or the command's output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clx_run_id: Option<String>,
+    /// The label of the task's activity in that recording. `None` if it had none, such as a
+    /// quiet task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clx_label: Option<String>,
     pub task: String,
     /// The task's arguments, redacted like terminal output.
     pub args: Vec<String>,
@@ -101,6 +105,7 @@ impl TaskRun {
             clx_run_id: std::env::var("CLX_RUN_ID")
                 .ok()
                 .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())),
+            clx_label: None,
             task: task.to_string(),
             args,
             started_at,
@@ -170,6 +175,7 @@ struct PendingRun {
     env_resolved: Arc<AtomicBool>,
     started: SystemTime,
     timer: Instant,
+    clx_label: Option<String>,
     /// How long the task took and how it ended, set by [`TaskHistory::ended`] as soon as
     /// its task returns.
     ended: Option<Ended>,
@@ -237,6 +243,7 @@ impl TaskHistory {
             env_resolved,
             started: SystemTime::now(),
             timer: Instant::now(),
+            clx_label: None,
             ended: None,
         };
         let mut pending = self.pending.lock().unwrap();
@@ -245,6 +252,13 @@ impl TaskHistory {
             pending.insert(id, run);
         }
         PendingRunId(id)
+    }
+
+    /// Note the label of a started run's CLX activity.
+    pub fn labelled(&self, id: PendingRunId, label: &str) {
+        if let Some(run) = self.pending.lock().unwrap().get_mut(&id.0) {
+            run.clx_label = Some(label.to_string());
+        }
     }
 
     /// Note that a started run's task returned, and how. Called as soon as it does, with no
@@ -457,7 +471,11 @@ impl PendingRun {
         } else {
             vec![]
         };
-        TaskRun::new(&self.task, args, self.started, duration, status, exit_code)
+        let run = TaskRun::new(&self.task, args, self.started, duration, status, exit_code);
+        TaskRun {
+            clx_label: self.clx_label,
+            ..run
+        }
     }
 }
 
@@ -504,16 +522,22 @@ fn median(mut durations: Vec<u64>) -> Option<u64> {
     }
 }
 
+/// Whether `earlier` executed the same work as `run` and succeeded. Never if an argument was
+/// redacted: different secrets look the same.
+pub fn comparable(earlier: &TaskRun, run: &TaskRun) -> bool {
+    earlier.status == RunStatus::Ok
+        && earlier.task == run.task
+        && earlier.args == run.args
+        && !run.args.iter().any(|arg| arg.contains("[redacted]"))
+}
+
 /// How long `run`'s task usually takes: the median of the `earlier` runs that executed,
 /// succeeded and had the same arguments. `None` with fewer than five of them, when one
-/// slow run would decide it, or if an argument was redacted: different secrets look the same.
+/// slow run would decide it.
 pub fn usual_ms(earlier: &[TaskRun], run: &TaskRun) -> Option<u64> {
-    if run.args.iter().any(|arg| arg.contains("[redacted]")) {
-        return None;
-    }
     let durations: Vec<_> = earlier
         .iter()
-        .filter(|r| r.status == RunStatus::Ok && r.args == run.args && r.task == run.task)
+        .filter(|earlier| comparable(earlier, run))
         .map(|r| r.duration_ms)
         .collect();
     (durations.len() >= 5).then(|| median(durations)).flatten()

@@ -1,14 +1,13 @@
 //! What `mise run` says about a run after `Finished in`: where its time went.
-//! Nothing here is stored. Comparisons with earlier runs come from a CLX
-//! recording if the user keeps them, and from mise's own task history.
-use std::collections::HashSet;
+//! Nothing here is stored. Comparisons with earlier runs come from mise's own
+//! task history, through [`request`].
 use std::sync::Mutex;
 use std::time::Duration;
 
-use clx::execution::{explain, snapshot};
+use clx::execution::explain;
 use serde_json::Value;
 
-use mise_util::time::{format_duration, is_much_slower};
+use mise_util::time::format_duration;
 
 use crate::style;
 
@@ -25,14 +24,14 @@ pub fn request(extra: Vec<String>) {
 }
 
 /// The lines asked for with [`request`], for a run that ended with this snapshot.
-pub(crate) fn take(run: &Value, baseline: Option<&Value>) -> Vec<String> {
+pub(crate) fn take(run: &Value) -> Vec<String> {
     let Some(extra) = EXTRA.lock().unwrap().take() else {
         return vec![];
     };
     if run["elapsed_ms"].as_u64().unwrap_or(0) < SHORTEST_RUN {
         return vec![];
     }
-    let mut out = lines(run, baseline);
+    let mut out = lines(run);
     out.extend(extra);
     out.into_iter()
         .map(|l| style::edim(l).to_string())
@@ -54,9 +53,8 @@ fn activities(run: &Value) -> impl Iterator<Item = &Value> {
     run["activities"].as_array().into_iter().flatten()
 }
 
-fn lines(run: &Value, baseline: Option<&Value>) -> Vec<String> {
-    let baseline = baseline.map(|old| executed_in_both(run, old.clone()));
-    let result = explain::explain(run, baseline.as_ref());
+fn lines(run: &Value) -> Vec<String> {
+    let result = explain::explain(run, None);
     let mut out = vec![];
 
     // With one activity there is nothing to single out: `Finished in` said it.
@@ -98,50 +96,7 @@ fn lines(run: &Value, baseline: Option<&Value>) -> Vec<String> {
     if let Some(cache) = cache(run) {
         out.push(line("cache", &cache));
     }
-
-    for change in result["changes"].as_array().into_iter().flatten() {
-        let (Some(path), Some(before), Some(after)) = (
-            change["path"].as_str(),
-            change["previous_ms"].as_u64(),
-            change["elapsed_ms"].as_u64(),
-        ) else {
-            continue;
-        };
-        if is_much_slower(after, before) {
-            out.push(line(
-                "slower",
-                &format!("{path}  {}, last time {}", ms(after), ms(before)),
-            ));
-            break;
-        }
-    }
     out
-}
-
-/// Whether an activity did its work, instead of being restored from a cache or skipped.
-pub fn executed(activity: &Value) -> bool {
-    activity["result"] != "cached" && activity["result"] != "skipped"
-}
-
-/// Take the times out of `baseline` that say nothing about `run`, because the work was
-/// cached or skipped in either of them. CLX then doesn't compare it.
-pub fn executed_in_both(run: &Value, mut baseline: Value) -> Value {
-    let paths = snapshot::path_components(run);
-    let unexecuted: HashSet<_> = activities(run)
-        .filter(|a| !executed(a))
-        .filter_map(|a| paths.get(&a["id"].as_u64()?))
-        .collect();
-    let old_paths = snapshot::path_components(&baseline);
-    for a in baseline["activities"].as_array_mut().into_iter().flatten() {
-        let path = a["id"].as_u64().and_then(|id| old_paths.get(&id));
-        if (!executed(a) || path.is_some_and(|path| unexecuted.contains(path)))
-            && let Some(a) = a.as_object_mut()
-        {
-            a.remove("elapsed_ms");
-            a.remove("elapsed_s");
-        }
-    }
-    baseline
 }
 
 /// Totals of what workers such as mbx and aube report, and of tasks that mise
@@ -192,7 +147,7 @@ mod tests {
     #[test]
     fn names_the_slow_step_the_wait_and_the_cache() {
         assert_eq!(
-            lines(&run(), None),
+            lines(&run()),
             [
                 "  slowest  lint → compile  20.00s",
                 "  waited   verify  20.00s for compile",
@@ -205,48 +160,13 @@ mod tests {
     fn a_wait_without_a_dependency_is_for_capacity() {
         let run = json!({"elapsed_ms": 9000, "activities": [
             {"id": 2, "label": "Remote build", "elapsed_ms": 9000, "wait_ms": 7000}]});
-        assert_eq!(
-            lines(&run, None),
-            ["  waited   Remote build  7.00s for capacity"]
-        );
-    }
-
-    #[test]
-    fn reports_a_step_that_got_slower_but_not_one_that_got_faster() {
-        let mut old = run();
-        old["activities"][1]["elapsed_ms"] = json!(5_000);
-        let slower = lines(&run(), Some(&old));
-        assert_eq!(
-            slower.last().unwrap(),
-            "  slower   lint → compile  20.00s, last time 5.00s"
-        );
-        assert!(
-            !lines(&old, Some(&run()))
-                .iter()
-                .any(|l| l.contains("slower"))
-        );
-    }
-
-    #[test]
-    fn work_that_was_cached_in_either_run_is_not_compared() {
-        for result in ["cached", "skipped"] {
-            let mut old = run();
-            old["activities"][1]["elapsed_ms"] = json!(10);
-            old["activities"][1]["result"] = json!(result);
-            assert!(
-                !lines(&run(), Some(&old))
-                    .iter()
-                    .any(|l| l.contains("slower"))
-            );
-            let changes = explain::explain(&old, Some(&executed_in_both(&old, run())));
-            assert_eq!(changes["changes"], json!([]));
-        }
+        assert_eq!(lines(&run), ["  waited   Remote build  7.00s for capacity"]);
     }
 
     #[test]
     fn a_plain_task_has_nothing_to_explain() {
         let run = json!({"elapsed_ms": 60_000, "activities": [
             {"id": 2, "label": "build", "start_ms": 0, "elapsed_ms": 60_000}]});
-        assert!(lines(&run, None).is_empty());
+        assert!(lines(&run).is_empty());
     }
 }

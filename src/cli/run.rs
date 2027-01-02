@@ -2540,6 +2540,12 @@ impl Run {
                 .and_then(|_| {
                     mise_ui::activity::Activity::begin(&task.name, None, activity_parent.as_deref())
                 });
+            #[cfg(unix)]
+            if let (Some(history), Some(id), Some(activity)) =
+                (&this.task_history, history_run, &activity)
+            {
+                history.labelled(id, activity.label());
+            }
             #[cfg(not(unix))]
             let activity = None;
             let work = this.run_task_sched(TaskRunContext {
