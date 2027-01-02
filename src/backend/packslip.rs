@@ -1125,6 +1125,29 @@ impl Pin {
         }
     }
 
+    fn verification_error(&self, error: packslip::verify::Error) -> jdx_err::Report {
+        // A different workflow in the same repository is a different signer.
+        // Only explain a ref change when the workflow itself matches.
+        if let Pin::Workflows(policies) = self
+            && policies.len() == 1
+            && let packslip::verify::Error::Sigstore(packslip::sigstore::Error::IdentityPrefix {
+                actual,
+                expected,
+            }) = &error
+            && let Some(workflow) = expected.strip_suffix("@refs/tags/")
+            && let Some(branch) = actual
+                .strip_prefix(workflow)
+                .and_then(|suffix| suffix.strip_prefix("@refs/heads/"))
+        {
+            return err!(
+                "{error}\nThis workflow ran on branch {branch:?}, but mise only accepts tags for it. \
+                 Check for a mise update. If you pin `workflow` in mise.toml, confirm the new ref \
+                 with the publisher before changing that setting."
+            );
+        }
+        err!("{error}")
+    }
+
     /// Run `verify` against each accepted signer and keep the first success;
     /// when none match, report every refusal.
     fn verify_any<T>(&self, mut verify: impl FnMut(&Trust<'_>) -> Result<T>) -> Result<T> {
@@ -1260,7 +1283,8 @@ fn verify_bundle(
             });
         }
         let verified = pin.verify_any(|trust| {
-            packslip::verify(bundle, trust, options, artifacts).map_err(|e| err!("{e}"))
+            packslip::verify(bundle, trust, options, artifacts)
+                .map_err(|e| pin.verification_error(e))
         })?;
         // A workflow pin, verified under its own policies, is held to the
         // repository ID as one verified under the forge's is.
@@ -1395,7 +1419,8 @@ async fn verify_project_release_list_uncached(
         // workflow need not belong to.
         let (list, check) = if matches!(pin, Pin::Workflows(_)) {
             let verified = pin.verify_any(|trust| {
-                packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
+                packslip::verify_release_list(bundle, trust, options)
+                    .map_err(|e| pin.verification_error(e))
             })?;
             let check = forge.check_source(
                 bundle,
@@ -1436,7 +1461,8 @@ pub(crate) fn verify_release_list(
             trusted_root: &root,
         };
         let verified = pin.verify_any(|trust| {
-            packslip::verify_release_list(bundle, trust, options).map_err(|e| err!("{e}"))
+            packslip::verify_release_list(bundle, trust, options)
+                .map_err(|e| pin.verification_error(e))
         })?;
         check_list_current(&verified.list)?;
         Ok(verified.list)
@@ -5432,6 +5458,29 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         ] {
             assert!(pin_for(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn explain_branch_signatures_only_for_the_expected_tag_workflow() {
+        let workflow = "https://github.com/o/r/.github/workflows/release.yml";
+        let raw = toml::from_str(r#"workflow = "release.yml""#).unwrap();
+        let pin = pin("github.com/o/r", &PackslipOptions::new(&raw)).unwrap();
+        let mismatch = |actual: &str| -> packslip::verify::Error {
+            packslip::sigstore::Error::IdentityPrefix {
+                actual: format!("{actual}@refs/heads/main"),
+                expected: format!("{workflow}@refs/tags/"),
+            }
+            .into()
+        };
+        let error = pin.verification_error(mismatch(workflow)).to_string();
+        assert!(error.contains(&format!("{workflow}@refs/heads/main")));
+        assert!(error.contains(&format!("{workflow}@refs/tags/")));
+        assert!(error.contains(r#"branch "main""#));
+        assert!(error.contains("mise update"));
+        assert!(error.contains("`workflow` in mise.toml"));
+        let other = mismatch("https://github.com/o/r/.github/workflows/other.yml");
+        let original = other.to_string();
+        assert_eq!(pin.verification_error(other).to_string(), original);
     }
 
     #[test]
