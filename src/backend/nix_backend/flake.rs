@@ -12,7 +12,6 @@ mod evaluations;
 mod fetches;
 mod generation;
 mod git_source;
-#[cfg(target_os = "linux")]
 mod imports;
 mod inputs;
 mod lock;
@@ -83,7 +82,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Command-line selection and the only allowed generated inputs.
+/// Command-line selection, and the generated inputs that it allows.
 pub struct Request {
     pub reference: String,
     pub build_import: Vec<String>,
@@ -635,6 +634,11 @@ fn root_node(lock: &Path) -> String {
         .unwrap_or_else(|| "root".to_string())
 }
 
+fn flake_dir(project: &project::Project) -> PathBuf {
+    // Collected again, since joining an empty directory adds a slash.
+    project.root.join(&project.flake_dir).components().collect()
+}
+
 /// Add what the user can do about a flake of `project` that failed. jdix
 /// reports a lock that lacks inputs and exceeded limits only as text. `suggestion` is about
 /// a name that isn't there.
@@ -644,8 +648,7 @@ fn explain(
     (target, output): (Target, &str),
     suggestion: Option<Suggestion>,
 ) -> jdx_err::Report {
-    // Collected again, since joining an empty directory adds a slash.
-    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    let dir = flake_dir(project);
     let text = format!("{error:#}");
     let lock = dir.join("flake.lock");
     // The snapshot has no lock that is missing from the Git index.
@@ -680,16 +683,6 @@ fn explain(
              in flake.nix declares every input that `outputs` takes, then run {write}"
         ));
     }
-    if cfg!(target_os = "macos")
-        && let Some(built) = built_import(&text)
-    {
-        debug!("{error:#}");
-        return err!(
-            "the flake in {} needs {built} to be built while the flake is evaluated. mise can't \
-             do that on macOS",
-            display_path(&dir)
-        );
-    }
     if let Some(import) = advice::unapproved_import(&text) {
         debug!("{error:#}");
         return err!("{}", advice::import(import, project, &dir, target, output));
@@ -712,28 +705,6 @@ fn explain(
         "cannot evaluate the flake in {}{suggestion}",
         display_path(&dir)
     ))
-}
-
-/// The name of what an evaluation needs to have built, if `text` is jdix's error for that. The
-/// error names an option of Nix that mise doesn't have.
-fn built_import(text: &str) -> Option<&str> {
-    let (before, _) = text.split_once("' during evaluation because the option")?;
-    let (_, path) = before.rsplit_once("cannot build '")?;
-    let (drv, _) = path.split_once(".drv^")?;
-    let (_, name) = drv.strip_prefix("/nix/store/")?.split_once('-')?;
-    Some(name)
-}
-
-#[cfg(test)]
-#[test]
-fn an_import_that_needs_a_build_is_named() {
-    let error = jdix_nix_eval::Error::UnrealizedOutput {
-        drv_path: "/nix/store/00000000000000000000000000000000-rust-1.2.toml.drv".into(),
-        output: "out".into(),
-    };
-    let text = format!("cannot evaluate: {error}");
-    assert_eq!(built_import(&text), Some("rust-1.2.toml"));
-    assert_eq!(built_import("cannot build '/nix/store/a-b.drv^out'"), None);
 }
 
 /// Refuse to read a flake where the user or the environment has not allowed it.
@@ -852,6 +823,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             Evaluation {
                 // The user trusts the project, so it may use the memory that a large one needs.
                 profile: ClosureProfile::Nixpkgs,
+                trusted: true,
                 build_import,
                 local_builds,
                 sandboxed,
@@ -870,12 +842,31 @@ struct Evaluation {
     /// The limits. Those of [ClosureProfile::Nixpkgs] are for a project that the user trusts,
     /// and such evaluations take turns.
     profile: ClosureProfile,
+    /// Whether the user trusts the project. Only then may evaluation use the output of a
+    /// derivation.
+    trusted: bool,
     build_import: Vec<String>,
     local_builds: bool,
     /// Whether the result starts the sandbox in any case. If that doesn't work here, no input is
     /// downloaded.
     sandboxed: bool,
     grants: Option<shallow::Grants>,
+}
+
+impl Evaluation {
+    /// Why this evaluation may use no output of a derivation, not even a pinned file.
+    fn refusal(&self) -> Option<&'static str> {
+        if !self.trusted {
+            Some("mise doesn't do that for a `nix:` tool. Use a version that the Nix cache has")
+        } else if !self.local_builds {
+            Some(
+                "local builds, which include such downloads, are disabled by --no-build or \
+                 nix.local_builds = false. Enable them for this command",
+            )
+        } else {
+            None
+        }
+    }
 }
 
 /// Evaluate `output` of a project that the user trusts, or that mise wrote itself. Call this
@@ -894,8 +885,10 @@ fn evaluate_project<T, A>(
         A,
     ) -> Result<T>,
 ) -> Result<T> {
+    let refusal = options.refusal();
     let Evaluation {
         profile,
+        trusted: _,
         build_import,
         local_builds,
         sandboxed,
@@ -909,9 +902,18 @@ fn evaluate_project<T, A>(
     separate::accept(&mut root);
     let root = root;
     let show_separate = || separate::show(&separate::warnings(project, &root));
+    let permits = imports::Permits {
+        approvals: &build_import,
+        refusal,
+        refused: Default::default(),
+    };
     // A failed evaluation can have used separate inputs too.
     let failed = |error: jdix_nix_build::BuildError| {
         show_separate();
+        if let Some(refused) = permits.refused.take() {
+            debug!("{error}");
+            return err!("{}", refused.message(&flake_dir(project)));
+        }
         let suggestion = root.suggestion(&error);
         explain(error.into(), project, (target, output), suggestion)
     };
@@ -955,22 +957,14 @@ fn evaluate_project<T, A>(
             selection,
             (grants.policy(&cache), &fetched),
             grants.transport(offline),
-            |producer, _trees| {
-                #[cfg(target_os = "linux")]
-                {
-                    imports::realize(
-                        (&project.root, project.flake_bytes()),
-                        &root,
-                        &build_import,
-                        producer,
-                        (Some(_trees), &fetched, &inputs),
-                    )
-                }
-                #[cfg(not(target_os = "linux"))]
-                Err(jdix_nix_build::BuildError::Unsupported(format!(
-                    "generated input {} requires Linux",
-                    producer.drv_path
-                )))
+            |producer, trees| {
+                imports::realize(
+                    (&project.root, project.flake_bytes()),
+                    &root,
+                    &permits,
+                    producer,
+                    (Some(trees), &fetched, &inputs),
+                )
             },
         );
         Selection::Git(resolved.map_err(failed)?)
@@ -978,7 +972,6 @@ fn evaluate_project<T, A>(
         let evaluate = || {
             fresh.set(true);
             let inputs = verify_inputs()?;
-            #[cfg(target_os = "linux")]
             let traced = root.resolve_with_imports_traced(
                 &inputs,
                 system,
@@ -988,15 +981,12 @@ fn evaluate_project<T, A>(
                     imports::realize(
                         (&project.root, project.flake_bytes()),
                         &root,
-                        &build_import,
+                        &permits,
                         producer,
                         (None, &fetched, &inputs),
                     )
                 },
             );
-            #[cfg(not(target_os = "linux"))]
-            let traced =
-                root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
             traced.map_err(failed)
         };
         let (resolved, reads) = if build_import.is_empty() {

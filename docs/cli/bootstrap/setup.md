@@ -14,6 +14,10 @@ Receive and review a project from a computer running mise bootstrap offer
 On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
 
 ## Flags
+- **`--repo <OWNER/REPO>`** — Fetch this GitHub repository, skipping the source questions
+- **`--branch <REF>`** — Fetch this branch or tag instead of the default branch
+- **`--local`** — Receive a local snapshot, skipping the source questions
+- **`--plan`** — Print both computers' commands as JSON without pairing. Use with --repo or --local.
 - **`--internet`** — Use iroh's public relays to connect across networks with a pasted invitation
 - **`--direct`** — Use a pasted ID@HOST:PORT with no discovery or relay
 - **`--relay <HTTPS_URL>`** — Use this iroh relay instead of the public relays (implies --internet)

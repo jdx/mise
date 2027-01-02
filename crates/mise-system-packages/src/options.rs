@@ -18,6 +18,7 @@ pub enum ManagerPackageOptions {
     /// `[bootstrap.dnf.repos]`, enabled before dnf installs its packages.
     Dnf {
         repos: Vec<super::dnf_repos::DnfRepo>,
+        rpms: BTreeMap<String, super::dnf::RpmDownload>,
     },
     #[cfg(unix)]
     Brew {

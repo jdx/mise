@@ -13,6 +13,12 @@ paths:
     ignore:
       - "shellcheck reported issue in this script: SC2016:.+"
 
+rules:
+  unpinned-uses:
+    policies:
+      # Our own shared workflows follow `v1`, which moves with each release.
+      jdx/workflows: ref-pin
+
 # Findings that are accepted on purpose. Each entry is scoped to a file (and job or
 # action) and says why, so it keeps working when mise bumps a pinned ref.
 ignores:

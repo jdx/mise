@@ -5326,10 +5326,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SKILL.md"), "#").unwrap();
         };
-        // The first source (a repository file the install cannot fetch)
-        // fails and the exec source would run: nothing runs in a test, so
-        // the skill is absent, and the tree is judged on what is there.
-        let s = statement_with(
+        // A missing skill would otherwise trigger a real GitHub request.
+        // Without a pinned commit only the files staged by the test can win.
+        let offline = |resources| {
+            let mut statement = statement_with(resources);
+            statement.predicate.source.as_mut().unwrap().commit = None;
+            statement
+        };
+        let s = offline(
             r#"[
             {"kind":"skill","name":"s","archive":"skills/s"},
             {"kind":"skill","name":"s","repo":"skills/s"}
@@ -5344,7 +5348,7 @@ mod tests {
         )));
         // Two fetched sources share one directory: the first having failed,
         // the second's skill is not the first's.
-        let two = statement_with(
+        let two = offline(
             r#"[
             {"kind":"skill","name":"s","repo":"skills/a"},
             {"kind":"skill","name":"s","repo":"skills/b"}

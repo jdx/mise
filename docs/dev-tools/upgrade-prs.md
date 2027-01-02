@@ -212,6 +212,21 @@ To update some groups more often than others, or to take security fixes every da
 generate the workflow again: it then runs every day. Pass `--name` to pick a
 different workflow filename.
 
+### Rust compatibility
+
+Before publishing a Cargo update, mise runs `cargo metadata --locked` for
+the host platform with default features. It checks newly locked dependencies,
+including transitive ones, against the root package's `rust-version` or the
+workspace default for a virtual workspace. Without a declaration it uses the
+Cargo release on the runner as an estimate of the Rust version.
+
+For example, if your project supports Rust 1.94 and a new dependency declares
+Rust 1.97, mise reports the dependency and skips that pull request. Constrain
+the dependency or raise the project's Rust requirement and update CI.
+Declare `rust-version` if the runner uses a newer compiler than your users.
+This check cannot detect undeclared requirements or cover other targets
+and feature combinations.
+
 ### If the first run surprises you
 
 - **No PR appeared.** Compare the unfiltered JSON preview with the workflow

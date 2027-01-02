@@ -13,6 +13,18 @@ Build the project
 
 Run all CI checks
 
+## `ci-freebsd`
+
+Pause optional FreeBSD checks on trusted mise PRs for an hour or resume early
+
+
+- **Usage:** `ci-freebsd <action>`
+
+### Arguments
+- **`<action>`**
+
+  **Choices:** `pause`, `resume`
+
 ## `clean`
 
 - **Usage:** `clean`

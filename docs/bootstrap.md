@@ -355,6 +355,42 @@ subcommand, such as `mise bootstrap packages status`, and
 history. The exception is `[bootstrap.settings]` plugin sections, which only
 [`mise bootstrap settings status`](/bootstrap/settings-plugins.html) checks.
 
+### Check machine health
+
+A machine can match its configuration and still need updates. Declare checks
+in `mise.toml` and run them with `mise bootstrap health`. Applying bootstrap,
+previewing changes and running `mise bootstrap status` never run these checks.
+
+```toml
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
+```
+
+`os_updates` reads the local update list on macOS or simulates an APT upgrade
+on Linux. It counts held-back upgrades too. It warns when updates are
+available or the list cannot be read, including on unsupported systems.
+Keep the list current separately. The check doesn't refresh it or install
+anything.
+
+Each named check runs a program from trusted config with the caller's working
+directory and environment. Quote arguments with spaces. mise splits the words
+without starting a shell, closes standard input and discards both output
+streams. A more local config replaces a check of the same name. Independent
+bootstrap roots must agree on checks with the same name. Set
+`os_updates = false` to turn off an inherited update check.
+
+For a custom check, exit 0 means `ok`, 1 means `warn`, and any other exit
+means `fail`. A program that cannot start or takes longer than 15 seconds
+also fails. Use short, read-only commands.
+
+`mise bootstrap health --json` writes an array of results with `name`, `state`
+and `text`. Read it even on a nonzero exit. Both output formats exit 2 for
+any failure, 1 for warnings alone and 0 otherwise. With no checks the array
+is empty.
+
 ### Last applied {#last-applied}
 
 Every `mise bootstrap` that applies changes and finishes without an error,

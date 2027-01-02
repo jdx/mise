@@ -1141,11 +1141,11 @@ pub(super) async fn apply_user_services(
     }
     info!("bootstrap: user services");
     let activity = mise_ui::activity::Activity::start("User services", None);
-    let result = system::user_services::apply(requests, dry_run, yes).await?;
+    let result = system::user_services::apply(requests, dry_run, yes).await;
     if let Some(activity) = activity {
-        activity.finish(true);
+        activity.finish(result.is_ok());
     }
-    if let Some(reason) = result {
+    if let Some(reason) = result? {
         let message = format!(
             "user services: {} service(s) skipped ({reason})",
             requests.len()
