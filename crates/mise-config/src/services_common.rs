@@ -102,8 +102,10 @@ pub struct ServiceTomlConfig {
     #[serde(default)]
     pub state: ServiceState,
     /// start the service at boot (system scope) or at login (user scope)
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    // `None` when the entry does not set it, which a plugin's services require.
+    #[serde(default)]
+    #[schemars(with = "bool", extend("default" = true))]
+    pub enabled: Option<bool>,
     /// keep the service from starting at all: a masked unit on Linux, the startup type Disabled on Windows; system scope only
     #[serde(default)]
     pub masked: bool,
@@ -151,7 +153,7 @@ impl Default for ServiceTomlConfig {
     fn default() -> Self {
         Self {
             state: ServiceState::Running,
-            enabled: true,
+            enabled: None,
             masked: false,
             on_change: ServiceChangeAction::default(),
             scope: None,
@@ -170,15 +172,76 @@ impl Default for ServiceTomlConfig {
     }
 }
 
+/// The suffixes that make a name a systemd unit's full name.
+pub const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
+    ".service",
+    ".socket",
+    ".device",
+    ".mount",
+    ".automount",
+    ".swap",
+    ".target",
+    ".path",
+    ".timer",
+    ".slice",
+    ".scope",
+];
+
+/// A `[bootstrap.services]` key that names a service of a plugin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginService<'a> {
+    pub plugin: &'a str,
+    /// What the plugin calls the service. It can hold further colons.
+    pub service: &'a str,
+}
+
+/// `name` as `plugin:service`. This goes by the name alone, so that a config means the same on
+/// every platform and whether or not the plugin is installed.
+fn plugin_service(name: &str) -> Option<PluginService<'_>> {
+    let (plugin, service) = name.split_once(':')?;
+    let alphanumeric = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let is_plugin_name = alphanumeric(plugin.chars().next())
+        && alphanumeric(plugin.chars().next_back())
+        && plugin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    // systemd allows a colon in a unit's name, as in `dbus-:1.2-org.example@0.service`
+    let is_unit = SYSTEMD_UNIT_SUFFIXES
+        .iter()
+        .any(|suffix| service.ends_with(suffix));
+    (is_plugin_name && !service.is_empty() && !is_unit).then_some(PluginService { plugin, service })
+}
+
 impl ServiceTomlConfig {
-    /// Whether `other` declares the same service. Where both apply, it does not matter which
-    /// other platforms each of them names.
-    pub fn is_same_as(&self, other: &Self) -> bool {
-        let without_os = |config: &Self| Self {
+    /// Whether the service starts at boot or at login.
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// Whether `other` declares the same service under the same `name`. Where both apply, it does
+    /// not matter which other platforms each of them names, nor whether the default of `enabled`
+    /// is written out. A plugin's service refuses `enabled`, so there it does matter.
+    pub fn is_same_as(&self, other: &Self, name: &str) -> bool {
+        let comparable = |config: &Self| Self {
             os: vec![],
+            enabled: if config.plugin_service(name).is_some() {
+                config.enabled
+            } else {
+                Some(config.enabled())
+            },
             ..config.clone()
         };
-        without_os(self) == without_os(other)
+        comparable(self) == comparable(other)
+    }
+
+    /// The plugin's service that this entry manages if `name`, its key, is `plugin:service`.
+    /// `scope` or `builtin` says that it is the machine's or the user's service manager instead,
+    /// whose services can have a colon in their name too.
+    pub fn plugin_service<'a>(&self, name: &'a str) -> Option<PluginService<'a>> {
+        if self.scope.is_some() || self.builtin.is_some() {
+            return None;
+        }
+        plugin_service(name)
     }
 
     /// The effective scope: explicit `scope`, else `"user"` when a `builtin`
@@ -216,10 +279,6 @@ impl ServiceTomlConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +311,56 @@ mod tests {
         assert!(!parse("scope = \"user\"\ncommand = \"sleep 1\"").adopts_existing_unit());
         assert!(!parse("builtin = \"history-watch\"").adopts_existing_unit());
         assert!(!parse("state = \"running\"").adopts_existing_unit());
+    }
+
+    #[test]
+    fn a_plugin_service_is_told_by_its_name() {
+        let of = |toml: &str, name: &str| {
+            parse(toml)
+                .plugin_service(name)
+                .map(|found| (found.plugin.to_string(), found.service.to_string()))
+        };
+        for (name, plugin, service) in [
+            ("ps5-apps:websrv", "ps5-apps", "websrv"),
+            ("ps5_apps:a:b", "ps5_apps", "a:b"),
+            ("nas:app.v2", "nas", "app.v2"),
+            ("nas:/volume/web", "nas", "/volume/web"),
+        ] {
+            assert_eq!(of("", name), Some((plugin.into(), service.into())));
+            for scope in ["system", "user"] {
+                assert_eq!(of(&format!("scope = \"{scope}\""), name), None);
+            }
+        }
+        for name in [
+            "nginx",
+            "nginx.service",
+            "getty@tty1",
+            "nas:",
+            ":web",
+            "-nas:web",
+            "nas-:web",
+            "my.nas:web",
+            "my nas:web",
+            "template@a:b",
+            "foo:bar.service",
+            "foo:bar.timer",
+            "dbus-:1.2-org.example@0.service",
+        ] {
+            assert_eq!(of("", name), None, "{name}");
+        }
+        assert_eq!(of("builtin = \"history-watch\"", "a:b"), None);
+    }
+
+    #[test]
+    fn writing_out_the_default_of_enabled_declares_the_same() {
+        let same = |name, other| parse("").is_same_as(&parse(other), name);
+        for name in ["web", "nas:web"] {
+            assert!(same(name, "os = \"linux\""));
+            assert!(!same(name, "enabled = false"));
+            assert!(!same(name, "state = \"stopped\""));
+        }
+        assert!(same("web", "enabled = true"));
+        // a plugin's service refuses it, whichever declaration comes first
+        assert!(!same("nas:web", "enabled = true"));
     }
 }

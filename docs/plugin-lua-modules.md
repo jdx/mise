@@ -5,7 +5,7 @@ description: "Look up the globals, metadata fields, hook files and Lua modules t
 # Plugin Lua reference
 
 mise runs every Lua plugin hook (tool, backend, environment, package manager
-and settings plugins) in an embedded Lua 5.1 interpreter. It provides globals,
+settings and service plugins) in an embedded Lua 5.1 interpreter. It provides globals,
 `metadata.lua` fields, hook files, and modules you load with `require`.
 
 ```lua
@@ -97,7 +97,7 @@ hooks, mise removes its shims directory from that `PATH`, so a hook cannot reach
 another tool through its shim. Package manager plugin hooks keep it; see
 [package manager plugins](/package-plugin-development.html#mise-plugin-toml).
 
-Package manager and settings plugin hooks run for `mise bootstrap` rather than
+Package manager, settings and service plugin hooks run for `mise bootstrap` rather than
 for a tool, so their environment differs; see
 [their hook environment](/package-plugin-development.html#hook-environment).
 
@@ -176,14 +176,16 @@ keep their top level to function definitions.
 | [Environment](/env-plugin-development.html)         | `mise_env.lua`, `mise_path.lua`, or both                                   | none                                                                                           |
 | [Package manager](/package-plugin-development.html) | `package_installed.lua`, `package_install.lua`                             | `package_upgrade.lua`, `package_uninstall.lua`, `package_outdated.lua`                         |
 | [Settings](/settings-plugin-development.html)       | `settings_read.lua`, `settings_write.lua`                                  | none                                                                                           |
+| [Service](/service-plugin-development.html)         | `service_status.lua`, `service_start.lua`, `service_stop.lua`              | none                                                                                           |
 
 mise decides a plugin's type from these files. A plugin with
 `hooks/backend_install.lua` is a backend plugin, whatever other hooks it has.
 One with both `hooks/settings_read.lua` and `hooks/settings_write.lua` is a
-settings plugin. One with both `hooks/package_install.lua` and
+settings plugin. One with all of `hooks/service_status.lua`,
+`hooks/service_start.lua` and `hooks/service_stop.lua` is a service plugin. One with both `hooks/package_install.lua` and
 `hooks/package_installed.lua` is a package manager plugin. Any other plugin
-with a `metadata.lua` is a tool or environment plugin. Package manager and
-settings plugins can also declare their capabilities in a `mise.plugin.toml`
+with a `metadata.lua` is a tool or environment plugin. Package manager,
+settings and service plugins can also declare their capabilities in a `mise.plugin.toml`
 file. mise does not call upstream vfox's `PreUse` hook.
 
 ## Tool options in hooks {#tool-options}
@@ -628,9 +630,12 @@ end
 ```
 
 When the time runs out, mise kills the command, and the call raises an error
-that `pcall` can catch; `cmd.exec` discards the output collected so far. Only
-the shell mise started is killed, so background processes it spawned keep
-running. Prefer the tool's own timeout flag when it has one.
+that `pcall` can catch; `cmd.exec` discards the output collected so far. On
+Windows, what the command started is killed with it, except for a background
+process that outlives the shell. Elsewhere, only the shell mise started is, so
+other processes it spawned keep running. To have a single program killed there,
+put `exec` before it. Prefer the tool's own timeout
+flag when it has one.
 
 ### Commands in environment hooks {#environment-inheritance-in-env-module-hooks}
 
@@ -826,4 +831,5 @@ settings with their variables; see
 - [Environment plugins](/env-plugin-development.html)
 - [Package manager plugins](/package-plugin-development.html)
 - [Settings plugins](/settings-plugin-development.html)
+- [Service plugins](/service-plugin-development.html)
 - [Publishing plugins](/plugin-publishing.html)

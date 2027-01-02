@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use tempfile::TempDir;
 use xx::file;
 
@@ -38,6 +39,7 @@ use crate::hooks::parse_legacy_file::ParseLegacyFileResponse;
 use crate::hooks::post_install::PostInstallContext;
 use crate::hooks::pre_install::{PreInstall, PreInstallAttestation, VerifiedAttestation};
 use crate::hooks::pre_uninstall::PreUninstallContext;
+use crate::hooks::service::{ServiceActionContext, ServiceStatusContext, ServiceStatusResponse};
 use crate::http::{
     DownloadProgress, HttpHeadersResolver, client, download_to_file, no_redirect_client,
 };
@@ -108,6 +110,11 @@ pub struct Vfox {
     /// [`Plugin::detach_cmds_from_cwd`]. mise sets it when the user has not
     /// trusted that directory, so a hook cannot find the project there.
     pub detach_cmds: bool,
+    /// How long the commands of a hook run with `cmd_env` may take together. Lua
+    /// `cmd.exec()`, `cmd.stream()` and `os.execute()` stop the one that is running
+    /// then, whatever its own `timeout` is, and start none after that. A Lua call
+    /// blocks its thread, so a timeout around the hook's future cannot do this.
+    pub cmd_time_limit: Option<Duration>,
     /// Shell command used by Lua `cmd.exec()`, `cmd.stream()` and `os.execute()`.
     /// `None` uses `sh -c` on Unix and `cmd /C` on Windows. mise leaves it unset so
     /// a plugin gets the same shell whatever the user's task shell is.
@@ -381,6 +388,9 @@ impl Vfox {
         if self.detach_cmds {
             plugin.detach_cmds_from_cwd()?;
         }
+        if let Some(limit) = self.cmd_time_limit {
+            plugin.set_cmd_time_limit(limit);
+        }
         self.set_github_token(&plugin)?;
         Ok(plugin)
     }
@@ -520,6 +530,7 @@ impl Default for Vfox {
             cmd_env: None,
             hook_dependencies: None,
             detach_cmds: false,
+            cmd_time_limit: None,
             default_inline_shell: None,
             raw_stdio: false,
             terminal_lock: None,

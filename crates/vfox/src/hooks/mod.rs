@@ -18,3 +18,4 @@ pub(crate) mod post_install;
 pub(crate) mod pre_install;
 pub(crate) mod pre_uninstall;
 pub(crate) mod pre_use;
+pub(crate) mod service;

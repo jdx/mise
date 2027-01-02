@@ -47,6 +47,7 @@ pub enum PluginType {
     VfoxBackend,
     Package,
     BootstrapSettings,
+    Service,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,7 @@ pub enum PluginEnum {
     VfoxBackend(Arc<VfoxPlugin>),
     Package(Arc<VfoxPlugin>),
     BootstrapSettings(Arc<VfoxPlugin>),
+    Service(Arc<VfoxPlugin>),
 }
 
 impl PluginEnum {
@@ -64,7 +66,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.name(),
             PluginEnum::Vfox(plugin) => plugin.name(),
             PluginEnum::VfoxBackend(plugin) => plugin.name(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => plugin.name(),
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.name(),
         }
     }
 
@@ -73,7 +77,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.path(),
             PluginEnum::Vfox(plugin) => plugin.path(),
             PluginEnum::VfoxBackend(plugin) => plugin.path(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => plugin.path(),
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.path(),
         }
     }
 
@@ -84,6 +90,7 @@ impl PluginEnum {
             PluginEnum::VfoxBackend(_) => PluginType::VfoxBackend,
             PluginEnum::Package(_) => PluginType::Package,
             PluginEnum::BootstrapSettings(_) => PluginType::BootstrapSettings,
+            PluginEnum::Service(_) => PluginType::Service,
         }
     }
 
@@ -92,9 +99,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.get_remote_url(),
             PluginEnum::Vfox(plugin) => plugin.get_remote_url(),
             PluginEnum::VfoxBackend(plugin) => plugin.get_remote_url(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.get_remote_url()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.get_remote_url(),
         }
     }
 
@@ -103,9 +110,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.set_remote_url(url),
             PluginEnum::Vfox(plugin) => plugin.set_remote_url(url),
             PluginEnum::VfoxBackend(plugin) => plugin.set_remote_url(url),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.set_remote_url(url)
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.set_remote_url(url),
         }
     }
 
@@ -114,9 +121,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.current_abbrev_ref(),
             PluginEnum::Vfox(plugin) => plugin.current_abbrev_ref(),
             PluginEnum::VfoxBackend(plugin) => plugin.current_abbrev_ref(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.current_abbrev_ref()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.current_abbrev_ref(),
         }
     }
 
@@ -125,9 +132,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.current_sha_short(),
             PluginEnum::Vfox(plugin) => plugin.current_sha_short(),
             PluginEnum::VfoxBackend(plugin) => plugin.current_sha_short(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.current_sha_short()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.current_sha_short(),
         }
     }
 
@@ -136,9 +143,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.remote_sha(),
             PluginEnum::Vfox(plugin) => plugin.remote_sha(),
             PluginEnum::VfoxBackend(plugin) => plugin.remote_sha(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.remote_sha()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.remote_sha(),
         }
     }
 
@@ -147,9 +154,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.external_commands(),
             PluginEnum::Vfox(plugin) => plugin.external_commands(),
             PluginEnum::VfoxBackend(plugin) => plugin.external_commands(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.external_commands()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.external_commands(),
         }
     }
 
@@ -162,9 +169,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.execute_external_command(command, args),
             PluginEnum::Vfox(plugin) => plugin.execute_external_command(command, args),
             PluginEnum::VfoxBackend(plugin) => plugin.execute_external_command(command, args),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.execute_external_command(command, args)
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.execute_external_command(command, args),
         }
     }
 
@@ -177,9 +184,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.update(pr, gitref).await,
             PluginEnum::Vfox(plugin) => plugin.update(pr, gitref).await,
             PluginEnum::VfoxBackend(plugin) => plugin.update(pr, gitref).await,
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.update(pr, gitref).await
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.update(pr, gitref).await,
         }
     }
 
@@ -188,9 +195,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.uninstall(pr).await,
             PluginEnum::Vfox(plugin) => plugin.uninstall(pr).await,
             PluginEnum::VfoxBackend(plugin) => plugin.uninstall(pr).await,
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.uninstall(pr).await
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.uninstall(pr).await,
         }
     }
 
@@ -199,9 +206,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.is_installed(),
             PluginEnum::Vfox(plugin) => plugin.is_installed(),
             PluginEnum::VfoxBackend(plugin) => plugin.is_installed(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.is_installed()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.is_installed(),
         }
     }
 
@@ -210,9 +217,9 @@ impl PluginEnum {
             PluginEnum::Asdf(plugin) => plugin.is_installed_err(),
             PluginEnum::Vfox(plugin) => plugin.is_installed_err(),
             PluginEnum::VfoxBackend(plugin) => plugin.is_installed_err(),
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
-                plugin.is_installed_err()
-            }
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => plugin.is_installed_err(),
         }
     }
 
@@ -229,7 +236,9 @@ impl PluginEnum {
             PluginEnum::VfoxBackend(plugin) => {
                 plugin.ensure_installed(config, mpr, force, dry_run).await
             }
-            PluginEnum::Package(plugin) | PluginEnum::BootstrapSettings(plugin) => {
+            PluginEnum::Package(plugin)
+            | PluginEnum::BootstrapSettings(plugin)
+            | PluginEnum::Service(plugin) => {
                 plugin.ensure_installed(config, mpr, force, dry_run).await
             }
         }
@@ -244,6 +253,7 @@ impl PluginType {
             Some("vfox-backend") => Ok(Self::VfoxBackend),
             Some("package") => Ok(Self::Package),
             Some("bootstrap-settings") => Ok(Self::BootstrapSettings),
+            Some("service") => Ok(Self::Service),
             _ => Err(err!("unknown plugin type: {full}")),
         }
     }
@@ -299,6 +309,8 @@ impl PluginType {
             Some((Self::Package, name))
         } else if let Some(name) = key.strip_prefix("bootstrap-settings:") {
             Some((Self::BootstrapSettings, name))
+        } else if let Some(name) = key.strip_prefix("service:") {
+            Some((Self::Service, name))
         } else {
             key.strip_prefix("asdf:").map(|name| (Self::Asdf, name))
         }
@@ -313,6 +325,11 @@ impl PluginType {
                 && hooks.join("settings_write.lua").exists()
             {
                 Some(Self::BootstrapSettings)
+            } else if ["service_status", "service_start", "service_stop"]
+                .iter()
+                .all(|hook| hooks.join(format!("{hook}.lua")).exists())
+            {
+                Some(Self::Service)
             } else if hooks.join("package_install.lua").exists()
                 && hooks.join("package_installed.lua").exists()
             {
@@ -339,6 +356,7 @@ impl PluginType {
             PluginType::BootstrapSettings => {
                 PluginEnum::BootstrapSettings(Arc::new(VfoxPlugin::new(short, path)))
             }
+            PluginType::Service => PluginEnum::Service(Arc::new(VfoxPlugin::new(short, path))),
         }
     }
 }
@@ -1569,6 +1587,22 @@ mod tests {
         assert_eq!(
             PluginType::from_plugin_path(settings.path()),
             Some(PluginType::BootstrapSettings)
+        );
+
+        let service = tempfile::tempdir().unwrap();
+        fs::write(service.path().join("metadata.lua"), "").unwrap();
+        file::create_dir_all(service.path().join("hooks")).unwrap();
+        for hook in ["service_status", "service_start"] {
+            fs::write(service.path().join(format!("hooks/{hook}.lua")), "").unwrap();
+            assert_eq!(
+                PluginType::from_plugin_path(service.path()),
+                Some(PluginType::Vfox)
+            );
+        }
+        fs::write(service.path().join("hooks/service_stop.lua"), "").unwrap();
+        assert_eq!(
+            PluginType::from_plugin_path(service.path()),
+            Some(PluginType::Service)
         );
     }
 

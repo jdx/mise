@@ -191,4 +191,20 @@ impl Vfox {
     ) -> Result<SettingsWriteResponse> {
         self.get_sdk_with_env(sdk)?.settings_write(ctx).await
     }
+
+    pub async fn service_status(
+        &self,
+        sdk: &str,
+        ctx: ServiceStatusContext,
+    ) -> Result<ServiceStatusResponse> {
+        self.get_sdk_with_env(sdk)?.service_status(ctx).await
+    }
+
+    pub async fn service_start(&self, sdk: &str, ctx: ServiceActionContext) -> Result<()> {
+        self.get_sdk_with_env(sdk)?.service_start(ctx).await
+    }
+
+    pub async fn service_stop(&self, sdk: &str, ctx: ServiceActionContext) -> Result<()> {
+        self.get_sdk_with_env(sdk)?.service_stop(ctx).await
+    }
 }

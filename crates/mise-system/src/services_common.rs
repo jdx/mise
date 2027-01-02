@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
-use jdx_err::{Result, bail};
+use jdx_err::{Result, bail, err};
 use mise_util::platform::os_selectors_match;
 
 use crate::host::{Config, ConfigMap};
@@ -80,6 +80,29 @@ impl GatedServices {
         self
     }
 
+    /// These and `other`'s, whose checks are waited for at the same time.
+    pub fn and(self, other: Self) -> Self {
+        let (first, second) = match (self.wait, other.wait) {
+            (Some(first), Some(second)) => (first, second),
+            (wait, None) | (None, wait) => return Self { wait },
+        };
+        Self {
+            wait: Some(Box::new(move || {
+                std::thread::scope(|scope| {
+                    let second = scope.spawn(second);
+                    let first = first();
+                    let second = second
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    match (first, second) {
+                        (Err(first), Err(second)) => Err(err!("{first:#}\n{second:#}")),
+                        (first, second) => first.and(second),
+                    }
+                })
+            })),
+        }
+    }
+
     /// Wait for each gated service's check and apply it once its check
     /// passes. Fails after the others when a check with `on_timeout = "fail"`
     /// times out.
@@ -126,7 +149,7 @@ pub(crate) fn validate_masked(name: &str, config: &ServiceTomlConfig) -> Result<
             "bootstrap service '{name}' cannot be both masked and `state = \"unchanged\"`, because masking stops the unit; set `state = \"stopped\"`"
         );
     }
-    if config.masked && config.enabled {
+    if config.masked && config.enabled() {
         bail!("bootstrap service '{name}' cannot be both masked and enabled");
     }
     Ok(())
@@ -140,7 +163,10 @@ pub(crate) fn compose_system_declarations(
 ) -> Result<IndexMap<String, (ServiceTomlConfig, ResourceOrigin)>> {
     let mut out = IndexMap::new();
     for (name, (declaration, origin)) in compose_declarations(config)? {
-        if declaration.scope() != ServiceScope::System {
+        // `plugin_services` has those of plugins
+        if declaration.scope() != ServiceScope::System
+            || declaration.plugin_service(&name).is_some()
+        {
             continue;
         }
         let user_only = declaration.user_only_fields();
@@ -253,7 +279,7 @@ pub(crate) fn raw_declarations(
             continue;
         }
         if let Some(existing) = composed.get(&name) {
-            if existing.0.is_same_as(&declaration.0) {
+            if existing.0.is_same_as(&declaration.0, &name) {
                 continue;
             }
             bail!(
@@ -318,11 +344,13 @@ pub fn validate_notifications(
     files: &[super::managed_files::ManagedFileRequest],
     directories: &[super::managed_files::ManagedDirectoryRequest],
     services: &[ServiceRequest],
+    plugin_services: &[crate::plugin_services::PluginServiceRequest],
     user_services: &[String],
 ) -> Result<()> {
     let configured = services
         .iter()
         .map(|service| service.name.as_str())
+        .chain(plugin_services.iter().map(|service| service.name.as_str()))
         .collect::<IndexSet<_>>();
     for (resource, notification) in files
         .iter()
@@ -340,7 +368,7 @@ pub fn validate_notifications(
     {
         if user_services.iter().any(|name| name == notification) {
             bail!(
-                "managed path '{}' notifies user-scope bootstrap service '{}'; notifications apply to system services only",
+                "managed path '{}' notifies user-scope bootstrap service '{}'; notifications apply to system services and services of plugins only",
                 resource.display(),
                 notification
             );
@@ -469,6 +497,23 @@ mod notification_tests {
             assert_eq!(err.to_string(), "user");
             assert_eq!(rx.try_recv().unwrap(), success);
         }
+    }
+
+    #[test]
+    fn gated_services_wait_at_the_same_time() {
+        let gated =
+            |wait: Box<dyn FnOnce() -> Result<()> + Send>| GatedServices { wait: Some(wait) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // the first ends only once the second has run
+        gated(Box::new(move || Ok(rx.recv()?)))
+            .and(gated(Box::new(move || Ok(tx.send(())?))))
+            .wait()
+            .unwrap();
+        let fails = |text: &'static str| gated(Box::new(move || bail!(text)));
+        let err = fails("one").and(fails("two")).wait().unwrap_err();
+        assert_eq!(err.to_string(), "one\ntwo");
+        assert!(GatedServices::default().and(fails("x")).wait().is_err());
+        assert!(fails("x").and(GatedServices::default()).wait().is_err());
     }
 
     #[test]

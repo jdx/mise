@@ -237,14 +237,17 @@ impl BootstrapStatus {
             true,
         )?;
         let service_requests = system::services::status_requests_from_config(config)?;
+        let mut plugin_services = system::plugin_services::requests_from_config(config)?;
         let firewall_request = system::firewall::status_request_from_config(config)?;
         let user_services = system::services_common::user_service_names(config)?;
         system::services::validate_notifications(
             &files,
             &directories,
             &service_requests,
+            &plugin_services,
             &user_services,
         )?;
+        system::plugin_services::inspect_requests(&mut plugin_services).await;
         let notified_services = system::managed_files::pending_notifications(&files, &directories)?;
         let compose_requests = system::compose::requests_from_config(config, secrets)?;
         // Dotfile templates may consume bootstrap secrets. Inspect them before
@@ -267,7 +270,12 @@ impl BootstrapStatus {
         self.collect_on_change(&on_change, &mut report);
         self.collect_ssh(config, &mut report)?;
         self.collect_windows_environment(config, &mut report)?;
-        self.collect_services(&service_requests, &notified_services, &mut report);
+        self.collect_services(
+            &service_requests,
+            &plugin_services,
+            &notified_services,
+            &mut report,
+        );
         self.collect_user_services(config, &mut report).await?;
         self.collect_firewall(firewall_request.as_ref(), &mut report);
         self.collect_compose(&compose_requests, &mut report);
@@ -454,10 +462,15 @@ impl BootstrapStatus {
     fn collect_services(
         &self,
         requests: &[system::services::ServiceRequest],
+        plugin_requests: &[system::plugin_services::PluginServiceRequest],
         notified_services: &system::services::ServiceNotifications,
         report: &mut BootstrapStatusReport,
     ) {
-        let resources = system::services::plans_with_notifications(requests, notified_services);
+        let mut resources = system::services::plans_with_notifications(requests, notified_services);
+        resources.extend(system::plugin_services::plans_with_notifications(
+            plugin_requests,
+            notified_services,
+        ));
         for resource in &resources {
             report.row(
                 resource.id.kind.clone(),

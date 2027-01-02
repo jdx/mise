@@ -19,6 +19,7 @@ bootstrap sections can run something in the background; pick the one that fits:
 | Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 |
 | Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                |
 | Run a program at boot on macOS, as root or a service account          | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) |
+| Run services of another device or program, such as a console or a NAS | A [service of a plugin](#plugin-services)                                    |
 | Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)                             |
 | Run a project's database or development server while you work on it   | [`[daemons]`](/daemons.html)                                                 |
 
@@ -456,9 +457,71 @@ most services.
 
 mise does not install or remove Windows services, and leaves drivers alone.
 
+## Services of plugins <Badge type="warning" text="experimental" /> {#plugin-services}
+
+A [service plugin](/service-plugin-development.html) manages the services of
+something mise does not know, such as the apps on a game console. Turn on
+[`experimental`](/configuration/settings.html#experimental), install the plugin,
+and write its name before the name of the service, with a colon between them:
+
+```toml [mise.toml]
+[settings]
+experimental = true
+
+[bootstrap.plugins]
+ps5-apps = "https://github.com/your-org/mise-ps5-apps"
+
+[bootstrap.services]
+"ps5-apps:websrv" = {}
+"ps5-apps:ftpsrv" = { state = "stopped" }
+```
+
+```sh
+mise bootstrap plugins apply
+mise bootstrap services status
+mise bootstrap services apply
+```
+
+mise starts `websrv` if it is stopped, and restarts it if the plugin reports that
+it needs a restart, such as after an upgrade. These keys work:
+
+| Key            | Values                                                                                       | Default     |
+| -------------- | -------------------------------------------------------------------------------------------- | ----------- |
+| `state`        | `"running"` or `"stopped"`                                                                   | `"running"` |
+| `on_change`    | `"restart"`, or `"none"` to leave a needed restart to you                                    | `"restart"` |
+| `restart_when` | A check that must pass before mise restarts or stops the service; see [below](#restart-when) |             |
+| `os`           | The machines that manage the service; see [below](#os)                                       | All         |
+
+A managed file can [`notify`](/bootstrap/files.html#restart-a-service-after-a-change)
+the service by its full name, such as `notify = ["ps5-apps:websrv"]`. mise
+refuses any other key, such as `enabled` or `masked`, before it changes anything.
+
+`mise bootstrap` applies these services after the packages and settings of
+plugins, and not with the other system services. So one run can install an app on
+the device and then start it.
+
+If a device does not answer, the state of its services is `unknown`. mise leaves
+them alone, applies everything else, and then fails. A restart that a file asked
+for is kept for the next apply. In [pull mode](./pull.md), plugins run as root,
+and such a run counts as failed, so pull retries it with
+[growing waits](/bootstrap/pull.html#when-a-run-fails).
+
+### Names with a colon {#names-with-a-colon}
+
+An entry belongs to a plugin if the text before the first colon can be the name of
+a plugin: letters, digits, `-` and `_`. If a unit or Windows service of your
+machine has such a name, set `scope = "system"`. A systemd unit's full name, such
+as `foo:bar.service`, always means that unit:
+
+```toml
+[bootstrap.services]
+"foo:bar" = { scope = "system" }
+"foo:bar.timer" = {}
+```
+
 ## Choose platforms {#os}
 
-Set `os` on a user, built-in, or system service to manage it only on matching
+Set `os` on any service to manage it only on matching
 machines. It takes one selector or a list, with the same names as
 [OS-specific tools](/dev-tools/tool-options.html#os-specific-tools), such as
 `linux`, `macos`, `windows`, `unix`, and `macos/arm64`:
@@ -590,7 +653,7 @@ running when the timeout passes is stopped, along with the processes it
 started, and the service times out.
 
 `restart_when` works in `[bootstrap.services]` (user services, system
-services, and existing user units), in
+services, existing user units, and services of plugins), in
 [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html) services (not
 timers), and in [`[bootstrap.macos.launchd.agents]` and
 `.daemons`](/bootstrap/launchd.html). When a system service that a managed file
@@ -663,6 +726,8 @@ A name that means something else on each platform, such as `docker`, needs
 
 - [Bootstrap](/bootstrap.html#how-it-runs) for where services fall in the run
   order.
+- [Service plugins](/service-plugin-development.html) to write a plugin that
+  manages services.
 - [System files and directories](/bootstrap/files.html) for unit files and the
   configuration that `notify` watches.
 - [systemd user units](/bootstrap/systemd.html) and

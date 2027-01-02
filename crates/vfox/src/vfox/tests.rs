@@ -37,6 +37,7 @@ impl Vfox {
             cmd_env: None,
             hook_dependencies: None,
             detach_cmds: false,
+            cmd_time_limit: None,
             default_inline_shell: None,
             raw_stdio: false,
             terminal_lock: None,

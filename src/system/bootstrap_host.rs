@@ -329,6 +329,7 @@ pub fn register() {
         mise_env_with_auto: || &crate::env::MISE_ENV_WITH_AUTO,
         mise_env_for_child: crate::env::mise_env_for_child,
         installed_tools,
+        service_plugins: |names| Box::pin(crate::system::service_plugin::load_all(names)),
         leads_to_shim: crate::shims::leads_to_shim,
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)

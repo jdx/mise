@@ -102,6 +102,37 @@
           }
         }
       }
+    },
+    "service-manager": {
+      "description": "configuration for a service plugin, which manages [bootstrap.services.\"<plugin>:<service>\"] entries",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "properties": {
+        "requires": {
+          "description": "host binaries required by the service plugin; the state of its services is unknown when one is missing",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "os": {
+          "description": "operating systems supported by the service plugin; mise skips its services on others",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status_timeout": {
+          "description": "how long the ServiceStatus hook may take, at most 1h",
+          "type": "string",
+          "default": "30s"
+        },
+        "action_timeout": {
+          "description": "how long the ServiceStart and ServiceStop hooks may each take, at most 1h",
+          "type": "string",
+          "default": "2m"
+        }
+      }
     }
   }
 }

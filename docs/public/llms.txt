@@ -232,6 +232,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Environment plugins](https://mise.jdx.dev/env-plugin-development.md): Write a Lua plugin that sets environment variables and PATH entries from an [env] directive.
 - [Package manager plugins](https://mise.jdx.dev/package-plugin-development.md): Write a Lua plugin that adds a package manager, such as VS Code extensions, to bootstrap packages.
 - [Settings plugins (experimental)](https://mise.jdx.dev/settings-plugin-development.md): Write an experimental Lua plugin that reads and writes bootstrap settings from mise.toml, such as desktop or app preferences.
+- [Service plugins (experimental)](https://mise.jdx.dev/service-plugin-development.md): Write an experimental Lua plugin that starts, stops and restarts services from mise.toml, such as apps on a console, a NAS or a container host.
 - [Plugin Lua reference](https://mise.jdx.dev/plugin-lua-modules.md): Look up the globals, metadata fields, hook files and Lua modules that mise provides to plugin hooks.
 - [Publishing plugins](https://mise.jdx.dev/plugin-publishing.md): Release a mise plugin from Git or as a signed archive, test the published revision, and show users how to pin it.
 - [asdf plugins (legacy)](https://mise.jdx.dev/asdf-legacy-plugins.md): Use, maintain and test shell-script asdf plugins with mise, and port them to Lua tool plugins.

@@ -1,7 +1,7 @@
 //! Applying planned service changes in the order that every service manager
 //! needs: write down the notified reloads, ask, then make the changes, with
-//! those that wait for a `restart_when` check last. `services` (Linux) and
-//! `services_windows` plan the changes and make them.
+//! those that wait for a `restart_when` check last. `services` (Linux),
+//! `services_windows` and `plugin_services` plan the changes and make them.
 
 use indexmap::IndexMap;
 use jdx_err::{Result, bail};

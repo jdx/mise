@@ -10708,6 +10708,21 @@
         "services": {
           "type": "object",
           "description": "System services and portable user services managed by mise bootstrap, keyed by service name",
+          "allOf": [
+            {
+              "patternProperties": {
+                "^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?:(?!.*(?:\\.service|\\.socket|\\.device|\\.mount|\\.automount|\\.swap|\\.target|\\.path|\\.timer|\\.slice|\\.scope)$).+$": {
+                  "type": "object",
+                  "description": "[experimental] a service that a service plugin starts and stops, named plugin:service; only state, on_change, restart_when, os and skip apply to it. With scope = \"system\", it is a service of the machine's own service manager with that name",
+                  "additionalProperties": true
+                },
+                "^(?![A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?:(?!.*(?:\\.service|\\.socket|\\.device|\\.mount|\\.automount|\\.swap|\\.target|\\.path|\\.timer|\\.slice|\\.scope)$).+$)": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          ],
           "additionalProperties": {
             "type": "object",
             "description": "existing Linux systemd unit or Windows service that mise starts, stops, enables, or masks (with scope user, an existing systemd user unit), or a user service mise defines from command or builtin",
@@ -10788,7 +10803,6 @@
               "restart_when": {
                 "type": "object",
                 "description": "hold a restart or stop of the running service until a check passes",
-                "additionalProperties": false,
                 "properties": {
                   "run": {
                     "type": "string",
@@ -10811,6 +10825,7 @@
                     "enum": ["fail", "skip"]
                   }
                 },
+                "additionalProperties": false,
                 "required": ["run"]
               },
               "requires_paths": {

@@ -60,6 +60,7 @@ fn init() {
         mise_env_with_auto: || &[],
         mise_env_for_child: Vec::new,
         installed_tools: Default::default,
+        service_plugins: |_| Box::pin(async { vec![] }),
         leads_to_shim: |_| false,
         verify_release_signature,
         parse_config_file: |path| {

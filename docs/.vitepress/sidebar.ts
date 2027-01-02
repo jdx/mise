@@ -432,6 +432,10 @@ export const sidebar: SidebarItem[] = [
             text: "Settings plugins (experimental)",
             link: "/settings-plugin-development",
           },
+          {
+            text: "Service plugins (experimental)",
+            link: "/service-plugin-development",
+          },
           { text: "Plugin Lua reference", link: "/plugin-lua-modules" },
           { text: "Publishing plugins", link: "/plugin-publishing" },
         ],

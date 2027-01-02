@@ -148,6 +148,15 @@ function relative(base: Key, key: Key): string {
   return key.path.slice(base.path.length + 1);
 }
 
+// What an open table's key is, when some names have a shape of their own. An experimental
+// shape says so for itself only: the other names work without the setting.
+function shapeDescription(shapes: Schema[], open: Schema): string | undefined {
+  const shape = first(shapes, (s) => s.description);
+  return shape?.startsWith("[experimental]") && open.description
+    ? `${open.description}; or ${shape}`
+    : shape;
+}
+
 // The keys of `children` that `shared` does not already list, keeping a shared key whose
 // own children add something (`platforms`, where Cargo's adds `bin`).
 function additions(base: Key, children: Key[], shared: Set<string>): Key[] {
@@ -278,7 +287,7 @@ export function describeKey(
         ? open
         : {
             // the pattern's own words cover both forms; without them the forms speak
-            description: first(shapes, (s) => s.description),
+            description: shapeDescription(shapes, open),
             anyOf: value.length > 0 ? [...shapes, open] : shapes,
           },
       path,

@@ -4,10 +4,12 @@
 pub use mise_system::*;
 
 pub mod bootstrap_host;
+pub mod bootstrap_plugin;
 pub mod bootstrap_settings;
 mod git_settings;
 pub mod package_plugin;
 pub mod packages_host;
+mod service_plugin;
 
 // Deleted with the cleanup it guards, which lives in `mise_system::packages::apt_sources`.
 crate::remove_by!("2027.10.0", "apt-legacy-keyring-cleanup");

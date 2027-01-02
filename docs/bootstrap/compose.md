@@ -425,7 +425,8 @@ Some combinations are rejected while mise plans the run:
 - Each `secrets` entry must name a declared input, and two inputs of one project
   cannot use the same variable.
 - Each `depends_on` entry must name a declared resource, so a misspelling fails
-  during planning.
+  during planning. A [service of a plugin](/bootstrap/services.html#plugin-services)
+  fails too, because it is applied after Compose projects.
 
 See Docker's references for
 [`docker compose`](https://docs.docker.com/reference/cli/docker/compose/),

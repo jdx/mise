@@ -431,7 +431,7 @@ and hooks record no [dotfile history](/dotfiles/history.html): the account's
 watcher saves what they change in its tracked files.
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
-everything else run as root. Package and settings plugins also run as
+everything else run as root. Package, settings and service plugins also run as
 root, so a plugin whose `requires` names a tool from `[tools]` does not find
 the copy the account's tools part installed.
 

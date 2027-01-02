@@ -1021,19 +1021,7 @@ fn render_timer(request: &SystemdRequest, out: &mut String) {
 /// as a fully-qualified unit name and written verbatim (e.g. pointing a timer at
 /// a foreign unit). A bare name is resolved to the `dev.mise.<name>.service` unit
 /// mise writes for the same-named service entry.
-pub(crate) const UNIT_SUFFIXES: &[&str] = &[
-    ".service",
-    ".socket",
-    ".device",
-    ".mount",
-    ".automount",
-    ".swap",
-    ".target",
-    ".path",
-    ".timer",
-    ".slice",
-    ".scope",
-];
+pub(crate) use mise_config::services_common::SYSTEMD_UNIT_SUFFIXES as UNIT_SUFFIXES;
 
 pub(crate) fn resolve_timer_unit(unit: &str) -> String {
     if UNIT_SUFFIXES.iter().any(|suffix| unit.ends_with(suffix)) {

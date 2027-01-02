@@ -971,6 +971,16 @@ impl Bootstrap {
         } else {
             None
         };
+        // applied after the plugin packages and settings, from the config as it is then, but a
+        // mistake in them is reported before anything changes
+        let plugin_services = if services_enabled || notifications_configured {
+            system::plugin_services::requests_from_config(&config)?
+        } else {
+            vec![]
+        };
+        if services_enabled && !in_user_part {
+            system::plugin_services::ensure_enabled(&plugin_services)?;
+        }
         if notifications_configured {
             let (files, directories) = managed_system_files
                 .as_ref()
@@ -979,7 +989,13 @@ impl Bootstrap {
                 .as_ref()
                 .expect("configured notifications prepared services");
             let user_services = system::services_common::user_service_names(&config)?;
-            system::services::validate_notifications(files, directories, services, &user_services)?;
+            system::services::validate_notifications(
+                files,
+                directories,
+                services,
+                &plugin_services,
+                &user_services,
+            )?;
         }
         let mut managed_services =
             services_enabled.then_some(configured_services.unwrap_or_default());
@@ -1031,6 +1047,7 @@ impl Bootstrap {
                         && !in_user_part,
                     compose: true,
                     on_change: false,
+                    plugin_services: false,
                 },
                 system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
@@ -1832,6 +1849,14 @@ impl Bootstrap {
             for item in apply_bootstrap_settings(&config, &[], &[], false, self.dry_run).await? {
                 follow_up.add_skipped(item);
             }
+        }
+
+        // After the plugin packages and settings, whose changes can leave a service needing a
+        // restart. What goes wrong here concerns only these services, so the rest of the run
+        // goes on and the error is reported at its end.
+        if services_enabled && !in_user_part {
+            let applied = Box::pin(self.apply_plugin_services(&config, &notified_services)).await;
+            host_check_error = install::join_errors(host_check_error.take(), applied.err());
         }
 
         // resolved again: the run may have installed a durable mise since

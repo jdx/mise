@@ -10,7 +10,7 @@ pub(super) struct HookFunc {
 }
 
 #[rustfmt::skip]
-pub(super) const HOOK_FUNCS: [HookFunc; 25] = [
+pub(super) const HOOK_FUNCS: [HookFunc; 28] = [
     HookFunc { _name: "Available", filename: "available" },
     HookFunc { _name: "PreInstall", filename: "pre_install" },
     HookFunc { _name: "EnvKeys", filename: "env_keys" },
@@ -41,6 +41,11 @@ pub(super) const HOOK_FUNCS: [HookFunc; 25] = [
     // bootstrap settings
     HookFunc { _name: "SettingsRead", filename: "settings_read" },
     HookFunc { _name: "SettingsWrite", filename: "settings_write" },
+
+    // service manager
+    HookFunc { _name: "ServiceStatus", filename: "service_status" },
+    HookFunc { _name: "ServiceStart", filename: "service_start" },
+    HookFunc { _name: "ServiceStop", filename: "service_stop" },
 
     // mise
     HookFunc { _name: "MiseEnv", filename: "mise_env" },
