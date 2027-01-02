@@ -153,7 +153,7 @@ impl Config {
     }
 
     /// Returns the independent config hierarchies that contribute bootstrap resources.
-    pub(crate) fn bootstrap_config_maps(&self) -> impl Iterator<Item = &ConfigMap> {
+    pub fn bootstrap_config_maps(&self) -> impl Iterator<Item = &ConfigMap> {
         if self.bootstrap_config_maps.is_empty() {
             Either::Left(std::iter::once(&self.config_files))
         } else {

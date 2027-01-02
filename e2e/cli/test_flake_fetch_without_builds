@@ -11,9 +11,6 @@ case $MISE_PLATFORM in
   macos-arm64) system=aarch64-darwin ;;
   *) exit 0 ;;
 esac
-# How mise refuses to build something for evaluation. macOS has no option that allows it.
-no_import="--build-import"
-[[ $MISE_PLATFORM != macos-* ]] || no_import="mise can't do that on macOS"
 require_cmd python3
 require_cmd openssl
 export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
@@ -195,7 +192,7 @@ for build in "${no_build[@]}"; do
   requests "$build""git-branch" "doesn't fetch unlocked input" none
   # A fixed output is a build, also for evaluation.
   requests "$build""fixed" "fixed is missing from the signed Nix cache" "GET /narinfo"
-  requests "$build""import" "$no_import" none
+  requests "$build""import" "local builds, which include such downloads, are disabled by --no-build" none
 done
 rm -rf "$MISE_CACHE_DIR"
 assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:.#tree" "e2e-two"

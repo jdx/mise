@@ -28,6 +28,7 @@ pub(super) use conf_d::folder_state;
 mod config_roots;
 mod dotfiles;
 mod fleet;
+mod health;
 mod internal;
 mod last_applied_record;
 mod linux;
@@ -615,6 +616,7 @@ enum Commands {
     Dotfiles(Dotfiles),
     Files(BootstrapFiles),
     Firewall(BootstrapFirewall),
+    Health(health::Health),
     #[usage(hide = true)]
     Launchd(BootstrapLaunchdCompat),
     Linux(BootstrapLinux),
@@ -1309,13 +1311,18 @@ impl Bootstrap {
                 } else {
                     info!("bootstrap: system services");
                 }
-                let activity = mise_ui::activity::Activity::start("System services", None);
+                let mut activity = mise_ui::activity::Activity::start("System services", None);
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
                     self.yes,
-                )?
+                )
+                .inspect_err(|_| {
+                    if let Some(activity) = activity.take() {
+                        activity.finish(false);
+                    }
+                })?
                 .on_complete(move |success| {
                     if let Some(activity) = activity {
                         activity.finish(success);
@@ -2469,6 +2476,7 @@ impl Commands {
             Self::AsUser(cmd) => cmd.dry_run = true,
             Self::RunHook(cmd) => cmd.dry_run = true,
             Self::Unapply(cmd) => cmd.dry_run = true,
+            Self::Health(_) => no_dry_run("bootstrap health")?,
             Self::ConfigRoots(_)
             | Self::InspectFirewallPlan(_)
             | Self::InspectSystemFiles(_)
@@ -2543,6 +2551,7 @@ impl Commands {
             Self::Ssh(cmd) => Box::pin(cmd.run()),
             Self::Services(cmd) => Box::pin(cmd.run()),
             Self::Settings(cmd) => Box::pin(cmd.run()),
+            Self::Health(cmd) => Box::pin(cmd.run()),
             Self::Status(cmd) => Box::pin(cmd.run()),
             Self::Systemd(cmd) => {
                 warn_legacy_bootstrap_command(

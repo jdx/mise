@@ -9846,6 +9846,28 @@
       "type": "object",
       "description": "machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell)",
       "properties": {
+        "health": {
+          "type": "object",
+          "description": "Checks run only by `mise bootstrap health`",
+          "properties": {
+            "os_updates": {
+              "type": "boolean",
+              "description": "Warn about available updates in the local APT or macOS update list"
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "description": "A command to run when checking machine health",
+            "additionalProperties": false,
+            "properties": {
+              "run": {
+                "type": "string",
+                "description": "Program and arguments, split like shell words without invoking a shell. Exit 0 for ok, 1 for warn, or 2 for fail."
+              }
+            },
+            "required": ["run"]
+          }
+        },
         "files": {
           "type": "object",
           "description": "Managed system files keyed by absolute target path",
@@ -11059,13 +11081,13 @@
                   },
                   "url": {
                     "type": "string",
-                    "description": "macos-app only: download URL for the app archive; {{version}} is replaced with the declared version",
+                    "description": "HTTPS URL for a dnf RPM or download URL for a macos-app archive (macos-app replaces {{version}} with the declared version)",
                     "minLength": 1,
                     "pattern": ".*\\S.*"
                   },
                   "sha256": {
                     "type": "string",
-                    "description": "macos-app only: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
+                    "description": "dnf and macos-app: expected sha256 of the download as 64 hex characters; required with url. Homebrew's no_check sentinel is not accepted",
                     "pattern": "^[0-9a-fA-F]{64}$"
                   },
                   "artifact": {
@@ -11141,7 +11163,7 @@
                   }
                 },
                 "dependentRequired": {
-                  "url": ["sha256", "artifact", "version"]
+                  "url": ["sha256"]
                 },
                 "dependentSchemas": {
                   "cask": {
@@ -11170,7 +11192,57 @@
           },
           "propertyNames": {
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
-          }
+          },
+          "allOf": [
+            {
+              "patternProperties": {
+                "^dnf:": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentSchemas": {
+                        "url": {
+                          "properties": {
+                            "url": {
+                              "type": "string",
+                              "pattern": "^https://"
+                            },
+                            "version": {
+                              "const": "latest"
+                            }
+                          },
+                          "not": {
+                            "required": ["artifact"]
+                          }
+                        }
+                      },
+                      "dependentRequired": {
+                        "sha256": ["url"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                },
+                "^(?!dnf:)": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "dependentRequired": {
+                        "url": ["artifact", "version"]
+                      },
+                      "additionalProperties": true
+                    }
+                  ]
+                }
+              }
+            }
+          ]
         },
         "repeat": {
           "type": "object",
@@ -14393,6 +14465,10 @@
               "include_task_tools": {
                 "type": "boolean",
                 "description": "also take the tools that tasks declare in their own `tools`, by the same `tools` and `exclude_tools`, as `mise upgrade --include-task-tools` does. A task's tool is upgraded by itself, and with bump or pin its new version is written where the task declares it, except that a version from a template expression or a remote task file stays as it is, with a warning"
+              },
+              "same_version": {
+                "type": "boolean",
+                "description": "require one explicitly named Cargo crate and one tool to resolve to the same version before opening a pull request"
               },
               "schedule": {
                 "description": "the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: \"daily\", a day such as \"monday\", or a list of days; overrides upgrade_prs.schedule",

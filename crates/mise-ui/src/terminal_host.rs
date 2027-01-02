@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use clx::execution::{
     Run, State,
     protocol::{self, Session},
+    recording::{self, Recorder},
     render,
 };
 use mise_util::env;
@@ -63,7 +64,8 @@ impl Drop for DirectOutput {
 
 pub struct Host {
     _writer: io::PipeWriter,
-    stop: mpsc::Sender<()>,
+    exit_code: i32,
+    stop: mpsc::Sender<i32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -83,17 +85,35 @@ impl Host {
             return Err(io::Error::last_os_error());
         }
         super::remote_progress::inherit(&writer)?;
+        let recorder = recording::enabled()
+            .then(Recorder::create)
+            .transpose()
+            .ok()
+            .flatten();
+        if let Some(r) = &recorder {
+            env::set_var("CLX_RUN_ID", r.id());
+        } else {
+            env::remove_var("CLX_RUN_ID");
+        }
+        let clear_host = || {
+            for key in [
+                "CLX_PROGRESS_FD",
+                "CLX_PARENT_ID",
+                "CLX_PROTOCOL_VERSION",
+                "CLX_RUN_ID",
+            ] {
+                env::remove_var(key);
+            }
+        };
         let (stop, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("clx-terminal".into())
-            .spawn(move || display(label, reader, rx))
-            .inspect_err(|_| {
-                // No reader was started. Do not leave a stale fd in the environment.
-                for key in ["CLX_PROGRESS_FD", "CLX_PARENT_ID", "CLX_PROTOCOL_VERSION"] {
-                    env::remove_var(key);
-                }
-            })?;
+            .spawn(move || display(label, reader, rx, recorder))
+            .inspect_err(|_| clear_host())?;
         if !protocol::attach() {
+            let _ = stop.send(1);
+            let _ = thread.join();
+            clear_host();
             return Err(io::Error::other("cannot attach progress reader"));
         }
         SCREEN.get_or_init(Default::default);
@@ -102,15 +122,19 @@ impl Host {
         });
         Ok(Self {
             _writer: writer,
+            exit_code: 1,
             stop,
             thread: Some(thread),
         })
     }
-}
 
+    pub fn finish(mut self, code: i32) {
+        self.exit_code = code;
+    }
+}
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.stop.send(self.exit_code);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -137,7 +161,12 @@ fn redacted(run: &Run) -> Run {
     }
 }
 
-fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
+fn display(
+    label: &str,
+    mut reader: io::PipeReader,
+    stop: mpsc::Receiver<i32>,
+    mut recorder: Option<Recorder>,
+) {
     let mut session = Session::new(label.into());
     let mut visible = Run::default();
     let mut bytes = [0; 8192];
@@ -148,6 +177,8 @@ fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
     let ghostty = std::env::var("TERM_PROGRAM").as_deref() == Ok("ghostty")
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some();
     let rex = env::var_is_true("CLX_REX");
+    let mut exit = None;
+    let mut last_sample = Duration::ZERO;
     loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
@@ -161,9 +192,23 @@ fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
                 }
                 Ok(n) => {
                     busy = true;
-                    session.feed(t, &bytes[..n], |_| {});
+                    session.feed_frames(elapsed, &bytes[..n], |_| {});
                 }
             }
+        }
+        // Drain once after receiving the exit status, including very short tasks.
+        if exit.is_some() || elapsed >= last_sample {
+            session.tick(elapsed);
+            last_sample = elapsed + Duration::from_millis(100);
+            if let Some(r) = &mut recorder
+                && r.capture(&session, t, exit, mise_util::redactions::redact_output)
+                    .is_err()
+            {
+                recorder = None;
+            }
+        }
+        if exit.is_some() {
+            break;
         }
         if Instant::now() >= next && session.run.activities.len() > 1 {
             if visible.sequence != session.run.sequence {
@@ -230,11 +275,10 @@ fn display(label: &str, mut reader: io::PipeReader, stop: mpsc::Receiver<()>) {
         } else {
             Duration::from_millis(10)
         };
-        if !matches!(
-            stop.recv_timeout(wait),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
+        match stop.recv_timeout(wait) {
+            Ok(code) => exit = Some(code),
+            Err(mpsc::RecvTimeoutError::Disconnected) => exit = Some(1),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
     if !last.is_empty() {

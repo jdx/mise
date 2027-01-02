@@ -84,7 +84,9 @@ fn progress_host(args: &[String]) -> std::io::Result<Option<u8>> {
                 || std::env::var_os("CLX_PROGRESS_FD").is_some()
                 || env::var_is_true("MISE_RAW")
                 || env::var_is_true("CLX_NO_PROGRESS")
-                || !(env::var_is_true("CI") || *env::AI_AGENT)))
+                || !(env::var_is_true("CI")
+                    || *env::AI_AGENT
+                    || clx::execution::recording::enabled())))
         || !args
             .first()
             .is_some_and(|arg| env::is_mise_path(arg.as_ref()))
@@ -257,7 +259,14 @@ fn main() -> ExitCode {
     // moves to a stack with known bounds when the detected space looks small and is a no-op otherwise.
     let result = stacker::maybe_grow(256 * 1024, 16 * 1024 * 1024, || runtime.block_on(main_()));
     #[cfg(unix)]
-    drop(terminal);
+    if let Some(terminal) = terminal {
+        terminal.finish(
+            result
+                .as_ref()
+                .err()
+                .map_or(0, |err| exit::requested_exit_code(err).unwrap_or(1)),
+        );
+    }
     let (code, requested_exit) = match result {
         Ok(()) => (0, false),
         Err(err) => match exit::requested_exit_code(&err) {

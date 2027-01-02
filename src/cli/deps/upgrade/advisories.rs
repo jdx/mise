@@ -524,7 +524,7 @@ impl ProjectLock {
 
     /// Whether every version of `name` in `contents`, a later version of its
     /// lockfile, is a fix or has no advisory.
-    pub(super) async fn is_fixed_in(&self, name: &str, contents: &str) -> Result<bool> {
+    pub(in crate::cli) async fn is_fixed_in(&self, name: &str, contents: &str) -> Result<bool> {
         let Some(others) = self.others_in(name, contents) else {
             return Ok(false);
         };

@@ -140,7 +140,7 @@ console = "0.16"
 contracts = "0.6"
 cvss = "3"
 dashmap = "6"
-demand = "2"
+demand = "2.5"
 deno_task_shell = "0.33"
 diffy = "0.5"
 mise-archive-list = { path = "crates/mise-archive-list", version = "0.1" }
@@ -349,7 +349,7 @@ rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
 [target.'cfg(unix)'.dependencies]
-clx = "4"
+clx = "4.2"
 exec = "0.3"
 nix = { version = "0.32", features = [
   "dir",

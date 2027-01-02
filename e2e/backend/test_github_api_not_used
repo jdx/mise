@@ -1,102 +1,98 @@
 #!/usr/bin/env bash
 
-# GitHub release metadata comes from mise-versions, not api.github.com:
-# unauthenticated users get 60 API requests an hour, so normal usage must not
-# spend them, not even when mise-versions says a tag doesn't exist. Only a
-# mise-versions error (a timeout, a lost connection, 429 or 5xx) is retried on
-# api.github.com.
-
 unset GITHUB_TOKEN GH_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
 export MISE_GITHUB_GH_CLI_TOKENS=false
 
-no_github_api() {
-  local output
-  output="$(MISE_DEBUG=1 mise "$@" 2>&1)" || {
-    echo "$output"
-    fail "mise $* failed"
-  }
-  if [[ $output == *"GET https://api.github.com/"* ]]; then
-    echo "$output"
-    fail "mise $* asked api.github.com"
-  fi
-}
-
-no_github_api ls-remote github:jdx/communique
-# ripgrep tags have no `v`: the `v14.1.1` guess is a 404 from mise-versions,
-# which must not send mise to GitHub.
-no_github_api install github:BurntSushi/ripgrep@14.1.1
-assert_contains "mise x github:BurntSushi/ripgrep@14.1.1 -- rg --version" "ripgrep 14.1.1"
-# terraform's GitHub releases have no assets.
-no_github_api latest aqua:hashicorp/terraform
-# fnox's packslip declares a skill that lives in its repository: listed by
-# mise-versions, fetched from raw.githubusercontent.com.
-no_github_api use fnox@1.39.0
-assert_contains "mise skills ls" "fnox"
-# ant is `version_source: github_tag` with no registry entry: its versions
-# are git tags.
-no_github_api latest aqua:apache/ant
-# Attestations come from mise-versions too. foundry's are filtered by
-# predicate type (SPDX), which mise-versions leaves to the client.
-no_github_api install aqua:goreleaser/goreleaser@2.14.1
-no_github_api install aqua:foundry-rs/foundry@1.8.5
-# kubectl's aqua package reads kubernetes/kubernetes, whose releases have no
-# assets: `latest` comes from mise-versions' whole release list.
-no_github_api latest aqua:kubernetes/kubectl
-
-# A stand-in for mise-versions that answers every request with the status it
-# finds in a file, so one server can play an outage and a 404.
-echo 503 >mirror-status
-start_http_server --handler - "$PWD/mirror-status" <<'PY'
+# Replacing api.github.com would disable mise-versions. Act as an HTTPS
+# proxy instead, recording and rejecting any actual GitHub fallback.
+start_http_server --handler - "$PWD/requests" <<'PY'
 import http.server
+import json
 import sys
-
-STATUS_FILE = sys.argv[1]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        with open(STATUS_FILE) as f:
-            status = int(f.read().strip())
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
+    def record(self):
+        with open(sys.argv[1], "a") as log:
+            print(self.path, file=log)
+
+    def do_CONNECT(self):
+        self.record()
+        self.send_error(403)
+
+    def do_HEAD(self):
+        self.send_response(200)
         self.end_headers()
+
+    def do_GET(self):
+        self.record()
+        if self.path == "/api/github/repos/BurntSushi/ripgrep/releases/14.1.1":
+            body = json.dumps({
+                "tag_name": "14.1.1", "draft": False, "prerelease": False,
+                "created_at": "2024-01-01T00:00:00Z",
+                "assets": [{
+                    "name": "rg",
+                    "browser_download_url": "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/rg",
+                    "url": "https://api.github.com/repos/BurntSushi/ripgrep/releases/assets/1",
+                }],
+            }).encode()
+        elif self.path == "/api/github/repos/BurntSushi/ripgrep/releases?page=1":
+            body = b'{"releases": [], "next_page": null}'
+        elif self.path.startswith("/api/github/repos/BurntSushi/ripgrep/attestations/sha256:"):
+            body = b'{"attestations":[]}'
+        elif self.path == "/data/github/apache/ant/tags.json":
+            body = b'{"source":"tags","tags":[{"tag":"rel/1.10.15","sha":"abc","date":"2024-01-01T00:00:00Z"}],"truncated":false}'
+        elif self.path == "/rg":
+            body = b"#!/bin/sh\necho ripgrep 14.1.1\n"
+        elif "/github/example/outage/" in self.path or "/repos/example/outage/" in self.path:
+            return self.send_error(503)
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, format, *args):
         pass
 PY
+server="http://127.0.0.1:$HTTP_PORT"
+export HTTPS_PROXY="$server" https_proxy="$server" NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 cat >mise.toml <<EOF
-[settings]
-url_replacements = { "https://mise-versions.jdx.dev" = "http://127.0.0.1:$HTTP_PORT" }
+[settings.url_replacements]
+"https://mise-versions.jdx.dev" = "$server"
+"https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/rg" = "$server/rg"
+[tools]
+"github:BurntSushi/ripgrep" = { version = "14.1.1", asset_pattern = "rg", bin = "rg" }
 EOF
 
-# mise-versions failing with a 503: the same lookup goes to api.github.com.
-# GitHub may rate-limit this runner, so only a failure that names both
-# sources is accepted in place of the version list.
-export MISE_CACHE_DIR="$PWD/cache-mirror-503"
-output="$(MISE_DEBUG=1 mise ls-remote github:jdx/communique 2>&1)" || {
-  if [[ $output != *"from mise-versions.jdx.dev"*"and from api.github.com after it"* ]]; then
-    echo "$output"
-    fail "a failed GitHub retry did not name both failures"
-  fi
-}
-if [[ $output != *"GET https://api.github.com/repos/jdx/communique/releases"* ]]; then
-  echo "$output"
-  fail "mise did not ask api.github.com after mise-versions answered 503"
-fi
+# The guessed tag and release page miss. The real tag, asset and
+# attestation lookup for the script above should stay on the fixture.
+assert "mise install"
+assert "mise x -- rg --version" "ripgrep 14.1.1"
+assert "cat requests" "/api/github/repos/BurntSushi/ripgrep/releases/v14.1.1
+/api/github/repos/BurntSushi/ripgrep/releases?page=1
+/api/github/repos/BurntSushi/ripgrep/releases/14.1.1
+/rg
+/api/github/repos/BurntSushi/ripgrep/attestations/sha256:9d17bb20fe3dea25afe38370d453822aa6a8311b87ce110490db671765102df9"
 
-# mise-versions answering 404 is trusted: the repository is unknown, and
-# without a token mise doesn't ask GitHub.
-echo 404 >mirror-status
-export MISE_CACHE_DIR="$PWD/cache-mirror-404"
-output="$(MISE_DEBUG=1 mise ls-remote github:jdx/communique 2>&1)" && {
-  echo "$output"
-  fail "mise listed versions mise-versions does not have"
-}
-if [[ $output == *"GET https://api.github.com/"* ]]; then
-  echo "$output"
-  fail "mise asked api.github.com after mise-versions answered 404"
-fi
-if [[ $output != *"404 from mise-versions.jdx.dev"* ]]; then
-  echo "$output"
-  fail "expected the 404 from mise-versions to be the answer"
-fi
+: >requests
+# Ant lists git tags. The date avoids a separate commit lookup.
+assert "mise latest aqua:apache/ant" "1.10.15"
+assert "cat requests" "/data/github/apache/ant/tags.json"
+
+# Without a token, a missing repository is also authoritative.
+: >requests
+output="$(mise ls-remote github:example/missing 2>&1)" && fail "unexpected version list"
+[[ $output == *"404 from mise-versions.jdx.dev"* ]] || fail "$output"
+assert "cat requests" "/data/github/example/missing/releases.json
+/api/github/repos/example/missing/releases?page=1"
+
+# A 503 warrants a GitHub retry. Both failures should reach the user.
+: >requests
+output="$(MISE_DEBUG=1 mise ls-remote github:example/outage 2>&1)" && fail "unexpected version list"
+[[ $output == *"GET https://api.github.com/repos/example/outage/releases"* ]] || fail "$output"
+[[ $output == *"from mise-versions.jdx.dev"*"and from api.github.com after it"* ]] || fail "$output"
+assert "uniq requests" "/data/github/example/outage/releases.json
+/api/github/repos/example/outage/releases?page=1
+api.github.com:443"

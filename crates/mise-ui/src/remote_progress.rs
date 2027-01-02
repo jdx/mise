@@ -98,11 +98,7 @@ impl Namespace {
             },
             Finish { id, outcome } => Finish {
                 id: get(id)?,
-                outcome: if *outcome == protocol::Outcome::Success {
-                    protocol::Outcome::Success
-                } else {
-                    protocol::Outcome::Failure
-                },
+                outcome: outcome.clone(),
             },
         })
     }
@@ -127,8 +123,25 @@ impl Receiver {
                 if n == 0 {
                     break;
                 }
-                session.feed(0, &buf[..n], |event| {
-                    namespace.forward(event, protocol::send);
+                session.feed_frames(Duration::ZERO, &buf[..n], |frame| {
+                    namespace.forward(&frame.record, |record| {
+                        let mut forwarded = protocol::Frame {
+                            record: record.clone(),
+                            metrics: frame.metrics.clone(),
+                            result: frame.result,
+                        };
+                        match forwarded.send() {
+                            // A longer local ID may leave no room for optional counters.
+                            Err(e)
+                                if e.kind() == io::ErrorKind::InvalidInput
+                                    && !frame.metrics.is_empty() =>
+                            {
+                                forwarded.metrics.clear();
+                                forwarded.send()
+                            }
+                            result => result,
+                        }
+                    });
                 });
             }
         })))
