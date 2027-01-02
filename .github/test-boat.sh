@@ -85,6 +85,8 @@ check '' BAMBOO=true label=$linux summary='pending active=2 scanned=2 complete=t
 check '' BAMBOO=true total=101 summary='incomplete_jobs active=2 scanned=2 complete=false occupied=0 pending=0 incomplete=1'
 check '' BAMBOO=true extra=error summary='api_error active=2 scanned=1 complete=false'
 check bamboo=true BAMBOO=true GITHUB_HEAD_REF=release/1 summary=release_excluded
+check '' BAMBOO=true GITHUB_HEAD_REF=release/1 classifier=in_progress classifier_label=$linux extra=$linux summary='release_excluded active=2 scanned=2 complete=true occupied=2'
+check '' BAMBOO=true GITHUB_HEAD_REF=Release/1 run_count=41 summary=release_excluded
 
 # A successful local job may have declined before checkout.
 capacity=$(sed -n '/- id: capacity/,/^      - uses:/p' workflows/build-ubuntu.yml |

@@ -268,7 +268,12 @@ jobs:
           # job or a truncated list blocks admission without occupying two slots.
           log_bamboo() {
             local reason=$1 complete=false
-            if [[ "$BAMBOO" != true ]]; then reason=disabled; fi
+            # Match the downstream startsWith gate regardless of capacity.
+            if [[ "$BAMBOO" != true ]]; then
+              reason=disabled
+            elif [[ "${GITHUB_HEAD_REF,,}" == release/* ]]; then
+              reason=release_excluded
+            fi
             if [[ "$active" == "$scanned" && "$scanned" -gt 0 && "$incomplete" == 0 ]]; then
               complete=true
             fi
@@ -416,11 +421,7 @@ jobs:
             log_bamboo occupied
           else
             selected=true
-            if [[ "$GITHUB_HEAD_REF" == release/* ]]; then
-              log_bamboo release_excluded
-            else
-              log_bamboo selected
-            fi
+            log_bamboo selected
           fi
 
           if $selected; then
