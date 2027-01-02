@@ -1824,6 +1824,16 @@ remote machine.
         example "mise bootstrap firewall status" help="Show the firewall's state"
         example "mise bootstrap firewall apply --dry-run" help="Show the policy and rules that would change"
     }
+    cmd health help="Run the machine checks declared in `[bootstrap.health]`" {
+        long_help #"""
+Run the machine checks declared in `[bootstrap.health]`
+
+Checks run only on request. Each has 15 seconds. Custom programs run without a shell and their output is discarded. Exit 0 means healthy, 1 means warning and 2 means failure. Other exits count as failures. The command exits with the highest severity after printing every result.
+"""#
+        flag "-J --json" help="Print a JSON array with name, state and text for each check"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        example "mise bootstrap health --json" help="Report each check as JSON"
+    }
     cmd launchd hide=#true subcommand_required=#true help="Manage macOS LaunchAgents (use `mise bootstrap macos launchd-agents`)" effect=read {
         long_help #"""
 Manage macOS LaunchAgents (use `mise bootstrap macos launchd-agents`)
@@ -3294,6 +3304,14 @@ Receive and review a project from a computer running mise bootstrap offer
 
 On Linux and macOS. Both screens must be visible to the operator. The first approval lets mise load the project, which can already run code. The second applies the preview. Nothing is enrolled for future pulls.
 """#
+        flag --repo help="Fetch this GitHub repository, skipping the source questions" conflicts=--local {
+            arg "<OWNER/REPO>"
+        }
+        flag --branch help="Fetch this branch or tag instead of the default branch" requires=--repo {
+            arg <REF>
+        }
+        flag --local help="Receive a local snapshot, skipping the source questions"
+        flag --plan help="Print both computers' commands as JSON without pairing. Use with --repo or --local."
         flag --internet help="Use iroh's public relays to connect across networks with a pasted invitation" conflicts=--direct
         flag --direct help="Use a pasted ID@HOST:PORT with no discovery or relay"
         flag --relay help="Use this iroh relay instead of the public relays (implies --internet)" conflicts=--direct {

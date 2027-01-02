@@ -175,7 +175,8 @@ assert_contains "cat mise.toml" 'tools.dummy = "2.0.0"'
 assert_contains "cat .mise/tasks/covered" '#MISE tools.dummy="1.1.0"'
 
 # A task that only has the version of its template in common with it keeps it to itself. Options
-# of one task don't stop the same version for another.
+# of one task don't stop the same version for another. Always run the failing
+# hook because another task may already have installed the shared version.
 cat >mise.toml <<'TOML'
 [task_templates.base]
 tools.dummy = "1.1.0"
@@ -191,7 +192,7 @@ tools.dummy = { version = "1.1.0", os = ["linux", "macos"] }
 
 [tasks.fails]
 run = "dummy"
-tools.dummy = { version = "1", postinstall = "exit 1" }
+tools.dummy = { version = "1", postinstall = { run = "exit 1", when = "always" } }
 TOML
 rm -rf mise.lock .mise/tasks/covered
 mise uninstall --all dummy
@@ -202,7 +203,7 @@ tools.dummy = "2.0.0"
 run = "dummy"
 tools.dummy = { version = "2.0.0", os = ["linux", "macos"] }
 run = "dummy"
-tools.dummy = { version = "1", postinstall = "exit 1" }'
+tools.dummy = { version = "1", postinstall = { run = "exit 1", when = "always" } }'
 
 # A version mise can't write is left alone, and mise says so.
 cat >mise.toml <<'TOML'

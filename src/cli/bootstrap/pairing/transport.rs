@@ -1,6 +1,8 @@
 //! Discovery supplies a route only. Compare the TLS exporter on both terminals
 //! before revealing the repository, including when the peer came from mDNS.
-use super::{ask, choice, confirm, relay};
+use super::{ask, confirm, relay, wizard::Cancel};
+use crate::ui::theme::get_theme;
+use demand::{DemandOption, Select};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
@@ -48,6 +50,7 @@ pub(super) fn name([a, b, c, d, e]: [u8; 5]) -> String {
 }
 
 pub(super) struct Network<'a> {
+    pub(super) deadline: std::time::Instant,
     direct: bool,
     mode: RelayMode,
     server: Option<&'a str>,
@@ -83,6 +86,7 @@ impl<'a> Network<'a> {
             bail!("--direct cannot use a relay");
         }
         Ok(Self {
+            deadline: std::time::Instant::now() + super::WINDOW,
             direct,
             mode,
             server,
@@ -136,6 +140,11 @@ async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Resu
             .wrap_err("iroh relay unavailable")?;
     }
     if setup {
+        if network.direct {
+            safe_eprintln!("Run mise bootstrap offer --direct on the other computer.");
+        } else if matches!(network.mode, RelayMode::Default) {
+            safe_eprintln!("Run mise bootstrap offer --internet on the other computer.");
+        }
         let addr = endpoint.addr();
         if network.direct {
             if addr.ip_addrs().next().is_none() {
@@ -153,7 +162,7 @@ async fn manual(endpoint: &Endpoint, network: &Network<'_>, setup: bool) -> Resu
         }
         return accept(endpoint).await;
     }
-    let input = ask("Invitation from setup").await?;
+    let input = ask("Invitation from setup", network.deadline).await?;
     let (id, target) = input
         .split_once('@')
         .ok_or_else(|| err!("expected ID@address"))?;
@@ -197,7 +206,7 @@ pub(super) async fn pair(
         let invitation = if setup {
             name(rand::random())
         } else {
-            ask("Invitation from setup").await?
+            ask("Invitation from setup", network.deadline).await?
         };
         relay::exchange(server, &invitation, setup, &network.mode, network).await?
     } else {
@@ -208,7 +217,7 @@ pub(super) async fn pair(
         } else if setup {
             listen(&endpoint, anonymous).await?
         } else {
-            discover(&endpoint).await?
+            discover(&endpoint, network.deadline).await?
         }
     };
     let mut key = [0; 5];
@@ -227,7 +236,10 @@ pub(super) async fn pair(
         );
     }
     safe_eprintln!("Compare on both screens    {}", name(key));
-    confirm("Do both screens show exactly the same comparison name?").await?;
+    tokio::select! {
+        _ = conn.closed() => bail!("other computer disconnected"),
+        answer = confirm("Do both screens show exactly the same comparison name?", network.deadline) => answer?,
+    }
     let (send, recv) = if setup {
         conn.accept_bi().await?
     } else {
@@ -308,18 +320,60 @@ async fn listen(endpoint: &Endpoint, anonymous: bool) -> Result<Connection> {
     accept(endpoint).await
 }
 
-async fn discover(endpoint: &Endpoint) -> Result<Connection> {
+type Choice = (String, EndpointId);
+struct Picker {
+    choices: demand::OptionsHandle<Choice>,
+    _cancel: Cancel,
+    worker: tokio::task::JoinHandle<std::io::Result<Choice>>,
+}
+
+struct Peer {
+    option: DemandOption<Choice>,
+    addresses: Vec<SocketAddr>,
+}
+
+fn options(peers: &std::collections::BTreeMap<String, Peer>) -> Vec<DemandOption<Choice>> {
+    peers.values().map(|peer| peer.option.clone()).collect()
+}
+
+async fn discover(endpoint: &Endpoint, deadline: std::time::Instant) -> Result<Connection> {
     let mdns = Discovery(ServiceDaemon::new()?);
     let events = mdns.0.browse(SERVICE)?;
     safe_eprintln!("Looking for computers running mise bootstrap setup…");
-    let mut peers = std::collections::BTreeMap::new();
+    let mut peers = std::collections::BTreeMap::<String, Peer>::new();
     let mut until = None;
-    loop {
-        let event = if let Some(deadline) = until {
-            let Ok(event) = tokio::time::timeout_at(deadline, events.recv_async()).await else {
-                break;
-            };
-            event?
+    let mut picker: Option<Picker> = None;
+    let selected = loop {
+        // Keep the single-peer shortcut. Once the picker is on screen
+        // always wait for a choice, even if only one computer remains.
+        let event = if let Some(picker) = &mut picker {
+            tokio::select! {
+                choice = &mut picker.worker => break choice??,
+                event = events.recv_async() => event?,
+            }
+        } else if let Some(end) = until {
+            match tokio::time::timeout_at(end, events.recv_async()).await {
+                Ok(event) => event?,
+                Err(_) if peers.len() == 1 => {
+                    break peers.values().next().unwrap().option.item.clone();
+                }
+                Err(_) => {
+                    let mut select = Select::new("Which computer are you setting up?")
+                        .description("Discovering computers on the local network")
+                        .deadline(deadline);
+                    let choices = select.options_handle();
+                    choices.set_options(options(&peers));
+                    let cancel = Cancel(select.handle());
+                    let worker =
+                        tokio::task::spawn_blocking(move || select.theme(&get_theme()).run());
+                    picker = Some(Picker {
+                        choices,
+                        _cancel: cancel,
+                        worker,
+                    });
+                    continue;
+                }
+            }
         } else {
             events.recv_async().await?
         };
@@ -359,7 +413,15 @@ async fn discover(endpoint: &Endpoint) -> Result<Connection> {
                 }
                 addresses.sort();
                 if !addresses.is_empty() {
-                    peers.insert(info.get_fullname().to_owned(), (name, addresses, id));
+                    let service = info.get_fullname().to_owned();
+                    let option = peers
+                        .get(&service)
+                        .filter(|p| p.option.item.1 == id)
+                        .map(|p| p.option.clone())
+                        .unwrap_or_else(|| DemandOption::with_label(&name, (service.clone(), id)))
+                        .label(&name)
+                        .description(&addresses[0].to_string());
+                    peers.insert(service, Peer { option, addresses });
                     until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
                 }
             }
@@ -369,28 +431,23 @@ async fn discover(endpoint: &Endpoint) -> Result<Connection> {
                     until = None;
                 }
             }
-            _ => {}
+            _ => continue,
         }
-    }
-    let peers: Vec<_> = peers.into_values().collect();
-    let index = if peers.len() == 1 {
-        0
-    } else {
-        choice(
-            "Computer",
-            &peers
-                .iter()
-                .map(|(n, a, _)| format!("{n} ({})", a[0]))
-                .collect::<Vec<_>>(),
-        )
-        .await?
+        if let Some(picker) = &picker {
+            picker.choices.set_options(options(&peers));
+        }
     };
-    let (name, addresses, id) = &peers[index];
+    let Peer { option, addresses } = peers
+        .remove(&selected.0)
+        .filter(|p| p.option.item == selected)
+        .ok_or_else(|| err!("that computer is no longer available"))?;
     drop(mdns);
-    safe_eprintln!("Connecting to {name}…");
+    safe_eprintln!("Connecting to {}…", option.label);
     let peer = addresses
         .iter()
-        .fold(EndpointAddr::new(*id), |peer, ip| peer.with_ip_addr(*ip));
+        .fold(EndpointAddr::new(selected.1), |peer, ip| {
+            peer.with_ip_addr(*ip)
+        });
     Ok(
         timeout(Duration::from_secs(15), endpoint.connect(peer, ALPN))
             .await

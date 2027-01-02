@@ -186,6 +186,9 @@ pub struct UpgradePrGroup {
     /// also take the tools that tasks declare in their own `tools`, by the same `tools` and `exclude_tools`, as `mise upgrade --include-task-tools` does. A task's tool is upgraded by itself, and with bump or pin its new version is written where the task declares it, except that a version from a template expression or a remote task file stays as it is, with a warning
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_task_tools: bool,
+    /// require one explicitly named Cargo crate and one tool to resolve to the same version before opening a pull request
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_version: bool,
     /// the days, in UTC, on which `mise upgrade --pr` runs this group's regular updates: "daily", a day such as "monday", or a list of days; overrides upgrade_prs.schedule
     pub schedule: Option<Schedule>,
     /// whether the group takes security fixes on the days its schedule leaves out; overrides upgrade_prs.security

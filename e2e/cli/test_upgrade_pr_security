@@ -244,8 +244,22 @@ import re
 import sys
 
 args = sys.argv[1:]
-if args == ["--version"]:
+if args[0] == "--version":
     print("cargo 1.97.0")
+    if "--verbose" in args:
+        print("release: 1.97.0")
+        print("host: x86_64-unknown-linux-gnu")
+    sys.exit()
+if args[0] == "metadata":
+    import json
+    import tomllib
+    assert "--locked" in args
+    with open("Cargo.lock", "rb") as lock:
+        packages = tomllib.load(lock)["package"]
+    for package in packages:
+        package["id"] = package["name"] + "@" + package["version"]
+    nodes = [{"id": package["id"]} for package in packages]
+    print(json.dumps({"packages": packages, "resolve": {"nodes": nodes}}))
     sys.exit()
 if args[0] == "locate-project":
     print(os.path.join(os.getcwd(), "Cargo.toml"))

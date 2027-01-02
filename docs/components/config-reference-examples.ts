@@ -1657,6 +1657,13 @@ url = "https://github.com/me/dotfiles.git"
 [tools]
 node = "24"
 `,
+  "bootstrap.health": toml`
+[bootstrap.health]
+os_updates = true
+
+[bootstrap.health.postgres]
+run = "pg_isready -t 5"
+`,
   "bootstrap.mise_shell_activate": toml`
 [bootstrap.mise_shell_activate]
 zsh = true                 # \`mise activate\` in ~/.zshrc, shims in ~/.zprofile
