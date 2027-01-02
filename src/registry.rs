@@ -999,6 +999,21 @@ impl RegistryTool {
         &self,
         keep: impl Fn(&RegistryBackend) -> bool,
     ) -> Vec<&'static RegistryBackend> {
+        self.entries_allowed_by(keep, crate::backend::is_backend_name_allowed)
+    }
+
+    /// Whether `allowed` accepts a backend of this tool that works on this platform.
+    pub(crate) fn has_backend_allowed_by(&self, allowed: impl Fn(&str) -> bool) -> bool {
+        !self.entries_allowed_by(|_| true, allowed).is_empty()
+    }
+
+    /// The entries `keep` accepts that work on this platform and whose backend `allowed`
+    /// accepts, in preference order.
+    fn entries_allowed_by(
+        &self,
+        keep: impl Fn(&RegistryBackend) -> bool,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Vec<&'static RegistryBackend> {
         // Which of these the settings allow is asked each time: a sync of
         // another project's skills goes by that project's.
         static BACKEND_TYPES: Lazy<HashSet<String>> = Lazy::new(|| {
@@ -1021,9 +1036,10 @@ impl RegistryTool {
             .filter(|rb| prefer_nix || !rb.full.starts_with("nix:"))
             .filter(|rb| backend_matches_platform(rb.platforms, &settings))
             .filter(|rb| {
-                rb.full.split(':').next().is_some_and(|b| {
-                    BACKEND_TYPES.contains(b) && crate::backend::is_backend_name_allowed(b)
-                })
+                rb.full
+                    .split(':')
+                    .next()
+                    .is_some_and(|b| BACKEND_TYPES.contains(b) && allowed(b))
             })
             // Filter out experimental backends if experimental mode is disabled
             .filter(|rb| {

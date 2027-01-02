@@ -513,7 +513,7 @@ fn layer_config_filenames<'a>(
         .collect()
 }
 
-pub(super) static TOML_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
+pub(crate) static TOML_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
     DEFAULT_CONFIG_FILENAMES
         .iter()
         .filter(|s| s.ends_with(".toml"))

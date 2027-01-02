@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+
+# A lazy tool that no known config can use gets no bootstrap shim (#18313). The shims directory
+# serves every project, so each config is judged by the settings that apply where it is, not by
+# those of the directory reshim runs in.
+shims="$MISE_DATA_DIR/shims"
+global="$MISE_CONFIG_DIR/config.toml"
+mkdir -p "$MISE_CONFIG_DIR" project/child elsewhere
+elsewhere="$PWD/elsewhere"
+tool='dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }'
+explicit='"asdf:dummy" = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }'
+
+reshim() {
+  (cd "$elsewhere" && mise reshim "$@")
+}
+# A shim left behind by a mise that created one goes away, and none is created, also by `--force`.
+assert_no_shim() {
+  for args in "" "--force"; do
+    mkdir -p "$shims"
+    ln -sf "$(command -v mise)" "$shims/dummy"
+    # shellcheck disable=SC2086
+    reshim $args
+    assert_fail "test -e '$shims/dummy'"
+    # shellcheck disable=SC2086
+    reshim $args
+    assert_fail "test -e '$shims/dummy'"
+  done
+}
+assert_shim() {
+  for args in "" "--force"; do
+    rm -f "$shims/dummy"
+    # shellcheck disable=SC2086
+    reshim $args
+    assert_succeed "test -e '$shims/dummy'"
+  done
+}
+
+# The config that declares the tool disables it.
+printf '[tools]\n%s\n[settings]\ndisable_tools = ["dummy"]\n' "$tool" >"$global"
+assert_no_shim
+assert_fail "PATH='$shims':\$PATH command -v dummy"
+printf '[tools]\n%s\n[settings]\nenable_tools = ["tiny"]\n' "$tool" >"$global"
+assert_no_shim
+printf '[tools]\n%s\n[settings]\nenable_tools = ["dummy"]\ndisable_tools = ["dummy"]\n' "$tool" >"$global"
+assert_shim
+
+# So does one whose backend is not allowed, which other commands do not create a shim for either.
+for setting in 'disable_backends = ["asdf"]' 'enable_backends = ["core"]'; do
+  printf '[tools]\n%s\n[settings]\n%s\n' "$explicit" "$setting" >"$global"
+  assert_no_shim
+  (cd "$elsewhere" && MISE_BACKENDS_ASDF_DUMMY=github:jdx/dummy mise reshim)
+  assert_fail "test -e '$shims/dummy'"
+  mise x -- true
+  assert_fail "test -e '$shims/dummy'"
+done
+printf '[tools]\n%s\n[settings]\nenable_backends = ["asdf"]\n' "$explicit" >"$global"
+assert_shim
+
+# A machine's own file can disable a tool that the shared config declares.
+printf '[tools]\n%s\n' "$tool" >"$global"
+printf '[settings]\ndisable_tools = ["dummy"]\n' >"$MISE_CONFIG_DIR/config.local.toml"
+assert_no_shim
+rm "$MISE_CONFIG_DIR/config.local.toml"
+
+# A variable narrows one command, not the directory every project shares.
+assert_shim
+(cd "$elsewhere" && MISE_DISABLE_TOOLS=dummy mise reshim)
+assert_succeed "test -e '$shims/dummy'"
+(cd "$elsewhere" && MISE_ENABLE_TOOLS=tiny mise reshim --force)
+assert_succeed "test -e '$shims/dummy'"
+
+# A project that disables a tool leaves it to everyone else.
+printf '[settings]\ndisable_tools = ["dummy"]\n' >project/mise.toml
+mise trust project/mise.toml
+(cd project && mise reshim --force)
+assert_succeed "test -e '$shims/dummy'"
+
+# Global config disables a tool for a project that declares it, unless the project says otherwise.
+printf '[settings]\ndisable_tools = ["dummy"]\n' >"$global"
+printf '[tools]\n%s\n' "$tool" >project/mise.toml
+mise trust project/mise.toml
+(cd project && mise reshim)
+assert_no_shim
+# A file written since a command last ran in the project counts as well.
+printf '[settings]\ndisable_tools = []\n' >project/mise.local.toml
+mise trust project/mise.local.toml
+assert_shim
+rm project/mise.local.toml
+assert_no_shim
+
+printf '[settings]\ndisable_tools = []\n[tools]\n%s\n' "$tool" >project/mise.toml
+mise trust project/mise.toml
+(cd project && mise reshim)
+assert_shim
+assert_contains "cd project && MISE_NOT_FOUND_AUTO_INSTALL=0 '$shims/dummy' --version" "This is Dummy 1.0.0"
+
+# A variable that picks another backend for one command does not count either.
+mise uninstall --all dummy
+(cd "$elsewhere" && MISE_BACKENDS_DUMMY=github:jdx/dummy MISE_DISABLE_BACKENDS=github mise reshim)
+assert_succeed "test -e '$shims/dummy'"
+assert_contains "cd project && MISE_NOT_FOUND_AUTO_INSTALL=0 '$shims/dummy' --version" "This is Dummy 1.0.0"
+
+# An installed tool keeps its shims, whatever disables it.
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\n%s\n' "$tool" >project/mise.toml
+mise trust project/mise.toml
+assert_shim
+MISE_DISABLE_TOOLS='' mise uninstall --all dummy
+assert_no_shim
+
+# The project can take back a tool that only global config, or a directory above, declares.
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\n%s\n' "$tool" >"$global"
+printf '[settings]\ndisable_tools = []\n' >project/mise.toml
+mise trust project/mise.toml
+(cd project && mise reshim)
+assert_shim
+printf '[settings]\ndisable_tools = ["dummy"]\n' >"$global"
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\n%s\n' "$tool" >project/mise.toml
+printf '[settings]\ndisable_tools = []\n' >project/child/mise.toml
+mise trust project/mise.toml
+mise trust project/child/mise.toml
+(cd project/child && mise reshim)
+assert_shim
+rm project/child/mise.toml
+assert_no_shim
+
+# A version only the project can render does not keep the shim of a tool it disables.
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\ndummy = { version = "{{ env.DUMMY }}", lazy = true, lazy_bins = ["dummy"] }\n' >project/mise.toml
+mise trust project/mise.toml
+assert_no_shim
+
+# What a config that is not trusted would allow is not known to apply: a shim stays, and none is
+# created for it.
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\n%s\n' "$tool" >"$global"
+printf '[settings]\ndisable_tools = []\n' >project/mise.toml
+mise trust project/mise.toml
+(cd project && mise reshim)
+assert_succeed "test -e '$shims/dummy'"
+mise trust --untrust project/mise.toml
+for args in "" "--force"; do
+  # shellcheck disable=SC2086
+  MISE_TRUSTED_CONFIG_PATHS="$elsewhere" reshim $args
+  assert_succeed "test -e '$shims/dummy'"
+done
+rm "$shims/dummy"
+MISE_TRUSTED_CONFIG_PATHS="$elsewhere" reshim
+assert_fail "test -e '$shims/dummy'"
+# One that says nothing about it keeps nothing.
+printf '[env]\nA = "1"\n' >project/mise.toml
+MISE_TRUSTED_CONFIG_PATHS="$elsewhere" assert_no_shim
+
+# Nor is what one that does not parse says.
+printf '[settings\n' >project/mise.toml
+ln -sf "$(command -v mise)" "$shims/dummy"
+reshim
+assert_succeed "test -e '$shims/dummy'"
+rm project/mise.toml
+assert_no_shim
+
+# System shims serve every account, so the config of one does not take a system tool's away.
+export MISE_SYSTEM_CONFIG_FILE="$HOME/system-mise.toml"
+export MISE_SYSTEM_INSTALLS_DIR="$HOME/system-installs"
+export MISE_SYSTEM_SHIMS_DIR="$HOME/system-shims"
+printf '[tools]\n%s\n' "$tool" >"$MISE_SYSTEM_CONFIG_FILE"
+printf '[settings]\ndisable_tools = ["dummy"]\n' >"$global"
+mise reshim --system
+assert_succeed "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy'"
+printf '[settings]\ndisable_tools = ["dummy"]\n[tools]\n%s\n' "$tool" >"$MISE_SYSTEM_CONFIG_FILE"
+rm "$global"
+mise reshim --system
+assert_fail "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy'"

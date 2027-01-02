@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -31,8 +32,10 @@ use path_absolutize::Absolutize;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
+mod lazy_filters;
 mod static_shims;
 
+use lazy_filters::{LazyFilters, Usable};
 use static_shims::{ProjectUse, Providers, StaticShims};
 pub use static_shims::{ensure_static_shims, register_trusted_configs};
 
@@ -293,7 +296,7 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
     let mut bins_by_dir = BTreeMap::<PathBuf, Vec<(Vec<String>, &ToolRequest)>>::new();
     let mut lazy_bins_error = None;
     for tv in missing {
-        if tv.request.options().lazy != Some(true) {
+        if tv.request.options().lazy != Some(true) || has_disabled_backend(&tv.request) {
             continue;
         }
         let bins = match tv.request.lazy_bins() {
@@ -2569,6 +2572,12 @@ fn is_system_config(path: &Path) -> bool {
         == crate::config::provenance::ConfigFileScope::System
 }
 
+/// Whether this process may not install the backend `request` names. Unlike a tool that
+/// `disable_tools` lists, such a request stays in the toolset.
+fn has_disabled_backend(request: &ToolRequest) -> bool {
+    backend::is_disabled_backend_type(&request.ba().backend_type())
+}
+
 fn shim_scope_contains_request(scope: ShimScope, request: &crate::toolset::ToolRequest) -> bool {
     if scope == ShimScope::Both {
         return true;
@@ -2682,7 +2691,8 @@ fn installed_as(request: &ToolRequest) -> BackendArg {
 struct ConfiguredTools {
     files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)>,
     excluded: ExcludedToolBins,
-    /// The lazy tools of all these configs, each as its own project resolves it.
+    /// The lazy tools of all these configs that can be used somewhere, each as its own project
+    /// resolves it.
     lazy: Vec<ToolRequest>,
     /// Shims already in the directory that a lazy tool may need whose declaration this
     /// process cannot resolve. They are kept, never created.
@@ -2745,19 +2755,27 @@ impl ConfiguredTools {
             files: tracked,
             unread,
         } = tracked;
-        let config_files = config.config_files.iter().chain(
-            tracked
-                .iter()
-                .filter(|(path, _)| !config.config_files.contains_key(*path)),
-        );
+        let config_files = config
+            .config_files
+            .iter()
+            .chain(
+                tracked
+                    .iter()
+                    .filter(|(path, _)| !config.config_files.contains_key(*path)),
+            )
+            .collect_vec();
+        // Most reshims have no lazy tool to judge.
+        let filters =
+            LazyCell::new(|| LazyFilters::new(config_files.iter().copied(), unread.keys()));
         let mut files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)> = vec![];
         let mut left_out = vec![];
         let mut lazy = vec![];
+        let mut maybe_lazy = vec![];
         let mut unresolved = vec![];
         let global_aliases = global_aliases(config);
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
-        for (path, cf) in config_files {
+        for (path, cf) in config_files.iter().copied() {
             // Keep the tools that can be resolved, so their shims survive. The tools left out
             // exclude nothing, as their options are not known.
             let read = || readable_tools(cf.as_ref());
@@ -2782,7 +2800,11 @@ impl ConfiguredTools {
                 };
                 let request = request.as_ref();
                 if request.options().lazy == Some(true) && request.is_os_supported() {
-                    lazy.push(request.clone());
+                    match filters.usable(request.ba(), path) {
+                        Usable::Yes => lazy.push(request.clone()),
+                        Usable::Maybe => maybe_lazy.push(request.clone()),
+                        Usable::No => {}
+                    }
                 }
                 // Safe mode leaves out a project's `path:` tools, and their options with them.
                 if has_say(path) && request.is_os_supported() && !request.ignored_in_safe_mode() {
@@ -2827,7 +2849,25 @@ impl ConfiguredTools {
             // Safe mode gives the lazy tools of project config no shims.
             in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
         });
-        let kept_lazy = existing_lazy_shims(&unresolved, &global_aliases, shims_dir, mise_bin)?;
+        let maybe_wanted = maybe_lazy
+            .iter()
+            .filter(|request| shim_scope_contains_request(scope, request))
+            .filter_map(|request| Some((request, request.lazy_bins().ok()??)))
+            .flat_map(|(request, bins)| excluded.lazy_shims(request, &bins, mise_bin))
+            .map(|name| shim_name_key(&name))
+            .collect();
+        // What a config that is not loaded declares may be used, whatever else applies there.
+        let usable = |path: &Path, tool: &BackendArg| {
+            unread.contains_key(path) || filters.usable(tool, path) != Usable::No
+        };
+        let kept_lazy = existing_lazy_shims(
+            &unresolved,
+            maybe_wanted,
+            usable,
+            &global_aliases,
+            shims_dir,
+            mise_bin,
+        )?;
         // Working out what every project says about each command takes a while, so do it only
         // when something needs to know. System shims are never static.
         let global_sets = files
@@ -2915,20 +2955,24 @@ fn other_project_tools(path: &Path, aliases: AliasMap) -> Arc<ProjectTools> {
     ))
 }
 
-/// The shims `shims_dir` already has that a lazy tool of one of `configs` may need.
+/// The shims `shims_dir` already has that a lazy tool of one of `configs` may need, as far as it
+/// is `usable` there, and those with a name in `wanted`.
 fn existing_lazy_shims(
     configs: &[&PathBuf],
+    wanted: HashSet<String>,
+    usable: impl Fn(&Path, &BackendArg) -> bool,
     global_aliases: &AliasMap,
     shims_dir: &Path,
     mise_bin: &Path,
 ) -> Result<HashSet<String>> {
     let mut kept = HashSet::new();
-    if configs.is_empty() || !shims_dir.is_dir() {
+    if configs.is_empty() && wanted.is_empty() || !shims_dir.is_dir() {
         return Ok(kept);
     }
-    let mut wanted = Some(HashSet::new());
+    let mut wanted = Some(wanted);
     for path in configs {
-        match (written_lazy_bins(path, global_aliases), &mut wanted) {
+        let usable = |tool: &BackendArg| usable(path, tool);
+        match (written_lazy_bins(path, global_aliases, usable), &mut wanted) {
             (Some(bins), Some(wanted)) => {
                 wanted.extend(
                     bins.iter()
@@ -2962,9 +3006,13 @@ fn existing_lazy_shims(
     Ok(kept)
 }
 
-/// The commands of the lazy tools written in a config that this process does not trust or
-/// cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
-fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<String>> {
+/// The commands of the `usable` lazy tools written in a config that this process does not trust
+/// or cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
+fn written_lazy_bins(
+    path: &Path,
+    global_aliases: &AliasMap,
+    usable: impl Fn(&BackendArg) -> bool,
+) -> Option<BTreeSet<String>> {
     // This format cannot declare a lazy tool. Any other name can be a mise.toml: another
     // process may have chosen it with `MISE_OVERRIDE_CONFIG_FILENAMES`.
     if path.file_name().is_some_and(|name| {
@@ -2982,9 +3030,18 @@ fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<
         return None;
     }
     let written: toml::Table = toml::from_str(&text).ok()?;
+    let aliases = written_aliases(&written)?;
+    let aliases = with_global_aliases(aliases, global_aliases);
+    other_project_tools(path, aliases.clone())
+        .scope(|| lazy_bins_in_toml(&written, &aliases, usable))
+}
+
+/// The `[tool_alias]` in the text of a config, without the versions, or `None` when it does not
+/// tell.
+fn written_aliases(config: &toml::Table) -> Option<AliasMap> {
     let mut aliases = AliasMap::new();
     for key in ["alias", "tool_alias"] {
-        let Some(entries) = written.get(key) else {
+        let Some(entries) = config.get(key) else {
             continue;
         };
         for (short, entry) in entries.as_table()? {
@@ -2996,8 +3053,7 @@ fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<
             aliases.insert(short.clone(), entry.try_into().ok()?);
         }
     }
-    let aliases = with_global_aliases(aliases, global_aliases);
-    other_project_tools(path, aliases.clone()).scope(|| lazy_bins_in_toml(&written, &aliases))
+    Some(aliases)
 }
 
 /// Whether `tool` sets a lazy option in brackets, as in `dummy[lazy=true]`.
@@ -3005,9 +3061,13 @@ fn has_inline_lazy_option(tool: &str) -> bool {
     crate::args::split_bracketed_opts(tool).is_some_and(|(_, opts)| opts.contains("lazy"))
 }
 
-/// The commands of the lazy tools in the text of a config, in whose project `aliases` apply.
-/// The [`ProjectTools::scope`] of that project has to be current.
-fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSet<String>> {
+/// The commands of the `usable` lazy tools in the text of a config, in whose project `aliases`
+/// apply. The [`ProjectTools::scope`] of that project has to be current.
+fn lazy_bins_in_toml(
+    config: &toml::Table,
+    aliases: &AliasMap,
+    usable: impl Fn(&BackendArg) -> bool,
+) -> Option<BTreeSet<String>> {
     // An included fragment can declare tools of its own.
     if config.contains_key("include") {
         return None;
@@ -3020,6 +3080,10 @@ fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSe
     for (tool, value) in tools.as_table()? {
         // Not left to `BackendArg`, which parses the options in brackets and warns about them.
         let name = crate::args::split_bracketed_opts(tool).map_or(tool.as_str(), |(name, _)| name);
+        let ba = BackendArg::from(name);
+        if !usable(&ba) {
+            continue;
+        }
         // An alias can make its tool lazy too. It goes by the short name: `nodejs` and
         // `node[exclude_bins=x]` are both `node`.
         let alias = aliases
@@ -3028,7 +3092,6 @@ fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSe
         if has_inline_lazy_option(tool) || alias.is_some_and(has_inline_lazy_option) {
             return None;
         }
-        let ba = BackendArg::from(name);
         let entries = match value {
             toml::Value::Array(entries) => entries.as_slice(),
             entry => std::slice::from_ref(entry),
@@ -3211,7 +3274,7 @@ async fn get_desired_shims(
         );
     }
     for request in toolset.list_current_requests() {
-        if !shim_scope_contains_request(scope, request) {
+        if !shim_scope_contains_request(scope, request) || has_disabled_backend(request) {
             continue;
         }
         match request.lazy_bins() {
@@ -3224,8 +3287,9 @@ async fn get_desired_shims(
         }
     }
     // The directory serves every project, so a lazy tool that only another tracked config
-    // declares, or that this project's config overrides, keeps its bootstrap shims too. A
-    // mistake in such a declaration is not this toolset's to report.
+    // declares, or that this project's config overrides, keeps its bootstrap shims too, unless
+    // it is disabled wherever that config applies (#18313). A mistake in such a declaration is
+    // not this toolset's to report.
     let scripts = shims_are_scripts(mise_bin);
     for request in &configured.lazy {
         if !shim_scope_contains_request(scope, request) {
@@ -3251,6 +3315,7 @@ async fn get_desired_shims(
         .iter()
         .filter_map(|arg| arg.tvr.as_ref())
         .filter(|request| shim_scope_contains_request(scope, request))
+        .filter(|request| !toolset.is_disabled(request.ba()) && !has_disabled_backend(request))
     {
         match request.lazy_bins() {
             Ok(Some(bins)) => {
@@ -4214,7 +4279,7 @@ mod tests {
     fn lazy_bins_are_read_from_unresolved_toml() {
         let bins = |text| {
             let config = toml::from_str(text).unwrap();
-            lazy_bins_in_toml(&config, &AliasMap::new())
+            lazy_bins_in_toml(&config, &AliasMap::new(), |_| true)
                 .map(|bins| bins.into_iter().collect::<Vec<_>>())
         };
         assert_eq!(
@@ -4274,7 +4339,7 @@ mod tests {
         let bins = |name: &str, text: &str| {
             let path = dir.path().join(name);
             fs::write(&path, text).unwrap();
-            written_lazy_bins(&path, &global)
+            written_lazy_bins(&path, &global, |_| true)
         };
         assert_eq!(bins("project.conf", "include = ['x']\n"), None);
         assert_eq!(bins("mise.toml", "[tools\n"), None);
@@ -4305,11 +4370,14 @@ mod tests {
         )]);
         let path = dir.path().join("mise.toml");
         fs::write(&path, "[tools]\na = '1'\n").unwrap();
-        assert_eq!(written_lazy_bins(&path, &global), None);
+        assert_eq!(written_lazy_bins(&path, &global, |_| true), None);
         fs::write(&path, "[tools]\nb = '1'\n").unwrap();
-        assert_eq!(written_lazy_bins(&path, &global), Some(BTreeSet::new()));
+        assert_eq!(
+            written_lazy_bins(&path, &global, |_| true),
+            Some(BTreeSet::new())
+        );
         // Not a regular file.
-        assert_eq!(written_lazy_bins(dir.path(), &global), None);
+        assert_eq!(written_lazy_bins(dir.path(), &global, |_| true), None);
     }
 
     #[cfg(windows)]
