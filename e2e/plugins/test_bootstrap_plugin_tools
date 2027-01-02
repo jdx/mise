@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Package and settings hooks can look up versions without adding project tools to PATH.
+export MISE_EXPERIMENTAL=1
+mkdir -p lookup-package/hooks lookup-settings/hooks artifact/bin lookup-backend/hooks
+# An uncached dynamic channel would normally call BackendListVersions.
+echo 'PLUGIN = { name = "lookup-backend", version = "0.1.0" }' >lookup-backend/metadata.lua
+cat >lookup-backend/hooks/backend_list_versions.lua <<'LUA'
+function PLUGIN:BackendListVersions()
+  io.open(os.getenv("HOME") .. "/listed", "w"):close()
+  return { versions = { "1.0.0" }, aliases = { recommended = "1.0.0" } }
+end
+LUA
+echo 'function PLUGIN:BackendInstall() error("unexpected install") end' >lookup-backend/hooks/backend_install.lua
+echo 'function PLUGIN:BackendExecEnv() return { env_vars = {} } end' >lookup-backend/hooks/backend_exec_env.lua
+mise plugin link -f lookup-backend "$PWD/lookup-backend"
+echo 'PLUGIN = { name = "lookup-package", version = "0.1.0" }' >lookup-package/metadata.lua
+echo 'PLUGIN = { name = "lookup-settings", version = "0.1.0" }' >lookup-settings/metadata.lua
+
+cat >lookup-package/check.lua <<'LUA'
+local tools = require("mise.tools")
+return function(hook)
+  local versions = tools.versions("artifact")
+  assert(#versions == 2)
+  assert(versions[1].installed and versions[1].version)
+  local path = versions[1].install_path
+  assert(path:match("/artifact$"), path)
+  assert(not os.getenv("PATH"):find(path .. "/bin", 1, true))
+  assert(versions[2].requested_version == "999.8.7")
+  assert(not versions[2].installed and versions[2].install_path == nil)
+  local channel = tools.versions("lookup-backend:tool")[1]
+  assert(channel.requested_version == "recommended" and not channel.installed)
+  assert(#tools.versions("not-configured") == 0)
+  versions[1].install_path = "changed"
+  assert(tools.versions("artifact")[1].install_path == path)
+  io.open(os.getenv("HOME") .. "/" .. hook .. ".checked", "w"):close()
+end
+LUA
+cp lookup-package/check.lua lookup-settings/check.lua
+cat >lookup-package/hooks/package_installed.lua <<'LUA'
+function PLUGIN:PackageInstalled(ctx)
+  require("check")("package")
+  return { packages = {{ name = "app", state = "missing" }} }
+end
+LUA
+echo 'function PLUGIN:PackageInstall() return {} end' >lookup-package/hooks/package_install.lua
+cat >lookup-settings/hooks/settings_read.lua <<'LUA'
+function PLUGIN:SettingsRead(ctx)
+  require("check")("settings")
+  return { values = {} }
+end
+LUA
+echo 'function PLUGIN:SettingsWrite() return {} end' >lookup-settings/hooks/settings_write.lua
+mise plugin link -f lookup-package "$PWD/lookup-package"
+mise plugin link -f lookup-settings "$PWD/lookup-settings"
+cat >mise.toml <<TOML
+[tool_alias]
+artifact = "github:example/artifact"
+[tools]
+artifact = ["path:$PWD/artifact", "999.8.7"]
+"lookup-backend:tool" = "recommended"
+[bootstrap.packages]
+"lookup-package:app" = "latest"
+[bootstrap.settings.lookup-settings]
+enabled = true
+TOML
+assert_succeed "mise bootstrap packages status"
+assert_succeed "mise bootstrap settings status"
+assert_succeed "test -f $HOME/package.checked"
+assert_succeed "test -f $HOME/settings.checked"
+assert_fail "test -e $HOME/listed"

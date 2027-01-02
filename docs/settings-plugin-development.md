@@ -98,6 +98,8 @@ os = ["linux"]          # platforms the plugin runs on
 The hooks run with the same
 [environment as package manager hooks](/package-plugin-development.html#hook-environment),
 including the `[env]` values of the config mise loaded.
+Use [`require("mise.tools").versions(name)`](/package-plugin-development.html#project-tools)
+to read a configured tool's versions and installation directories.
 
 ## Keys {#keys}
 

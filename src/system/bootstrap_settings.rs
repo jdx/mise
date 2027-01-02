@@ -446,6 +446,7 @@ impl BootstrapSettingsPlugin {
         if let Some(dir) = plugin.plugin_path.parent() {
             vfox.plugin_dir = dir.to_path_buf();
         }
+        vfox.set_tool_lookup(crate::system::package_plugin::bootstrap_tool_versions);
         vfox.cmd_env = Some(env.clone());
         vfox
     }
