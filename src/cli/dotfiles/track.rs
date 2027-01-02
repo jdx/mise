@@ -334,6 +334,15 @@ impl DotfilesTrack {
                         .collect()
                 })
                 .or_else(|| saved.and_then(|resolved| resolved.include.clone()));
+            // and the saved plaintext approval, so the preview does not
+            // warn about files the save then takes without a warning
+            if !self.encrypt
+                && !allow_plaintext
+                && !existing.is_some_and(|existing| existing.policy.explicit.allow_plaintext)
+                && let Some(saved) = saved
+            {
+                entry.policy.allow_plaintext = saved.policy.allow_plaintext;
+            }
             preview_set.push(entry);
             resolved.push((target, normalized));
         }
