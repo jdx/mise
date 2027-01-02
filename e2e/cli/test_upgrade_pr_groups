@@ -1496,6 +1496,26 @@ assert "git -C \"$REMOTE\" log -1 --format=%s partial/tools" "chore(deps): upgra
 assert_contains "git -C \"$REMOTE\" show partial/actions:.github/workflows/partial.yml" "actions/checkout@v7"
 assert_empty "git status --porcelain"
 
+# The same goes for the pull request with the group's breaking updates, also when someone
+# rewrote its description.
+cat >>mise.toml <<'TOML'
+breaking = "grouped"
+TOML
+sed -i.bak 's|"partial/"|"partial-breaking/"|' mise.toml
+rm mise.toml.bak
+git commit -qam "breaking updates on their own"
+git push -q -f "$REMOTE" HEAD:main
+partial="UNVERIFIED=1 mise upgrade --pr --group actions 2>&1"
+out=$(eval "$partial" || echo "exit $?")
+assert_contains_text "$out" "1 of 1 upgrade groups failed: actions"
+breaking_pull=$(grep -o 'pull/[0-9]*' <<<"$out" | head -1)
+tip="git -C \"$REMOTE\" rev-parse partial-breaking/actions--breaking"
+assert_contains "git -C \"$REMOTE\" show partial-breaking/actions--breaking:.github/workflows/partial.yml" "actions/checkout@v6"
+before=$(eval "$tip")
+set_body "${breaking_pull##*/}" ../hand_body
+assert_fail_contains "CHECKOUT=v7 $partial" "upgrade group actions: owner/test: no release tag"
+assert "$tip" "$before"
+
 # So it is for the tools of tasks, which leave the same tool of [tools] alone.
 cat >mise.toml <<'TOML'
 [tools]

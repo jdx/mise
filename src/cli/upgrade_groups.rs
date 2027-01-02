@@ -2275,15 +2275,21 @@ async fn run_group(
         unverified,
     } = plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
     *checks = asked;
-    let mut is_kept = false;
+    let mut kept = BTreeSet::new();
     if !unverified.is_empty() {
         // What a group takes from several places can belong together.
         let is_mixed =
             claims.providers.len() > 1 || !claims.tools.is_empty() || !claims.task_tools.is_empty();
         if is_mixed {
-            bail!("{}", unverified.join("; "));
+            bail!("{}", unverified.iter().join("; "));
         }
-        is_kept = !ctx.args.dry_run && has_open_pull(ctx, &branch).await?;
+        if !ctx.args.dry_run {
+            for job in &jobs {
+                if has_open_pull(ctx, &job.branch).await? {
+                    kept.insert(job.branch.clone());
+                }
+            }
+        }
         ctx.unchecked.borrow_mut().extend(unverified);
     }
     if ctx.args.dry_run {
@@ -2336,7 +2342,7 @@ async fn run_group(
     // splits can have taken over: they go first.
     let is_unplanned = |job: &Job| ctx.security && job.packages.is_empty();
     let jobs = jobs.into_iter().filter(|job| ctx.wants(&job.branch));
-    let jobs = jobs.filter(|job| !is_kept || job.branch != branch);
+    let jobs = jobs.filter(|job| !kept.contains(&job.branch));
     for job in jobs.sorted_by_key(is_unplanned) {
         let job_branch = job.branch.clone();
         let unplanned = is_unplanned(&job);
@@ -2425,10 +2431,10 @@ struct Planned {
     /// For advisories, whether nothing the group takes has one any more.
     resolved: bool,
     /// Why some packages could not be looked up.
-    unverified: Vec<String>,
+    unverified: BTreeSet<String>,
 }
 
-/// Whether the group's pull request on `branch` is open. It can have an update
+/// Whether a pull request of the group is open on `branch`. It can have an update
 /// that this run could not look up, so a run without that one leaves it alone.
 async fn has_open_pull(ctx: &Context<'_>, branch: &str) -> Result<bool> {
     super::upgrade_pr::is_open(ctx.args.base.as_deref(), branch).await
@@ -2574,7 +2580,8 @@ async fn plan_group(
     // Without a provider that looked, nothing is known.
     let mut is_checked = false;
     let mut has_rest = false;
-    let mut unverified = vec![];
+    // Each plan looks the releases up again, and any of them can fail to.
+    let mut unverified = BTreeSet::new();
     for (provider, selection) in &claims.providers {
         // Only a bump can take some of this provider's packages, so while that
         // waits, they stay as they are.
@@ -2592,8 +2599,7 @@ async fn plan_group(
         let mut plan = deps_upgrade::group::plan(&req)
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
-        // The plans below are for the packages that this one found.
-        unverified.append(&mut plan.unverified);
+        unverified.extend(std::mem::take(&mut plan.unverified));
         if let Some(found) = &plan.security {
             ctx.found.borrow_mut().add(provider, found);
             is_checked = true;
@@ -2624,6 +2630,7 @@ async fn plan_group(
             .map(|(_, name)| name.clone())
             .collect();
         let plan = deps_upgrade::group::plan(&req).await?;
+        unverified.extend(plan.unverified);
         // One that a registry did not show in the first plan would land here
         // without the pull request of its own that the group asks for.
         if let Some(package) = plan.packages.iter().find(|package| package.breaking) {
@@ -2658,6 +2665,7 @@ async fn plan_group(
             let names = packages.into_iter().map(|(_, name)| name).collect();
             let plan =
                 deps_upgrade::group::plan(&request(provider, Selection::Only(names), true)).await?;
+            unverified.extend(plan.unverified);
             job.packages.extend(plan.packages);
             job.upgrades.extend(plan.upgrades)?;
         }
