@@ -41,6 +41,10 @@ on:
       # No permissions, only a higher rate limit. Never the release token.
       MISE_CI_GH_TOKEN:
         required: false
+      # Checks out tokens for the e2e tests of maintainer PRs. Without it, they use
+      # the job's token, whose limit all workflows here share.
+      TOKEN_POOL_SECRET:
+        required: false
 
 permissions:
   contents: read
@@ -228,6 +232,15 @@ jobs:
           fi
           echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "macOS jobs: self-hosted=$SELF_HOSTED (runner-policy=$RUNNER_POLICY, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
+
+      # All workflows here share this limit. Logged because it helps to find out
+      # afterwards what used it up. Asking for it is free.
+      - name: Show the shared API limit
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api rate_limit --jq '.resources.core | "\(.remaining) of \(.limit) requests left until \(.reset | todate)"'
 
       # Overflow to hosted runners when a self-hosted queue is deep, for each label
       # whose self-hosted decision above is 'true'. GitHub has no "queued jobs by
@@ -1023,9 +1036,16 @@ jobs:
         run: python3 scripts/test-e2e-runner.py
         env:
           MISE_E2E_RUNNER_DOCKER: "1"
+      - name: Get tokens from the pool
+        id: pool
+        uses: $/.github/actions/pool-tokens
+        continue-on-error: true
+        with:
+          key: ${{ secrets.TOKEN_POOL_SECRET }}
+          count: "8"
       # Tests run in ephemeral containers and do not need host mise tools.
       # Four branches on a large runner; each handles two tranches
-      # sequentially, capped at eight containers total.
+      # sequentially, capped at eight containers total. Each tranche has its own token.
       - parallel:
           - name: Test tranches 0 and 4
             timeout-minutes: 60
@@ -1038,10 +1058,12 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 0
               TRANCHE_B: 4
+              TOKEN_A: ${{ steps.pool.outputs.token_0 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+              TOKEN_B: ${{ steps.pool.outputs.token_4 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: &e2e-run |
               e2e_status=0
-              TEST_TRANCHE="$TRANCHE_A" ./e2e/run_all_tests || e2e_status=$?
-              TEST_TRANCHE="$TRANCHE_B" ./e2e/run_all_tests || e2e_status=$?
+              MISE_GITHUB_TOKEN="$TOKEN_A" GITHUB_TOKEN="$TOKEN_A" TEST_TRANCHE="$TRANCHE_A" ./e2e/run_all_tests || e2e_status=$?
+              MISE_GITHUB_TOKEN="$TOKEN_B" GITHUB_TOKEN="$TOKEN_B" TEST_TRANCHE="$TRANCHE_B" ./e2e/run_all_tests || e2e_status=$?
               exit "$e2e_status"
           - name: Test tranches 1 and 5
             timeout-minutes: 60
@@ -1054,6 +1076,8 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 1
               TRANCHE_B: 5
+              TOKEN_A: ${{ steps.pool.outputs.token_1 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+              TOKEN_B: ${{ steps.pool.outputs.token_5 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
           - name: Test tranches 2 and 6
             timeout-minutes: 60
@@ -1066,6 +1090,8 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 2
               TRANCHE_B: 6
+              TOKEN_A: ${{ steps.pool.outputs.token_2 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+              TOKEN_B: ${{ steps.pool.outputs.token_6 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
           - name: Test tranches 3 and 7
             timeout-minutes: 60
@@ -1078,6 +1104,8 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 3
               TRANCHE_B: 7
+              TOKEN_A: ${{ steps.pool.outputs.token_3 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+              TOKEN_B: ${{ steps.pool.outputs.token_7 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
 
   # FreeBSD release binaries are best-effort and nothing runs them, so this
@@ -1247,8 +1275,17 @@ jobs:
       - run: ls target\debug
       - run: Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\target\debug"
       - uses: $/.github/actions/mise-tools
+      - name: Get a token from the pool
+        id: pool
+        uses: $/.github/actions/pool-tokens
+        continue-on-error: true
+        with:
+          key: ${{ secrets.TOKEN_POOL_SECRET }}
       - name: e2e
         # The Pester runner retries only files with failed tests.
+        env:
+          MISE_GITHUB_TOKEN: ${{ steps.pool.outputs.token_0 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.pool.outputs.token_0 || secrets.MISE_CI_GH_TOKEN || secrets.GITHUB_TOKEN }}
         timeout-minutes: 61
         shell: pwsh
         run: pwsh -NoProfile -File e2e-win\ci.ps1
