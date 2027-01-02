@@ -146,8 +146,8 @@ for target platforms and updates.
 
 A release can declare shell completions, man pages, and agent skills, and they
 follow the tool version active in each project. With
-[mise activated](/shell-setup.html), type `hk` and press Tab to complete its
-commands. For a tool that ships man pages, `man <tool>` opens the active
+[completions on](/dev-tools/packslip-resources.html#use-completions), type `hk`
+and press Tab to complete its commands. For a tool that ships man pages, `man <tool>` opens the active
 version's page. To link a tool's skills where your agent reads them, run
 `mise skills sync --dir .agents/skills`. See
 [Man pages, completions, and skills](/dev-tools/packslip-resources.html) for

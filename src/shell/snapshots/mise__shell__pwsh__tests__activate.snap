@@ -2,6 +2,7 @@
 source: src/shell/pwsh.rs
 expression: pwsh.activate(opts)
 ---
+$Global:__mise_completions = @()
 $env:MISE_SHELL = 'pwsh'
 if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {
     $env:__MISE_ORIG_PATH = $env:PATH
@@ -139,7 +140,7 @@ function mise {
 function Global:_mise_hook {
     if ($env:MISE_SHELL -eq "pwsh"){
         $status = $global:LASTEXITCODE
-        $output = & '/some/dir/mise' hook-env --status $args -s pwsh | Out-String
+        $output = & '/some/dir/mise' hook-env --status $Global:__mise_completions $args -s pwsh | Out-String
         if ($output -and $output.Trim()) {
             $output | Invoke-Expression
         }
@@ -293,7 +294,7 @@ if (-not (Test-Path variable:global:__mise_pwsh_command_not_found)){
                         # the TTL fast path returns before the check that would
                         # notice it, and the handoff below would find nothing.
                         if ($env:MISE_SHELL -eq "pwsh"){
-                            $output = & '/some/dir/mise' hook-env --status --force -s pwsh | Out-String
+                            $output = & '/some/dir/mise' hook-env --status $Global:__mise_completions --force -s pwsh | Out-String
                             if ($output -and $output.Trim()) {
                                 $output | Invoke-Expression
                             }

@@ -18,6 +18,7 @@ use crate::git::Git;
 use crate::plugins::PluginType;
 use crate::plugins::core::CORE_PLUGINS;
 use crate::registry::REGISTRY;
+use crate::shell::ShellType;
 use crate::toolset::install_state;
 use crate::toolset::{ConfigScope, ToolRequest, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::{info, style};
@@ -327,6 +328,7 @@ impl Doctor {
         if let Some(config) = &config {
             self.analyze_env_modules(config);
             self.analyze_package_json_files(config);
+            self.analyze_completions(config);
             self.analyze_plugin_drift(config);
         }
         self.analyze_backend_mismatches().await;
@@ -828,10 +830,18 @@ impl Doctor {
 
     /// A malformed `package.json` that mise reads as a version file is skipped without a message
     /// at runtime, so say so here.
-    /// `[completions]` does nothing in a shell that did not ask for completions. Activation says
-    /// nothing about it, since that would repeat for every shell.
+    /// Activation leaves out `[completions]` in a shell that did not ask for completions. It says
+    /// nothing about it itself, since that would repeat for every shell.
     fn analyze_completions(&mut self, config: &Config) {
-        if !env::is_activated() || *env::AI_AGENT || crate::hook_env::PREV_SESSION.completions {
+        let supported = matches!(
+            *env::MISE_SHELL,
+            Some(ShellType::Bash | ShellType::Zsh | ShellType::Fish | ShellType::Pwsh)
+        );
+        if !supported
+            || !env::is_activated()
+            || *env::AI_AGENT
+            || crate::hook_env::PREV_SESSION.completions
+        {
             return;
         }
         let declared = config
@@ -840,7 +850,7 @@ impl Doctor {
             .find(|cf| !cf.completions().is_empty());
         if let Some(cf) = declared {
             self.warnings.push(format!(
-                "[completions] in {} has no effect in this shell. Use `mise activate --completions` or `mise settings activate_completions=true`, then restart the shell",
+                "activation did not register the [completions] in {}. Use `mise activate --completions` or `mise settings activate_completions=true`, then restart the shell. Completions installed with `mise completion --install` work without it",
                 display_path(cf.get_path())
             ));
         }

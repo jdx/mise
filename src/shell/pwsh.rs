@@ -27,22 +27,23 @@ impl Shell for Pwsh {
         out.push_str(&shell::build_deactivation_script(self));
 
         out.push_str(&self.format_activate_prelude(&opts.prelude));
-        let completions = if opts.completions {
-            // PowerShell has no variable for this. `-Command`, `-File` and the like run
-            // something and exit, unless `-NoExit` keeps the session open.
+        // Set by every activation, also without completions: the command-not-found handler of an
+        // earlier one stays and reads it.
+        out.push_str("$Global:__mise_completions = @()\n");
+        if opts.completions {
+            // PowerShell has no variable for this. `-Command`, `-File`, a script given without
+            // `-File` and the like run something and exit, unless `-NoExit` keeps the session
+            // open. Every option can be shortened. `-NonInteractive` always wins.
             out.push_str(indoc::indoc! {r#"
-                $Global:__mise_completions = @()
                 $__mise_arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
-                if (@($__mise_arguments -match '^[-/]noe\w*$').Count -gt 0 -or
-                    @($__mise_arguments -match '^[-/](noni\w*|c|cwa|comm\w*|e|ec|en\w*|f|fi\w*)$').Count -eq 0) {
+                if (@($__mise_arguments -match '^[-/]noni\w*$').Count -eq 0 -and (
+                    @($__mise_arguments -match '^[-/]noe\w*$').Count -gt 0 -or
+                    @($__mise_arguments -match '^[-/](c|co|com|comm\w*|cwa|e|ec|en\w*|f|fi\w*)$|\.ps1$').Count -eq 0)) {
                     $Global:__mise_completions = @('--completions')
                 }
                 Remove-Variable -Name __mise_arguments
             "#});
-            " $Global:__mise_completions"
-        } else {
-            ""
-        };
+        }
         out.push_str(&formatdoc! {r#"
             $env:MISE_SHELL = 'pwsh'
             if (-not (Test-Path -Path Env:/__MISE_ORIG_PATH)) {{
@@ -185,7 +186,7 @@ impl Shell for Pwsh {
             function Global:_mise_hook {{
                 if ($env:MISE_SHELL -eq "pwsh"){{
                     $status = $global:LASTEXITCODE
-                    $output = & '{exe}' hook-env{flags}{completions} $args -s pwsh | Out-String
+                    $output = & '{exe}' hook-env{flags} $Global:__mise_completions $args -s pwsh | Out-String
                     if ($output -and $output.Trim()) {{
                         $output | Invoke-Expression
                     }}
@@ -343,7 +344,7 @@ impl Shell for Pwsh {
                                     # the TTL fast path returns before the check that would
                                     # notice it, and the handoff below would find nothing.
                                     if ($env:MISE_SHELL -eq "pwsh"){{
-                                        $output = & '{exe}' hook-env{flags}{completions} --force -s pwsh | Out-String
+                                        $output = & '{exe}' hook-env{flags} $Global:__mise_completions --force -s pwsh | Out-String
                                         if ($output -and $output.Trim()) {{
                                             $output | Invoke-Expression
                                         }}
@@ -549,7 +550,7 @@ mod tests {
         // With the definition gone, the only `hook-env` left in the script is this refresh.
         // `--force` so an inherited `__MISE_SESSION` plus `hook_env.cache_ttl` cannot make it
         // exit early on the one call that follows a fresh install.
-        assert!(script.contains("hook-env --status --force -s pwsh"));
+        assert!(script.contains("hook-env --status $Global:__mise_completions --force -s pwsh"));
     }
 
     /// `deactivate` unsets `MISE_SHELL` but leaves the handler registered, and a
@@ -574,7 +575,7 @@ mod tests {
                 .find(r#"if ($env:MISE_SHELL -eq "pwsh"){"#)
                 .expect("the refresh should be gated on MISE_SHELL");
             let refresh = branch
-                .find("hook-env --status --force -s pwsh")
+                .find("hook-env --status $Global:__mise_completions --force -s pwsh")
                 .expect("the handler should refresh the environment after an install");
             assert!(gate < refresh, "the gate has to precede what it guards");
             assert!(
